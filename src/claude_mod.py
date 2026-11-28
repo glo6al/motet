@@ -562,8 +562,15 @@ class ClaudeMod:
         return issued
 
     def _valid_ticket(self, seq):
-        if seq is not None and (type(seq) is not int or not 0 < seq <= self._issued()):
+        if seq is None:
+            return
+        if type(seq) is not int or seq < 1:
             raise ModError(400, 'Invalid Claude owner decision.')
+        if seq > self._issued():
+            # A well-formed ticket this Motet never issued: its data was reset since, or another Motet issued it. It
+            # can never be accepted here, so the plugin stops offering it (unknown_ticket) instead of retrying it.
+            # Still a 400, so an older plugin that does not know the code treats it as before.
+            raise ModError(400, 'Motet never issued this owner decision ticket.', 'unknown_ticket')
 
     def decision_gate(self, agent, seq=None):
         """Refuse a new connection while the owner has this chat opted out; return the decision it stands on."""

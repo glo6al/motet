@@ -1433,6 +1433,35 @@ class ClaudeModTests(unittest.TestCase):
             self.assertEqual(self.decide(False, token=token)[0], 200)       # the owner reconnects for the next round
             self.assertEqual(self.register_global(grant, client=body['client_id'], seq=2 * round + 2)[0], 200)
 
+    def test_a_ticket_this_motet_never_issued_is_refused_with_its_own_code(self):
+        # After Motet's data is reset, a plugin may still hold a ticket from before. Motet refuses it with a code of its
+        # own on every route that takes a ticket, so the plugin can stop offering it; a malformed one stays a plain
+        # invalid request. Both stay 400, which an older plugin already treats as a refusal.
+        _, grant = self.global_setup(); token = grant['grant']
+        status, registration, _ = self.register_global(grant)
+        self.assertEqual(status, 200, registration)
+        old = self.reserve(token)
+        self.assertEqual(self.commit(old, True, token)[0], 200)
+        self.store.db.execute('DELETE FROM claude_mod_decisions')
+        self.store.db.execute('DELETE FROM claude_mod_reservations')
+        self.store.db.execute('UPDATE claude_mod_decision_counter SET issued=0')
+        self.store.db.commit()
+        status, refused = self.commit(old, True, token)
+        self.assertEqual((status, refused['error_code']), (400, 'unknown_ticket'), refused)
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM claude_mod_decisions WHERE agent=?', (self.aid,)).fetchone())
+        status, pair = self.http('/claude-mod-pair', {'agent': self.aid}, owner=True)
+        status, paired = self.http('/claude-mod/enroll', {'code': pair['pair_code'], 'native_id': self.sid,
+                                                          'project': self.project, 'decision_seq': old + 5})
+        self.assertEqual((status, paired['error_code']), (400, 'unknown_ticket'), paired)
+        for bad in (0, -1, '1', True, 1.0):
+            status, value = self.commit(bad, True, token)
+            self.assertEqual((status, value['error_code']), (400, 'invalid_request'), bad)
+        # The same command placed afresh after the reset gets a ticket this Motet accepts.
+        status, fresh = self.http('/claude-mod/decision', dict(reserve=True, native_id=self.sid, command_id=uid() + ':1'), token=token)
+        self.assertEqual(status, 200, fresh)
+        status, committed = self.commit(fresh['decision_seq'], True, token)
+        self.assertEqual((status, committed['opted_out']), (200, True), committed)
+
     def test_a_chat_s_latest_decision_can_be_read(self):
         _, grant = self.global_setup(); token = grant['grant']
         status, value = self.http('/claude-mod/decision', dict(native_id=self.sid, query=True), token=token)
