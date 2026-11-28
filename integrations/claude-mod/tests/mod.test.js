@@ -4413,16 +4413,16 @@ test('a settled record from another Motet does not retire this copy\'s own pendi
   assert.equal(motetCalls(a,since).length,0);assert.equal((await statusOf(a)).connected,false);
 });
 
-test('pending disconnects are read at most 32 at a time, and more than that still hold the chat off (0.6.6 G3)',async()=>{
+test('pending disconnects are read at most 64 keys at a time, and more than that still hold the chat off (0.6.6 G3)',async()=>{
   const storage=new Map([[GLOBAL_KEY,CONFIG]]),prefix='watch-owner-pending-v1:'+NATIVE+':';
-  for(let i=0;i<32;i++)storage.set(prefix+'unreadable-'+i,{version:1,native_id:'fictional-other-chat'});
+  for(let i=0;i<64;i++)storage.set(prefix+'unreadable-'+i,{version:1,native_id:'fictional-other-chat'});
   const last=prefix+ENROLLMENT+':1';
   storage.set(last,{version:1,native_id:NATIVE,command_id:ENROLLMENT+':1',writer:'fictional-other-copy'});
   const h=await harness({storage,claimed:false,fetch:globalFetch});
   const get=h.$.store.get;let lastRead=0;
   h.$.store.get=async key=>{if(key===last)lastRead++;return get(key);};
   await rounds([h],100000,2);
-  assert.equal(lastRead,0,'only the first 32 are read');
+  assert.equal(lastRead,0,'only the first 64 are read');
   assert.equal(registrations(h).length,0,'the chat stays disconnected');
 });
 
@@ -4482,4 +4482,197 @@ test('the plugin folder has a lockfile with no dependencies, so npm ci works',as
   assert.equal(lock.lockfileVersion,3);
   assert(Object.keys(lock.packages).every(key=>key===''),'no package besides the plugin itself');
   assert.equal(pkg.dependencies,undefined);assert.equal(pkg.devDependencies,undefined);
+});
+
+// --- Plugin 0.6.6, review round 2 ---
+
+test('a reconnect placed with another chat\'s sign-in but refused with this chat\'s writes nothing and gives the setup guidance (0.6.6 R2-S1)',async()=>{
+  const other='66666666-6666-4666-8666-666666666666',stale='fictional-withdrawn-token',valid='fictional-other-chat-token';
+  // Motet's data was reset: the other chat has paired again since, while this chat's old pairing is still stored.
+  const motet=ticketMotet({refusedTokens:new Set(['Bearer '+stale])});
+  const before={version:1,disconnected:true,writer:'fictional-earlier-copy',decision_seq:1,decision_port:8793};
+  const storage=new Map([
+    ['watch-owner-v1:'+other,{native_id:other,project:'/fictional/other',port:8793,token:valid,requests:{},active:true}],
+    ['watch-owner-v1:'+NATIVE,{native_id:NATIVE,project:'/fictional/project',port:8793,token:stale,requests:{},active:true}],
+    [PREF,before]]);
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(url.endsWith('/connect')&&init.headers.Authorization==='Bearer '+stale)return responseJSON({error:'Revoked.',error_code:'access_denied'},403);
+    return motet.fetch(url,body,init);}});
+  assert.equal((await h.command('watch-connect')).text,NO_SIGN_IN_TEXT);
+  assert.deepEqual(motet.decisions,[],'Motet recorded no reconnect');
+  assert.deepEqual(storage.get(PREF),before,'and none was written here');
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/connect')).length,0);
+});
+
+test('a /watch-connect that finds the sign-in withdrawn stops the connection shown in status (0.6.6 R2-S2)',async()=>{
+  const refused=new Set(),motet=ticketMotet({refusedTokens:refused}),storage=new Map([[GLOBAL_KEY,CONFIG]]);let revoked=false;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(revoked&&(url.endsWith('/poll')||url.endsWith('/register')))return responseJSON({error:'Revoked.',error_code:'access_denied'},403);
+    return motet.fetch(url,body,init);}});
+  await h.tick();assert.equal((await statusOf(h)).connected,true);
+  revoked=true;motet.leases.clear();refused.add('Bearer '+CONFIG.grant);
+  assert.equal((await h.command('watch-connect')).text,NO_SIGN_IN_TEXT);
+  const status=await statusOf(h);
+  assert.equal(status.connected,false);assert.equal(status.registration,'waiting');assert.equal(status.error,NO_SIGN_IN_TEXT);
+  await rounds([h],100000,2);
+  assert.equal((await statusOf(h)).connected,false);
+});
+
+test('a disconnect kept pending here leaves another copy\'s pending disconnect in place (0.6.6 R2-S3)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let down=true;
+  const a=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(down&&url.endsWith('/decision')&&body.opted_out===true)throw Error('Motet restarted before the commit');return motet.fetch(url,body,init);}});
+  assert.match((await a.command('watch-disconnect')).text,/^Motet disconnected/);
+  const [older]=pendingKeysOf(storage);assert(older);
+  const b=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(url.endsWith('/decision'))throw Error('Motet unreachable');return motet.fetch(url,body,init);}});
+  assert.match((await b.command('watch-disconnect')).text,/^Motet disconnected/);
+  assert.deepEqual(motet.decisions,[]);
+  assert.equal(storage.has(older),true,'Motet has recorded nothing that supersedes it');
+  assert.equal(pendingKeysOf(storage).length,2);
+  // Once Motet can be reached, both are told, and nothing is lost.
+  down=false;await rounds([a],100000,1);
+  assert.equal(motet.optedOut,true);
+});
+
+for(const how of ['before any setup','after a /watch-disconnect before any setup']){
+  test(`status gives the setup guidance ${how} (0.6.6 R2-S4)`,async()=>{
+    const h=await harness({claimed:false});
+    if(how.includes('disconnect'))assert.match((await h.command('watch-disconnect')).text,/^Motet disconnected/);
+    await rounds([h],100000,2);
+    assert.equal((await statusOf(h)).error,NO_SIGN_IN_TEXT);
+  });
+}
+
+test('a heartbeat that finds the sign-in withdrawn gives the setup guidance, not an interruption (0.6.6 R2-S4)',async()=>{
+  const refused=new Set(),motet=ticketMotet({refusedTokens:refused}),storage=new Map([[GLOBAL_KEY,CONFIG]]);let revoked=false;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(revoked&&(url.endsWith('/poll')||url.endsWith('/register')))return responseJSON({error:'Revoked.',error_code:'access_denied'},403);
+    return motet.fetch(url,body,init);}});
+  await h.tick();assert.equal((await statusOf(h)).connected,true);
+  revoked=true;refused.add('Bearer '+CONFIG.grant);
+  await rounds([h],100000,3);
+  const status=await statusOf(h);
+  assert.equal(status.connected,false);assert.equal(status.error,NO_SIGN_IN_TEXT);
+});
+
+test('a heartbeat that finds a manual pairing withdrawn gives the setup guidance (0.6.6 R2-S4)',async()=>{
+  const motet=ticketMotet();let revoked=false;
+  const h=await harness({claimed:false,fetch:(url,body,init)=>{
+    if(revoked&&(url.endsWith('/poll')||url.endsWith('/connect')))return responseJSON({error:'Claude mod service access is invalid.',error_code:'invalid_request'},403);
+    if(revoked&&url.endsWith('/decision'))return responseJSON({error:'Refused.',error_code:'access_denied'},403);
+    return motet.fetch(url,body,init);}});
+  motet.makeCode();assert.match((await h.enroll()).text,/connected/);
+  revoked=true;
+  await rounds([h],100000,3);
+  const status=await statusOf(h);
+  assert.equal(status.connected,false);assert.equal(status.error,NO_SIGN_IN_TEXT);
+});
+
+test('a sign-in refused while a reconnect tells a pending disconnect gives the setup guidance (0.6.6 R2-S4)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let down=true;
+  const a=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(down&&url.endsWith('/decision'))throw Error('Motet unreachable');return motet.fetch(url,body,init);}});
+  assert.match((await a.command('watch-disconnect')).text,/^Motet disconnected/);
+  down=false;
+  const b=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(url.endsWith('/decision')&&body.opted_out===true)return responseJSON({error:'Refused.',error_code:'access_denied'},403);
+    return motet.fetch(url,body,init);}});
+  assert.equal((await b.command('watch-connect')).text,NO_SIGN_IN_TEXT);
+  assert.equal(pendingKeysOf(storage).length,1,'the disconnect still holds');
+});
+
+test('a ticket Motet never issued is not offered again after the new place\'s commit is interrupted (0.6.6 R2-N1)',async()=>{
+  const {motet,storage,key}=await pendingAcrossReset();const old=storage.get(key).decision_seq;let interrupt=true;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(interrupt&&url.endsWith('/decision')&&body.opted_out===true&&body.decision_seq!==old)throw Error('Motet restarting after the new reservation');
+    return motet.fetch(url,body,init);}});
+  await rounds([h],100000,1);
+  assert.equal(storage.has(key),true);
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/decision')&&c.body.decision_seq===old).length,1);
+  interrupt=false;
+  // A freshly loaded copy, too, never offers the refused ticket again.
+  for(const timer of h.timers)timer.cancel();
+  const c=await harness({storage,claimed:false,fetch:(url,body,init)=>motet.fetch(url,body,init)});
+  await rounds([c],200000,1);
+  assert.equal(storage.has(key),false);assert.equal(motet.optedOut,true);
+  assert.equal(c.calls.filter(c=>c.url.endsWith('/decision')&&c.body.decision_seq===old).length,0);
+  assert.deepEqual([...storage.keys()].filter(k=>k.startsWith('watch-owner-unknown-ticket-v1:')),[],'its note goes with it');
+});
+
+// A disconnect kept pending while a reconnect, A, waits for its second place: A must not come out after it.
+async function heldSecondPlace(){
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]),gate=latch();let firstDown=true,hold=false,bLost=false;
+  const first=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(firstDown&&url.endsWith('/decision'))throw Error('offline');return motet.fetch(url,body,init);}});
+  assert.match((await first.command('watch-disconnect')).text,/^Motet disconnected/);firstDown=false;
+  const a=await harness({storage,claimed:false,fetch:async(url,body,init)=>{
+    if(hold&&url.endsWith('/decision')&&body.reserve&&Number(body.command_id?.split(':').at(-1))>1e12){hold=false;await gate.hold();}
+    return motet.fetch(url,body,init);}});
+  const b=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(bLost&&url.endsWith('/decision')&&body.opted_out===true)throw Error('commit answer lost');return motet.fetch(url,body,init);}});
+  hold=true;const connecting=a.command('watch-connect');await bounded(gate.entered,'A at its second reservation');
+  bLost=true;assert.match((await b.command('watch-disconnect')).text,/^Motet disconnected/);bLost=false;
+  return {motet,storage,gate,connecting,b};
+}
+
+test('a reconnect at its second place does not overtake a newer disconnect another window has since told Motet (0.6.6 R2-N2)',async()=>{
+  const {motet,storage,gate,connecting,b}=await heldSecondPlace();
+  await rounds([b],100000,1);
+  assert.equal(pendingKeysOf(storage).length,0);assert.equal(motet.optedOut,true);
+  gate.release();
+  assert.equal((await connecting).text,NEWER_ELSEWHERE_TEXT);
+  assert.equal(motet.optedOut,true);
+});
+
+test('a pairing compares its own place with a newer pending disconnect from another window (0.6.6 R2-N2)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let bLost=false;
+  const a=await harness({storage,claimed:false,fetch:(url,body,init)=>motet.fetch(url,body,init)});
+  const b=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(bLost&&url.endsWith('/decision')&&body.opted_out===true)throw Error('commit answer lost');return motet.fetch(url,body,init);}});
+  motet.makeCode();const gate=holdIdentityOnce(a);const pairingA=a.enroll();await bounded(gate.entered,'A pairing reserved');
+  bLost=true;assert.match((await b.command('watch-disconnect')).text,/^Motet disconnected/);bLost=false;
+  gate.release();
+  assert.equal((await pairingA).text,'Motet accepted the pairing, but this chat stays disconnected: a newer /watch-disconnect from another Claude window still stands.');
+  assert.equal(motet.optedOut,true);
+  assert(a.calls.some(c=>c.url.endsWith('/disconnect')),'the connection the pairing made is ended');
+});
+
+test('a pairing still connects after an older pending disconnect it tells first (0.6.6 R2-N2)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let down=true;
+  const a=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(down&&url.endsWith('/decision'))throw Error('offline');return motet.fetch(url,body,init);}});
+  assert.match((await a.command('watch-disconnect')).text,/^Motet disconnected/);down=false;
+  for(const timer of a.timers)timer.cancel();
+  const b=await harness({storage,claimed:false,fetch:(url,body,init)=>motet.fetch(url,body,init)});
+  motet.makeCode();
+  assert.match((await b.enroll()).text,/reconnect scheduled/);
+  assert.deepEqual(motet.decisions.map(d=>d.opted_out),[false,true,false],'pairing, the earlier disconnect, then the pairing placed after it');
+  await rounds([b],100000,2);assert.equal((await statusOf(b)).connected,true);
+});
+
+test('this window\'s ticket is not compared with a stored decision from another Motet (0.6.6 R2-N3)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);motet.issued=10;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>motet.fetch(url,body,init)});
+  assert.match((await h.command('watch-connect')).text,/reconnect scheduled/);await h.tick();
+  const other={version:1,disconnected:true,writer:'fictional-other-port-copy',decision_seq:1,decision_port:9001};
+  storage.set(PREF,other);
+  await rounds([h],100000,1);
+  assert.deepEqual(storage.get(PREF),other);assert.equal((await statusOf(h)).connected,false);
+});
+
+test('a reconnect tells every pending disconnect first, more than one read\'s worth included (0.6.6 R2-N4)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);
+  for(let i=1;i<=33;i++){const command=ENROLLMENT+':'+i;storage.set('watch-owner-pending-v1:'+NATIVE+':'+command,{version:1,native_id:NATIVE,command_id:command,writer:ENROLLMENT});}
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>motet.fetch(url,body,init)});
+  assert.match((await h.command('watch-connect')).text,/reconnect scheduled/);
+  assert.equal(motet.decisions.filter(d=>d.opted_out).length,33);
+  assert.equal(motet.decisions.at(-1).opted_out,false,'the reconnect comes out last');
+  assert.deepEqual(pendingKeysOf(storage),[]);
+});
+
+test('a reconnect that cannot tell every pending disconnect, more than one read\'s worth included, is held off (0.6.6 R2-N4)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);
+  for(let i=1;i<=33;i++){const command=ENROLLMENT+':'+i;storage.set('watch-owner-pending-v1:'+NATIVE+':'+command,{version:1,native_id:NATIVE,command_id:command,writer:ENROLLMENT});}
+  let told=0;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(url.endsWith('/decision')&&body.opted_out===true&&++told>32)throw Error('Motet stopped answering');
+    return motet.fetch(url,body,init);}});
+  assert.equal((await h.command('watch-connect')).text,PENDING_UNDELIVERED_TEXT);
+  assert.equal(motet.decisions.some(d=>!d.opted_out),false,'no reconnect was committed');
+  assert.equal(pendingKeysOf(storage).length,1);
 });
