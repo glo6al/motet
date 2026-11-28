@@ -740,7 +740,8 @@ async function readSurfaces($, state, eligibilityEpoch) {
 async function supervisor($, state) {
   if (state.supervising || state.connecting || state.networkBusy || state.flushing || state.disconnecting) return;
   state.supervising = true;
-  let now = 0, eligibilityEpoch = state.eligibilityEpoch, attempt = null, decidedFor = null;
+  // using: the sign-in the request that may fail is made with ('grant' or 'manual'), so a refusal marks only that one.
+  let now = 0, eligibilityEpoch = state.eligibilityEpoch, attempt = null, decidedFor = null, using = null;
   try {
     now = await $.clock.now();
     const id = await $.session.id(), project = await sessionProject($);
@@ -814,8 +815,10 @@ async function supervisor($, state) {
     if (!state.connected) {
       if (state.submitting) return;
       if (!state.data) {
-        const manual = await $.store.get(legacyKey(id));
+        const stored = await $.store.get(legacyKey(id));
         checkEligibility(state,eligibilityEpoch);
+        // A pairing whose sign-in Motet refused is never chosen: an accepted grant (a later setup, say) is used instead.
+        const manual = typeof stored?.token === 'string' && state.rejectedDecisionTokens.has(stored.token) ? null : stored;
         if (manual?.native_id === id && manual.project === project && manual.active) {state.data = manual; state.key = legacyKey(id);}
         // A manual pairing made from a subfolder before 0.6.3 names that subfolder. Offer the project root on the
         // same manual connection; Motet moves it only after proving the root is this chat's launch folder, and it
@@ -838,6 +841,7 @@ async function supervisor($, state) {
         // The place this attempt is made from, taken before any network call: a refusal is remembered for it only.
         attempt = await refusalKey($,state,id,project,config);
         checkEligibility(state,eligibilityEpoch);
+        using = 'grant';
         await connectDerived($,state,id,earlier ?? project,config,eligibilityEpoch);
         // Another copy's grant worked where the shared one was refused: share it, so the other chats use it too.
         if (configurationId(config) !== configurationId(raw)) await $.store.set(GLOBAL_KEY,config).catch(() => {});
@@ -845,16 +849,21 @@ async function supervisor($, state) {
       } else {
         const stored = state.data ?? await $.store.get(legacyKey(id));
         checkEligibility(state,eligibilityEpoch);
-        // No grant and no pairing for this chat: nothing can connect it until setup or a pairing.
-        if (!stored) {await noteNoSignIn($,state,id); return;}
+        // No grant and no pairing for this chat Motet accepts: nothing can connect it until setup or a pairing.
+        if (!stored || typeof stored.token === 'string' && state.rejectedDecisionTokens.has(stored.token)) {
+          if (state.data === stored) {state.data = null; state.key = null;}
+          await noteNoSignIn($,state,id); return;
+        }
         if (stored.native_id !== id || stored.project !== project && !state.receiptOnly || !stored.active) return;
         state.key = legacyKey(id); state.data = stored;
+        using = 'manual';
         const response = await post($,state,'connect',{native_id:id,project:stored.project,...state.receiptOnly?{receipt_only:true}:{}});
         checkEligibility(state,eligibilityEpoch);
         await activate($,state,response,eligibilityEpoch);
       }
       return;
     }
+    using = state.data.mode === 'derived' ? 'grant' : 'manual';
     if (state.data.mode === 'derived' && now >= state.recoverAt) {
       await recover($,state);if(state.noticeProtocol===1)await recoverNotices($,state); state.recoverAt = now + 10000;
       checkEligibility(state,eligibilityEpoch);
@@ -866,15 +875,17 @@ async function supervisor($, state) {
   } catch (error) {
     if (state.eligibilityEpoch !== eligibilityEpoch) return;
     stop(state);
+    // A refusal marks only the sign-in the refused request was made with: the grant for an automatic connection, the
+    // pairing's own credential for a manual one (set aside for owner decisions too, and no longer chosen to connect).
     let refused = false;
-    if (error.status === 403 && state.config) {
+    if (error.status === 403 && using === 'grant' && state.config) {
       state.rejectedGrants.add(configurationId(state.config));
       forgetGrant($,state.config).catch(() => {});
       refused = true;
     }
-    // A manual pairing's credential Motet refuses is set aside for owner decisions too.
-    if (error.status === 403 && state.data && state.data.mode !== 'derived' && typeof state.data.token === 'string') {
+    if (error.status === 403 && using === 'manual' && state.data && state.data.mode !== 'derived' && typeof state.data.token === 'string') {
       state.rejectedDecisionTokens.add(state.data.token);
+      state.data = null; state.key = null; state.receiptOnly = false; state.receiptKey = null;
       refused = true;
     }
     // Never re-read the folder here: the chat may have moved while the request was in flight, and the refusal
@@ -1224,7 +1235,12 @@ async function savePreference($, state, id, disconnected, decision, ticket = nul
     // Motet could never accept, which would otherwise hold the chat off for good.
     if (!disconnected && !seq && !committed && !older) {if ([...own.values()].some(earlier => earlier < decision)) outcome.heldOff = true;}
     else {
-      for (const [key, earlier] of own) if (earlier < decision) {try {await $.store.delete(key); own.delete(key);} catch { /* Removed on its next decision. */ }}
+      // This copy's own older entries, too, go only once Motet has recorded this newer decision (or where Motet orders
+      // nothing): a disconnect kept pending here leaves each earlier one pending, to be told in its own place.
+      if (seq || committed || older) for (const [key, earlier] of own) if (earlier < decision) {
+        try {await $.store.delete(key); own.delete(key); $.store.delete(unknownTicketKey(key)).catch(() => {});}
+        catch { /* Removed on its next decision. */ }
+      }
       // Another copy's entry goes only once Motet has recorded this newer decision, which supersedes it there. A
       // decision kept pending here, or one an older Motet cannot record, leaves those entries in place.
       const mine = pendingPrefix(id) + commandId(state,decision);
@@ -1447,7 +1463,7 @@ async function placeAfterPending($, state, id, decision, ticket) {
   // A reconnect that has no place yet (it began before this computer had a sign-in Motet accepts, a setup say) takes
   // one now, under its second identity, so it is committed at Motet once a sign-in exists.
   if (!before.length && !first.unread) return ticket ? {ticket} : placeCommand($,state,id,AFTER_PENDING + decision,null);
-  const signInLeft = async () => olderOnly(state) || !!await decisionCredential($,state,id);
+  const signInLeft = async () => !!await decisionCredential($,state,id);
   if (!await signInLeft()) return {noSignIn:true};
   const later = ({entry}) => ticket && entry.decision_port === ticket.port && Number.isSafeInteger(entry.decision_seq) &&
     entry.decision_seq > ticket.seq;
@@ -1489,7 +1505,10 @@ async function placeAfterPending($, state, id, decision, ticket) {
 }
 
 async function deliverOptOut($, state, id, key, entry, stale = null) {
-  const own = state.pendingOptOuts.get(id)?.has(key) === true && state.ownDecisions.get(id) === true;
+  // This copy's latest own decision for the chat: only its delivery settles what the copy holds. An earlier own entry,
+  // still pending beside a newer one, is told in its place and changes nothing else here.
+  const own = state.pendingOptOuts.get(id)?.has(key) === true && state.ownDecisions.get(id) === true &&
+    state.ownCommands.get(id) === entry.command_id;
   const marker = unknownTicketKey(key);
   const delivered = async record => {
     if (record) await $.store.set(preferenceKey(id),record);
@@ -1614,7 +1633,7 @@ async function noteNoSignIn($, state, id) {
 // connection cached here, made with a sign-in Motet has since withdrawn, is stopped, so /watch-status does not show it
 // connected. Answers whether that is the case.
 async function signInNeeded($, state, id) {
-  if (olderOnly(state) || await decisionCredential($,state,id).catch(() => null)) return false;
+  if (await decisionCredential($,state,id).catch(() => null)) return false;
   state.error = NO_SIGN_IN;
   suspend($,state);
   return true;
@@ -1636,7 +1655,7 @@ async function heldOffText($, state, id) {
 // Why a chat is held off by a disconnect this copy did not make: with no sign-in Motet accepts, /watch-connect cannot
 // help, so the setup or pairing guidance is given instead.
 async function storedOffText($, state, id) {
-  return !olderOnly(state) && !await decisionCredential($,state,id).catch(() => null) ? NO_SIGN_IN : STORED_OFF;
+  return !await decisionCredential($,state,id).catch(() => null) ? NO_SIGN_IN : STORED_OFF;
 }
 
 // Whether an owner connect's decision still stands just before it acts on Motet: no newer decision in this copy,
@@ -1888,6 +1907,11 @@ export function register(on) {
     const owner = ['composer','bridge'].includes(e.origin?.kind);
     if (e.command === 'watch-status') {
       await readSurfaces($,state);
+      // With no sign-in stored that Motet accepts, the setup guidance shows at once, not only after a heartbeat.
+      if (!state.connected) {
+        try {const id = await $.session.id(); if (UUID.test(id)) await noteNoSignIn($,state,id);}
+        catch { /* Status still answers. */ }
+      }
       let now = null;
       if (owner) {
         try {now = await $.clock.now();} catch { /* A missing age does not change connection state. */ }
@@ -2056,7 +2080,10 @@ export function register(on) {
       changed = true;
       stop(state);
       if (state.data?.mode !== 'derived') {
-        const stored = await $.store.get(legacyKey(id));
+        const saved = await $.store.get(legacyKey(id));
+        // A pairing whose sign-in Motet refused is not used: this reconnect was recorded with another sign-in Motet
+        // accepts (the grant), so the chat connects automatically instead.
+        const stored = typeof saved?.token === 'string' && state.rejectedDecisionTokens.has(saved.token) ? null : saved;
         // An owner-requested reconnect of this chat's manual pairing, including one an earlier plugin made from a
         // subfolder: it offers the project folder on the same manual credential, and Motet moves it only to the
         // proven launch folder. It stays manual; nothing is saved unless Motet accepts.

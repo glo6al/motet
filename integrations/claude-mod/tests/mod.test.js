@@ -4676,3 +4676,75 @@ test('a reconnect that cannot tell every pending disconnect, more than one read\
   assert.equal(motet.decisions.some(d=>!d.opted_out),false,'no reconnect was committed');
   assert.equal(pendingKeysOf(storage).length,1);
 });
+
+// --- Plugin 0.6.6, review round 3 ---
+
+// A manual pairing's sign-in that Motet refuses (its data was reset) marks only that sign-in: an accepted setup, made
+// before or after the pairing, connects the chat.
+for(const order of ['pairing, then a reset and a setup','setup, then a pairing that goes stale']){
+  test(`a refused pairing does not cost the chat its accepted setup (${order}) (0.6.6 R3-S1)`,async()=>{
+    const refused=new Set(),motet=ticketMotet({refusedTokens:refused}),storage=new Map();
+    const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+      if((url.endsWith('/connect')||url.endsWith('/poll'))&&refused.has(init.headers.Authorization))return responseJSON({error:'Claude mod service access is invalid.',error_code:'invalid_request'},403);
+      return url.endsWith('/setup')?responseJSON(CONFIG):motet.fetch(url,body,init);}});
+    const pair=async()=>{motet.makeCode();assert.match((await h.enroll()).text,/connected/);return storage.get('watch-owner-v1:'+NATIVE).token;};
+    let token;
+    if(order.startsWith('pairing')){
+      token=await pair();
+      motet.reset();refused.add('Bearer '+token);
+      assert.match((await h.command('watch-setup','8793:fictional_setup_code_1234')).text,/Loaded eligible chats will connect automatically/);
+    }else{
+      assert.match((await h.command('watch-setup','8793:fictional_setup_code_1234')).text,/Loaded eligible chats will connect automatically/);
+      await rounds([h],100000,1);assert.equal((await statusOf(h)).connected,true);
+      token=await pair();
+      refused.add('Bearer '+token);                     // Motet no longer holds that pairing
+    }
+    await rounds([h],200000,3);
+    let status=await statusOf(h);
+    assert.equal(status.connected,true,JSON.stringify(status));assert.equal(status.error,'');
+    assert(h.calls.slice(-4).some(c=>c.url.endsWith('/poll')&&c.init.headers.Authorization!=='Bearer '+token),'connected automatically');
+    assert.match((await h.command('watch-connect')).text,/reconnect scheduled/);
+    await rounds([h],400000,2);
+    status=await statusOf(h);
+    assert.equal(status.connected,true);assert.equal(status.error,'');
+  });
+}
+
+test('a second disconnect kept pending in the same window leaves the first one pending too (0.6.6 R3-S2)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let down=true;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{if(down&&url.endsWith('/decision'))throw Error('Motet unreachable');return motet.fetch(url,body,init);}});
+  assert.match((await h.command('watch-disconnect')).text,/^Motet disconnected/);
+  const [first]=pendingKeysOf(storage);assert(first);
+  assert.match((await h.command('watch-disconnect')).text,/^Motet disconnected/);
+  assert.equal(storage.has(first),true,'Motet has recorded nothing that supersedes it');
+  assert.equal(pendingKeysOf(storage).length,2);
+  down=false;await rounds([h],100000,2);
+  assert.deepEqual(pendingKeysOf(storage),[]);
+  assert.deepEqual(motet.decisions.map(d=>d.opted_out),[true,true],'both told, in order');
+  assert.equal(motet.optedOut,true);assert.equal(storage.get(PREF).disconnected,true);
+  assert.equal((await statusOf(h)).connected,false);
+  // The copy follows its latest decision: a later reconnect works as usual.
+  assert.match((await h.command('watch-connect')).text,/reconnect scheduled/);
+  await rounds([h],300000,2);assert.equal((await statusOf(h)).connected,true);
+});
+
+test('with an older Motet, a /watch-connect after the sign-in was refused gives the setup guidance (0.6.6 R3-S3)',async()=>{
+  const motet=ticketMotet(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let revoked=false;
+  const h=await harness({storage,claimed:false,fetch:(url,body,init)=>{
+    if(url.endsWith('/decision'))return responseJSON({error:'Invalid Claude mod service request.',error_code:'invalid_request'},403);
+    if(revoked&&(url.endsWith('/poll')||url.endsWith('/register')))return responseJSON({error:'Revoked.',error_code:'access_denied'},403);
+    const answer=motet.fetch(url,body,init);
+    if(answer?.ok){const value=JSON.parse(answer.text);delete value.decision_protocol;return responseJSON(value);}
+    return answer;}});
+  assert.match((await h.command('watch-connect')).text,/reconnect scheduled/);await h.tick();
+  assert.equal((await statusOf(h)).connected,true);
+  revoked=true;await rounds([h],100000,2);
+  assert.equal((await statusOf(h)).error,NO_SIGN_IN_TEXT);
+  assert.equal((await h.command('watch-connect')).text,NO_SIGN_IN_TEXT);
+});
+
+test('/watch-status gives the setup guidance at once when nothing is stored, before any heartbeat (0.6.6 R3-N1)',async()=>{
+  const h=await harness({claimed:false});
+  assert.equal(h.timers.filter(t=>!t.cancelled).length,1);
+  assert.equal((await statusOf(h)).error,NO_SIGN_IN_TEXT);
+});
