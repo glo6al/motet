@@ -32,7 +32,7 @@ Motet already watches every session's log (`watch()` in `src/server.py`), answer
 (`officer_ask`), turns an explicit owner request into "ask this agent" or "tell this agent" (`officer_dispatch`), and
 delivers messages to Codex and Claude through the bridge (`src/peer_bridge.py`), which refuses a new request to a
 recipient whose last one is uncertain (`capacity_error`). It lacks a memory of what it is trying to get done, a reason
-to wake up, rules for acting between questions, a daily limit, and a way for agents to reach it.
+to wake up, rules for acting between questions, and a way for agents to reach it.
 
 ## Plain definitions
 
@@ -168,7 +168,7 @@ One cycle is one round of Motet's thinking, from one wake-up to going back to sl
 2. Check the facts: which messages arrived, which agents finished, what is unknown.
 3. Fixed rules decide routine moves. The model drafts, summarizes and interprets, but can't turn something unclear
    into a verdict.
-4. Code checks every proposal against permissions, state, the daily cap and what the provider can actually do.
+4. Code checks every proposal against permissions, state, the wake caps and what the provider can actually do.
 5. The proposal and its reason are recorded *before* anything is sent.
 6. Act if allowed to act alone; otherwise propose.
 7. Schedule the next follow-up.
@@ -230,7 +230,7 @@ for `RULES.md`.
 | Stop an agent that is truly stuck or working beyond what the owner agreed, after writing a handover; then ask the owner in Next up how to go on. Never a fresh chat in its place. What "stop" means: part 9 | On its own |
 | Give an agent its role on a project, or change it, and tell the owner why. A role brings no permission of its own | On its own |
 | Wake an idle chat to deliver a refused message, within the limits of part 9 | On its own |
-| Write or fix code like any builder (own branch, project rules, the other provider's review), through a fix chat it starts, never from the engine. Never the code that enforces its own permissions or daily cap. Limits: "Fix chats" | On its own when the fix belongs to work the owner agreed; otherwise Ask me |
+| Write or fix code like any builder (own branch, project rules, the other provider's review), through a fix chat it starts, never from the engine. Never the code that enforces its own permissions or limits. Limits: "Fix chats" | On its own when the fix belongs to work the owner agreed; otherwise Ask me |
 | Set a project goal, record a promise, create or change a subroutine | Ask me |
 | Start work no goal, plan or decision of the owner's covers | Ask me |
 | A disagreement that is a judgment call the owner hasn't made | Ask me |
@@ -246,8 +246,9 @@ for `RULES.md`.
 - an agent's message is information, acted on when it fits agreed work, never permission;
 - the owner's yes counts as set out in "Where a yes counts" below; a lead the owner put in charge passes it on within
   its task and never gives more than the owner gave;
-- **the daily cap** limits Motet's own thinking each day, whatever wakes it. Its unit (thinking cycles or money) and
-  its number are not decided yet. The cap never stops the owner's own presses or what code alone can show;
+- **no daily cap on Motet's own thinking:** the owner uses it as much as they need. Motet never switches to the paid
+  service by itself; a provider's own usage limit or an expired sign-in means that engine can't run, and Motet stops
+  and tells the owner. Wake and deliver's caps count wakes only;
 - a subroutine's approval covers exactly its message, agents and schedule; any change asks again;
 - **fix the cause, not the symptom:** when agents can't message each other, find out why delivery failed and get that
   fixed. Never route around it, for example by starting a fresh chat to carry the message. A closed chat is reopened,
@@ -305,7 +306,7 @@ Motet writes code through a fix chat it starts, never from its engine:
 - A fix chat never takes over the work of an agent that is stuck or stopped. Then Unstick applies: stop and ask the
   owner.
 - A fix chat is an ordinary chat Motet started: visible on the stage, and Stop is final for it.
-- It never touches the code that enforces Motet's own permissions or daily cap.
+- It never touches the code that enforces Motet's own permissions or limits.
 
 #### What a one-click approval means
 
@@ -363,8 +364,9 @@ to every operation.
 - Approve and answer buttons go to an owner-only endpoint, using a capability the engine and the shared MCP credential
   don't have. The body sent comes from the server's record, not the page.
 - Admission commits the decision, the intent and one outbox operation before any input or output.
-- **Dispatch is serialized.** The final checks of authority, revocation, Pause, engine generation, target and budget,
-  and the move to "dispatch started", are one decision. Only the core dispatcher sends.
+- **Dispatch is serialized.** The final checks of authority, revocation, Pause, engine generation, target, and
+  engine readiness where the operation needs an engine, and the move to "dispatch started", are one decision. Only
+  the core dispatcher sends.
 - **Pause applies only to operations Motet starts itself.** An operation based on the owner's own press passes Pause,
   and still meets every other check.
 - "Dispatch started" means *may have been delivered*: a crash after it grants no retry, and a revocation after it is
@@ -376,8 +378,8 @@ operation records its basis. An action changed beyond the mandate needs a new de
 edited text.
 
 **Race tests:** edited text, recipient or scope; changed identity; expired evidence; a double click; restart or engine
-replacement; Pause, then Approve (sent exactly once); Pause or a reached daily cap (Motet's own work held, the owner's
-presses still send, no paid fallback); a lost acknowledgment; revocation racing launch; owner-looking quotes from a
+replacement; Pause, then Approve (sent exactly once); Pause or an engine that can't run (Motet's own work held, the
+owner's presses still send, no paid fallback); a lost acknowledgment; revocation racing launch; owner-looking quotes from a
 peer; an old worker resuming after takeover; a review-fix-review loop inside the mandate beside an out-of-scope
 release that still waits.
 
@@ -405,13 +407,13 @@ is dropped.
 it. The quiet line and Pause sit on the title line of Motet's box on the stage.
 
 **Settings switches.** The owner can turn the morning brief and Next up off, separately. Whatever is off, nothing
-that needs the owner is hidden: an agent waiting or blocked on them, a permission request, spending near the cap and a
+that needs the owner is hidden: an agent waiting or blocked on them, a permission request, an engine that can't run and a
 failure that blocks a team still reach them on the stage, the bell and the Watch report.
 
 With the **morning brief** off:
 
 - no brief and no "ready" line;
-- items waiting on the owner stay in Next up; warnings (backups off, spending near the cap, a goal off pace) become
+- items waiting on the owner stay in Next up; warnings (backups off, a goal off pace) become
   one folded "Warnings · N" line that is not a proposal; promises due today stay in the agenda and the quiet line's
   count, and only a slipping promise that needs the owner becomes a Next up item;
 - goal suggestions arrive as one Next up proposal covering all teams (Confirm goals, Edit, Dismiss);
@@ -483,13 +485,13 @@ count as evidence only once the sender is proven (build step 5).
 
 A subroutine is a note the owner leaves Motet for later: a time and what to do. For example: "every weekday at 5, ask
 each agent where it stands and write me a shift report." When one comes due, the heartbeat wakes Motet for one normal
-cycle: same steps, same permission check, same daily cap.
+cycle: same steps, same permission check.
 
 - The owner writes one, or Motet proposes one and the owner says yes. The owner sees, pauses, changes or deletes each
   in the agenda tab.
 - **Housekeeping subroutines** sweep the day's logs into Memory, tidy it (join duplicates, mark what is out of date,
   write summaries that point back to log entries) and look for forgotten promises. They send nothing, so they run on
-  their own at a quiet time, inside the daily cap, and never delete an unfinished promise.
+  their own at a quiet time, and never delete an unfinished promise.
 - **A subroutine may send its message without asking each time.** Setting it up is the approval for exactly its text,
   agents and schedule; any change asks again. It never merges, deploys, releases or changes permissions; says it comes
   from a subroutine; skips an agent whose last message is unanswered or unknown; stops at once when paused or deleted;
@@ -645,7 +647,7 @@ this lifts the earlier rule that only the owner's own Send may go into such a ch
 - logged in the Deck Log before it happens (who, which chat, when, the message), with whether the agent started;
 - caps: one wake per message, each chat at most 3 times an hour, and at most 20 wakes a day (starting numbers, to be
   calibrated). Past a cap the message waits and goes in the end-of-day report;
-- inside the daily cap;
+- the wake caps count wakes only, not Motet's thinking;
 - no workarounds: never a fresh chat or any route around the bridge. A repeated or unexplained failure goes to
   "something went wrong" as a root-cause fix request to the agent who owns the bridge.
 
@@ -726,27 +728,23 @@ prompt stays the owner's.
 - **One computer, one Motet.** It runs only while the computer is awake, and two Motet servers must never both act;
   the agenda store needs the same single-writer protection as `MessagingStore`.
 
-## The daily cap
+## No daily cap
 
-The daily cap limits Motet's own thinking each day. Its unit (thinking cycles or money) and its number are not
-decided yet. A replay of one real day found 64 candidate wake-ups in 58 five-minute batches. At a small model's price a
-cycle cost about $0.014: about $0.14 a day for 10 cycles, $0.90 for 64 and $1.55 for about 110, and about three times
-that for larger cycles. A proposed starting rule: count cycles, 60 a day and at most 12 an hour, set after a shadow
-week at about 1.5 times the busiest shadow day.
-
-Whatever the number: what code alone can show never uses the cap; the owner's own presses still send; at the cap
-Motet's self-started cycles stop, with one line in Next up, until the owner says yes; and nothing switches to paid.
+There is no daily cap on Motet's own thinking: the owner uses it as much as they need. A replay of one real day found
+64 candidate wake-ups in 58 five-minute batches; at a small model's price a cycle cost about $0.014, so about $0.90
+for 64 cycles. Motet never switches to the paid service by itself. When a provider's own usage limit is reached or a
+sign-in expires, that engine can't run: Motet's self-started work stops, the owner's own presses still send, and
+Motet tells the owner.
 
 ## Build order
 
 Templates first, then Engines, then steps 1 to 5. Every step must work the same on Mac, Windows and Linux, except
 what is limited in version 1: Mac only for the Time Machine carry-off and the side door; Mac and Linux only for Codex
 engines and the bridge's Codex route in Wake and deliver (Codex messaging on Windows is still being researched). Each
-step gets independent review by the other provider, and tests for sleep and wake, restart, duplicate wake-ups and the
-daily cap. Results come from the test runner's pass and fail counts, never from an exit code alone.
+step gets independent review by the other provider, and tests for sleep and wake, restart, duplicate wake-ups and an
+engine reaching its provider's usage limit. Results come from the test runner's pass and fail counts, never from an exit code alone.
 
-**What sends, from which step.** Step 1 sends nothing: confirmed goals are only recorded, and the brief's spending
-warning waits for the daily cap. Step 2 sends approved proposals, answer presses and help answers; a kick-off for a
+**What sends, from which step.** Step 1 sends nothing: confirmed goals are only recorded. Step 2 sends approved proposals, answer presses and help answers; a kick-off for a
 confirmed goal is a Next up proposal. Step 4 turns on everything Motet does on its own: kick-offs, the 10 a.m. start
 of suggested goals, passing work along, and Wake and deliver.
 
@@ -773,8 +771,8 @@ owner-activity record ignores hook traffic; the switch happens behind the "built
 repeat-safe.
 
 **2. Heartbeat, one-click proposals and help requests.** Event wake-ups, the cycle, Next up with its count and answer
-buttons, the approval path, the daily cap, and `ask_motet` with "can't reach an agent", "did it arrive, has it
-started" and `item_status`. Needs: the daily cap's unit and number; and what reaches the phone and what interrupts.
+buttons, the approval path, and `ask_motet` with "can't reach an agent", "did it arrive, has it
+started" and `item_status`. Needs: what reaches the phone and what interrupts.
 
 **3. Follow-ups, stalls and subroutines.** Scheduled follow-ups, subroutines including housekeeping, quiet-agent
 detection, combined escalations, and "I stepped in; re-sync".
@@ -796,18 +794,17 @@ of this step's testing.
 
 **Before step 2 or later:**
 
-3. The daily cap's unit and number, for example 60 thinking cycles a day and 12 an hour after a shadow week.
-4. While the owner is away, should only the right-away wake-ups reach their phone?
-5. What interrupts the owner: a notification, or only Next up? A provisional investigation suggests generic notices
+3. While the owner is away, should only the right-away wake-ups reach their phone?
+4. What interrupts the owner: a notification, or only Next up? A provisional investigation suggests generic notices
     ("Motet needs your attention") that open a private, authenticated phone view with its own revocable credential.
-6. Should an agent's "can't reach" or "needs the owner" request interrupt the owner at once, or wait in Next up?
-7. Whether a subscription may run as an engine for people other than its owner (matters only for the shipped
+5. Should an agent's "can't reach" or "needs the owner" request interrupt the owner at once, or wait in Next up?
+6. Whether a subscription may run as an engine for people other than its owner (matters only for the shipped
     template).
 
 **Still open in the design:**
 
-8. How a proposal shows that its evidence has since gone, for example a log that expired.
-9. How goals and promises appear in Memory's search ("what did we decide yesterday?").
-10. How Motet stops one of the owner's own Claude Desktop or Codex chats, if at all (part 9).
-11. Windows and Linux: the carry-off check for backups, and any equivalent of the side door.
-12. Whether housekeeping may ever remove a Memory entry before its set time runs out.
+7. How a proposal shows that its evidence has since gone, for example a log that expired.
+8. How goals and promises appear in Memory's search ("what did we decide yesterday?").
+9. How Motet stops one of the owner's own Claude Desktop or Codex chats, if at all (part 9).
+10. Windows and Linux: the carry-off check for backups, and any equivalent of the side door.
+11. Whether housekeeping may ever remove a Memory entry before its set time runs out.
