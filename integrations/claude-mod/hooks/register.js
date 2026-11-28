@@ -11,9 +11,11 @@ const grantKey = config => grantPrefix + config.port + ':' + config.grant_id;
 const legacyKey = id => 'watch-owner-v1:' + id;
 const preferenceKey = id => 'watch-owner-preferences-v1:' + id;
 // An owner disconnect Motet has not been told yet is kept under a key of its own, one per command, written once by
-// the copy that made it. Nothing else ever writes it, and only its delivery (or its own copy's newer decision for
-// the chat) removes it, so no other write, however late, can erase it.
-const pendingPrefix = id => 'watch-owner-pending-v1:' + id + ':';
+// the copy that made it. Nothing else ever writes it, and only its delivery or a newer owner decision for the chat
+// removes it (its own copy's, or any copy's command that began after the key was stored), so no other write, however
+// late, can erase it.
+const PENDING_ROOT = 'watch-owner-pending-v1:';
+const pendingPrefix = id => PENDING_ROOT + id + ':';
 const legacyShardPrefix = id => 'watch-owner-runtime-v2:' + id + ':';
 const shardPrefix = id => 'watch-owner-runtime-v3:' + id + ':';
 const noticePrefix = id => 'watch-reply-notice-runtime-v1:' + id + ':';
@@ -620,7 +622,7 @@ async function activate($, state, response, eligibilityEpoch) {
   // Without it (an older Motet) only the project folder itself may receive.
   state.folderProtocol = response.folder_protocol === 1 ? 1 : 0;
   state.lifecycleProtocol = state.data.mode === 'derived' && response.lifecycle_protocol === 2 ? 2 : 0;
-  if (response.decision_protocol === 1) state.decisionProtocol = 1;
+  if (response.decision_protocol === 1) learnProtocol(state,state.data.port,1);
   await save($,state,data=>{checkEligibility(state,eligibilityEpoch); data.active = true; data.generation = response.generation; data.peer_protocol = state.peerProtocol;});
   checkEligibility(state,eligibilityEpoch);
   state.connected = true; state.error = ''; state.failures = 0; state.retryAt = 0;
@@ -763,8 +765,11 @@ async function supervisor($, state) {
       state.data = null; state.key = null; state.bound.clear();
       state.retryAt = 0; state.failures = 0;
       if (preference?.disconnected === true && UUID.test(id)) await deliverPendingOptOut($,state,id).catch(() => {});
-      // Off because of a disconnect this copy did not make: say so, so /watch-status explains it.
-      if (preference?.disconnected === true && UUID.test(id) && state.ownDecisions.get(id) !== true && !state.error) state.error = STORED_OFF;
+      // Off because of a disconnect this copy did not make, or one stored with a newer ticket than this copy's own
+      // reconnect: say so, so /watch-status explains it. With no sign-in Motet accepts, the explanation is that setup or
+      // a pairing is needed, since /watch-connect cannot help then. A more specific reason already shown stays.
+      if (preference?.disconnected === true && UUID.test(id) && state.ownDecisions.get(id) !== true &&
+          ['', STORED_OFF, NO_SIGN_IN, INTERRUPTED].includes(state.error)) state.error = await storedOffText($,state,id);
       if (preference?.disconnected === true || !UUID.test(id)) return;
     }
     const surfaces = await readSurfaces($,state,eligibilityEpoch);
@@ -828,6 +833,7 @@ async function supervisor($, state) {
         await connectDerived($,state,id,earlier ?? project,config,eligibilityEpoch);
         // Another copy's grant worked where the shared one was refused: share it, so the other chats use it too.
         if (configurationId(config) !== configurationId(raw)) await $.store.set(GLOBAL_KEY,config).catch(() => {});
+        pruneOlderGrants($,state,config,id).catch(() => {});
       } else {
         const stored = state.data ?? await $.store.get(legacyKey(id));
         checkEligibility(state,eligibilityEpoch);
@@ -877,8 +883,11 @@ async function supervisor($, state) {
         if (!state.data) state.key = null;
       }
     }
-    state.error = error.message === 'Motet recovery data limit.' ? 'Motet recovery data limit reached; automatic claims stopped.' :
-      'Motet connection interrupted; existing attempts are never resubmitted.';
+    // A refused sign-in after the owner was told there is no sign-in Motet accepts changes nothing about that: the
+    // setup or pairing guidance stays until something does change (a connection, a new setup, a pairing).
+    if (!(state.error === NO_SIGN_IN && error.status === 403)) {
+      state.error = error.message === 'Motet recovery data limit.' ? 'Motet recovery data limit reached; automatic claims stopped.' : INTERRUPTED;
+    }
     backoff(state,now);
   } finally {state.supervising = false;}
 }
@@ -914,19 +923,19 @@ async function decisionCredential($, state, id) {
 // Motet's answer to one decision request, or null where Motet cannot order decisions (no credential it accepts,
 // or an older Motet). Throws when Motet cannot be reached, and with decision_superseded when a newer decision won.
 async function decisionRequest($, state, id, body, port = null) {
-  if (state.decisionProtocol === 0) return null;
   for (let tries = 0; tries < 4; tries++) {
     const credential = await decisionCredential($,state,id);
     if (!credential) return null;
     // A ticket is valid only on the Motet that issued it.
     if (port !== null && credential.port !== port) throw Error('The ticket was issued by another Motet.');
+    if (protocolAt(state,credential.port) === 0) return null;
     let response;
     try {
       response = body.reserve ? await reservationPost($,{native_id:id,...body},credential) :
         await post($,state,'decision',{native_id:id,...body},{port:credential.port,token:credential.token});
     } catch (error) {
       // An older Motet refuses the route itself; once this Motet has shown tickets, a refusal is only an error.
-      if (error.status === 403 && error.code === 'invalid_request' && state.decisionProtocol !== 1) {state.decisionProtocol = 0; return null;}
+      if (error.status === 403 && error.code === 'invalid_request' && protocolAt(state,credential.port) !== 1) {learnProtocol(state,credential.port,0); return null;}
       if (error.status === 403 && error.code === 'access_denied') {
         if (credential.grant) {
           state.rejectedGrants.add(configurationId(credential.grant)); forgetGrant($,credential.grant).catch(() => {});
@@ -937,10 +946,27 @@ async function decisionRequest($, state, id, body, port = null) {
     }
     if (response?.decision_protocol !== 1 || !Number.isSafeInteger(response.decision_seq) || response.decision_seq < 1 ||
         (body.reserve ? response.reserved !== true : response.opted_out !== body.opted_out)) throw Error('Invalid Motet decision.');
-    state.decisionProtocol = 1;
+    learnProtocol(state,credential.port,1);
     return response;
   }
   return null;
+}
+
+// Whether the Motet on a port orders owner decisions: 1 once it has shown tickets, 0 once it refused the decision route
+// as an older Motet does, undefined until then. Kept per Motet, so an older Motet on another port (a test Motet, say)
+// never stops this chat's own Motet from ordering its decisions.
+function protocolAt(state, port) {
+  return state.decisionProtocols.get(port);
+}
+
+function learnProtocol(state, port, value) {
+  if (Number.isInteger(port)) state.decisionProtocols.set(port, value);
+}
+
+// With no sign-in to name a Motet: only an older Motet has been seen here.
+function olderOnly(state) {
+  const seen = [...state.decisionProtocols.values()];
+  return seen.includes(0) && !seen.includes(1);
 }
 
 // Each owner command has a fixed identity: this copy and the command's number here. Motet gives one identity the
@@ -976,7 +1002,6 @@ function reservedTicket(response) {
 // with no sign-in stored at all (then no opt-out can exist at Motet to misorder) or an older Motet. Each answer
 // lists, as uncertain, the Motets an unclear request went to.
 async function reserveEarly($, state, decision) {
-  if (state.decisionProtocol === 0) return null;
   const tried = new Set(), uncertain = new Set();
   const answer = value => value && {...value,uncertain:[...uncertain]};
   async function* candidates() {
@@ -997,16 +1022,18 @@ async function reserveEarly($, state, decision) {
       if (typeof credential.token !== 'string' || !Number.isInteger(credential.port) || tried.has(credential.token)) continue;
       tried.add(credential.token);
       if (credential.grant ? state.rejectedGrants.has(configurationId(credential.grant)) : state.rejectedDecisionTokens.has(credential.token)) continue;
+      if (protocolAt(state,credential.port) === 0) continue;
       for (let tries = 0; ; tries++) {
         try {
           const seq = reservedTicket(await reservationPost($,reservation(state,decision,credential.port,uncertain),credential));
           if (!seq) return null;
-          state.decisionProtocol = 1;
+          learnProtocol(state,credential.port,1);
           return answer({seq,port:credential.port});
         } catch (error) {
           if (error.code === 'not_reserved') return answer({unplaced:true,port:credential.port});
           if (error.status === 403 && error.code === 'access_denied') {refuseCredential($,state,credential); break;}
-          if (error.status === 403 && error.code === 'invalid_request' && state.decisionProtocol !== 1) {state.decisionProtocol = 0; return null;}
+          // An older Motet on this port: no early place. The command is placed on its chat's own Motet once it knows the chat.
+          if (error.status === 403 && error.code === 'invalid_request' && protocolAt(state,credential.port) !== 1) {learnProtocol(state,credential.port,0); return null;}
           if (unclear(error)) uncertain.add(credential.port);
           if (tries >= 1) return answer({failed:true,port:credential.port});
         }
@@ -1035,9 +1062,8 @@ function reservation(state, decision, port, uncertain, id = null) {
 async function placeCommand($, state, id, decision, early) {
   const uncertain = new Set(early?.uncertain ?? []);
   for (let tries = 0; tries < 4; tries++) {
-    if (state.decisionProtocol === 0) return {ticket:null};
     const credential = await decisionCredential($,state,id);
-    if (!credential) return {ticket:null};
+    if (!credential || protocolAt(state,credential.port) === 0) return {ticket:null};
     if (early?.seq && early.port === credential.port) return {ticket:{seq:early.seq,port:early.port}};
     if (early?.unplaced && early.port === credential.port) return {ticket:null,unplaced:true};
     let lost = false;
@@ -1046,12 +1072,12 @@ async function placeCommand($, state, id, decision, early) {
         const body = reservation(state,decision,credential.port,uncertain,id);
         const seq = reservedTicket(await queueReservation(state,() => reservationPost($,body,credential)));
         if (!seq) return {ticket:null};
-        state.decisionProtocol = 1;
+        learnProtocol(state,credential.port,1);
         return {ticket:{seq,port:credential.port}};
       } catch (error) {
         if (error.code === 'not_reserved') return {ticket:null,unplaced:true};
         if (error.status === 403 && error.code === 'access_denied') {refuseCredential($,state,credential); lost = false; break;}
-        if (error.status === 403 && error.code === 'invalid_request' && state.decisionProtocol !== 1) {state.decisionProtocol = 0; return {ticket:null};}
+        if (error.status === 403 && error.code === 'invalid_request' && protocolAt(state,credential.port) !== 1) {learnProtocol(state,credential.port,0); return {ticket:null};}
         if (unclear(error)) uncertain.add(credential.port);
         lost = true;
       }
@@ -1086,7 +1112,7 @@ function settleYieldedOptOut($, state, id, decision) {
     if (blocked) continue;
     state.yieldedOptOuts.delete(chat);
     if (overtaken(state,yielded.decision,chat)) continue;
-    savePreference($,state,chat,true,yielded.decision,yielded.ticket,{offline:yielded.offline === true}).then(saved => {
+    savePreference($,state,chat,true,yielded.decision,yielded.ticket,{offline:yielded.offline === true,supersede:yielded.supersede ?? []}).then(saved => {
       if (saved !== true || overtaken(state,yielded.decision,chat)) return;
       const data = state.data;
       suspend($,state);
@@ -1133,7 +1159,7 @@ async function commitDecision($, state, id, optedOut, ticket) {
 // and told on a later contact. The answer is true while this decision stands once the writes queued behind it have
 // run, false when a newer one in this copy replaced it, and 'elsewhere' when Motet holds a newer decision from
 // another window or copy.
-async function savePreference($, state, id, disconnected, decision, ticket = null, {offline = false, committed = false, outcome = {}} = {}) {
+async function savePreference($, state, id, disconnected, decision, ticket = null, {offline = false, committed = false, outcome = {}, supersede = []} = {}) {
   const operation = state.preferenceWrites.then(async () => {
     if (overtaken(state,decision,id)) return false;
     let seq = null, pending = false;
@@ -1145,11 +1171,14 @@ async function savePreference($, state, id, disconnected, decision, ticket = nul
         if (result === 'superseded') {recordSuperseded(state,id); return 'elsewhere';}
         seq = result;
       } catch {pending = disconnected; outcome.unconfirmed = !disconnected;}
-      // An opt-out Motet has not committed, for any reason (no sign-in on this computer, every sign-in refused, no
-      // ticket), is kept pending like an offline one, so it is delivered, handed off and superseded the same way and
-      // never held only in this copy's memory. Only an older Motet, which orders nothing, keeps it unticketed.
-      if (disconnected && !seq && state.decisionProtocol !== 0) pending = true;
     }
+    // Whether the Motet that orders this chat's decisions is an older one, which orders nothing.
+    const port = ticket?.port ?? (await decisionCredential($,state,id).catch(() => null))?.port;
+    const older = port === undefined ? olderOnly(state) : protocolAt(state,port) === 0;
+    // An opt-out Motet has not committed, for any reason (no sign-in on this computer, every sign-in refused, no
+    // ticket), is kept pending like an offline one, so it is delivered, handed off and superseded the same way and
+    // never held only in this copy's memory. Only an older Motet, which orders nothing, keeps it unticketed.
+    if (!committed && !offline && disconnected && !seq && !older) pending = true;
     const own = state.pendingOptOuts.get(id) ?? new Map();
     if (pending) {
       const command = commandId(state,decision);
@@ -1163,8 +1192,18 @@ async function savePreference($, state, id, disconnected, decision, ticket = nul
     // This copy's own older pending opt-outs for the chat give way to a newer opt-out, or to a reconnect only once
     // Motet has committed it (a pairing is committed by Motet itself; an older Motet orders nothing). One Motet has
     // not committed leaves the older opt-out pending, to be placed as usual, and the chat stays disconnected.
-    if (!disconnected && !seq && !committed && state.decisionProtocol !== 0) {if ([...own.values()].some(older => older < decision)) outcome.heldOff = true;}
-    else for (const [key, older] of own) if (older < decision) {try {await $.store.delete(key); own.delete(key);} catch { /* Removed on its next decision. */ }}
+    // So does every pending opt-out for the chat, from any copy, that was already stored when this command began
+    // (supersede): the owner gave this command after each of them. A reconnect has told the deliverable ones to
+    // Motet first (placeAfterPending), so the owner's later command still comes out last; this also clears an entry
+    // Motet could never accept, which would otherwise hold the chat off for good.
+    if (!disconnected && !seq && !committed && !older) {if ([...own.values()].some(earlier => earlier < decision)) outcome.heldOff = true;}
+    else {
+      for (const [key, earlier] of own) if (earlier < decision) {try {await $.store.delete(key); own.delete(key);} catch { /* Removed on its next decision. */ }}
+      const mine = pendingPrefix(id) + commandId(state,decision);
+      for (const key of supersede) if (key.startsWith(pendingPrefix(id)) && key !== mine) {
+        try {await $.store.delete(key); own.delete(key);} catch { /* Delivered or replaced on a later contact. */ }
+      }
+    }
     state.appliedDecisions.set(id, Math.max(state.appliedDecisions.get(id) ?? 0, decision));
     state.ownDecisions.set(id, disconnected);
     if (seq) recordCommitted(state,id,seq,ticket.port);
@@ -1204,6 +1243,30 @@ async function forgetGrant($, config) {
   if (configurationId(await $.store.get(grantKey(config))) === configurationId(config)) await $.store.delete(grantKey(config));
 }
 
+// Motet holds one active grant at a time, so once it accepts one, the grants earlier setups left for the same Motet
+// are revoked, and their keys would otherwise stay, one more per setup. Each is checked with Motet (a read of this
+// chat's latest decision, made with that grant) and its key removed, as for any refused grant, only when Motet refuses
+// it. A newer grant another copy saved meanwhile is accepted, so it is never removed; an older Motet, or no answer,
+// removes nothing. Once per accepted grant in this copy, and at most 8 keys each time.
+async function pruneOlderGrants($, state, config, id) {
+  if (!globalConfiguration(config) || state.prunedGrants.has(configurationId(config))) return;
+  state.prunedGrants.add(configurationId(config));
+  const keys = await $.store.keys();
+  if (!Array.isArray(keys) || keys.length > 4096) return;
+  const others = keys.filter(key => typeof key === 'string' && key.startsWith(grantPrefix + config.port + ':') && key !== grantKey(config));
+  for (const key of others.slice(0, 8)) {
+    const candidate = await $.store.get(key);
+    if (!globalConfiguration(candidate) || candidate.port !== config.port || grantKey(candidate) !== key) continue;
+    try {await reservationPost($,{native_id:id,query:true},{port:candidate.port,token:candidate.grant});}
+    catch (error) {
+      if (error.status === 403 && error.code === 'access_denied') {
+        state.rejectedGrants.add(configurationId(candidate));
+        await forgetGrant($,candidate);
+      }
+    }
+  }
+}
+
 // Another copy can deliver this copy's pending disconnect. Once its exact key is gone and the shared record
 // contains an ordered result, stop asserting the old unticketed decision from memory. A legacy delivery removes
 // the key without an ordered result, so its own opt-out still stands. Failed reads never establish delivery.
@@ -1216,6 +1279,8 @@ async function reconcileOwnPending($, state, id, stored) {
   if (stored?.version !== 1 || typeof stored.disconnected !== 'boolean' || stored.pending === true ||
       !Number.isSafeInteger(stored.decision_seq) || stored.decision_seq < 1 ||
       !Number.isInteger(stored?.decision_port) || stored.decision_port < 1 || stored.decision_port > 65535) return stored;
+  // A result from another Motet says nothing about this chat's: only the Motet this copy asks settles it.
+  if ((await decisionCredential($,state,id))?.port !== stored.decision_port) return stored;
   const operation = state.preferenceWrites.then(() => {
     // A newer local command may have completed during either read; only retire the captured command.
     if (state.ownCommands.get(id) !== command || state.ownDecisions.get(id) !== true) return false;
@@ -1240,9 +1305,9 @@ async function currentPreference($, state, id) {
   const stored = await reconcileOwnPending($,state,id,await $.store.get(preferenceKey(id)));
   // An owner disconnect not yet told to Motet holds, whatever the shared record says, until it is delivered.
   const pending = await pendingOptOuts($,id);
-  const held = value => !pending.length || value?.disconnected === true ? value :
-    {version:1,disconnected:true,pending:true,writer:pending[0].entry.writer};
-  if (!state.ownDecisions.has(id)) return pending.length ? held(stored) : reconcilePreference($,state,id,stored);
+  const held = value => !pending.length && !pending.unread || value?.disconnected === true ? value :
+    {version:1,disconnected:true,pending:true,writer:pending[0]?.entry.writer ?? 'unknown'};
+  if (!state.ownDecisions.has(id)) return pending.length || pending.unread ? held(stored) : reconcilePreference($,state,id,stored);
   const own = state.ownDecisions.get(id), ticket = state.tickets.get(id);
   let wins;
   if (ticket && Number.isSafeInteger(stored?.decision_seq)) wins = ticket > stored.decision_seq;
@@ -1267,6 +1332,8 @@ async function reconcilePreference($, state, id, stored) {
   if (stored?.disconnected !== true || stored.pending === true || !Number.isSafeInteger(stored.decision_seq)) return stored;
   const latest = await motetDecision($,state,id);
   if (!latest || latest.seq <= stored.decision_seq || latest.optedOut) return stored;
+  // Tickets are compared only on the Motet that issued them: an opt-out another Motet ordered stands.
+  if (Number.isInteger(stored.decision_port) && stored.decision_port !== latest.port) return stored;
   const record = {version:1,disconnected:false,writer:'motet',decision_seq:latest.seq,decision_port:latest.port};
   const operation = state.preferenceWrites.then(async () => {
     const current = await $.store.get(preferenceKey(id));
@@ -1277,15 +1344,30 @@ async function reconcilePreference($, state, id, stored) {
   return record;
 }
 
-// The chat's owner disconnects not yet told to Motet, each under its own key.
+// The chat's owner disconnects not yet told to Motet, each under its own key. At most MAX_PENDING_READS are read in
+// one pass; when more are stored, the answer is marked unread, and the chat is held off as for any pending one. A
+// store too large to list fails, like the other recovery reads, so nothing connects on a partial answer.
+const MAX_PENDING_READS = 32;
 async function pendingOptOuts($, id) {
   const keys = await $.store.keys(), prefix = pendingPrefix(id), found = [];
   if (!Array.isArray(keys)) return found;
-  for (const key of keys.filter(key => typeof key === 'string' && key.startsWith(prefix))) {
+  if (keys.length > 4096) throw Error('Motet recovery data limit.');
+  const matching = keys.filter(key => typeof key === 'string' && key.startsWith(prefix));
+  for (const key of matching.slice(0, MAX_PENDING_READS)) {
     const entry = await $.store.get(key);
     if (entry?.version === 1 && entry.native_id === id && typeof entry.command_id === 'string' && key === prefix + entry.command_id) found.push({key,entry});
   }
+  if (matching.length > MAX_PENDING_READS) found.unread = true;
   return found;
+}
+
+// Every pending disconnect key stored when an owner command began, read alongside its reservation (savePreference's
+// supersede). A store that cannot be listed gives none: the command then replaces only what it always did.
+async function pendingSnapshot($) {
+  try {
+    const keys = await $.store.keys();
+    return Array.isArray(keys) && keys.length <= 4096 ? keys.filter(key => typeof key === 'string' && key.startsWith(PENDING_ROOT)) : [];
+  } catch {return [];}
 }
 
 // An opt-out Motet has not been told yet (it was made while Motet could not be reached) is told on the next
@@ -1295,8 +1377,9 @@ async function pendingOptOuts($, id) {
 // shared record says what Motet holds and its pending key, and only that key, is removed. An older Motet, which
 // orders nothing, has nothing to be told: the key is removed and the record (an opt-out) stands as it is.
 // Answers the latest ticket it placed (0 for none). An owner reconnect calls it with skipOwn, leaving this copy's own
-// older entries, which that newer decision replaces.
-async function deliverPendingOptOut($, state, id, {skipOwn = false} = {}) {
+// older entries, which that newer decision replaces, and with stale, a set it fills with the keys whose stored ticket
+// Motet never issued.
+async function deliverPendingOptOut($, state, id, {skipOwn = false, stale = null} = {}) {
   const now = await $.clock.now();
   if (now < state.pendingRetryAt) return 0;
   // Throttled only once a delivery can be tried: one made the moment a sign-in exists (a setup, say) is not delayed.
@@ -1306,7 +1389,7 @@ async function deliverPendingOptOut($, state, id, {skipOwn = false} = {}) {
   const operation = state.preferenceWrites.then(async () => {
     for (const {key,entry} of await pendingOptOuts($,id)) {
       if (skipOwn && state.pendingOptOuts.get(id)?.has(key)) continue;
-      placed = Math.max(placed, await deliverOptOut($,state,id,key,entry) ?? 0);
+      placed = Math.max(placed, await deliverOptOut($,state,id,key,entry,stale) ?? 0);
     }
   });
   state.preferenceWrites = operation.catch(() => {});
@@ -1318,81 +1401,111 @@ async function deliverPendingOptOut($, state, id, {skipOwn = false} = {}) {
 // disconnect for the chat is still pending: that disconnect was made earlier, when no sign-in or no Motet could place
 // it. It is told to Motet first, and the reconnect then takes a place after it, so the owner's later command comes
 // out last. Answers {ticket} to commit under (the command's own, or one taken after the delivery, under the
-// command's second identity), {undelivered} when a pending disconnect could not be told (it stays, and so does
-// the chat's disconnect), or the new placement's {unplaced} or {unreachable}.
+// command's second identity), {undelivered} when a pending disconnect could not be told because Motet did not answer
+// (it stays, and so does the chat's disconnect), {noSignIn} when no sign-in Motet accepts could tell it, {newer} when a
+// pending disconnect holds a later place at this Motet than this command's own (it was given after this command, so
+// it stands, and this command is not placed again after it), or the new placement's {unplaced} or {unreachable}.
 const AFTER_PENDING = 1e12;
 async function placeAfterPending($, state, id, decision, ticket) {
   const foreign = key => !state.pendingOptOuts.get(id)?.has(key);
-  const before = (await pendingOptOuts($,id)).filter(({key}) => foreign(key)).map(({key}) => key);
+  const before = (await pendingOptOuts($,id)).filter(({key}) => foreign(key));
   // A reconnect that has no place yet (it began before this computer had a sign-in Motet accepts, a setup say) takes
   // one now, under its second identity, so it is committed at Motet once a sign-in exists.
   if (!before.length) return ticket ? {ticket} : placeCommand($,state,id,AFTER_PENDING + decision,null);
+  if (!olderOnly(state) && !await decisionCredential($,state,id)) return {noSignIn:true};
+  const later = ({entry}) => ticket && entry.decision_port === ticket.port && Number.isSafeInteger(entry.decision_seq) &&
+    entry.decision_seq > ticket.seq;
   state.pendingRetryAt = 0;
-  const placed = await deliverPendingOptOut($,state,id,{skipOwn:true});
+  const stale = new Set();
+  const placed = await deliverPendingOptOut($,state,id,{skipOwn:true,stale});
   const left = new Set((await pendingOptOuts($,id)).map(({key}) => key));
-  if (before.some(key => left.has(key))) return {undelivered:true};
+  if (before.some(({key}) => left.has(key))) return {undelivered:true};
+  // A stored ticket Motet never issued (its data was reset) says nothing about order; that disconnect was placed afresh.
+  if (before.some(item => later(item) && !stale.has(item.key))) return {newer:true};
   if (ticket && ticket.seq > placed) return {ticket};
-  return placeCommand($,state,id,AFTER_PENDING + decision,null);
+  const again = await placeCommand($,state,id,AFTER_PENDING + decision,null);
+  // A disconnect from another window that took its place after this command's first one, and was kept pending while this
+  // command took its second, is likewise the owner's later command.
+  if (ticket && again.ticket &&
+      (await pendingOptOuts($,id)).some(item => foreign(item.key) && !before.some(({key}) => key === item.key) && later(item))) return {newer:true};
+  return again;
 }
 
-async function deliverOptOut($, state, id, key, entry) {
+async function deliverOptOut($, state, id, key, entry, stale = null) {
   const own = state.pendingOptOuts.get(id)?.has(key) === true && state.ownDecisions.get(id) === true;
   const delivered = async record => {
     if (record) await $.store.set(preferenceKey(id),record);
     await $.store.delete(key);
     state.pendingOptOuts.get(id)?.delete(key);
   };
-  if (state.decisionProtocol === 0) return delivered(null);
-  let ticket = null;
-  for (let tries = 0; tries < 4 && !ticket; tries++) {
-    const credential = await decisionCredential($,state,id);
-    if (!credential) return;
-    if (Number.isSafeInteger(entry.decision_seq) && entry.decision_port === credential.port) {ticket = {seq:entry.decision_seq,port:credential.port}; break;}
-    try {
-      const seq = reservedTicket(await queueReservation(state,() => reservationPost($,{reserve:true,native_id:id,command_id:entry.command_id},credential)));
-      if (!seq) return;
-      state.decisionProtocol = 1;
-      ticket = {seq,port:credential.port};
-    } catch (error) {
-      if (error.status === 403 && error.code === 'access_denied') {refuseCredential($,state,credential); continue;}
-      if (error.status === 403 && error.code === 'invalid_request' && state.decisionProtocol !== 1) {state.decisionProtocol = 0; return delivered(null);}
-      throw error;
+  // Its stored ticket, unless Motet refused that as one it never issued: then it is placed afresh, once, under its
+  // command's identity, as a disconnect Motet first hears of now. It is never offered again under that ticket.
+  let unknown = false;
+  for (;;) {
+    let ticket = null;
+    for (let tries = 0; tries < 4 && !ticket; tries++) {
+      const credential = await decisionCredential($,state,id);
+      if (!credential) return;
+      if (protocolAt(state,credential.port) === 0) return delivered(null);
+      if (!unknown && Number.isSafeInteger(entry.decision_seq) && entry.decision_port === credential.port) {ticket = {seq:entry.decision_seq,port:credential.port}; break;}
+      try {
+        const seq = reservedTicket(await queueReservation(state,() => reservationPost($,{reserve:true,native_id:id,command_id:entry.command_id},credential)));
+        if (!seq) return;
+        learnProtocol(state,credential.port,1);
+        ticket = {seq,port:credential.port};
+      } catch (error) {
+        if (error.status === 403 && error.code === 'access_denied') {refuseCredential($,state,credential); continue;}
+        if (error.status === 403 && error.code === 'invalid_request' && protocolAt(state,credential.port) !== 1) {learnProtocol(state,credential.port,0); return delivered(null);}
+        throw error;
+      }
     }
+    if (!ticket) return;
+    let committed;
+    try {committed = await commitDecision($,state,id,true,ticket);}
+    catch (error) {
+      if (error.code !== 'unknown_ticket' || unknown) throw error;
+      unknown = true; stale?.add(key);
+      continue;
+    }
+    if (committed === 'superseded') {
+      // A decision with a newer ticket won at Motet: this opt-out is no longer the owner's latest. Its copy follows
+      // Motet from now on, and the record says what Motet holds, or at least carries this opt-out's own ticket, so
+      // every copy can see a newer one is in force. It is never left as an opt-out with no ticket.
+      if (own) recordSuperseded(state,id);
+      state.decisionReads.delete(id);
+      const latest = await motetDecision($,state,id).catch(() => null);
+      await delivered(latest && latest.seq > ticket.seq ?
+        {version:1,disconnected:latest.optedOut,writer:'motet',decision_seq:latest.seq,decision_port:latest.port} :
+        {version:1,disconnected:true,writer:entry.writer,decision_seq:ticket.seq,decision_port:ticket.port});
+      return ticket.seq;
+    } else if (committed) {
+      if (own) recordCommitted(state,id,committed,ticket.port);
+      await delivered({version:1,disconnected:true,writer:entry.writer,decision_seq:committed,decision_port:ticket.port});
+      return committed;
+    } else if (protocolAt(state,ticket.port) === 0) await delivered(null);
+    return 0;
   }
-  if (!ticket) return;
-  const committed = await commitDecision($,state,id,true,ticket);
-  if (committed === 'superseded') {
-    // A decision with a newer ticket won at Motet: this opt-out is no longer the owner's latest. Its copy follows
-    // Motet from now on, and the record says what Motet holds, or at least carries this opt-out's own ticket, so
-    // every copy can see a newer one is in force. It is never left as an opt-out with no ticket.
-    if (own) recordSuperseded(state,id);
-    state.decisionReads.delete(id);
-    const latest = await motetDecision($,state,id).catch(() => null);
-    await delivered(latest && latest.seq > ticket.seq ?
-      {version:1,disconnected:latest.optedOut,writer:'motet',decision_seq:latest.seq,decision_port:latest.port} :
-      {version:1,disconnected:true,writer:entry.writer,decision_seq:ticket.seq,decision_port:ticket.port});
-    return ticket.seq;
-  } else if (committed) {
-    if (own) recordCommitted(state,id,committed,ticket.port);
-    await delivered({version:1,disconnected:true,writer:entry.writer,decision_seq:committed,decision_port:ticket.port});
-    return committed;
-  } else if (state.decisionProtocol === 0) await delivered(null);
-  return 0;
 }
 
 // The latest decision Motet holds for this chat (decision protocol 1), read at most every 30 seconds; null when it
-// cannot be read.
+// cannot be read. An older Motet's refusal of the route is remembered for its port, as on every other decision path.
 async function motetDecision($, state, id) {
-  if (state.decisionProtocol === 0) return null;
   const now = await $.clock.now(), last = state.decisionReads.get(id);
   if (last && now - last.at < 30000) return last.value;
   let value = null;
   try {
     const credential = await decisionCredential($,state,id);
-    if (credential) {
-      const response = await reservationPost($,{native_id:id,query:true},credential);
-      if (response?.decision_protocol === 1 && response.query === true && Number.isSafeInteger(response.decision_seq) &&
-          typeof response.opted_out === 'boolean') value = {seq:response.decision_seq,optedOut:response.opted_out,port:credential.port};
+    if (credential && protocolAt(state,credential.port) !== 0) {
+      try {
+        const response = await reservationPost($,{native_id:id,query:true},credential);
+        if (response?.decision_protocol === 1 && response.query === true && Number.isSafeInteger(response.decision_seq) &&
+            typeof response.opted_out === 'boolean') {
+          value = {seq:response.decision_seq,optedOut:response.opted_out,port:credential.port};
+          learnProtocol(state,credential.port,1);
+        }
+      } catch (error) {
+        if (error.status === 403 && error.code === 'invalid_request' && protocolAt(state,credential.port) !== 1) learnProtocol(state,credential.port,0);
+      }
     }
   } catch { /* Read again later. */ }
   state.decisionReads.set(id,{at:now,value});
@@ -1403,12 +1516,17 @@ const YIELDED_OPT_OUT = 'A newer Motet command is still running; this disconnect
 const STORED_OFF = 'This chat is disconnected (by /watch-disconnect, here or in another Claude window). Run /watch-connect to reconnect it.';
 const UNPLACED = 'Motet could not confirm when this command was given, so nothing was changed. Run it again.';
 const UNREACHABLE = 'Motet could not be reached to place this command, so nothing was changed. Try again.';
-const PENDING_UNDELIVERED = 'An earlier /watch-disconnect from another window could not be told to Motet yet, so this chat stays disconnected and this command changed nothing. Try again once Motet can be reached.';
-const SETUP_KEPT_OFF = 'Motet automatic connections authorized. This chat stays disconnected: an earlier /watch-disconnect from another window could not be told to Motet yet. Run /watch-connect here once Motet can be reached. ';
+// An earlier disconnect kept pending may come from another window or from this one before a plugin reload: the replies
+// do not say which.
+const PENDING_UNDELIVERED = 'An earlier /watch-disconnect for this chat could not be told to Motet yet, so this chat stays disconnected and this command changed nothing. Try again once Motet can be reached.';
+const SETUP_KEPT_OFF = 'Motet automatic connections authorized. This chat stays disconnected: an earlier /watch-disconnect for this chat could not be told to Motet yet. Run /watch-connect here once Motet can be reached. ';
+const SETUP_NEWER = 'Motet automatic connections authorized. This chat stays disconnected: a newer /watch-disconnect from another Claude window still stands. ';
 const SETUP_UNPLACED = 'Motet automatic connections authorized. Motet stopped answering before this chat\'s reconnect could be placed, so this chat was not reconnected. Run /watch-connect here once Motet can be reached. ';
 const NO_SIGN_IN = 'This computer has no Motet sign-in that Motet accepts, so nothing was changed. Run /watch-setup with a fresh setup code from Motet, or pair this chat with a pairing code from Motet.';
-const PAIRING_KEPT_OFF = 'Motet accepted the pairing, but this chat stays disconnected: an earlier /watch-disconnect from another window could not be told to Motet yet, or this chat could not be placed after it. Run /watch-connect here once Motet can be reached.';
+const PAIRING_KEPT_OFF = 'Motet accepted the pairing, but this chat stays disconnected: an earlier /watch-disconnect for this chat could not be told to Motet yet, or this chat could not be placed after it. Run /watch-connect here once Motet can be reached.';
+const PAIRING_NEWER = 'Motet accepted the pairing, but this chat stays disconnected: a newer /watch-disconnect from another Claude window still stands.';
 const HELD_OFF = 'This chat stays disconnected: an earlier /watch-disconnect here has not been told to Motet yet, and Motet did not confirm this reconnect. Run /watch-connect again once Motet can be reached.';
+const HELD_OFF_NO_SIGN_IN = 'This chat stays disconnected: an earlier /watch-disconnect here has not been told to Motet yet, and this computer has no Motet sign-in that Motet accepts. Run /watch-setup with a fresh setup code from Motet, or pair this chat with a pairing code from Motet.';
 const UNCONFIRMED = 'Motet stopped answering before it confirmed this reconnect. It takes effect only if Motet received it: check /watch-status, or run /watch-connect again.';
 const PAIRING_REFUSED = 'Motet did not accept this pairing code, so nothing was changed. Get a fresh code from Motet.';
 const NEWER_ELSEWHERE = 'A newer Motet command from another Claude window replaced this one; nothing was changed.';
@@ -1418,6 +1536,19 @@ const SUPERSEDED = 'A newer Motet command replaced this one; nothing was changed
 const ENDED_SUPERSEDED = 'A newer Motet command replaced this one; the connection Motet had just made for it was ended.';
 
 const CONNECT_FAILED = 'Motet connection failed. If setup was interrupted, get a fresh setup command. No request was resubmitted.';
+const INTERRUPTED = 'Motet connection interrupted; existing attempts are never resubmitted.';
+
+// Why a reconnect Motet did not confirm left this copy's earlier disconnect pending: Motet did not answer, or there is
+// no sign-in Motet accepts to tell it with.
+async function heldOffText($, state, id) {
+  return await decisionCredential($,state,id).catch(() => null) ? HELD_OFF : HELD_OFF_NO_SIGN_IN;
+}
+
+// Why a chat is held off by a disconnect this copy did not make: with no sign-in Motet accepts, /watch-connect cannot
+// help, so the setup or pairing guidance is given instead.
+async function storedOffText($, state, id) {
+  return !olderOnly(state) && !await decisionCredential($,state,id).catch(() => null) ? NO_SIGN_IN : STORED_OFF;
+}
 
 // Whether an owner connect's decision still stands just before it acts on Motet: no newer decision in this copy,
 // the stored preference not set to disconnected since (by another copy, say), and no end, transition or opt-out.
@@ -1458,10 +1589,15 @@ async function ownerActivate($, state, response, id, decision, eligibilityEpoch)
 async function explicitDisconnect($, state) {
   const decision = reserveDecision(state);
   let id = null, result = false;
-  // Kept, so a disconnect that ends up changing nothing does not cost a Desktop chat its evidence.
-  const binding = state.desktopBinding;
+  // Kept, so a disconnect that ends up changing nothing does not cost a Desktop chat its evidence, nor the turns it
+  // saw complete and the recovery proofs Motet last sent.
+  const binding = state.desktopBinding, completions = [...state.observedCompletions], turns = state.recoverableTurns;
   state.disconnecting += 1;
-  invalidateEligibility(state);
+  const epoch = invalidateEligibility(state);
+  // The connection stops here at once, before the command waits for its place: no claim is taken meanwhile. Its place
+  // at Motet is unchanged, and if a newer command means this one changes nothing, the next heartbeat connects again.
+  suspend($,state);
+  const snapshot = pendingSnapshot($);
   try {
     // Its place in the owner's order at Motet, the command's first step, on this copy's reservation chain.
     const early = await queueReservation(state,() => reserveEarly($,state,decision));
@@ -1475,12 +1611,13 @@ async function explicitDisconnect($, state) {
     const offline = placement.unreachable === true || placement.unplaced === true;
     const ticket = placement.ticket;
     if (overtaken(state,decision,id)) return result = false;
+    const supersede = await snapshot;
     if (!reservedInOrder(state,decision,ticket,id)) {
       const earlier = state.yieldedOptOuts.get(id);
-      if (!earlier || earlier.decision < decision) state.yieldedOptOuts.set(id,{decision,ticket,offline});
+      if (!earlier || earlier.decision < decision) state.yieldedOptOuts.set(id,{decision,ticket,offline,supersede});
       return result = 'yielded';
     }
-    const saved = UUID.test(id) ? await savePreference($,state,id,true,decision,ticket,{offline}) : true;
+    const saved = UUID.test(id) ? await savePreference($,state,id,true,decision,ticket,{offline,supersede}) : true;
     if (saved !== true) return result = saved;
     if (overtaken(state,decision,id)) return result = false;
     const data = state.data;
@@ -1490,8 +1627,19 @@ async function explicitDisconnect($, state) {
   } finally {
     state.disconnecting -= 1;
     if (result !== true && binding && !state.desktopBinding && (!id || binding.native_id === id)) state.desktopBinding = binding;
+    if (result !== true && state.eligibilityEpoch === epoch) restoreTurnEvidence(state,completions,turns);
     settleYieldedOptOut($,state,id,decision);
   }
+}
+
+// A disconnect that changed nothing puts back the turn completions it set aside, ahead of any seen since (the newest
+// 32 are kept), and the recovery proofs unless a newer poll has replaced them. Only while nothing else has changed the
+// chat's eligibility since the disconnect began.
+function restoreTurnEvidence(state, completions, turns) {
+  const merged = [...completions.filter(([turn]) => !state.observedCompletions.has(turn)), ...state.observedCompletions];
+  state.observedCompletions.clear();
+  for (const [turn, value] of merged.slice(-32)) state.observedCompletions.set(turn, value);
+  if (!state.recoverableTurns.length) state.recoverableTurns = turns;
 }
 
 async function retryHeldReceipts($, state, id) {
@@ -1617,7 +1765,7 @@ export function register(on) {
     timer:null,peerProtocol:0,lifecycleProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
     submitting:false,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
     observedCompletions:new Map(),recoverableTurns:[],shardKeys:new Map(),transientReceiptRetries:new WeakMap(),recovering:false,
-    rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocol:undefined,tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
+    rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocols:new Map(),prunedGrants:new Set(),tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
   on('session.start',async($,e,next)=>{
     invalidateEligibility(state);
     state.lifecycle += 1;
@@ -1678,6 +1826,9 @@ export function register(on) {
     try {
       // Its place in the owner's order at Motet, taken before anything else this command waits on (its chat, the
       // folder, Motet's setup answer, the pairing). If the command then fails, Motet has only the reserved ticket.
+      // The pending disconnects already stored are listed alongside: once this command's decision takes effect, it
+      // replaces them all (savePreference).
+      const snapshot = pendingSnapshot($);
       const early = await queueReservation(state,() => reserveEarly($,state,decision));
       if (early?.seq) state.runningReservations.set(decision, null);
       id = await $.session.id();
@@ -1709,12 +1860,12 @@ export function register(on) {
         // Another window's disconnect kept pending because no sign-in could place it is told to Motet first, with the
         // new grant, and this setup's reconnect is placed after it.
         const after = overtaken(state,decision,id) ? {ticket} : await placeAfterPending($,state,id,decision,ticket);
-        if (!after.ticket && (after.undelivered || after.unplaced || after.unreachable)) {
+        if (!after.ticket && (after.undelivered || after.unplaced || after.unreachable || after.noSignIn || after.newer)) {
           state.config = config; state.retryAt = 0; state.failures = 0;
-          return {text:(after.undelivered ? SETUP_KEPT_OFF : SETUP_UNPLACED) + LIMITATION};
+          return {text:(after.undelivered ? SETUP_KEPT_OFF : after.newer ? SETUP_NEWER : SETUP_UNPLACED) + LIMITATION};
         }
         const outcome = {};
-        const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome});
+        const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome,supersede:await snapshot});
         // A later decision about this chat stands: the grant serves the other chats, and this one stays as it is.
         if (saved !== true) {
           state.config = config; state.retryAt = 0; state.failures = 0;
@@ -1725,7 +1876,7 @@ export function register(on) {
         state.data = null; state.key = null; state.config = config; state.receiptOnly = false;
         state.flight = null; state.envelope = null; state.bound.clear();
         state.retryAt = 0; state.failures = 0;
-        if (outcome.heldOff) return {text:'Motet automatic connections authorized. ' + HELD_OFF + ' ' + LIMITATION};
+        if (outcome.heldOff) return {text:'Motet automatic connections authorized. ' + await heldOffText($,state,id) + ' ' + LIMITATION};
         if (outcome.unconfirmed) return {text:'Motet automatic connections authorized. Motet stopped answering before it confirmed this chat\'s reconnect: check /watch-status, or run /watch-connect here again. ' + LIMITATION};
         return {text:'Motet automatic connections authorized. Loaded eligible chats will connect automatically. ' + LIMITATION};
       }
@@ -1738,7 +1889,7 @@ export function register(on) {
         let response;
         try {
           response = await post($,state,'enroll',{code:pair.code,native_id:id,project,
-            ...state.decisionProtocol === 1 && ticket && ticket.port === pair.port ? {decision_seq:ticket.seq} : {}},{port:pair.port,anonymous:true});
+            ...protocolAt(state,pair.port) === 1 && ticket && ticket.port === pair.port ? {decision_seq:ticket.seq} : {}},{port:pair.port,anonymous:true});
         } catch (error) {
           if (error.code === 'decision_superseded') {recordSuperseded(state,id); return {text:OTHER_WINDOW};}
           if (error.status === 403) return {text:PAIRING_REFUSED};
@@ -1746,32 +1897,37 @@ export function register(on) {
         }
         if (typeof response.token !== 'string' || response.token.length < 16 || !UUID.test(response.enrollment_id)) throw Error('Invalid enrollment.');
         const enrolled = {native_id:id,project,port:pair.port,requests:{},active:false,token:response.token,enrollment_id:response.enrollment_id};
-        // Another window's disconnect kept pending because no sign-in could place it is told to Motet now, with this
-        // pairing, and the reconnect is placed again after it (that disconnect ends the connection the pairing made;
-        // the heartbeat connects again on the pairing). If it cannot be told, the chat stays disconnected.
-        if (!overtaken(state,decision,id) && (await pendingOptOuts($,id)).some(({key}) => !state.pendingOptOuts.get(id)?.has(key))) {
-          const endPairing = () => post($,state,'disconnect',{generation:response.generation,native_id:id},{port:pair.port,token:response.token}).catch(() => {});
-          await $.store.set(legacyKey(id),enrolled);
-          const after = await placeAfterPending($,state,id,decision,null);
-          if (after.undelivered || after.unplaced || after.unreachable) {endPairing(); return {text:PAIRING_KEPT_OFF};}
-          const outcome = {};
-          const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome});
-          if (saved === 'elsewhere') {endPairing(); return {text:OTHER_WINDOW};}
-          if (saved !== true) {endPairing(); return {text:ENDED_SUPERSEDED};}
-          state.rejectedIdentity = ''; state.retryAt = 0; state.failures = 0;
-          changed = true;
-          stop(state);
-          state.key = legacyKey(id); state.data = {...enrolled,active:true};
-          await $.store.set(legacyKey(id),state.data);
-          state.flight = null; state.envelope = null; state.bound.clear();
-          return {text:outcome.heldOff ? HELD_OFF : outcome.unconfirmed ? UNCONFIRMED : 'Motet reconnect scheduled for this existing chat. ' + LIMITATION};
-        }
-        const saved = await savePreference($,state,id,false,decision,ticket && ticket.port === pair.port ? ticket : null,{committed:true});
-        if (saved !== true) {
-          // A newer command replaced this one while Motet paired it: end the connection Motet just made.
-          post($,state,'disconnect',{generation:response.generation,native_id:id},{port:pair.port,token:response.token}).catch(() => {});
-          return {text:ENDED_SUPERSEDED};
-        }
+        // The connection Motet made for this pairing is ended, rather than left to its lease, whenever the command
+        // ends without making it current, a failed store read or write included.
+        const endPairing = () => post($,state,'disconnect',{generation:response.generation,native_id:id},{port:pair.port,token:response.token}).catch(() => {});
+        try {
+          // Another window's disconnect kept pending because no sign-in could place it is told to Motet now, with this
+          // pairing, and the reconnect is placed again after it (that disconnect ends the connection the pairing made;
+          // the heartbeat connects again on the pairing). If it cannot be told, the chat stays disconnected.
+          if (!overtaken(state,decision,id) && (await pendingOptOuts($,id)).some(({key}) => !state.pendingOptOuts.get(id)?.has(key))) {
+            await $.store.set(legacyKey(id),enrolled);
+            const after = await placeAfterPending($,state,id,decision,null);
+            if (after.newer) {endPairing(); return {text:PAIRING_NEWER};}
+            if (after.undelivered || after.unplaced || after.unreachable || after.noSignIn) {endPairing(); return {text:PAIRING_KEPT_OFF};}
+            const outcome = {};
+            const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome,supersede:await snapshot});
+            if (saved === 'elsewhere') {endPairing(); return {text:OTHER_WINDOW};}
+            if (saved !== true) {endPairing(); return {text:ENDED_SUPERSEDED};}
+            state.rejectedIdentity = ''; state.retryAt = 0; state.failures = 0;
+            changed = true;
+            stop(state);
+            state.key = legacyKey(id); state.data = {...enrolled,active:true};
+            await $.store.set(legacyKey(id),state.data);
+            state.flight = null; state.envelope = null; state.bound.clear();
+            return {text:outcome.heldOff ? await heldOffText($,state,id) : outcome.unconfirmed ? UNCONFIRMED : 'Motet reconnect scheduled for this existing chat. ' + LIMITATION};
+          }
+          const saved = await savePreference($,state,id,false,decision,ticket && ticket.port === pair.port ? ticket : null,{committed:true,supersede:await snapshot});
+          if (saved !== true) {
+            // A newer command replaced this one while Motet paired it: end the connection Motet just made.
+            endPairing();
+            return {text:ENDED_SUPERSEDED};
+          }
+        } catch (error) {endPairing(); throw error;}
         state.rejectedIdentity = ''; state.retryAt = 0; state.failures = 0;
         changed = true;
         stop(state);
@@ -1783,17 +1939,19 @@ export function register(on) {
       }
       // Another window's pending disconnect is told to Motet first, and this reconnect is placed after it.
       const after = overtaken(state,decision,id) ? {ticket} : await placeAfterPending($,state,id,decision,ticket);
+      // No sign-in Motet accepts (none stored, or every one refused): the reconnect cannot be recorded at Motet, so it
+      // is not written here either, and no pending disconnect can be told. The chat's earlier decision stands, and the
+      // reply and /watch-status say that setup or a pairing is what is needed.
+      if (after.noSignIn || !after.ticket && !after.undelivered && !olderOnly(state) && !await decisionCredential($,state,id)) {state.error = NO_SIGN_IN; return {text:NO_SIGN_IN};}
       if (after.undelivered) return {text:PENDING_UNDELIVERED};
+      if (after.newer) return {text:NEWER_ELSEWHERE};
       if (after.unplaced) return {text:UNPLACED};
       if (after.unreachable) return {text:UNREACHABLE};
-      // No sign-in Motet accepts (none stored, or every one refused): the reconnect cannot be recorded at Motet, so it
-      // is not written here either. The chat's earlier decision stands, and /watch-status says what is needed.
-      if (!after.ticket && state.decisionProtocol !== 0 && !await decisionCredential($,state,id)) {state.error = NO_SIGN_IN; return {text:NO_SIGN_IN};}
       const outcome = {};
-      const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome});
+      const saved = await savePreference($,state,id,false,decision,after.ticket,{outcome,supersede:await snapshot});
       if (saved === 'elsewhere') return {text:OTHER_WINDOW};
       if (!saved) return {text:SUPERSEDED};
-      if (outcome.heldOff) return {text:HELD_OFF};
+      if (outcome.heldOff) return {text:await heldOffText($,state,id)};
       state.rejectedIdentity = ''; state.retryAt = 0; state.failures = 0;
       changed = true;
       stop(state);
@@ -1815,7 +1973,7 @@ export function register(on) {
           let response;
           try {
             response = await post($,state,'connect',{native_id:id,project:state.data.project,...state.receiptOnly?{receipt_only:true}:{},
-              ...state.decisionProtocol === 1 && state.tickets.has(id) ? {decision_seq:state.tickets.get(id)} : {}});
+              ...protocolAt(state,state.data.port) === 1 && state.tickets.has(id) ? {decision_seq:state.tickets.get(id)} : {}});
           } catch (error) {
             // Motet refused it before any connection existed: a newer opt-out came from another window or copy, or
             // (when this command's own commit got no answer) Motet never recorded this reconnect.
