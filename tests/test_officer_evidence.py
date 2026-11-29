@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 import sys
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import deck_log
 from deck_log import DeckLog
 from officer_evidence import EvidenceService, _interval
+from officer_request import BudgetPolicy, RequestBudget
 
 
 class EvidenceTests(unittest.TestCase):
@@ -684,6 +686,72 @@ class EvidenceTests(unittest.TestCase):
         session=self.service.start()
         for inp in [dict(sql='SELECT * FROM events'),dict(scope={'chat_ids':["' OR 1=1"]}),dict(filters={'file_ref':['../private']}),dict(interval={'since':float('nan')}),dict(match={'text':'x','mode':'regex'}),dict(limit=True)]:
             self.assertIn('error',session.tool('evidence_query',inp))
+
+
+class EvidenceWorkBoundTests(unittest.TestCase):
+    seed = EvidenceTests.seed
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now = 1800000000.0
+        self.archive = DeckLog(os.path.join(os.path.realpath(self.tmp.name), 'state'),
+                               clock=lambda: self.now)
+        self.addCleanup(self.archive.close)
+        self.archive.configure(enabled=True)
+        self.assertEqual(self.archive.limits, deck_log.LIMITS)
+        self.number = 0
+        self.service = EvidenceService(self.archive, max_work=3000000)
+        self.slack = (deck_log.LIMITS['queue'] + 1) * deck_log.LIMITS['projections']
+
+    def test_small_default_archive_allows_two_searches_in_one_question(self):
+        self.seed(3)
+        session = self.service.start()
+        budget = RequestBudget(BudgetPolicy(max_query_rows=3000000))
+        for _ in range(2):
+            budget.claim_query(session.work_bound('evidence_query', {}))
+            result = session.tool('evidence_query', {})
+            self.assertNotIn('error', result)
+            self.assertEqual(result['population']['counts']['retained']['events'], 3)
+        self.assertEqual(budget.receipt()['queries'], 2)
+        self.assertEqual(budget.receipt()['query_rows'], 2 * 4 * (3 + self.slack + 60000))
+
+    def test_retained_bound_tracks_count_and_caps_writer_slack(self):
+        self.seed(3)
+        session = self.service.start()
+        limit = deck_log.LIMITS['events']
+
+        def check(stored):
+            bound = session.work_bound('evidence_query', {'scope': {'sources': ['retained']}}) // 4
+            self.assertGreaterEqual(bound, stored)
+            self.assertLessEqual(bound, limit)
+            self.assertEqual(bound, min(limit, stored + self.slack))
+            self.assertEqual(session.work_bound('room_snapshot', {}), bound + 61000)
+            self.assertEqual(session.work_bound('evidence_expand', {'refs': ['deck:' + 'a' * 64]}), 3 * bound)
+
+        check(3)
+        self.seed(2)
+        check(5)
+        # Exercise the cap without building a 400,000-row fixture.
+        for stored in (limit - self.slack, limit - 1, limit):
+            with self.subTest(stored=stored), patch.object(self.archive, 'event_count', return_value=stored):
+                check(stored)
+
+    def test_unavailable_count_keeps_limit_based_admission(self):
+        self.seed(3)
+        session = self.service.start()
+        expected = 4 * (deck_log.LIMITS['events'] + 60000)
+        with patch.object(self.archive, '_verify', side_effect=OSError('Unavailable')):
+            self.assertIsNone(self.archive.event_count())
+            self.assertEqual(session.work_bound('evidence_query', {}), expected)
+        with patch.object(self.archive, 'db') as db:
+            db.execute.side_effect = sqlite3.OperationalError('Unavailable')
+            self.assertIsNone(self.archive.event_count())
+            self.assertEqual(session.work_bound('evidence_query', {}), expected)
+        self.archive.close()
+        self.assertIsNone(self.archive.event_count())
+        self.assertEqual(session.work_bound('evidence_query', {}), expected)
+        self.assertEqual(EvidenceService().start().work_bound('evidence_query', {}), 240000)
 
 
 if __name__=='__main__':unittest.main()

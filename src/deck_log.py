@@ -1101,6 +1101,17 @@ class DeckLog(OfficerHistoryMixin):
                         qualification='Historical evidence only; inferred/probably observations retain that qualification. Gaps, omitted content, and unobserved outcomes may remain.', coverage=self._status()['coverage'])
 
 
+    def event_count(self):
+        """Stored events for admission estimates; None if the archive cannot be read."""
+        with self.lock:
+            if not self.available or self.db is None:
+                return None
+            try:
+                self._verify()
+                return self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            except (OSError, sqlite3.Error):
+                return None
+
     def evidence_state(self):
         """Metadata only. A live query never holds this lock across an Officer call."""
         with self.lock:

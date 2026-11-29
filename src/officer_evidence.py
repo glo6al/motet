@@ -381,7 +381,15 @@ class EvidenceSession:
 
     def work_bound(self, name=None, inp=None):
         """Conservative row-work admission bound; SQL also has its own deadline."""
-        retained = self.service.history.limits['events'] if self.service.history is not None else 0
+        history = self.service.history
+        retained = history.limits['events'] if history is not None else 0
+        if history is not None:
+            stored = history.event_count()
+            if stored is not None:
+                # A full queue plus the writer's in-flight record, each of which
+                # can project into multiple events before the query takes its lock.
+                slack = (history.limits['queue'] + 1) * history.limits['projections']
+                retained = min(retained, stored + slack)
         inp = inp if isinstance(inp, dict) else {}
         if name == 'room_snapshot':
             # Catalog metadata scan plus a bounded current-state projection.
