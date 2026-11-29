@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import deck_log
 from deck_log import DeckLog
 from officer_evidence import EvidenceService, _interval
-from officer_request import BudgetPolicy, RequestBudget
+from officer_request import BudgetPolicy, RequestBudget, BudgetExceeded
 
 
 class EvidenceTests(unittest.TestCase):
@@ -716,6 +716,29 @@ class EvidenceWorkBoundTests(unittest.TestCase):
         self.assertEqual(budget.receipt()['queries'], 2)
         self.assertEqual(budget.receipt()['query_rows'], 2 * 4 * (3 + self.slack + 60000))
 
+    def test_full_default_archive_search_allowance_and_exhaustion(self):
+        from server import officer_budget
+
+        self.seed(3)
+        for stored in (480000, deck_log.LIMITS['events']):
+            with self.subTest(stored=stored), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(self.archive, 'event_count', return_value=stored):
+                session = self.service.start()
+                budget = officer_budget()
+                work = session.work_bound('evidence_query', {})
+                searches = budget.policy.max_query_rows // work
+                self.assertGreaterEqual(searches, 6)
+                if stored == deck_log.LIMITS['events']:
+                    self.assertEqual(searches, 6)
+                for _ in range(searches):
+                    budget.claim_query(work)
+                    self.assertNotIn('error', session.tool('evidence_query', {}))
+                before = budget.receipt()
+                with self.assertRaisesRegex(BudgetExceeded, 'request_query_exhausted'):
+                    budget.claim_query(work)
+                self.assertEqual(budget.receipt()['queries'], searches)
+                self.assertEqual(budget.receipt()['query_rows'], before['query_rows'])
+
     def test_retained_bound_tracks_count_and_caps_writer_slack(self):
         self.seed(3)
         session = self.service.start()
@@ -732,7 +755,7 @@ class EvidenceWorkBoundTests(unittest.TestCase):
         check(3)
         self.seed(2)
         check(5)
-        # Exercise the cap without building a 400,000-row fixture.
+        # Exercise the cap without building a full archive fixture.
         for stored in (limit - self.slack, limit - 1, limit):
             with self.subTest(stored=stored), patch.object(self.archive, 'event_count', return_value=stored):
                 check(stored)

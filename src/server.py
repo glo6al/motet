@@ -4624,8 +4624,12 @@ def officer_replay(turns, session):
 
 def officer_budget():
     """No implicit dollar limit: strict monetary operation must be selected explicitly."""
+    from deck_log import LIMITS
+
     limit = os.environ.get('OFFICER_REQUEST_USD')
-    policy = BudgetPolicy(mode='strict_usd', usd_limit=limit, max_query_rows=3000000) if limit is not None else BudgetPolicy(max_query_rows=3000000)
+    # Allow about six full-archive searches per question, rounded to a million rows.
+    memory_query_rows = round(7 * 4 * (LIMITS['events'] + 60000) / 1000000) * 1000000
+    policy = BudgetPolicy(mode='strict_usd', usd_limit=limit, max_query_rows=memory_query_rows) if limit is not None else BudgetPolicy(max_query_rows=memory_query_rows)
     return RequestBudget(policy)
 
 
