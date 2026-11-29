@@ -248,7 +248,16 @@ def live_view(boot, agents, log, pending, history=None, floor=0, now=None):
                 row['attribution'] = label      # who wrote it (src/attribution.py)
         elif kind in ('turn_start', 'turn_end'):
             row['kind'] = kind
-        elif kind in ('run', 'read', 'write', 'edit', 'patch', 'search', 'web', 'spawn', 'tool', 'result'):
+        elif kind in ('perm', 'perm_end', 'waiting', 'forget'):
+            # Legacy room reads cite these entries too. Keep their reference
+            # checkable using structural observations, without copying a
+            # permission command or recovering content of a departed chat.
+            row.update(kind='operation', phase='observation', outcome='unknown',
+                       text={'perm': 'A permission request was recorded.',
+                             'perm_end': 'The permission request ended.',
+                             'waiting': 'The stage marked this chat as needing the owner.',
+                             'forget': 'This chat left the stage.'}[kind])
+        elif kind in ('run', 'read', 'write', 'edit', 'patch', 'search', 'web', 'spawn', 'tool', 'result', 'see'):
             row.update(kind='operation', operation=kind if kind != 'result' else 'tool',
                        operation_id=hmac.new(RECEIPT_KEY, json.dumps([aid, str(event['id'])], ensure_ascii=True).encode(), hashlib.sha256).hexdigest() if event.get('id') else '', phase='result' if kind == 'result' or event.get('done') else 'started',
                        outcome='failure' if event.get('err') or event.get('error') else 'unknown' if event.get('unknown') else 'success' if kind == 'result' or event.get('done') else 'pending')

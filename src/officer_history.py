@@ -9,6 +9,7 @@ import math
 import re
 import sqlite3
 import uuid
+from officer_diagnostics import diagnostic
 from datetime import datetime, timezone, timedelta
 
 ID = re.compile(r'[0-9a-f]{64}\Z')
@@ -186,6 +187,9 @@ class OfficerHistoryMixin:
             if prior_actions:
                 data['actions'] = prior_actions
             data['partial'] = result.get('partial') is True
+            failure = result.get('_check_failure')
+            if isinstance(failure, dict):
+                data['check_failure'] = diagnostic(failure.get('reason'), failure.get('tools'))
             data['warnings'] = [_prose(value, 512)[0] for value in result.get('warnings', [])[:8] if isinstance(value, str)] if isinstance(result.get('warnings'), list) else []
             usage = result.get('usage_tracking', {})
             data['usage_tracking'] = {key: usage[key] for key in ('enabled', 'tracking_incomplete', 'recorded_calls') if isinstance(usage, dict) and key in usage and type(usage[key]) in (bool, int)}
@@ -219,6 +223,24 @@ class OfficerHistoryMixin:
             data['verification'] = result.get('verification') if result.get('verification') in ('supported', 'filtered', 'stale', 'unavailable') else 'not_recorded'
             with self.db:
                 self.db.execute('UPDATE officer_entries SET updated=?,payload=? WHERE id=?', (self.clock(), json.dumps(data), token['id']))
+            return True
+
+    def officer_check_failure(self, request_id, failure):
+        """Attach a late publication diagnostic; never recreate an erased entry."""
+        if not isinstance(request_id, str) or not isinstance(failure, dict):
+            return False
+        with self.lock:
+            if not self._officer_allowed():
+                return False
+            self._verify()
+            row = self.db.execute('SELECT id,payload FROM officer_entries WHERE request_id=? AND epoch=?',
+                                  (request_id, self.epoch)).fetchone()
+            if row is None:
+                return False
+            data = json.loads(row['payload'])
+            data['check_failure'] = diagnostic(failure.get('reason'), failure.get('tools'))
+            with self.db:
+                self.db.execute('UPDATE officer_entries SET payload=? WHERE id=?', (json.dumps(data), row['id']))
             return True
 
     def officer_outcome(self, row, kind='message'):

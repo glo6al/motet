@@ -60,6 +60,7 @@ from officer_messaging import (MessageNotSubmitted, MessagingError, MessagingSto
 from officer_capabilities import (ANSWER_CHARS, ANSWER_SCHEMA, EVIDENCE_SYSTEM, EVIDENCE_TOOLS, READ_NAMES, EvidenceAliases, parse_answer,
                                   live_view as officer_live_projection, sign_receipt, verify_receipt, authenticate_receipt, receipt_refs, record_fingerprint)
 from officer_evidence import EvidenceService
+from officer_diagnostics import diagnostic as officer_diagnostic, TOOLS as OFFICER_DIAGNOSTIC_TOOLS
 import attribution
 from anthropic_reporting import report as anthropic_report
 import private_storage
@@ -4528,6 +4529,8 @@ def officer_receipt_assessment(receipt, text, session=None):
     original = payload.get('generation', {})
     if not isinstance(metadata, dict) or not isinstance(original, dict):
         return dict(base, status='invalid', valid=False, warnings=['The answer has no usable source receipt.'])
+    session._officer_tools = set(officer_diagnostic('fallback:unknown', metadata.get('tool_names', []))['tools'])
+    session._officer_history_request_id = metadata.get('history_request_id')
     refs = receipt_refs(receipt)
     fallback = metadata.get('fallback_refs', refs)
     fallback_valid = isinstance(fallback, list) and len(fallback) <= 100 and all(isinstance(ref, str) and len(ref) <= 500 for ref in fallback)
@@ -4557,7 +4560,7 @@ def officer_receipt_assessment(receipt, text, session=None):
         # Declared citations cannot prove that arbitrary model prose is independent
         # of erased input. Fresh canonical excerpts avoid that dependency ambiguity.
         return dict(base, status='filtered', valid=False, removed=removed,
-                    answer=officer_surviving_answer(session, fallback, omitted=metadata.get('omitted_fallback_refs', 0), removal_confirmed=True),
+                    answer=officer_surviving_answer(session, fallback, omitted=metadata.get('omitted_fallback_refs', 0), removal_confirmed=True, check_reason='publication:filtered'),
                     warnings=['Saved history changed. This reply shows freshly checked surviving records instead of the earlier summary.'])
     if not fallback_valid or missing_proof or store_changed or 'unavailable' in statuses:
         return dict(base, status='unavailable', valid=False,
@@ -4567,8 +4570,11 @@ def officer_receipt_assessment(receipt, text, session=None):
         stale = True
     status = 'stale' if stale else 'filtered' if metadata.get('verification') == 'filtered' else 'supported'
     warnings = ['This answer describes the observations made when it was written. Some current information has since changed.'] if stale else []
+    if metadata.get('supply_limited'):
+        warnings.append('This is a partial review. Some requested evidence exceeded the bounded tool allowance and was not supplied.')
     answer = dict(text=text, cites=officer_citations(assessed['refs']), receipt=receipt, evidence_checked=True,
-                  verification=status, warnings=warnings, identity=BOOT, erasure_generation=generation.get('erasure'))
+                  verification=status, warnings=warnings, identity=BOOT, erasure_generation=generation.get('erasure'),
+                  partial=bool(metadata.get('partial')))
     return dict(base, status=status, valid=True, answer=answer, warnings=warnings)
 
 
@@ -4588,15 +4594,22 @@ def officer_citations(assessed):
     return cites
 
 
-def officer_unchecked_answer(actions=None):
-    return dict(text='I could not check this answer; please ask again.', cites=[], actions=actions or [],
-                partial=True, verification='unavailable', evidence_checked=False)
+def officer_check_failure(result, reason, session=None, tools=()):
+    failure = officer_diagnostic(reason, getattr(session, '_officer_tools', tools))
+    print('motet_answer_check ' + json.dumps(failure, separators=(',', ':')), flush=True)
+    result['_check_failure'] = failure
+    return result
 
 
-def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='erasure', removal_confirmed=False):
+def officer_unchecked_answer(actions=None, reason='fallback:unknown', session=None):
+    return officer_check_failure(dict(text='I could not check this answer; please ask again.', cites=[], actions=actions or [],
+                partial=True, verification='unavailable', evidence_checked=False), reason, session)
+
+
+def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='erasure', removal_confirmed=False, check_reason=None):
     """Render only fresh canonical records; never edit or retry a tainted narrative."""
     if reason != 'erasure':
-        return officer_unchecked_answer(actions)
+        return officer_unchecked_answer(actions, check_reason or reason, session)
     refs = list(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref.startswith(('deck:', 'live:', 'fact:'))))
     generation = session.current_generation()
     assessment = session.assess_refs(refs, fingerprinter=record_fingerprint)
@@ -4609,7 +4622,7 @@ def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='era
                             generation['erasure'] > previous['erasure'] for previous in dependencies)
     if not (removal_confirmed or assessment.get('erasure_changed') or erased_dependency or
             any(item['status'] == 'removed' for item in assessment['refs'].values())):
-        return officer_unchecked_answer(actions)
+        return officer_unchecked_answer(actions, check_reason or 'fallback:erasure', session)
     kept, lines, proofs = {}, [], {}
     omitted = (omitted if type(omitted) is int and omitted >= 0 else 0) + max(0, len(refs) - 100)
     for ref, item in list(assessment['refs'].items())[:100]:
@@ -4653,11 +4666,15 @@ def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='era
         text += ' Some earlier sources are absent, unavailable or outside this bounded review.'
     metadata = dict(refs=list(kept), fallback_refs=list(kept), fingerprints=proofs, assertions=[],
                     archive_used=any(ref.startswith('deck:') for ref in kept), live_floor=BASE,
-                    verification='filtered', observed_at=time.time(), omitted_fallback_refs=omitted)
+                    verification='filtered', observed_at=time.time(), omitted_fallback_refs=omitted, partial=True,
+                    tool_names=officer_diagnostic('fallback:unknown', getattr(session, '_officer_tools', []))['tools'])
+    if getattr(session, '_officer_history_request_id', None):
+        metadata['history_request_id'] = session._officer_history_request_id
     receipt = sign_receipt(text, metadata, generation, BOOT)
-    return dict(text=text, cites=officer_citations(kept), receipt=receipt, evidence_checked=True,
+    return officer_check_failure(dict(text=text, cites=officer_citations(kept), receipt=receipt, evidence_checked=True,
                 verification='filtered', warnings=['Only freshly checked surviving records are shown.'],
-                identity=BOOT, erasure_generation=generation.get('erasure'), partial=True, actions=actions or [])
+                identity=BOOT, erasure_generation=generation.get('erasure'), partial=True, actions=actions or []),
+                check_reason or 'fallback:erasure', session)
 
 
 def officer_receipt_valid(receipt, text, session=None):
@@ -4677,6 +4694,21 @@ def officer_publication(receipt, text):
     gate = HISTORY.lock if HISTORY is not None else nullcontext()
     with gate:
         assessment = officer_receipt_assessment(receipt, text)
+        payload = receipt.get('payload', {}) if isinstance(receipt, dict) else {}
+        metadata = payload.get('evidence', {}) if isinstance(payload, dict) else {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if not assessment.get('valid'):
+            prior = assessment.get('answer', {}).get('_check_failure')
+            if prior:
+                assessment['_check_failure'] = prior
+            else:
+                officer_check_failure(assessment, 'publication:' + assessment.get('status', 'unknown'),
+                                      tools=metadata.get('tool_names', []))
+            if HISTORY is not None and authenticate_receipt(receipt, text, BOOT):
+                try:
+                    HISTORY.officer_check_failure(metadata.get('history_request_id'), assessment['_check_failure'])
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    history_gap('officer_history_storage_unavailable')
         assessment.update(publication=secrets.token_hex(16) if assessment.get('answer') else None,
                           boundary='server_commit_before_network_delivery')
         return assessment
@@ -4735,10 +4767,10 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
     """Keep observations tied to the snapshot actually supplied, not later values."""
     state = evidence.validate()
     if state.get('valid') is not True or state.get('needs_fallback'):
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions)
+        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason='evidence_answer:not_valid')
     text = checked['text']
     if len(text) > cap:
-        return {'text': 'The checked answer exceeded its output allowance. No shortened factual summary was published.', 'partial': True, 'actions': actions, 'cites': []}
+        return officer_check_failure({'text': 'The checked answer exceeded its output allowance. No shortened factual summary was published.', 'partial': True, 'actions': actions, 'cites': []}, 'size', evidence)
     refs = [ref for ref in checked['references'] if ref.startswith(('deck:', 'live:', 'fact:'))]
     originals = getattr(evidence, '_officer_proofs', {})
     proofs = {ref: originals[ref] for ref in refs if ref in originals}
@@ -4751,8 +4783,11 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
             if row is not None:
                 proofs[ref] = record_fingerprint(row)
     if any(item['status'] == 'removed' for item in assessed['refs'].values()):
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions)
+        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason='evidence_answer:source_removed')
     metadata = evidence.receipt()
+    metadata['tool_names'] = officer_diagnostic('fallback:unknown', getattr(evidence, '_officer_tools', []))['tools']
+    if getattr(evidence, '_officer_history_request_id', None):
+        metadata['history_request_id'] = evidence._officer_history_request_id
     metadata.pop('reference_fingerprints', None)
     metadata.pop('generation', None)
     queries = metadata.get('queries', [])
@@ -4774,6 +4809,11 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
     status = 'stale' if stale else 'supported'
     if stale:
         warnings = ['This answer describes the observations supplied earlier in this request. Some current information has changed or could not be checked.']
+    partial = bool(getattr(evidence, '_officer_partial', False))
+    metadata['partial'] = partial
+    metadata['supply_limited'] = partial
+    if partial:
+        warnings.append('This is a partial review. Some requested evidence exceeded the bounded tool allowance and was not supplied.')
     metadata['verification'] = status
     generation = evidence.generation()
     archive_epoch = metadata.get('archive_input_generation')
@@ -4800,6 +4840,7 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
                 return officer_surviving_answer(evidence, refs, actions=actions, reason='size')
     return {'text': text, 'cites': officer_citations(assessed['refs']), 'actions': actions, 'receipt': receipt,
             'evidence_checked': True, 'verification': status, 'warnings': warnings,
+            'partial': partial,
             'identity': BOOT, 'erasure_generation': generation.get('erasure'),
             'qualification': 'References and typed counts checked; narrative meaning is model-interpreted.'}
 
@@ -4839,9 +4880,11 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
             actual[0] = response['model']
         return response, error
     try:
-        out = _officer_ask_live(turns, observed, dispatch_id, context)
+        out = _officer_ask_live(turns, observed, dispatch_id, context, history_request_id=request_id)
         if out.get('receipt'):
             publication = officer_publication(out['receipt'], out.get('text', ''))
+            if publication.get('_check_failure'):
+                out['_check_failure'] = publication['_check_failure']
             if publication.get('answer'):
                 out.update(publication['answer'])
             else:
@@ -4860,6 +4903,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
             except (OSError, ValueError, TypeError, sqlite3.Error):
                 history_gap('officer_history_storage_unavailable')
                 out['history_status'] = 'unavailable'
+        out.pop('_check_failure', None)
         return out
     except BaseException:
         if HISTORY is not None:
@@ -4870,7 +4914,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
         raise
 
 
-def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING):
+def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, history_request_id=None):
     """The dispatcher sees current user text only; ordinary log tools cannot send."""
     try:
         officer_context_envelope(turns, context)
@@ -4912,7 +4956,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             return complete(routed)
     job = route_output.get('job', 'qa') if route_output is not None else 'manual'
     answer_snapshot = routing.summary if job == 'summary' else routing.qa
-    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary')
+    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id)
     out.update(model=answer_snapshot[0], job=job)
     out['budget'] = budget.receipt()
     original_text, original_receipt = out.get('text'), out.get('receipt')
@@ -4923,7 +4967,39 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
     return final
 
 
-def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False):
+def officer_bound_result(result, allowance, shared):
+    """Bound the actual model input BEFORE registration, proofs and supply.
+
+    Keep snapshot quantities intact; limit detail, never rewrite a count to the
+    number of rows selected. Validators remain strict for malformed input.
+    """
+    fields = ('quantities', 'evidence', 'facts') if shared else ('events', 'steps', 'hits')
+    remaining = min(200, max(0, allowance))
+    out, omitted = dict(result), 0
+    for field in fields:
+        rows = result.get(field, [])
+        if not isinstance(rows, list):
+            continue
+        out[field] = rows[:remaining]
+        remaining -= len(out[field])
+        omitted += len(rows) - len(out[field])
+    if omitted:
+        out.update(partial=True, omitted_by_supply_limit=omitted,
+                   note='Only bounded selected evidence is supplied. Do not claim a complete review.')
+        if shared:
+            selection = dict(out.get('selection', {}))
+            selection.update(supplied=len(out['evidence']) + len(out['facts']),
+                             omitted_detail=selection.get('omitted_detail', 0) + omitted)
+            out['selection'] = selection
+            out['coverage'] = dict(out.get('coverage', {}), supply='selected_detail_omitted')
+            out['coverage'].pop('frontier', None)
+            # The old continuation may point past trimmed records. Do not offer
+            # a cursor which silently skips evidence at the supply boundary.
+            out['continuation'] = dict(cursor=None, status='bounded_partial')
+    return out
+
+
+def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None):
     """The whole exchange for one question: the conversation so far (bounded, from the page), the tool loop (bounded
     in rounds and in time), and the answer with the log entries consulted and the room actions to perform on the page."""
     if budget is None:
@@ -4950,6 +5026,8 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     evidence._officer_archive_dependencies = []
     evidence._officer_replay_fallback = []
     replayed, hints = officer_replay(turns, evidence)
+    evidence._officer_history_request_id = history_request_id
+    evidence._officer_tools = set()
     envelope = officer_context_envelope(replayed, context)
     encoded = json.dumps(scrub(envelope), ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e')
     msgs = [{'role': t['role'], 'content': t['content']} for t in replayed]
@@ -4972,17 +5050,21 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                     proof = record_fingerprint(row) if row is not None else None
                 if proof is not None:
                     pending_proofs.setdefault(ref, proof)
-    def removed():
+    failure_reason = ['fallback:unknown']
+    def removed(reason=None):
         # An actual erasure ends the opaque model context. No paid retry or
         # further model call can replay possibly erased intermediate prose.
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions)
+        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason=reason or failure_reason[0])
     def current():
         state = evidence.validate()
         generation = evidence.current_generation()
         for previous in evidence._officer_archive_dependencies:
             # Any counter change stops this paid request; only a rise is treated as deletion when the reply is built.
             if previous.get('store') == generation.get('store') and previous.get('erasure') is not None and generation.get('erasure') is not None and previous['erasure'] != generation['erasure']:
+                failure_reason[0] = 'current:dependency_erasure'
                 return False
+        if state.get('valid') is not True or state.get('needs_fallback'):
+            failure_reason[0] = 'current:validate_not_valid'
         return state.get('valid') is True and not state.get('needs_fallback')
     cites, staged, actions, text = [], [], [], ''      # staged: entries in results not yet sent; they become cites only once the model has seen them
     end = time.monotonic() + OFFICER_DEADLINE
@@ -4998,12 +5080,19 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
             body['output_config'] = {**body.get('output_config', {}),
                                      'format': {'type': 'json_schema', 'schema': ANSWER_SCHEMA}}
         pending_state = evidence.validate_pending(pending_results)
-        if pending_state.get('valid') is not True or pending_state.get('needs_fallback') or not current():
+        if pending_state.get('valid') is not True or pending_state.get('needs_fallback'):
+            return removed('validate_pending:' + pending_state.get('reason', 'unknown'))
+        if not current():
             return removed()
         try:
             resp, err = call(body, end=end)
         except BudgetExceeded:
             return {'text': 'I reached the request budget before I could finish checking the evidence. This is a partial review; no complete summary is available.', 'cites': [], 'actions': actions, 'partial': True}
+        content = resp.get('content') if isinstance(resp, dict) else None
+        if isinstance(content, list):
+            evidence._officer_tools.update(
+                b.get('name') if isinstance(b.get('name'), str) and b['name'] in OFFICER_DIAGNOSTIC_TOOLS else 'unknown_tool'
+                for b in content if isinstance(b, dict) and b.get('type') == 'tool_use')
         # Staged results qualify only after the paid request containing them was actually made.
         for result in pending_results:
             evidence.mark_supplied(result)
@@ -5054,9 +5143,16 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                 return {'error': 'The answer did not match the evidence actually supplied. No unchecked answer was published.'}
         msgs.append({'role': 'assistant', 'content': content})
         results = []
-        for u in uses:
+        round_items = 0
+        round_allowance = max(0, 3200 - len(evidence.supplied))
+        for index, u in enumerate(uses):
             name = str(u.get('name') or '')
             inp = u.get('input') if isinstance(u.get('input'), dict) else {}
+            if index >= 64 or round_items >= round_allowance:
+                evidence._officer_partial = True
+                results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps({
+                    'partial': True, 'error': 'The round evidence allowance is exhausted. This read was not executed; answer only from supplied evidence.'})})
+                continue
             if name in READ_NAMES:
                 shared_used = True
                 try:
@@ -5064,16 +5160,21 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                         budget.claim_query(evidence.work_bound(name, inp))
                     if name == 'evidence_expand' and isinstance(inp.get('refs'), list):
                         inp = {**inp, 'refs': [aliases.canonical(ref) for ref in inp['refs']]}
-                    canonical_result = scrub(evidence.tool(name, inp))
+                    canonical_result = officer_bound_result(scrub(evidence.tool(name, inp)), round_allowance - round_items, True)
+                    if canonical_result.get('omitted_by_supply_limit'):
+                        evidence._officer_partial = True
                     r = aliases.present(canonical_result)
                     if budget is not None:
                         budget.supply_evidence(len(r.get('evidence', [])) + len(r.get('facts', [])), len(json.dumps(r, separators=(',', ':'), ensure_ascii=True).encode()))
                     registry.register(r)
                     remember(canonical_result)
                     pending_results.append(canonical_result)
+                    round_items += sum(len(canonical_result.get(key, [])) for key in ('evidence', 'facts', 'quantities'))
                 except BudgetExceeded:
+                    evidence._officer_partial = True
                     r = {'error': 'The evidence/query allowance is exhausted. Do not claim a complete review.', 'partial': True}
                 except (ValueError, TypeError, OSError, sqlite3.Error):
+                    evidence._officer_partial = True
                     r = {'error': 'Those evidence filters or sources are unavailable.', 'partial': True}
             else:
                 legacy_read = name in ('search_history', 'session_day_summary', 'list_agents', 'agent_timeline', 'search_events', 'events_since', 'open_session_link', 'officer_spend', 'anthropic_spend')
@@ -5083,6 +5184,10 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                     legacy_generation = evidence.current_generation() if name in ('search_history', 'session_day_summary') else None
                     r = scrub(load_skill(instructions, inp, OFFICER_TOOL_CHARS) if name == 'load_skill'
                               else officer_tool(name, inp, actions, **({'end': min(end, time.monotonic() + budget.remaining())} if name == 'anthropic_spend' else {})))
+                    if legacy_read:
+                        r = officer_bound_result(r, round_allowance - round_items, False)
+                        if r.get('omitted_by_supply_limit'):
+                            evidence._officer_partial = True
                     if legacy_generation is not None and not r.get('error'):
                         evidence._officer_archive_dependencies.append(legacy_generation)
                     if legacy_read:
@@ -5091,17 +5196,20 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                             rows += sum(1 + len(section.get('by_model', [])) for section in (r.get('usage'), r.get('cost')) if isinstance(section, dict))
                         budget.supply_evidence(rows, len(json.dumps(r, separators=(',', ':'), ensure_ascii=True).encode()))
                 except BudgetExceeded:
+                    evidence._officer_partial = True
                     r = {'error': 'The evidence/query allowance is exhausted. No complete review is available.', 'partial': True}
                 legacy_refs = ['deck:' + event['id'] for event in r.get('events', [])
                                if isinstance(event, dict) and isinstance(event.get('id'), str) and re.fullmatch('[0-9a-f]{64}', event['id'])]
                 legacy_refs += ['live:' + BOOT + ':' + str(step['n']) for step in (r.get('steps') or r.get('hits') or [])
                                 if isinstance(step, dict) and type(step.get('n')) is int]
                 if legacy_refs:
-                    if evidence.prepare_pending_refs(legacy_refs).get('valid') is not True:
-                        return removed()
+                    prepared = evidence.prepare_pending_refs(legacy_refs)
+                    if prepared.get('valid') is not True:
+                        return removed('prepare_pending_refs:' + prepared.get('reason', 'unknown'))
                     pending_legacy = {'evidence': [{'ref': ref} for ref in legacy_refs]}
                     remember(pending_legacy)
                     pending_results.append(pending_legacy)
+                    round_items += len(legacy_refs)
             for event in r.get('events') or []:
                 if isinstance(event, dict) and isinstance(event.get('id'), str) and re.fullmatch('[0-9a-f]{64}', event['id']):
                     staged.append({'event_id': event['id'], 'agent': event.get('chat_name') or event.get('chat_id'),
@@ -5845,6 +5953,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, b'invalid evidence request')
             if self.path == '/officer/validate':
                 permit = officer_publication(d.get('receipt'), d['text'])
+                permit.pop('_check_failure', None)
+                if isinstance(permit.get('answer'), dict):
+                    permit['answer'].pop('_check_failure', None)
                 return self.send(200, json.dumps(scrub(permit)).encode(), 'application/json')
             gate = HISTORY.lock if HISTORY is not None else nullcontext()
             with gate:
@@ -6127,7 +6238,8 @@ class H(BaseHTTPRequestHandler):
                     out.update(verification=publication['status'], warnings=publication['warnings'],
                                identity=publication['identity'], erasure_generation=publication['erasure_generation'])
                     out.pop('receipt', None); out['cites'] = []
-                out['publication'] = {key: value for key, value in publication.items() if key != 'answer'}
+                out['publication'] = {key: value for key, value in publication.items() if key not in ('answer', '_check_failure')}
+            out.pop('_check_failure', None)
             return self.send(200, json.dumps(out).encode(), 'application/json')
         if route == '/decide':
             if not isinstance(d.get('allow'), bool):
