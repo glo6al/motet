@@ -1250,6 +1250,53 @@ class DeckTests(unittest.TestCase):
         finally:
             archive.close()
 
+    def low_disk(self, limit):
+        """A disk reporting half an archive's limit free: less than the reserve room-making needs."""
+        return patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(total=limit, used=limit, free=limit // 2))
+
+    def test_a_low_disk_at_the_event_limit_drops_nothing_and_stops(self):
+        self.store.limits['events'] = 10
+        for n in range(10):
+            self.now += 60
+            self.offer(candidates=[self.prose('lowdiskword%02d' % n)])
+        before = {r[0] for r in self.store.db.execute('SELECT key FROM source_records')}
+        with self.low_disk(self.store.limits['bytes']):
+            self.assertEqual(self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)['status'], 'queued')
+            self.assertFalse(self.store.flush())
+        self.assertEqual({r[0] for r in self.store.db.execute('SELECT key FROM source_records')}, before)
+        status = self.store.status()
+        self.assertEqual(status['reason'], 'storage_full_or_unavailable')
+        self.assertFalse(status['recording'])
+        self.assertFalse(any(c['reason'] == d.ROOM_GAP for c in status['coverage']))
+        self.assertEqual(self.store.last_error, 'StorageReserveShort in room: too little free disk to make room')
+
+    def test_a_low_disk_at_startup_leaves_a_full_archive_closed_and_unupgraded(self):
+        old = released_0_1_0()
+        root = os.path.join(os.path.realpath(self.temp.name), 'low-disk-start')
+        path = os.path.join(root, 'deck-log.sqlite3')
+        store = old.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        epoch = store.configure(enabled=True)['capture_epoch']
+        store.activate(epoch)
+        kept = self.fill_and_close(store, epoch, label='lowstart', start=self.now - 86400, count=400)
+        self.pad_until_full(path)
+        before = pathlib.Path(path).read_bytes()
+        with self.low_disk(self.SMALL['bytes']):
+            waiting = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+            try:
+                self.assertFalse(waiting.available)
+                self.assertEqual(waiting.reason, 'storage_full_or_unavailable')
+            finally:
+                waiting.close()
+        self.assertEqual(pathlib.Path(path).read_bytes(), before, 'nothing dropped, and the upgrade waits')
+        self.assertEqual(self.stored_version(path), 4)
+        opened = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)     # the disk has room again
+        try:
+            self.assertTrue(opened.available, opened.reason)
+            self.assertEqual(self.stored_version(path), 5)
+            self.assertIn(kept[-1]['key'], {r[0] for r in opened.db.execute('SELECT key FROM source_records')})
+        finally:
+            opened.close()
+
     def test_a_full_disk_never_drops_history(self):
         self.offer(candidates=[self.prose('kept on a full disk')])
         full = sqlite3.OperationalError('database or disk is full')
@@ -1301,6 +1348,8 @@ class MutationTests(unittest.TestCase):
             ('markers the floor does not cover', "        uncovered = [] if floor is None else", "        uncovered = [] if True else", 'test_erased_records_stay_erased_when_room_is_made'),
             ('a full disk is not a full archive', "return shutil.disk_usage(self.root).free >= self.limits['bytes']", "return True", 'test_a_full_disk_never_drops_history'),
             ('a full disk beats a nearly full archive', "            return shutil.disk_usage(self.root).free >= self.limits['bytes']\n", "            if shutil.disk_usage(self.root).free >= self.limits['bytes']:\n                return True\n", 'test_a_full_disk_never_drops_history_near_the_limit'),
+            ('one disk check before any room is made', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_the_event_limit_drops_nothing_and_stops'),
+            ('a low disk at startup waits', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_startup_leaves_a_full_archive_closed_and_unupgraded'),
             ('exactly the batch among equal ages', "'(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key)", "'age_ts<=?', (age,)", 'test_room_among_equal_ages_drops_only_the_batch'),
         ]
         if os.name != 'nt':     # the sidecar fixtures are POSIX-only; without the probe, closing deletes the sidecars

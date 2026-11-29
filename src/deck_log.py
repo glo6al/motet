@@ -148,6 +148,12 @@ class ArchiveRecoveryPending(ValueError):
     reason = 'archive_recovery_pending'
 
 
+class StorageReserveShort(OSError):
+    """The disk has less free space than a whole archive's limit. Room is never made then: nothing is dropped, and
+    recording stops (or the archive stays closed) until the disk has room."""
+    reason = 'storage_full_or_unavailable'
+
+
 class DeckLog(OfficerHistoryMixin):
     def __init__(self, state_dir, *, clock=time.time, limits=None):
         self.clock, self.limits = clock, dict(LIMITS, **(limits or {}))
@@ -208,7 +214,7 @@ class DeckLog(OfficerHistoryMixin):
             # access-list reason of its own) stays the general storage reason the page and tests know.
             self.reason = (error.reason if isinstance(error, (UnsupportedArchiveVersion, ArchiveRecoveryPending))
                            else 'private_storage_unavailable')
-            if _sqlite_full(error):
+            if _sqlite_full(error) or isinstance(error, StorageReserveShort):
                 # Room could not be made (or the disk itself is full). That is not a storage permission problem.
                 self.reason = 'storage_full_or_unavailable'
             if self.db:
@@ -415,12 +421,19 @@ class DeckLog(OfficerHistoryMixin):
         if not _sqlite_full(error) or self.db is None:
             return False
         self._rollback()
+        reserve = self._disk_reserve()
+        if reserve is not None:
+            return reserve
+        used, maximum = self._pages()
+        return used > maximum * (1 - ROOM_MARGIN)
+
+    def _disk_reserve(self):
+        """True when the disk has at least a whole archive's limit free (the rollback journal can need that much), False
+        when it has less, None when free space cannot be read."""
         try:
             return shutil.disk_usage(self.root).free >= self.limits['bytes']
         except OSError:
-            pass
-        used, maximum = self._pages()
-        return used > maximum * (1 - ROOM_MARGIN)
+            return None
 
     def _gap(self, reason, count=1):
         try:
@@ -795,7 +808,10 @@ class DeckLog(OfficerHistoryMixin):
         events in `records` more records, noting what is dropped in one coverage gap. Dropping for room is not an
         erasure: it sets no erase floor, so a record as old as a dropped one can still be saved. Expired records caught
         in a drop get the retention floor, as expiry gives them. Erased-record markers and erase floors are only ever
-        added to. Returns how many source records it dropped."""
+        added to. Returns how many source records it dropped. Every way into room-making comes through here, and on a
+        disk without the reserve nothing at all is removed."""
+        if self._disk_reserve() is False:
+            raise StorageReserveShort('too little free disk to make room')
         try:
             self._expire()
         except sqlite3.OperationalError as error:
