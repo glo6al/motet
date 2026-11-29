@@ -28,7 +28,7 @@ Changes since 0.1.0 and its follow-up fixes.
 - **Codex.** Controls and New chat now work with Codex Desktop `26.1103.60933`, build `25894`. Sending files to Codex still needs `26.1029.61003`, build `24614`. Large Codex records are read instead of withholding the reply, and an idle Codex chat gives a truthful reason.
 - **Plan approvals** go to the agent's app instead of offering Allow.
 - **Memory** refuses an archive from a newer Motet and leaves it unchanged.
-- **Memory** no longer switches itself off when its archive is full. It drops the oldest saved history to make room, notes the gap and keeps recording. An archive that filled up under an earlier release opens again.
+- **Memory** no longer switches itself off when its archive is full; its limit is now 500 MiB. It drops the oldest saved history to make room, notes the gap and keeps recording. An archive that filled up under an earlier release opens again.
 - **Motet file reading** accepts this release's policy from 2026-11-24 to 2026-12-24.
 - **Stop a chat Motet started.** A Claude chat that New chat started can be stopped from **Stop this chat** in the menu under its name, on macOS and Windows. Motet ends Claude and the programs it runs in its own group (on Windows, its job), denies its waiting request, keeps its history, and the chat takes no new messages. On a Mac, a program the chat started in a session of its own is not stopped and can keep running, even after the stop is confirmed. If Motet cannot confirm the end, the desk says the chat may still be running and offers **Try again** or a Terminal command, both hidden once Claude itself has ended ([New chat](docs/PROVIDER_SUPPORT.md)).
 

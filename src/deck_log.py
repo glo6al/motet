@@ -24,7 +24,7 @@ from private_storage import windows_security as _windows_security
 
 DEFAULTS = dict(enabled=False, paused=False, retention_days=30,
                 excluded_chats=[], excluded_projects=[])
-LIMITS = dict(queue=256, events=50000, records=100000, bytes=64 * 1024 * 1024,
+LIMITS = dict(queue=256, events=400000, records=800000, bytes=500 * 1024 * 1024,
               batch_bytes=32768, projections=32, prose_bytes=2048, fallback_rows=1000)
 # A full archive makes room from its oldest end instead of stopping. It drops the oldest source records until this
 # share of each limit (size, events, records) is free again, and records one coverage gap with this reason.
