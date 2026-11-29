@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.0 — 2026-11-29
 
 Changes since 0.1.0 and its follow-up fixes.
 
@@ -20,9 +20,8 @@ Changes since 0.1.0 and its follow-up fixes.
 
 ### What is new
 
-- Motet keeps answers through routine Memory upkeep and new room activity, and reports failed checks without claiming history was deleted.
-- Motet finds chats outside the stage for messaging and asks which chat when names match.
-
+- **Answers while agents are busy.** Motet answers history questions while agents are recording, keeps your saved Motet conversations through routine Memory upkeep, and says plainly when it could not check an answer instead of showing raw records.
+- **Messaging chats off the stage.** Motet finds chats that are not on the stage, asks which one when names match, and says in plain words when a chat cannot take a message. Nothing is sent then.
 - **Windows does much more.** Besides watching, Motet now answers, and it can message Claude chats through the plugin, answer Allow and Deny, run the bridge with Claude chats as recipients, start a Claude chat from New chat, read a PDF or PNG, send files to Claude chats (with Git for Windows), and show previews with their files. All of this is checked by automated tests only, not yet on a real PC. Codex messaging and file sending stay Mac-only ([Windows](docs/WINDOWS.md), [trial guide](docs/WINDOWS_TRIAL.md)).
 - **Linux:** Claude messaging, and the bridge with Claude chats as recipients, checked by automated tests.
 - **Who wrote it.** Each message records who wrote it. Motet no longer describes a message it, another chat or an automatic prompt wrote as yours ([messaging](docs/MESSAGING.md#asking-an-agent)).
