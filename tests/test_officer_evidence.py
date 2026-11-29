@@ -228,6 +228,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(all(q['value'] is None for q in result['quantities']))
         self.assertEqual(result['coverage']['sources'][0]['reason'],'query_work_exhausted')
 
+    def test_broad_records_return_honest_partial_evidence_with_valid_references(self):
+        self.seed(10)
+        service=EvidenceService(self.archive,lambda:self.live,max_work=3)
+        session=service.start()
+        result=self.query(session,view='records',order='desc')
+        self.assertEqual(len(result['evidence']),3)
+        self.assertFalse(result['population']['complete'])
+        self.assertIsNone(result['population']['counts']['retained']['events'])
+        self.assertEqual(result['coverage']['sources'][0]['reason'],'query_work_exhausted')
+        self.assertEqual(result['selection']['work_rows'],3)
+        session.mark_supplied(result)
+        self.assertTrue(session.validate()['valid'])
+        self.assertTrue(all(session.resolve(row['ref']) for row in result['evidence']))
+
     def test_no_cross_source_inferred_deduplication(self):
         self.seed(text='Same statement')
         self.live['events']=[dict(seq=1,chat_id='x:archived',source_ts=self.now,observed_ts=self.now,kind='message',role='assistant',text='Same statement',certainty='recorded')]

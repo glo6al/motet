@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import stat
 import threading
+import tempfile
 import time
 from officer_history import OfficerHistoryMixin
 # The Windows access-list check lives in the shared private-storage layer; this name is kept for callers and tests.
@@ -30,6 +31,13 @@ LIMITS = dict(queue=256, events=800000, records=1600000, bytes=1024 * 1024 * 102
 # share of each limit (size, events, records) is free again, and records one coverage gap with this reason.
 ROOM_MARGIN = 0.1
 ROOM_GAP = 'oldest_dropped_storage_full'
+# A rollback journal plus a disk-backed VACUUM copy, with headroom for FTS
+# merging and temporary sort files. This is free space in addition to the DB.
+DISK_RESERVE_FACTOR = 3
+# A query can inspect fewer candidates than its work allowance. Keep the
+# request-local population bounded even when admission permits a whole archive.
+EVIDENCE_ROWS = 50000
+ROOM_RECORDS = 4096
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 CHAT = re.compile(r'[xcka]:[A-Za-z0-9_.:-]{1,196}\Z')
 KINDS = frozenset(('message', 'user', 'say', 'operation', 'read', 'write', 'edit',
@@ -149,7 +157,7 @@ class ArchiveRecoveryPending(ValueError):
 
 
 class StorageReserveShort(OSError):
-    """The disk has less free space than a whole archive's limit. Room is never made then: nothing is dropped, and
+    """The disk has less free space than the maintenance reserve. Room is never made then: nothing is dropped, and
     recording stops (or the archive stays closed) until the disk has room."""
     reason = 'storage_full_or_unavailable'
 
@@ -160,6 +168,11 @@ class DeckLog(OfficerHistoryMixin):
         self.path = os.path.join(os.path.abspath(state_dir), 'deck-log.sqlite3')
         self.root = os.path.dirname(self.path)
         self.lock = threading.RLock()
+        # Controls wait on the same recursive lock, avoiding lock-order inversion
+        # for callers that already own it. Readers may enter between room chunks.
+        self._room_changed = threading.Condition(self.lock)
+        self._making_room = False
+        self._room_owner = None
         self.wake = threading.Condition(threading.RLock())
         self.inflight = 0
         self.queue = collections.deque()
@@ -273,7 +286,7 @@ class DeckLog(OfficerHistoryMixin):
         # Connection-only settings. The persistent journal mode is set in _schema, once the version is supported.
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA secure_delete=ON')
-        self.db.execute('PRAGMA temp_store=MEMORY')
+        self.db.execute('PRAGMA temp_store=FILE')
         self.db.execute('PRAGMA max_page_count=%d' % max(32, self.limits['bytes'] // self.db.execute('PRAGMA page_size').fetchone()[0]))
 
     def _verify(self):
@@ -415,7 +428,7 @@ class DeckLog(OfficerHistoryMixin):
 
     def _archive_full(self, error):
         """Roll back, then say whether SQLite ran out of room because the archive met its own size limit. A disk with
-        less free space than a whole archive's limit (its rollback journal can need that much) is a full disk however
+        less free space than the maintenance reserve is a full disk however
         full the archive is, and a full disk never drops history. Only when free space cannot be read does an archive
         close to its limit count."""
         if not _sqlite_full(error) or self.db is None:
@@ -428,10 +441,23 @@ class DeckLog(OfficerHistoryMixin):
         return used > maximum * (1 - ROOM_MARGIN)
 
     def _disk_reserve(self):
-        """True when the disk has at least a whole archive's limit free (the rollback journal can need that much), False
-        when it has less, None when free space cannot be read."""
+        """Reserve 3x the cap beyond the DB for journals, VACUUM and temporary work.
+
+        SQLite may use another volume for temporary files: require 2x there too.
+        On POSIX these are SQLite's directory preferences, in order. None means
+        free space could not be read, preserving the existing unavailable-disk
+        distinction; a measured shortage is always False.
+        """
         try:
-            return shutil.disk_usage(self.root).free >= self.limits['bytes']
+            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:
+                return False
+            candidates = ([tempfile.gettempdir()] if os.name == 'nt' else
+                          [os.environ.get('SQLITE_TMPDIR'), os.environ.get('TMPDIR'),
+                           '/var/tmp', '/usr/tmp', '/tmp', os.getcwd()])
+            for directory in candidates:
+                if directory and os.path.isdir(directory) and os.access(directory, os.W_OK | os.X_OK):
+                    return shutil.disk_usage(directory).free >= self.limits['bytes'] * 2
+            return None
         except OSError:
             return None
 
@@ -510,6 +536,7 @@ class DeckLog(OfficerHistoryMixin):
     def configure(self, *, enabled=None, paused=None, retention_days=None, excluded_chats=None, excluded_projects=None):
         patch = {k: v for k, v in locals().items() if k != 'self' and v is not None}
         with self.lock:
+            self._wait_for_room()
             value = dict(self.settings, **patch)
             self._validate_settings(value)
             value = {k: list(v) if isinstance(v, list) else v for k, v in value.items()}
@@ -550,6 +577,7 @@ class DeckLog(OfficerHistoryMixin):
 
     def activate(self, capture_epoch):
         with self.lock:
+            self._wait_for_room()
             if self.available and not self.reason and not self.closed and capture_epoch == self.epoch and self.settings['enabled'] and not self.settings['paused']:
                 try:
                     self._verify()
@@ -714,6 +742,7 @@ class DeckLog(OfficerHistoryMixin):
                     self.inflight += 1
             try:
                 with self.lock:
+                    self._wait_for_room()
                     if self.clock() - self.last_purge >= 3600:
                         self._writer_step = 'purge'
                         self._purge()
@@ -727,6 +756,7 @@ class DeckLog(OfficerHistoryMixin):
                         self._write(*item)
             except (sqlite3.Error, OSError, OverflowError) as error:
                 with self.lock:
+                    self._wait_for_room()
                     self.last_error = _error_summary(error, self._writer_step)
                     self.active = False
                     self.reason = 'storage_full_or_unavailable'
@@ -743,6 +773,8 @@ class DeckLog(OfficerHistoryMixin):
                     self.wake.notify_all()
 
     def _cleanup(self):
+        if self._disk_reserve() is False:
+            raise StorageReserveShort('too little free disk for cleanup')
         tables = self._tables()
         # This technical index has no prose; remove erased IDs without resetting its high-water mark.
         if 'event_ingest' in tables:    # absent only while room is made before an upgrade from schema 3 or earlier
@@ -785,6 +817,8 @@ class DeckLog(OfficerHistoryMixin):
 
     def _purge(self):
         """Remove what retention has expired. On an archive at its size limit, make room from the oldest end instead."""
+        if self._making_room:
+            return
         try:
             self._expire()
         except sqlite3.OperationalError as error:
@@ -800,7 +834,21 @@ class DeckLog(OfficerHistoryMixin):
                 self.db.execute('DELETE FROM officer_entries WHERE started<?', (cutoff,))
                 self._officer_gap('officer_history_expired', expired[0], expired[1])
                 self.db.commit()
-        self._remove_sources('age_ts<?', (cutoff,), cutoff)
+        if not self._making_room:
+            self._remove_sources('age_ts<?', (cutoff,), cutoff)
+            return
+        # Expiry encountered during room-making uses the same small, targeted
+        # transactions. Readers refuse expired evidence until this phase ends.
+        remaining = self.db.execute('SELECT COUNT(*) FROM source_records WHERE age_ts<?', (cutoff,)).fetchone()[0]
+        if remaining:
+            self._plan_room(remaining)
+            self._room_pause()
+        while remaining:
+            batch = min(remaining, ROOM_RECORDS)
+            age, key = self.db.execute('SELECT age_ts,key FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()
+            self._remove_sources('(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), cutoff, planned=True, room=True)
+            remaining -= batch
+            self._room_pause()
 
     def _make_room(self, events=0, records=0, margin=ROOM_MARGIN):
         """Make room from the oldest end. First remove what retention has expired; then drop the oldest source records,
@@ -812,32 +860,100 @@ class DeckLog(OfficerHistoryMixin):
         disk without the reserve nothing at all is removed."""
         if self._disk_reserve() is False:
             raise StorageReserveShort('too little free disk to make room')
+        self._wait_for_room()
+        self._making_room = True
+        self._room_owner = threading.get_ident()
+        try:
+            return self._room_batches(events, records, margin)
+        finally:
+            try:
+                self._rollback()
+                for table in ('room_records', 'room_events', 'room_fts', 'room_batch', 'room_uncovered'):
+                    self.db.execute('DROP TABLE IF EXISTS temp.' + table)
+            finally:
+                with self._room_changed:
+                    self._making_room = False
+                    self._room_owner = None
+                    self._room_changed.notify_all()
+
+    def _wait_for_room(self):
+        """Serialize controls/writers with room-making, but let read-only calls in."""
+        with self._room_changed:
+            while self._making_room and self._room_owner != threading.get_ident():
+                self._room_changed.wait()
+
+    def _room_pause(self):
+        """Yield the recursive archive lock only at a committed boundary.
+
+        Condition.wait releases *all* recursive acquisitions and restores them.
+        Controls wait for room-making to finish, so deletion/configuration cannot
+        race a pending capture write. Readers see a consistent committed prefix.
+        """
+        assert not self.db.in_transaction
+        if threading.current_thread() is self.thread:
+            readers = threading.Condition(self.lock)
+            with readers:
+                readers.wait(0.001)
+        self._verify()
+        if self._disk_reserve() is False:
+            raise StorageReserveShort('too little free disk to make room')
+
+    def _room_batches(self, events, records, margin):
         try:
             self._expire()
         except sqlite3.OperationalError as error:
             if not _sqlite_full(error):
                 raise
-            self._rollback()    # too full even for that: dropping the oldest records below frees room first
+            self._rollback()
         dropped = at_least = 0
         for _ in range(16):
             batch = self._oldest_batch(events, records, margin)
             if not batch:
                 break
-            batch = min(max(batch, at_least), self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0])
-            # The last record of the batch in (age, key) order: exactly the selected records go, even among equal ages.
-            age, key = self.db.execute('SELECT age_ts,key FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()
-            cutoff = self.clock() - self.settings['retention_days'] * 86400
-            oldest = self.db.execute('SELECT MIN(age_ts) FROM source_records').fetchone()[0]
-            floor = min(age, cutoff) if oldest < cutoff else None
-            try:
-                dropped += self._remove_sources('(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), floor, ROOM_GAP)
-            except sqlite3.OperationalError as error:
-                if not _sqlite_full(error):
-                    raise
-                at_least = 2 * batch    # rolled back: drop more at once, so the removal frees more than its writes need
+            remaining = min(max(batch, at_least), self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0])
+            self._room_pause()
+            self._plan_room(remaining)
+            self._room_pause()
+            while remaining:
+                batch = min(remaining, ROOM_RECORDS)
+                # Keep ties deterministic, exactly as in the unsplit batch.
+                age, key = self.db.execute('SELECT age_ts,key FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()
+                cutoff = self.clock() - self.settings['retention_days'] * 86400
+                oldest = self.db.execute('SELECT MIN(age_ts) FROM source_records').fetchone()[0]
+                floor = min(age, cutoff) if oldest < cutoff else None
+                try:
+                    dropped += self._remove_sources('(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), floor, ROOM_GAP, planned=True)
+                except sqlite3.OperationalError as error:
+                    if not _sqlite_full(error):
+                        raise
+                    at_least = 2 * batch
+                    break
+                remaining -= batch
+                self._room_pause()
         if dropped:
             self._expire()
         return dropped
+
+    def _plan_room(self, count):
+        """Map the chosen records to event and FTS IDs once, on disk.
+
+        The normal archive schema has no record-key or FTS-id index. A temporary
+        plan avoids rescanning every event/FTS document for each small transaction,
+        without adding permanent indexes to an archive already at its page cap.
+        """
+        db = self.db
+        for table in ('room_records', 'room_events', 'room_fts', 'room_batch'):
+            db.execute('DROP TABLE IF EXISTS temp.' + table)
+        db.execute('CREATE TEMP TABLE room_records(key TEXT PRIMARY KEY)')
+        db.execute('INSERT INTO room_records SELECT key FROM source_records ORDER BY age_ts,key LIMIT ?', (count,))
+        db.execute('CREATE TEMP TABLE room_events(id TEXT PRIMARY KEY,record_key TEXT NOT NULL)')
+        db.execute('INSERT INTO room_events SELECT id,record_key FROM events WHERE record_key IN (SELECT key FROM room_records)')
+        db.execute('CREATE INDEX temp.room_events_record ON room_events(record_key)')
+        db.execute('CREATE TEMP TABLE room_fts(rowid INTEGER PRIMARY KEY,event_id TEXT NOT NULL)')
+        if 'event_fts' in self._tables():
+            db.execute('INSERT INTO room_fts SELECT f.rowid,f.id FROM event_fts f JOIN room_events e ON e.id=f.id')
+        db.execute('CREATE TEMP TABLE room_batch(key TEXT PRIMARY KEY)')
+        db.commit()
 
     def _oldest_batch(self, events, records, margin):
         """How many of the oldest source records to drop so `margin` of each limit is free again: 0 when none need to go
@@ -845,8 +961,7 @@ class DeckLog(OfficerHistoryMixin):
         total_records = self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0]
         if not total_records:
             return 0
-        per_record = collections.Counter(dict(self.db.execute('SELECT record_key,COUNT(*) FROM events GROUP BY record_key').fetchall()))
-        total_events = sum(per_record.values())
+        total_events = self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
         keep = 1 - margin
         used, maximum = self._pages()
         share = max(0.0, (used - maximum * keep) / used) * 1.25 if used else 0.0
@@ -859,14 +974,19 @@ class DeckLog(OfficerHistoryMixin):
         else:
             need_records = max(need_records, math.ceil(total_records * share))
         count = seen = 0
-        for (key,) in self.db.execute('SELECT key FROM source_records ORDER BY age_ts,key'):
+        # SQLite materializes the grouped counts/sort on disk, with a bounded
+        # page cache. Never build a Python dictionary proportional to the archive.
+        for (event_count,) in self.db.execute('''
+                SELECT COALESCE(n,0) FROM source_records s LEFT JOIN
+                (SELECT record_key,COUNT(*) AS n FROM events GROUP BY record_key) e
+                ON e.record_key=s.key ORDER BY s.age_ts,s.key'''):
             count += 1
-            seen += per_record[key]
+            seen += event_count
             if count >= need_records and seen >= need_events:
                 break
         return count
 
-    def _remove_sources(self, where, args, floor=None, gap=None):
+    def _remove_sources(self, where, args, floor=None, gap=None, *, planned=False, room=False):
         """Remove the source records matching `where`, with their events, search rows, ingest rows and (as any source
         removal does) the durable Motet history, in one transaction that frees room before it writes anything. With a
         `floor`, the 'all' erase floor rises to it and shuts out every removed record at or below it. Returns how many
@@ -879,24 +999,56 @@ class DeckLog(OfficerHistoryMixin):
         # The floor shuts out every removed record whose own source time is at or below it, as its age can never be
         # later than that time. Only a record whose source time is later (one seen before its source clock said, say)
         # needs its own erased-record marker.
-        uncovered = [] if floor is None else [r[0] for r in db.execute(
-            'SELECT key FROM source_records WHERE (' + where + ') AND age_ts<=? AND source_ts>?', args + (floor, floor))]
+        db.execute('CREATE TEMP TABLE IF NOT EXISTS room_uncovered(key TEXT PRIMARY KEY)')
+        db.execute('DELETE FROM room_uncovered')
+        if floor is not None:
+            db.execute('INSERT INTO room_uncovered SELECT key FROM source_records WHERE (' + where +
+                       ') AND age_ts<=? AND source_ts>?', args + (floor, floor))
+        db.commit()
         tables = self._tables()
         # Remove events directly: the cascade from source_records would scan every event once per record removed.
         db.execute('PRAGMA foreign_keys=OFF')
         try:
-            db.execute('DELETE FROM events WHERE record_key IN (SELECT key FROM source_records WHERE ' + where + ')', args)
-            db.execute('DELETE FROM source_records WHERE ' + where, args)
-            if 'event_fts' in tables:
+            room = room or gap == ROOM_GAP
+            if planned:
+                db.execute('DELETE FROM room_batch')
+                db.execute('INSERT INTO room_batch SELECT key FROM source_records WHERE ' + where, args)
+                selected = 'SELECT id FROM room_events WHERE record_key IN (SELECT key FROM room_batch)'
+                if 'event_ingest' in tables:
+                    db.execute('DELETE FROM event_ingest WHERE event_id IN (' + selected + ')')
+                if 'event_fts' in tables:
+                    db.execute('DELETE FROM event_fts WHERE rowid IN (SELECT rowid FROM room_fts WHERE event_id IN (' + selected + '))')
+                db.execute('DELETE FROM events WHERE id IN (' + selected + ')')
+                db.execute('DELETE FROM source_records WHERE key IN (SELECT key FROM room_batch)')
+            else:
+                if room and 'event_ingest' in tables:
+                    db.execute('DELETE FROM event_ingest WHERE event_id IN (SELECT id FROM events WHERE record_key IN '
+                               '(SELECT key FROM source_records WHERE ' + where + '))', args)
+                if room and 'event_fts' in tables:
+                    db.execute('DELETE FROM event_fts WHERE id IN (SELECT id FROM events WHERE record_key IN '
+                               '(SELECT key FROM source_records WHERE ' + where + '))', args)
+                db.execute('DELETE FROM events WHERE record_key IN (SELECT key FROM source_records WHERE ' + where + ')', args)
+                db.execute('DELETE FROM source_records WHERE ' + where, args)
+            if not room and 'event_fts' in tables:
                 db.execute('DROP TABLE event_fts')      # _cleanup rebuilds it from the events kept
             # Only now write: the rows removed above have freed room for these.
             self._erased()
-            db.executemany('INSERT OR IGNORE INTO erased_records VALUES (?)', [(key,) for key in uncovered])
+            db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM room_uncovered')
             if floor is not None:
                 db.execute("INSERT INTO erase_floors VALUES ('all',?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)", (floor,))
             if gap:
                 self._gap_row(gap, count)
-            self._cleanup()
+            if room:
+                if 'event_fts' in tables:
+                    # Merge deletion markers out of old segments as well. Core
+                    # secure_delete then wipes the retired pages; no full rebuild
+                    # or VACUUM copy is needed to reuse the freed pages.
+                    db.execute("INSERT INTO event_fts(event_fts) VALUES ('optimize')")
+                db.commit()
+                self._notify_erasure()
+                self._verify()
+            else:
+                self._cleanup()
         except BaseException:
             if db.in_transaction:
                 self._rollback()
@@ -911,6 +1063,7 @@ class DeckLog(OfficerHistoryMixin):
         if sum((chat_id is not None, project_id is not None, all is True)) != 1:
             raise ValueError('one deletion scope required')
         with self.lock:
+            self._wait_for_room()
             if not self.available:
                 return dict(ok=False, reason=self.reason)
             self._verify()
@@ -978,6 +1131,9 @@ class DeckLog(OfficerHistoryMixin):
             return False
         try:
             self._verify()
+            if self._making_room and self.db.execute('SELECT 1 FROM source_records WHERE age_ts<? LIMIT 1',
+                    (self.clock() - self.settings['retention_days'] * 86400,)).fetchone():
+                return False
             self._purge()
             return True
         except (sqlite3.Error, OSError):
@@ -1023,10 +1179,32 @@ class DeckLog(OfficerHistoryMixin):
                     args.append(self.limits['fallback_rows'])
                     where.append("instr(lower(text||' '||kind||' '||operation||' '||outcome||' '||file_ref||' '||chat_name||' '||project_name||' '||certainty),lower(?))>0")
                     args.append(query)
-            sql = 'SELECT * FROM events' + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY source_ts DESC,id DESC LIMIT ?'
-            rows = self.db.execute(sql, args + [limit + 1]).fetchall()
-            return dict(events=[self._event(r) for r in rows[:limit]], cursor=rows[limit - 1]['id'] if len(rows) > limit else None,
-                        search_mode='fts5' if self.fts else 'bounded_plain', coverage=self._status()['coverage'])
+            sql = 'SELECT ' + EVENT_COLUMNS + ' FROM events' + (' WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY source_ts DESC,id DESC LIMIT ?'
+            rows, reason, selected = [], '', None
+            end = time.monotonic() + 2.0
+            self.db.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+            try:
+                selected = self.db.execute(sql, args + [limit + 1])
+                for row in selected:
+                    rows.append(row)
+                    if time.monotonic() >= end:
+                        reason = 'query_deadline'
+                        break
+            except sqlite3.OperationalError as error:
+                if 'interrupt' in str(error).lower() or 'locked' in str(error).lower():
+                    reason = 'query_deadline'
+                else:
+                    raise
+            finally:
+                if selected is not None:
+                    selected.close()
+                self.db.set_progress_handler(None, 0)
+            result = dict(events=[self._event(r) for r in rows[:limit]],
+                          cursor=rows[min(limit, len(rows)) - 1]['id'] if rows and (len(rows) > limit or reason) else None,
+                          search_mode='fts5' if self.fts else 'bounded_plain', coverage=self._status()['coverage'])
+            if reason:
+                result.update(complete=False, reason=reason)
+            return result
 
     def get_event(self, event_id):
         if not isinstance(event_id, str) or not HEX.fullmatch(event_id):
@@ -1150,10 +1328,11 @@ class DeckLog(OfficerHistoryMixin):
             return dict(available=True,identity=identity,records=records,missing=sorted(set(ids)-set(records)),reason='')
 
     def evidence_rows(self, fence, spec, *, max_work=250000, metadata_only=False, seconds=2.0):
-        """Allowlisted scoped reads, before sampling. Returns all candidates or no prefix.
+        """Allowlisted scoped reads, newest candidates first, with an honest partial prefix.
 
-        Work is measured in candidate rows after structural scope/filtering, before text
-        matching. A SQL progress deadline independently bounds query execution time.
+        Work is measured after structural scope/filtering, before text matching.
+        A row cap bounds retained Python objects independently of the work allowance;
+        the SQL/Python deadline also preserves rows already read on interruption.
         """
         allowed = {'scope', 'interval', 'filters'}
         if not isinstance(spec, dict) or set(spec) - allowed:
@@ -1187,17 +1366,44 @@ class DeckLog(OfficerHistoryMixin):
                 return dict(available=False, rows=[], work=0, complete=False, reason='store_unavailable')
             end = time.monotonic() + max(0.001, min(2.0, seconds))
             self.db.set_progress_handler(lambda: int(time.monotonic() >= end), 1000)
+            rows = []
+            cap = max(0, min(max_work, EVIDENCE_ROWS))
+            reason = ''
+            cursor = None
             try:
-                clause = ' FROM events e JOIN event_ingest i ON i.event_id=e.id WHERE ' + ' AND '.join(where)
-                count = self.db.execute('SELECT COUNT(*)' + clause, args).fetchone()[0]
-                if count > max_work:
-                    return dict(available=True, rows=[], work=0, required_work=count, complete=False, reason='query_work_exhausted')
-                columns = 'e.id,e.chat_id,e.chat_name,e.provider,e.project_id,e.project_name,e.source_ts,e.observed_ts' if metadata_only else 'e.*'
-                rows = self.db.execute('SELECT ' + columns + clause + ' ORDER BY e.source_ts,e.id', args).fetchall()
-                return dict(available=True, rows=[_plain(r) for r in rows], work=count, complete=True, reason='',erasure=current['erasure'])
+                # CROSS JOIN fixes the outer scan to the timestamp index, avoiding
+                # a sort of the entire matching archive before the first result.
+                index = '' if filters.get('id') else ' INDEXED BY events_time'
+                clause = (' FROM events e' + index + ' CROSS JOIN event_ingest i '
+                          'ON i.event_id=e.id WHERE ' + ' AND '.join(where))
+                columns = ('id,chat_id,chat_name,provider,project_id,project_name,source_ts,observed_ts'
+                           if metadata_only else EVENT_COLUMNS)
+                # Full records are also canonical signed-receipt inputs: their
+                # record_key and slot are required even though prose views omit
+                # them. Use the explicit schema contract, never e.*.
+                cursor = self.db.execute('SELECT ' + ','.join('e.' + c for c in columns.split(',')) + clause
+                                         + ' ORDER BY e.source_ts DESC,e.id DESC LIMIT ?', args + [cap + 1])
+                for row in cursor:
+                    if len(rows) == cap:
+                        reason = 'query_work_exhausted'
+                        break
+                    rows.append(_plain(row))
+                    if time.monotonic() >= end:
+                        reason = 'query_deadline'
+                        break
             except sqlite3.OperationalError as error:
                 if 'interrupt' in str(error).lower() or 'locked' in str(error).lower():
-                    return dict(available=True, rows=[], work=0, complete=False, reason='query_deadline')
-                raise
+                    reason = 'query_deadline'
+                else:
+                    raise
             finally:
+                if cursor is not None:
+                    cursor.close()
                 self.db.set_progress_handler(None, 0)
+            result = dict(available=True, rows=rows, work=len(rows), complete=not reason,
+                          reason=reason, erasure=current['erasure'])
+            if reason == 'query_work_exhausted':
+                # The old preflight count supplied an exact required_work. A
+                # bounded stream cannot know that total; keep the field honest.
+                result['required_work'] = None
+            return result

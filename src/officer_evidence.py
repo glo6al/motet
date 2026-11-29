@@ -438,7 +438,7 @@ class EvidenceSession:
             return [], False, 'retained_unavailable', 0
         query = {k: spec[k] for k in ('scope', 'interval', 'filters')}
         result = self.service.history.evidence_rows(self.fence, query, max_work=max(0,self.service.max_work-self.work) if count_work else 200, metadata_only=metadata)
-        if result.get('complete') and result.get('erasure') is not None:self._last_archive_generation=result['erasure']
+        if result.get('erasure') is not None:self._last_archive_generation=result['erasure']
         if count_work:self.work += result.get('work', 0)
         return result.get('rows', []), result.get('complete', False), result.get('reason', ''), result.get('work', 0)
 

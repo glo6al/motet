@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Synthetic private archive tests; never opens native conversations or user state."""
 import importlib.util
+import collections
+import itertools
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -1121,6 +1124,158 @@ class DeckTests(unittest.TestCase):
         self.assertEqual([c['count'] for c in self.store.status()['coverage'] if c['reason'] == d.ROOM_GAP], [2])
         self.assertTrue(self.store.status()['recording'])
 
+    def test_room_uses_targeted_fts_deletes_without_vacuum_or_rebuild(self):
+        self.store.limits['events'] = 10
+        for n in range(10):
+            self.now += 1
+            self.offer(candidates=[self.prose('targetword%02d' % n)])
+        statements = []
+        self.store.db.set_trace_callback(statements.append)
+        try:
+            with patch.object(self.store, '_cleanup', side_effect=AssertionError('room must not rebuild')), patch.object(d, 'ROOM_RECORDS', 1):
+                self.offer(candidates=[self.prose('targetword10')])
+        finally:
+            self.store.db.set_trace_callback(None)
+        sql = '\n'.join(statements).upper()
+        self.assertNotIn('VACUUM', sql)
+        self.assertNotIn('DROP TABLE EVENT_FTS', sql)
+        self.assertNotIn('CREATE VIRTUAL TABLE', sql)
+        self.assertIn('DELETE FROM EVENT_FTS WHERE ROWID IN', sql)
+        for n in range(11):
+            self.assertEqual(len(self.store.search(query='targetword%02d' % n)['events']), int(n >= 2))
+        self.assertEqual(self.store.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        data = pathlib.Path(self.store.path).read_bytes()
+        self.assertNotIn(b'targetword00', data)
+        self.assertNotIn(b'targetword01', data)
+
+    def test_oldest_batch_matches_original_counter_for_empty_multislot_and_tied_records(self):
+        for n, slots in enumerate((0, 3, 1, 0, 2, 1, 4, 0)):
+            self.offer(self.record(ts=self.now - (n % 3)), [self.prose('batchword', str(i)) for i in range(slots)])
+        records = list(self.store.db.execute('SELECT key FROM source_records ORDER BY age_ts,key'))
+        counts = collections.Counter(dict(self.store.db.execute('SELECT record_key,COUNT(*) FROM events GROUP BY record_key')))
+        total = sum(counts.values())
+        for event_limit, record_limit, added, margin, pages in itertools.product((3, 20), (4, 20), (0, 2), (0, .1, .5), (10, 95)):
+            self.store.limits.update(events=event_limit, records=record_limit)
+            share = max(0, (pages - 100 * (1-margin)) / pages) * 1.25
+            nr = len(records) + added - math.floor(record_limit * (1-margin))
+            ne = total + added - math.floor(event_limit * (1-margin))
+            expected = 0
+            if nr > 0 or ne > 0 or share > 0:
+                ne = max(ne, math.ceil(total * share))
+                seen = 0
+                for expected, (key,) in enumerate(records, 1):
+                    seen += counts[key]
+                    if expected >= nr and seen >= ne:
+                        break
+            with self.subTest(events=event_limit, records=record_limit, added=added, margin=margin, pages=pages), patch.object(self.store, '_pages', return_value=(pages, 100)):
+                self.assertEqual(self.store._oldest_batch(added, added, margin), expected)
+
+    def test_cleanup_uses_file_temporary_storage_and_erases_fts_bytes(self):
+        self.offer(candidates=[self.prose('physicalerasetoken')])
+        self.offer(self.record(chat='x:keep'), [self.prose('survivingtoken')])
+        self.assertEqual(self.store.db.execute('PRAGMA temp_store').fetchone()[0], 1)
+        result = self.store.delete(chat_id='x:chat-one')
+        self.assertTrue(result['ok'])
+        self.assertNotIn(b'physicalerasetoken', pathlib.Path(self.store.path).read_bytes())
+        self.assertEqual(len(self.store.search(query='survivingtoken')['events']), 1)
+
+    def test_evidence_stream_keeps_newest_bounded_rows_and_deadline_prefix(self):
+        for n in range(10):
+            self.now += 1
+            self.offer(candidates=[self.prose('streamword%02d' % n)])
+        fence = self.store.evidence_state()
+        result = self.store.evidence_rows(fence, {}, max_work=3)
+        self.assertEqual([r['text'] for r in result['rows']], ['streamword09', 'streamword08', 'streamword07'])
+        self.assertEqual(result['work'], 3)
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['reason'], 'query_work_exhausted')
+        canonical = self.store.evidence_current([result['rows'][0]['id']], fence['store'])
+        self.assertEqual(result['rows'][0], canonical['records'][result['rows'][0]['id']], 'signed receipt input stays canonical')
+        metadata = self.store.evidence_rows(fence, {}, max_work=3, metadata_only=True)
+        self.assertNotIn('text', metadata['rows'][0])
+        self.assertNotIn('record_key', metadata['rows'][0])
+        times = itertools.chain([0, 0, 3], itertools.repeat(3))
+        with patch.object(d.time, 'monotonic', side_effect=lambda: next(times)):
+            partial = self.store.evidence_rows(fence, {}, max_work=10)
+        self.assertGreater(len(partial['rows']), 0)
+        self.assertLess(len(partial['rows']), 10)
+        self.assertFalse(partial['complete'])
+        self.assertEqual(partial['reason'], 'query_deadline')
+        self.assertEqual(partial['work'], len(partial['rows']))
+        self.assertTrue(self.store.evidence_rows(fence, {}, max_work=10)['complete'], 'deadline handler was removed')
+
+    def test_room_checks_reserve_between_committed_chunks(self):
+        for n in range(10):
+            self.now += 1
+            self.offer(candidates=[self.prose('reserveword%02d' % n)])
+        self.store.limits['events'] = 10
+        original = self.store._remove_sources
+        deleted = []
+        def remove(*args, **kwargs):
+            result = original(*args, **kwargs)
+            deleted.append(result)
+            return result
+        with patch.object(d, 'ROOM_RECORDS', 1), patch.object(self.store, '_remove_sources', side_effect=remove), \
+                patch.object(self.store, '_disk_reserve', side_effect=lambda: not deleted):
+            self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)
+            self.assertFalse(self.store.flush())
+        self.assertEqual(deleted, [1], 'a newly low disk stops before the next deletion transaction')
+        self.assertEqual(self.store.event_count(), 9)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM event_fts').fetchone()[0], 9)
+        self.assertFalse(self.store.db.in_transaction)
+
+    def test_reserve_accounts_for_archive_and_temporary_volumes(self):
+        cap = self.store.limits['bytes']
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=cap*3-1)):
+            self.assertFalse(self.store._disk_reserve())
+        with patch.object(d.shutil, 'disk_usage', side_effect=[types.SimpleNamespace(free=cap*3), types.SimpleNamespace(free=cap*2-1)]):
+            self.assertFalse(self.store._disk_reserve())
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=cap*3)):
+            self.assertTrue(self.store._disk_reserve())
+
+    def test_room_releases_lock_for_consistent_reads_between_chunks(self):
+        self.store.limits['events'] = 10
+        for n in range(10):
+            self.now += 1
+            self.offer(candidates=[self.prose('concurrentword%02d' % n)])
+        ready, observed = threading.Event(), threading.Event()
+        readings = []
+        def read():
+            if ready.wait(3):
+                with self.store.lock:
+                    readings.append((self.store._making_room, self.store.event_count(),
+                                     self.store.db.execute('SELECT COUNT(*) FROM event_fts').fetchone()[0],
+                                     self.store.db.in_transaction, self.store.status()['available']))
+                observed.set()
+        reader = threading.Thread(target=read)
+        reader.start()
+        original = self.store._room_pause
+        def pause():
+            if self.store.event_count() == 9 and not observed.is_set():
+                ready.set()
+                end = time.monotonic() + 2
+                while not observed.is_set() and time.monotonic() < end:
+                    original()
+            else:
+                original()
+        try:
+            with patch.object(d, 'ROOM_RECORDS', 1), patch.object(self.store, '_room_pause', side_effect=pause):
+                self.offer(candidates=[self.prose('concurrentword10')])
+        finally:
+            ready.set()
+            reader.join(3)
+        self.assertEqual(readings, [(True, 9, 9, False, True)])
+
+    def test_room_expiry_uses_targeted_cleanup_and_keeps_retention_floor(self):
+        self.offer(candidates=[self.prose('expiredroomtoken')])
+        self.now += 31 * 86400
+        with self.store.lock, patch.object(self.store, '_cleanup', side_effect=AssertionError('no room VACUUM')):
+            self.store._make_room()
+        self.assertEqual(self.store.event_count(), 0)
+        self.assertEqual(self.store.db.execute("SELECT cutoff FROM erase_floors WHERE scope='all'").fetchone()[0],
+                         self.now - 30 * 86400)
+        self.assertNotIn(b'expiredroomtoken', pathlib.Path(self.store.path).read_bytes())
+
     def test_erased_records_stay_erased_when_room_is_made(self):
         self.store.limits['events'] = 6
         deleted = self.record(chat='x:erased-chat')
@@ -1260,9 +1415,10 @@ class DeckTests(unittest.TestCase):
             self.now += 60
             self.offer(candidates=[self.prose('lowdiskword%02d' % n)])
         before = {r[0] for r in self.store.db.execute('SELECT key FROM source_records')}
-        with self.low_disk(self.store.limits['bytes']):
+        with self.low_disk(self.store.limits['bytes']), patch.object(self.store, '_expire', wraps=self.store._expire) as expiry:
             self.assertEqual(self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)['status'], 'queued')
             self.assertFalse(self.store.flush())
+            expiry.assert_not_called()
         self.assertEqual({r[0] for r in self.store.db.execute('SELECT key FROM source_records')}, before)
         status = self.store.status()
         self.assertEqual(status['reason'], 'storage_full_or_unavailable')
@@ -1280,11 +1436,12 @@ class DeckTests(unittest.TestCase):
         kept = self.fill_and_close(store, epoch, label='lowstart', start=self.now - 86400, count=400)
         self.pad_until_full(path)
         before = pathlib.Path(path).read_bytes()
-        with self.low_disk(self.SMALL['bytes']):
+        with self.low_disk(self.SMALL['bytes']), patch.object(d.DeckLog, '_expire', autospec=True) as expiry:
             waiting = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
             try:
                 self.assertFalse(waiting.available)
                 self.assertEqual(waiting.reason, 'storage_full_or_unavailable')
+                expiry.assert_not_called()
             finally:
                 waiting.close()
         self.assertEqual(pathlib.Path(path).read_bytes(), before, 'nothing dropped, and the upgrade waits')
@@ -1345,12 +1502,12 @@ class MutationTests(unittest.TestCase):
             ('room before the upgrade', "        self._room_before_upgrade()\n        self.db.executescript", "        self.db.executescript", 'test_a_full_archive_from_0_1_0_makes_room_then_upgrades_and_records'),
             ('room while recording', "        self._make_room(len(rows), 1)\n", "", 'test_room_is_made_from_the_oldest_end_with_a_gap'),
             ('room at the size limit', "            if not self._archive_full(error):\n                raise\n        # At a limit.", "            raise\n        # At a limit.", 'test_a_running_writer_at_the_size_limit_keeps_recording'),
-            ('markers the floor does not cover', "        uncovered = [] if floor is None else", "        uncovered = [] if True else", 'test_erased_records_stay_erased_when_room_is_made'),
-            ('a full disk is not a full archive', "return shutil.disk_usage(self.root).free >= self.limits['bytes']", "return True", 'test_a_full_disk_never_drops_history'),
-            ('a full disk beats a nearly full archive', "            return shutil.disk_usage(self.root).free >= self.limits['bytes']\n", "            if shutil.disk_usage(self.root).free >= self.limits['bytes']:\n                return True\n", 'test_a_full_disk_never_drops_history_near_the_limit'),
+            ('markers the floor does not cover', "        if floor is not None:\n            db.execute('INSERT INTO room_uncovered", "        if False:\n            db.execute('INSERT INTO room_uncovered", 'test_erased_records_stay_erased_when_room_is_made'),
+            ('a full disk is not a full archive', "        try:\n            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:", "        try:\n            return True\n            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:", 'test_a_full_disk_never_drops_history'),
+            ('a full disk beats a nearly full archive', "            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:\n                return False", "            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:\n                return None", 'test_a_full_disk_never_drops_history_near_the_limit'),
             ('one disk check before any room is made', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_the_event_limit_drops_nothing_and_stops'),
             ('a low disk at startup waits', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_startup_leaves_a_full_archive_closed_and_unupgraded'),
-            ('exactly the batch among equal ages', "'(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key)", "'age_ts<=?', (age,)", 'test_room_among_equal_ages_drops_only_the_batch'),
+            ('exactly the batch among equal ages', "'(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), floor, ROOM_GAP", "'age_ts<=?', (age,), floor, ROOM_GAP", 'test_room_among_equal_ages_drops_only_the_batch'),
         ]
         if os.name != 'nt':     # the sidecar fixtures are POSIX-only; without the probe, closing deletes the sidecars
             cases.append(('read-only probe', "        self._probe_version()\n", "", 'test_newer_wal_archive_with_its_sidecars_is_refused_untouched'))
