@@ -20,6 +20,7 @@ class AnswerAssessmentTests(unittest.TestCase):
                       project_id='', project_name='', source_ts=100, time_basis='source',
                       certainty='recorded', kind='message', role='assistant', text='Recorded example.')
         session = EvidenceService(self.f.history, lambda: dict(boot=server.BOOT, cutoff_seq=0, events=[record])).start()
+        self.f.history.delete(all=True)
         real_datetime = server.datetime
         class AwareRequired:
             @staticmethod
@@ -251,6 +252,7 @@ class AnswerAssessmentTests(unittest.TestCase):
                   dict(base, seq=2, kind='operation', role='', phase='started', outcome='unknown', operation='run',
                        observation_source='process_list; completion is not established', source_qualification='Observed process only.')]
         session = EvidenceService(self.f.history, lambda: dict(boot=server.BOOT, cutoff_seq=2, events=events)).start()
+        self.f.history.delete(all=True)
         result = server.officer_surviving_answer(session, ['live:' + server.BOOT + ':' + str(i) for i in range(3)])
         self.assertIn('owner message', result['text']); self.assertIn('agent report', result['text'])
         self.assertIn('unknown', result['text']); self.assertIn('completion is not established', result['text'])

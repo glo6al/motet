@@ -20,7 +20,7 @@ Changes since 0.1.0 and its follow-up fixes.
 
 ### What is new
 
-- Motet's saved conversations and answers are no longer cleared by routine Memory upkeep.
+- Motet keeps answers through routine Memory upkeep and new room activity, and reports failed checks without claiming history was deleted.
 - Motet finds chats outside the stage for messaging and asks which chat when names match.
 
 - **Windows does much more.** Besides watching, Motet now answers, and it can message Claude chats through the plugin, answer Allow and Deny, run the bridge with Claude chats as recipients, start a Claude chat from New chat, read a PDF or PNG, send files to Claude chats (with Git for Windows), and show previews with their files. All of this is checked by automated tests only, not yet on a real PC. Codex messaging and file sending stay Mac-only ([Windows](docs/WINDOWS.md), [trial guide](docs/WINDOWS_TRIAL.md)).

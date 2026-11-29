@@ -587,6 +587,41 @@ class EvidenceTests(unittest.TestCase):
         check=session.validate_pending([pending])
         self.assertTrue(check['valid']);self.assertIn('observation_changed',check['warnings'])
 
+    def test_exact_live_lookup_accepts_new_refs_without_moving_query_cutoff(self):
+        self.live['events']=[dict(seq=10,chat_id='x:live',kind='message',role='assistant',text='Original',certainty='recorded',observed_ts=self.now)]
+        session=self.service.start();work=session.work
+        self.live['events'].append(dict(self.live['events'][0],seq=11,text='New arrival'))
+        self.live['cutoff_seq']=11
+        ref='live:'+self.live['boot']+':11'
+        self.assertTrue(session.prepare_pending_refs([ref])['valid'])
+        self.assertEqual(session.work,work)
+        self.assertEqual(session.live_cutoff,10)
+        pending={'evidence':[{'ref':ref}]}
+        self.assertTrue(session.validate_pending([pending])['valid'])
+        session.mark_supplied(pending)
+        self.assertEqual(session.assess_refs([ref])['refs'][ref]['status'],'supported')
+        result=session.tool('evidence_query',dict(scope={'sources':['live']},view='records'))
+        self.assertEqual([row['text'] for row in result['evidence']],['Original'])
+        self.live['events'].pop()
+        self.assertEqual(session.assess_refs([ref])['refs'][ref]['status'],'stale')
+
+    def test_exact_archive_staging_uses_current_rows_and_keeps_erasure_checks(self):
+        self.seed(text='Original')
+        session=self.service.start();fence=dict(session.fence)
+        ref='deck:'+self.seed(text='New arrival')[0]
+        self.assertTrue(session.prepare_pending_refs([ref])['valid'])
+        self.assertEqual(session.fence,fence)
+        self.assertEqual(session.work,0)
+        result=self.query(session,view='records')
+        self.assertEqual([row['text'] for row in result['evidence']],['Original'])
+        pending={'evidence':[{'ref':ref}]}
+        self.assertTrue(session.validate_pending([pending])['valid'])
+        session.mark_supplied(pending)
+        self.archive.delete(all=True)
+        self.assertEqual(session.assess_refs([ref])['refs'][ref]['status'],'removed')
+        self.assertFalse(session.validate_pending([pending])['valid'])
+        self.assertFalse(session.validate()['valid'])
+
     def test_unknown_unavailable_quantity_is_not_treated_as_supplied_source_content(self):
         session=EvidenceService(None,lambda:self.live).start()
         result=session.tool('evidence_query',dict(scope={'sources':['retained']},view='aggregates'))

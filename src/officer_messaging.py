@@ -102,6 +102,33 @@ def validate_target(agent, agents):
     return str(a.get('name') or agent)[:120]
 
 
+def directory_owner_unavailable(target):
+    """Plain owner wording only; directory and peer-route reasons stay unchanged."""
+    name = str(target.get('name') or 'That chat')[:120]
+    reason = str(target.get('reason') or '').casefold()
+    start = name + " can't take messages right now"
+    if 'archived' in reason:
+        detail = ' because its chat is archived.'
+    elif 'not eligible' in reason or 'ineligible' in reason:
+        detail = " because this chat isn't eligible for Motet messages."
+    elif any(word in reason for word in ('metadata', 'identity', 'not verified', 'cannot be verified',
+                                         'has not been verified', 'not finished finding', 'does not match')):
+        detail = ' because Motet has not checked its identity yet; try again in a minute.'
+    elif reason == claude_mod.PEER_UNAVAILABLE.casefold():
+        detail = " because its chat isn't open and running or isn't set up for Motet messages."
+    elif 'setup' in reason or 'set up' in reason:
+        detail = " because it isn't set up for Motet messages."
+    elif any(word in reason for word in ('no compatible live claude channel', 'idle', 'not running')):
+        detail = " because its chat isn't open and running."
+    elif 'codex desktop' in reason or 'native transport' in reason:
+        detail = ' because its connection to Motet is not ready.'
+    elif 'has not seen this codex chat active' in reason:
+        detail = ' because Motet has not found it running; try again in a minute.'
+    else:
+        detail = '.'
+    return start + detail + ' Nothing was sent.'
+
+
 OWNER_GUIDANCE = ('This message relays the owner\'s request. Preserve its scope and authorization: '
                   'an explicit work instruction authorizes that work under your existing permissions; '
                   'a status question asks only for information. Do not infer additional tasks or permissions. '
@@ -735,6 +762,7 @@ class MessagingStore:
     def directory_owner_target(self, agent, revision):
         """Use the bridge's pinned identity, eligibility and transport for an owner request."""
         from chat_directory import DirectoryError
+        target = None
         try:
             self.shared.ensure_directory()
             if self.shared.directory is None:
@@ -746,6 +774,8 @@ class MessagingStore:
         except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
+            if target is not None and target.get('capability') != 'reachable':
+                raise MessagingError(getattr(error, 'status', 409), directory_owner_unavailable(target)) from None
             reason = str(error).split('. ', 1)[0].rstrip('.!?')
             raise MessagingError(getattr(error, 'status', 409), reason + '; nothing was sent.') from None
         agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude'}[target['provider']],

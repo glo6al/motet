@@ -3426,6 +3426,7 @@ def officer_message_target(name):
                          last_seen=None)
                for aid, a in eligible.items() if str(a.get('name', '')).casefold() == low}
     shared = getattr(MESSAGING, 'shared', None)
+    directory_complete = True
     if shared is not None:
         try:
             shared.ensure_directory()
@@ -3433,6 +3434,7 @@ def officer_message_target(name):
                 cursor = None
                 while True:
                     page = shared.directory.list_agents(query=None if name[:2] in ('x:', 'c:') else name, cursor=cursor)
+                    directory_complete = directory_complete and page.get('directory', {}).get('complete') is True
                     for row in page['agents']:
                         if row['agent_id'] in agents and row['agent_id'] not in eligible:
                             continue
@@ -3466,7 +3468,10 @@ def officer_message_target(name):
         aid, row = next(iter(matches.items()))
         return aid, row.get('identity_revision') if aid not in agents else None, None
     # Keep the stage's existing unique-prefix behavior.
-    return officer_find(name), None, None
+    stage = officer_find(name)
+    if not stage and not directory_complete:
+        return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
+    return stage, None, None
 
 
 OFFICER_DELIVERIES = {}          # request ID -> (checked at, record): a short-lived read cache for labelling only
@@ -4535,10 +4540,14 @@ def officer_receipt_assessment(receipt, text, session=None):
     store_changed = bool(archive_used and original.get('store') != generation.get('store'))
     erased = bool(archive_used and original.get('store') == generation.get('store') and
                   original.get('erasure') is not None and generation.get('erasure') is not None and
-                  original['erasure'] != generation['erasure'])
+                  generation['erasure'] > original['erasure'])
     if store_changed:
         return dict(base, status='unavailable', valid=False,
                     warnings=['The saved-history store could not be matched. This does not establish deletion; the earlier answer is not freshly verified.'])
+    if (archive_used and original.get('erasure') is not None and generation.get('erasure') is not None and
+            generation['erasure'] < original['erasure']):
+        return dict(base, status='unavailable', valid=False,
+                    warnings=['The saved-history revision could not be checked. Please ask again.'])
     proofs = metadata.get('fingerprints', {})
     missing_proof = not isinstance(proofs, dict) or any(ref not in proofs for ref in refs)
     assessed = session.assess_refs(refs, fingerprints=proofs if isinstance(proofs, dict) else {}, fingerprinter=record_fingerprint)
@@ -4548,7 +4557,7 @@ def officer_receipt_assessment(receipt, text, session=None):
         # Declared citations cannot prove that arbitrary model prose is independent
         # of erased input. Fresh canonical excerpts avoid that dependency ambiguity.
         return dict(base, status='filtered', valid=False, removed=removed,
-                    answer=officer_surviving_answer(session, fallback, omitted=metadata.get('omitted_fallback_refs', 0)),
+                    answer=officer_surviving_answer(session, fallback, omitted=metadata.get('omitted_fallback_refs', 0), removal_confirmed=True),
                     warnings=['Saved history changed. This reply shows freshly checked surviving records instead of the earlier summary.'])
     if not fallback_valid or missing_proof or store_changed or 'unavailable' in statuses:
         return dict(base, status='unavailable', valid=False,
@@ -4579,14 +4588,31 @@ def officer_citations(assessed):
     return cites
 
 
-def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='erasure'):
+def officer_unchecked_answer(actions=None):
+    return dict(text='I could not check this answer; please ask again.', cites=[], actions=actions or [],
+                partial=True, verification='unavailable', evidence_checked=False)
+
+
+def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='erasure', removal_confirmed=False):
     """Render only fresh canonical records; never edit or retry a tainted narrative."""
-    refs = list(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref.startswith(('deck:', 'live:', 'fact:'))))[:100]
+    if reason != 'erasure':
+        return officer_unchecked_answer(actions)
+    refs = list(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref.startswith(('deck:', 'live:', 'fact:'))))
     generation = session.current_generation()
     assessment = session.assess_refs(refs, fingerprinter=record_fingerprint)
+    # Validation limits, unavailable observations and changed quantities do not
+    # establish deletion. A receipt assessment may have proved removal against
+    # an older generation before starting this fresh evidence session.
+    dependencies = getattr(session, '_officer_archive_dependencies', [])
+    erased_dependency = any(previous.get('store') == generation.get('store') and
+                            type(previous.get('erasure')) is int and type(generation.get('erasure')) is int and
+                            generation['erasure'] > previous['erasure'] for previous in dependencies)
+    if not (removal_confirmed or assessment.get('erasure_changed') or erased_dependency or
+            any(item['status'] == 'removed' for item in assessment['refs'].values())):
+        return officer_unchecked_answer(actions)
     kept, lines, proofs = {}, [], {}
-    omitted = omitted if type(omitted) is int and omitted >= 0 else 0
-    for ref, item in assessment['refs'].items():
+    omitted = (omitted if type(omitted) is int and omitted >= 0 else 0) + max(0, len(refs) - 100)
+    for ref, item in list(assessment['refs'].items())[:100]:
         row = item.get('record')
         if item['status'] not in ('supported', 'stale') or not isinstance(row, dict):
             omitted += 1
@@ -4618,9 +4644,9 @@ def officer_surviving_answer(session, refs, omitted=0, actions=None, reason='era
             omitted += 1
             continue
         kept[ref] = item; lines.append(line); proofs[ref] = record_fingerprint(row)
-    heading = ('Saved history changed while this answer was being prepared or checked.' if reason == 'erasure' else 'The answer exceeded its source-proof allowance.') + ' Here is what freshly checked records still support:'
+    heading = 'Saved history changed while this answer was being prepared or checked. Here is what freshly checked records still support:'
     if not lines:
-        heading = ('Saved history changed.' if reason == 'erasure' else 'The earlier answer could not carry its source proofs.') + ' No surviving source content could be freshly checked for this answer.'
+        heading = 'Saved history changed. No surviving source content could be freshly checked for this answer.'
     text = heading + ('\n\n' + '\n\n'.join(lines) if lines else '')
     text += '\n\nThis is a partial record, not a full summary. Earlier derived totals are not repeated.'
     if omitted:
@@ -4708,7 +4734,7 @@ def officer_budget():
 def officer_evidence_answer(checked, evidence, registry, actions, cap):
     """Keep observations tied to the snapshot actually supplied, not later values."""
     state = evidence.validate()
-    if state.get('needs_fallback'):
+    if state.get('valid') is not True or state.get('needs_fallback'):
         return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions)
     text = checked['text']
     if len(text) > cap:
@@ -4954,6 +4980,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         state = evidence.validate()
         generation = evidence.current_generation()
         for previous in evidence._officer_archive_dependencies:
+            # Any counter change stops this paid request; only a rise is treated as deletion when the reply is built.
             if previous.get('store') == generation.get('store') and previous.get('erasure') is not None and generation.get('erasure') is not None and previous['erasure'] != generation['erasure']:
                 return False
         return state.get('valid') is True and not state.get('needs_fallback')

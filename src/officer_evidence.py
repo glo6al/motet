@@ -442,7 +442,7 @@ class EvidenceSession:
         if count_work:self.work += result.get('work', 0)
         return result.get('rows', []), result.get('complete', False), result.get('reason', ''), result.get('work', 0)
 
-    def _live_rows(self, spec, count_work=True, view=None):
+    def _live_rows(self, spec, count_work=True, view=None, snapshot_bound=True):
         view = self._live() if view is None else view
         if str(view.get('boot', ''))[:100] != self.boot:
             return [], False, 'live_boot_changed', 0
@@ -459,7 +459,7 @@ class EvidenceSession:
             if not isinstance(item, dict):
                 continue
             seq = item.get('seq')
-            if type(seq) is not int or seq > self.live_cutoff:
+            if type(seq) is not int or (snapshot_bound and seq > self.live_cutoff):
                 continue
             chat = item.get('chat_id', item.get('agent', ''))
             if not isinstance(chat, str) or not LIVE_CHAT.fullmatch(chat):
@@ -903,7 +903,10 @@ class EvidenceSession:
             if str(live.get('boot',''))[:100]==self.boot:
                 if any(ref.startswith('live:') for ref in wanted):
                     spec=dict(scope=_scope(dict(sources=['live'])),interval=_interval(),filters={},match=dict(text='',mode='literal'))
-                    rows,complete,_,_=self._live_rows(spec,count_work=False,view=live)
+                    # Exact checks also serve legacy tools, which read the current
+                    # ring. Their references may be newer than the query snapshot.
+                    # Population queries and cursors keep their original cutoff.
+                    rows,complete,_,_=self._live_rows(spec,count_work=False,view=live,snapshot_bound=False)
                     if complete:resolved.update({row['ref']:row for row in rows if row['ref'] in wanted})
                 if any(ref.startswith('fact:') for ref in wanted):
                     resolved.update({row['ref']:row for row in self._facts(live.get('facts',[])) if row['ref'] in wanted})
@@ -918,10 +921,11 @@ class EvidenceSession:
         if not isinstance(refs,list) or len(refs)>200 or any(not isinstance(ref,str) for ref in refs):
             return dict(valid=False,reason='invalid_pending_references')
         try:
-            resolved=self._pending_records([ref for ref in refs if ref not in self.pending])
+            assessment=self.assess_refs([ref for ref in refs if ref not in self.pending])
             for ref in dict.fromkeys(refs):
                 if ref in self.pending:continue
-                row=resolved.get(ref)
+                item=assessment['refs'].get(ref,{})
+                row=item.get('record')
                 if row is None:return dict(valid=False,reason='pending_source_unavailable')
                 self.pending[ref]=dict(source=row.get('source','fact'),chat_id=row.get('chat_id',row.get('subject')),
                                        fingerprint=_fingerprint(row),snapshot=self.snapshot,archive_generation=self.generation()['erasure'],requires_source=True,receipt_fingerprint=self._receipt_fingerprint(row))

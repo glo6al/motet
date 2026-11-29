@@ -415,7 +415,7 @@ class OfficerWordingTests(unittest.TestCase):
                 return {'store': None, 'erasure': 0, 'boot': 'boot-fixture'}
 
             def assess_refs(self, refs, fingerprinter=None):
-                return {'refs': {ref: {'status': 'supported', 'record': record} for ref, record in zip(refs, records)}}
+                return {'erasure_changed': True, 'refs': {ref: {'status': 'supported', 'record': record} for ref, record in zip(refs, records)}}
         records = [dict(chat_name='Cleo', role='user', text='hb', attribution='automatic', source_ts=1800000000.0, time_basis='source'),
                    dict(chat_name='Cleo', role='user', text='typed', source_ts=1800000001.0, time_basis='source'),
                    dict(chat_name='Cleo', role='user', text=PEER_ENVELOPE, source_ts=1800000002.0, time_basis='source')]

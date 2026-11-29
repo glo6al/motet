@@ -672,6 +672,29 @@ class DirectoryMessagingTests(unittest.TestCase):
         return self.store.submit_control(action, self.agent, self.question, request_id, {},
                                          directory_revision='b' * 64, **kwargs)
 
+    def test_directory_owner_reason_mapping_refuses_without_preflight(self):
+        cases = (
+            ('No compatible live Claude channel is connected.', "because its chat isn't open and running."),
+            ('Chat is not set up for Motet messages.', "because it isn't set up for Motet messages."),
+            ('Chat metadata scan is incomplete; identity is not verified.', 'because Motet has not checked its identity yet; try again in a minute.'),
+            ('Claude parent metadata identity or uniqueness is not verified.', 'because Motet has not checked its identity yet; try again in a minute.'),
+            ('Chat is archived.', 'because its chat is archived.'),
+            ('Chat is not eligible.', "because this chat isn't eligible for Motet messages."),
+            ('Internal detail with a private path.', None),
+        )
+        for reason, detail in cases:
+            with self.subTest(reason=reason), patch.object(self.store.shared, '_preflight') as preflight:
+                self.target.update(capability='unavailable', reason=reason)
+                with self.assertRaises(m.MessagingError) as caught:
+                    self.store.directory_owner_target(self.agent, 'b' * 64)
+                expected = "Aster can't take messages right now" + (' ' + detail if detail else '.') + ' Nothing was sent.'
+                self.assertEqual(str(caught.exception), expected)
+                self.assertEqual(caught.exception.status, 409)
+                self.assertEqual(self.target['reason'], reason)
+                preflight.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+
     def test_partial_tail_waits_until_next_tick(self):
         self.submit_directory()
         self.append('event_msg', {'type': 'notice'}, partial=True)

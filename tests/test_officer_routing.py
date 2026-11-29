@@ -193,9 +193,30 @@ class RoutingTests(unittest.TestCase):
         new_chat = Mock()
         with patch.object(server, 'NEW_CHAT', new_chat), patch.object(self.store, '_send') as send:
             result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
-        self.assertEqual(result['error'], 'This chat is idle; nothing was sent.')
+        self.assertEqual(result['error'], "Aster can't take messages right now because its chat isn't open and running. Nothing was sent.")
         self.assertEqual(self.store._rows(), [])
         send.assert_not_called()
+        self.assertEqual(new_chat.mock_calls, [])
+
+    def test_unreachable_claude_uses_plain_named_owner_reply(self):
+        import claude_mod
+        target = self.directory_target(name='Ender', aid='c:' + str(uuid.uuid4()),
+                                       capability='unavailable', reason=claude_mod.PEER_UNAVAILABLE)
+        target.update(provider='claude', supported_transport='claude_mod')
+        server.AGENTS.clear()
+        def relay(body, **kwargs):
+            return {'content': [{'type': 'tool_use', 'name': 'relay_question',
+                                 'input': {'agent': 'Ender', 'question': 'Progress?'}}]}, ''
+        new_chat = Mock()
+        with patch.object(server, 'NEW_CHAT', new_chat), patch.object(self.store, '_send') as send, \
+                patch.object(self.store.shared, '_preflight') as preflight:
+            result = server.officer_dispatch('Ask Ender for progress', self.rid, relay)
+        self.assertEqual(result['error'], "Ender can't take messages right now because its chat isn't open and running or isn't set up for Motet messages. Nothing was sent.")
+        self.assertEqual(target['reason'], claude_mod.PEER_UNAVAILABLE)
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+        send.assert_not_called()
+        preflight.assert_not_called()
         self.assertEqual(new_chat.mock_calls, [])
 
     def test_directory_readiness_is_rechecked_before_queue_delivery(self):
@@ -260,6 +281,35 @@ class RoutingTests(unittest.TestCase):
         with patch.object(self.store.shared, 'ensure_directory', side_effect=peer_bridge.PeerError(503, 'Unavailable')):
             self.assertEqual(server.officer_message_target('Ast'), (self.aid, None, None))
 
+    def check_directory_no_match(self, complete):
+        self.store.shared.directory = FixtureDirectory()
+        server.AGENTS.clear()
+        page = {'agents': [], 'next_cursor': None,
+                'directory': {'complete': complete, 'reasons': [] if complete else ['Metadata discovery is still in progress']}}
+        new_chat = Mock()
+        with patch.object(self.store.shared.directory, 'list_agents', return_value=page), \
+                patch.object(self.store, 'owner_action') as send, patch.object(server, 'NEW_CHAT', new_chat):
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        send.assert_not_called()
+        self.assertEqual(new_chat.mock_calls, [])
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+        return result
+
+    def test_incomplete_directory_no_match_says_chats_are_loading(self):
+        result = self.check_directory_no_match(False)
+        self.assertEqual(result['text'], 'Motet is still loading the list of chats; try again in a minute; nothing was sent.')
+
+    def test_complete_directory_no_match_keeps_not_found_reply(self):
+        result = self.check_directory_no_match(True)
+        self.assertEqual(result['text'], 'I could not find one agent matching "Aster". Use its full name or chat ID. Nothing was sent.')
+
+    def test_incomplete_directory_keeps_stage_prefix_route(self):
+        self.store.shared.directory = FixtureDirectory()
+        page = {'agents': [], 'next_cursor': None, 'directory': {'complete': False}}
+        with patch.object(self.store.shared.directory, 'list_agents', return_value=page):
+            self.assertEqual(server.officer_message_target('Ast'), (self.aid, None, None))
+
     def test_directory_does_not_match_a_partial_name(self):
         self.directory_target(name='Aster Longer')
         server.AGENTS.clear()
@@ -285,7 +335,7 @@ class RoutingTests(unittest.TestCase):
                     return {'content':[{'type':'tool_use', 'name':tool,
                                         'input':{'agent':'Aster', 'instruction':'Focus on tests'}}]}, ''
                 result = server.officer_dispatch('Ask Aster to stop', str(uuid.uuid4()), model)
-                self.assertEqual(result['error'], 'This chat is idle; nothing was sent.')
+                self.assertEqual(result['error'], "Aster can't take messages right now because its chat isn't open and running. Nothing was sent.")
         self.assertEqual(self.store._controls(), [])
 
     def test_target_must_be_present_in_current_user_text(self):
