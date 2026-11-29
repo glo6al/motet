@@ -1104,6 +1104,23 @@ class DeckTests(unittest.TestCase):
                          ['roomword%02d' % n for n in (3, 4, 5, 6, 7, 8, 9, 10, 12)])
         self.assertTrue(self.store.status()['recording'])
 
+    def test_room_among_equal_ages_drops_only_the_batch(self):
+        self.store.limits['events'] = 10
+        records = []
+        for n in range(10):
+            records.append(self.record())       # all ten share one timestamp
+            self.offer(records[-1], [self.prose('tieword%02d' % n)])
+        self.now += 1
+        self.offer(candidates=[self.prose('tienewest')])
+        saved = {r[0] for r in self.store.db.execute('SELECT key FROM source_records')}
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM events').fetchone()[0], 9)
+        self.assertEqual(len(saved), 9)
+        self.assertEqual(len(saved - {r['key'] for r in records}), 1, 'the newest record is saved')
+        self.assertEqual(sorted(r['key'] for r in records if r['key'] not in saved), sorted(r['key'] for r in records)[:2],
+                         'exactly the two first in (age, key) order made room')
+        self.assertEqual([c['count'] for c in self.store.status()['coverage'] if c['reason'] == d.ROOM_GAP], [2])
+        self.assertTrue(self.store.status()['recording'])
+
     def test_erased_records_stay_erased_when_room_is_made(self):
         self.store.limits['events'] = 6
         deleted = self.record(chat='x:erased-chat')
@@ -1202,6 +1219,37 @@ class DeckTests(unittest.TestCase):
         finally:
             opened.close()
 
+    def test_a_full_disk_never_drops_history_near_the_limit(self):
+        root = os.path.join(os.path.realpath(self.temp.name), 'full-disk')
+        archive = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        try:
+            epoch = archive.configure(enabled=True)['capture_epoch']
+            archive.activate(epoch)
+            for n in range(200):
+                self.now += 60
+                record = self.record(key=archive.opaque_identity('record', n))
+                self.assertEqual(archive.offer_record(record, [self.prose('diskword%03d ' % n + 'filler ' * 100)], capture_epoch=epoch)['status'], 'queued')
+                self.assertTrue(archive.flush(), (archive.reason, archive.last_error))
+                with archive.lock:
+                    used, maximum = archive._pages()
+                if used > maximum * (1 - d.ROOM_MARGIN):
+                    break
+            self.assertGreater(used, maximum * (1 - d.ROOM_MARGIN), 'the archive is nearly full')
+            self.assertFalse(any(c['reason'] == d.ROOM_GAP for c in archive.status()['coverage']))
+            before = archive.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0]
+            full = sqlite3.OperationalError('database or disk is full')
+            with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(total=1, used=1, free=0)), \
+                    patch.object(archive, '_save', side_effect=full), \
+                    patch.object(archive, '_make_room', wraps=archive._make_room) as room:
+                self.assertEqual(archive.offer_record(self.record(key=archive.opaque_identity('record', 'last')), [self.prose('not saved')], capture_epoch=epoch)['status'], 'queued')
+                self.assertFalse(archive.flush())
+            room.assert_not_called()    # the disk reports no free space: nothing is dropped, however full the archive is
+            self.assertEqual(archive.reason, 'storage_full_or_unavailable')
+            self.assertEqual(archive.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0], before)
+            self.assertFalse(any(c['reason'] == d.ROOM_GAP for c in archive.status()['coverage']))
+        finally:
+            archive.close()
+
     def test_a_full_disk_never_drops_history(self):
         self.offer(candidates=[self.prose('kept on a full disk')])
         full = sqlite3.OperationalError('database or disk is full')
@@ -1251,7 +1299,9 @@ class MutationTests(unittest.TestCase):
             ('room while recording', "        self._make_room(len(rows), 1)\n", "", 'test_room_is_made_from_the_oldest_end_with_a_gap'),
             ('room at the size limit', "            if not self._archive_full(error):\n                raise\n        # At a limit.", "            raise\n        # At a limit.", 'test_a_running_writer_at_the_size_limit_keeps_recording'),
             ('markers the floor does not cover', "        uncovered = [] if floor is None else", "        uncovered = [] if True else", 'test_erased_records_stay_erased_when_room_is_made'),
-            ('a full disk is not a full archive', "        return used > maximum * (1 - ROOM_MARGIN)", "        return True", 'test_a_full_disk_never_drops_history'),
+            ('a full disk is not a full archive', "return shutil.disk_usage(self.root).free >= self.limits['bytes']", "return True", 'test_a_full_disk_never_drops_history'),
+            ('a full disk beats a nearly full archive', "            return shutil.disk_usage(self.root).free >= self.limits['bytes']\n", "            if shutil.disk_usage(self.root).free >= self.limits['bytes']:\n                return True\n", 'test_a_full_disk_never_drops_history_near_the_limit'),
+            ('exactly the batch among equal ages', "'(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key)", "'age_ts<=?', (age,)", 'test_room_among_equal_ages_drops_only_the_batch'),
         ]
         if os.name != 'nt':     # the sidecar fixtures are POSIX-only; without the probe, closing deletes the sidecars
             cases.append(('read-only probe', "        self._probe_version()\n", "", 'test_newer_wal_archive_with_its_sidecars_is_refused_untouched'))

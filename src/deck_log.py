@@ -408,15 +408,15 @@ class DeckLog(OfficerHistoryMixin):
         self._erasure_pending = None    # an erasure rolled back was never committed, so it is never announced
 
     def _archive_full(self, error):
-        """Roll back, then say whether SQLite ran out of room because the archive met its own size limit. When the
-        disk has room to spare, it did; otherwise only an archive close to its limit counts, so a full disk never
-        drops history."""
+        """Roll back, then say whether SQLite ran out of room because the archive met its own size limit. A disk with
+        less free space than a whole archive's limit (its rollback journal can need that much) is a full disk however
+        full the archive is, and a full disk never drops history. Only when free space cannot be read does an archive
+        close to its limit count."""
         if not _sqlite_full(error) or self.db is None:
             return False
         self._rollback()
         try:
-            if shutil.disk_usage(self.root).free > 2 * self.limits['bytes']:
-                return True
+            return shutil.disk_usage(self.root).free >= self.limits['bytes']
         except OSError:
             pass
         used, maximum = self._pages()
@@ -808,12 +808,13 @@ class DeckLog(OfficerHistoryMixin):
             if not batch:
                 break
             batch = min(max(batch, at_least), self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0])
-            boundary = self.db.execute('SELECT age_ts FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()[0]
+            # The last record of the batch in (age, key) order: exactly the selected records go, even among equal ages.
+            age, key = self.db.execute('SELECT age_ts,key FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()
             cutoff = self.clock() - self.settings['retention_days'] * 86400
             oldest = self.db.execute('SELECT MIN(age_ts) FROM source_records').fetchone()[0]
-            floor = min(boundary, cutoff) if oldest < cutoff else None
+            floor = min(age, cutoff) if oldest < cutoff else None
             try:
-                dropped += self._remove_sources('age_ts<=?', (boundary,), floor, ROOM_GAP)
+                dropped += self._remove_sources('(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), floor, ROOM_GAP)
             except sqlite3.OperationalError as error:
                 if not _sqlite_full(error):
                     raise

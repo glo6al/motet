@@ -120,7 +120,7 @@ Expiry and deletion remove matching archive records and search data; daily diges
 
 ### Rolling back the Memory archive
 
-Motet 0.2.0 upgrades the Deck Log to schema 5 the first time it starts, even if recording is off. Your saved entries, saved Motet history and Memory settings are kept. Schema 5 adds a record of who wrote each message.
+Motet 0.2.0 upgrades the Deck Log to schema 5 the first time it starts, even if recording is off. Your saved entries, saved Motet history and Memory settings are kept, unless the archive is more than nine-tenths full: Motet then first removes expired entries and the oldest saved entries to make room, and, as any removal does, clears saved Motet history. Schema 5 adds a record of who wrote each message.
 
 **Motet 0.1.0 cannot use a schema 5 archive.** 0.1.0 refuses to open it: Memory shows **Storage unavailable**, its status line says "private storage unavailable", nothing is recorded, and saved Memory and Motet history cannot be read. In this case that message is not a permissions problem; it means the archive was upgraded by a newer Motet. 0.1.0 leaves the file unchanged, so starting 0.2.0 again brings everything back. 0.1.0 is already published and cannot be changed to explain this. Never change the schema version by hand: 0.1.0 would then open the archive but fail every write and turn recording off.
 
