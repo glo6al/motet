@@ -1179,6 +1179,84 @@ class DeckTests(unittest.TestCase):
         self.assertNotIn(b'physicalerasetoken', pathlib.Path(self.store.path).read_bytes())
         self.assertEqual(len(self.store.search(query='survivingtoken')['events']), 1)
 
+    def test_small_archive_deletion_uses_actual_size_reserve(self):
+        for scope in ({'chat_id': 'x:chat-one'}, {'all': True}):
+            with self.subTest(scope=scope):
+                self.now += 1
+                self.epoch = self.store.configure(enabled=True)['capture_epoch']
+                self.store.activate(self.epoch)
+                self.offer(candidates=[self.prose('smallarchiveerasetoken')])
+                size = self.store.db.execute('PRAGMA page_count').fetchone()[0] * self.store.db.execute('PRAGMA page_size').fetchone()[0]
+                free = 2 * 1024 ** 3
+                self.assertLess(size * 3, free)
+                self.assertLess(free, self.store.limits['bytes'] * 3)
+                with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=free)):
+                    result = self.store.delete(**scope)
+                self.assertTrue(result['ok'], result)
+                self.assertFalse(self.store.db.in_transaction)
+                self.assertEqual(self.store.event_count(), 0)
+                self.assertNotIn(b'smallarchiveerasetoken', pathlib.Path(self.store.path).read_bytes())
+
+    def test_small_archive_exclusion_uses_actual_size_reserve(self):
+        self.offer()
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=2 * 1024 ** 3)):
+            status = self.store.configure(excluded_chats=['x:chat-one'])
+        self.assertEqual(status['reason'], '')
+        self.assertEqual(status['settings']['excluded_chats'], ['x:chat-one'])
+        self.assertFalse(self.store.db.in_transaction)
+        self.store.activate(status['capture_epoch'])
+        self.epoch = status['capture_epoch']
+        self.offer(candidates=[self.prose('excludedtoken')])
+        self.assertFalse(self.store.search(query='excludedtoken')['events'])
+
+    def test_low_disk_deletion_rolls_back_and_can_retry(self):
+        self.offer(candidates=[self.prose('refuseddeletiontoken')])
+        before = list(self.store.db.iterdump())
+        size = self.store.db.execute('PRAGMA page_count').fetchone()[0] * self.store.db.execute('PRAGMA page_size').fetchone()[0]
+        notifications = []
+        self.store.erasure_observer = notifications.append
+        for free in ((size * 3 - 1,), (size * 3, size * 2 - 1)):
+            with self.subTest(free=free), patch.object(d.shutil, 'disk_usage', side_effect=[types.SimpleNamespace(free=n) for n in free]):
+                result = self.store.delete(all=True)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['reason'], 'storage_full_or_unavailable')
+            self.assertFalse(self.store.db.in_transaction)
+            self.assertIsNone(self.store._erasure_pending)
+            self.assertEqual(list(self.store.db.iterdump()), before)
+            self.assertEqual(notifications, [])
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=2 * 1024 ** 3)):
+            result = self.store.delete(all=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(self.store.event_count(), 0)
+        self.assertNotIn(b'refuseddeletiontoken', pathlib.Path(self.store.path).read_bytes())
+
+    def test_low_disk_exclusion_leaves_settings_and_history_unchanged(self):
+        self.offer()
+        before = list(self.store.db.iterdump())
+        settings = dict(self.store.settings)
+        for patch_settings in ({'excluded_chats': ['x:chat-one']},
+                               {'excluded_projects': [self.store.opaque_identity('project', 'Orchard')]}):
+            with self.subTest(settings=patch_settings), patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=0)):
+                status = self.store.configure(**patch_settings)
+            self.assertEqual(status['reason'], 'storage_full_or_unavailable')
+            self.assertEqual(status['settings'], settings)
+            self.assertFalse(self.store.db.in_transaction)
+            self.assertEqual(list(self.store.db.iterdump()), before)
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=2 * 1024 ** 3)):
+            self.assertEqual(self.store.configure(excluded_chats=['x:chat-one'])['reason'], '')
+
+    def test_small_archive_room_drop_still_requires_limit_reserve(self):
+        self.offer()
+        before = list(self.store.db.iterdump())
+        self.store.limits['events'] = 1
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=2 * 1024 ** 3)):
+            self.store._cleanup()  # Enough for this archive, but not a limit-based room drop.
+            with self.assertRaises(d.StorageReserveShort):
+                self.store._make_room()
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertEqual(list(self.store.db.iterdump()), before)
+
     def test_evidence_stream_keeps_newest_bounded_rows_and_deadline_prefix(self):
         for n in range(10):
             self.now += 1
@@ -1216,7 +1294,7 @@ class DeckTests(unittest.TestCase):
             deleted.append(result)
             return result
         with patch.object(d, 'ROOM_RECORDS', 1), patch.object(self.store, '_remove_sources', side_effect=remove), \
-                patch.object(self.store, '_disk_reserve', side_effect=lambda: not deleted):
+                patch.object(self.store, '_disk_reserve', side_effect=lambda size: not deleted):
             self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)
             self.assertFalse(self.store.flush())
         self.assertEqual(deleted, [1], 'a newly low disk stops before the next deletion transaction')
@@ -1227,11 +1305,11 @@ class DeckTests(unittest.TestCase):
     def test_reserve_accounts_for_archive_and_temporary_volumes(self):
         cap = self.store.limits['bytes']
         with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=cap*3-1)):
-            self.assertFalse(self.store._disk_reserve())
+            self.assertFalse(self.store._disk_reserve(cap))
         with patch.object(d.shutil, 'disk_usage', side_effect=[types.SimpleNamespace(free=cap*3), types.SimpleNamespace(free=cap*2-1)]):
-            self.assertFalse(self.store._disk_reserve())
+            self.assertFalse(self.store._disk_reserve(cap))
         with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=cap*3)):
-            self.assertTrue(self.store._disk_reserve())
+            self.assertTrue(self.store._disk_reserve(cap))
 
     def test_room_releases_lock_for_consistent_reads_between_chunks(self):
         self.store.limits['events'] = 10
@@ -1503,10 +1581,10 @@ class MutationTests(unittest.TestCase):
             ('room while recording', "        self._make_room(len(rows), 1)\n", "", 'test_room_is_made_from_the_oldest_end_with_a_gap'),
             ('room at the size limit', "            if not self._archive_full(error):\n                raise\n        # At a limit.", "            raise\n        # At a limit.", 'test_a_running_writer_at_the_size_limit_keeps_recording'),
             ('markers the floor does not cover', "        if floor is not None:\n            db.execute('INSERT INTO room_uncovered", "        if False:\n            db.execute('INSERT INTO room_uncovered", 'test_erased_records_stay_erased_when_room_is_made'),
-            ('a full disk is not a full archive', "        try:\n            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:", "        try:\n            return True\n            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:", 'test_a_full_disk_never_drops_history'),
-            ('a full disk beats a nearly full archive', "            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:\n                return False", "            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:\n                return None", 'test_a_full_disk_never_drops_history_near_the_limit'),
-            ('one disk check before any room is made', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_the_event_limit_drops_nothing_and_stops'),
-            ('a low disk at startup waits', "        if self._disk_reserve() is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_startup_leaves_a_full_archive_closed_and_unupgraded'),
+            ('a full disk is not a full archive', "        try:\n            if shutil.disk_usage(self.root).free < size * DISK_RESERVE_FACTOR:", "        try:\n            return True\n            if shutil.disk_usage(self.root).free < size * DISK_RESERVE_FACTOR:", 'test_a_full_disk_never_drops_history'),
+            ('a full disk beats a nearly full archive', "            if shutil.disk_usage(self.root).free < size * DISK_RESERVE_FACTOR:\n                return False", "            if shutil.disk_usage(self.root).free < size * DISK_RESERVE_FACTOR:\n                return None", 'test_a_full_disk_never_drops_history_near_the_limit'),
+            ('one disk check before any room is made', "        if self._disk_reserve(self.limits['bytes']) is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_the_event_limit_drops_nothing_and_stops'),
+            ('a low disk at startup waits', "        if self._disk_reserve(self.limits['bytes']) is False:\n            raise StorageReserveShort('too little free disk to make room')\n", "", 'test_a_low_disk_at_startup_leaves_a_full_archive_closed_and_unupgraded'),
             ('exactly the batch among equal ages', "'(age_ts<? OR (age_ts=? AND key<=?))', (age, age, key), floor, ROOM_GAP", "'age_ts<=?', (age,), floor, ROOM_GAP", 'test_room_among_equal_ages_drops_only_the_batch'),
         ]
         if os.name != 'nt':     # the sidecar fixtures are POSIX-only; without the probe, closing deletes the sidecars

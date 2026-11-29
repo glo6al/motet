@@ -434,14 +434,14 @@ class DeckLog(OfficerHistoryMixin):
         if not _sqlite_full(error) or self.db is None:
             return False
         self._rollback()
-        reserve = self._disk_reserve()
+        reserve = self._disk_reserve(self.limits['bytes'])
         if reserve is not None:
             return reserve
         used, maximum = self._pages()
         return used > maximum * (1 - ROOM_MARGIN)
 
-    def _disk_reserve(self):
-        """Reserve 3x the cap beyond the DB for journals, VACUUM and temporary work.
+    def _disk_reserve(self, size):
+        """Reserve 3x size beyond the DB for journals, VACUUM and temporary work.
 
         SQLite may use another volume for temporary files: require 2x there too.
         On POSIX these are SQLite's directory preferences, in order. None means
@@ -449,14 +449,14 @@ class DeckLog(OfficerHistoryMixin):
         distinction; a measured shortage is always False.
         """
         try:
-            if shutil.disk_usage(self.root).free < self.limits['bytes'] * DISK_RESERVE_FACTOR:
+            if shutil.disk_usage(self.root).free < size * DISK_RESERVE_FACTOR:
                 return False
             candidates = ([tempfile.gettempdir()] if os.name == 'nt' else
                           [os.environ.get('SQLITE_TMPDIR'), os.environ.get('TMPDIR'),
                            '/var/tmp', '/usr/tmp', '/tmp', os.getcwd()])
             for directory in candidates:
                 if directory and os.path.isdir(directory) and os.access(directory, os.W_OK | os.X_OK):
-                    return shutil.disk_usage(directory).free >= self.limits['bytes'] * 2
+                    return shutil.disk_usage(directory).free >= size * 2
             return None
         except OSError:
             return None
@@ -554,6 +554,8 @@ class DeckLog(OfficerHistoryMixin):
                 self._verify()
                 officer_cleanup = bool(value['excluded_chats'] or value['excluded_projects'] or self._officer_cleanup_pending())
                 if officer_cleanup:
+                    # Refuse before committing policy or fail-closed cleanup intent.
+                    self._check_cleanup_reserve()
                     # Durable fail-closed intent survives cleanup failure/restart.
                     self._save_setting('officer_cleanup_pending', True)
                     self.db.commit()
@@ -563,16 +565,17 @@ class DeckLog(OfficerHistoryMixin):
                 self.settings = value
                 if officer_cleanup:
                     self._officer_erase('excluded_scope')
-                    self._cleanup()
+                    self._cleanup(reserve_checked=True)
                     self._save_setting('officer_cleanup_pending', False)
                     self.db.commit()
                 self._officer_gap('policy_changed')
                 self._purge()
                 self._gap('policy_changed')
                 self.reason = ''
-            except (OSError, sqlite3.Error):
-                self.db.rollback()
-                self.reason = 'settings_storage_unavailable'
+            except (OSError, sqlite3.Error) as error:
+                self._rollback()
+                self.reason = (error.reason if isinstance(error, StorageReserveShort)
+                               else 'settings_storage_unavailable')
             return self._status()
 
     def activate(self, capture_epoch):
@@ -772,9 +775,18 @@ class DeckLog(OfficerHistoryMixin):
                         self.inflight -= 1
                     self.wake.notify_all()
 
-    def _cleanup(self):
-        if self._disk_reserve() is False:
+    def _check_cleanup_reserve(self):
+        # Include free pages: they still occupy the file before compaction.
+        size = (self.db.execute('PRAGMA page_count').fetchone()[0] *
+                self.db.execute('PRAGMA page_size').fetchone()[0])
+        if self._disk_reserve(size) is False:
             raise StorageReserveShort('too little free disk for cleanup')
+
+    def _cleanup(self, *, reserve_checked=False):
+        # Configuration checks before its durable policy writes. Do not introduce
+        # a second reserve refusal after those writes have already committed.
+        if not reserve_checked:
+            self._check_cleanup_reserve()
         tables = self._tables()
         # This technical index has no prose; remove erased IDs without resetting its high-water mark.
         if 'event_ingest' in tables:    # absent only while room is made before an upgrade from schema 3 or earlier
@@ -858,7 +870,7 @@ class DeckLog(OfficerHistoryMixin):
         in a drop get the retention floor, as expiry gives them. Erased-record markers and erase floors are only ever
         added to. Returns how many source records it dropped. Every way into room-making comes through here, and on a
         disk without the reserve nothing at all is removed."""
-        if self._disk_reserve() is False:
+        if self._disk_reserve(self.limits['bytes']) is False:
             raise StorageReserveShort('too little free disk to make room')
         self._wait_for_room()
         self._making_room = True
@@ -895,7 +907,7 @@ class DeckLog(OfficerHistoryMixin):
             with readers:
                 readers.wait(0.001)
         self._verify()
-        if self._disk_reserve() is False:
+        if self._disk_reserve(self.limits['bytes']) is False:
             raise StorageReserveShort('too little free disk to make room')
 
     def _room_batches(self, events, records, margin):
@@ -1073,29 +1085,31 @@ class DeckLog(OfficerHistoryMixin):
                 self.queue.clear()
             scope = 'all' if all else self._scope_hash('chat' if chat_id is not None else 'project', chat_id if chat_id is not None else project_id)
             now = self.clock()
-            if self.db.execute('SELECT COUNT(*) FROM erase_floors').fetchone()[0] >= 2000:
-                # Bounded anti-resurrection ledger; a global floor is conservative. No floor ever moves back, even if
-                # the clock does: most expired records are shut out by the 'all' floor alone.
-                highest = self.db.execute('SELECT MAX(cutoff) FROM erase_floors').fetchone()[0]
-                self.db.execute('DELETE FROM erase_floors')
-                self.db.execute('INSERT INTO erase_floors VALUES (?,?)', ('all', max(now, highest)))
-            self._erased()
-            self.db.execute('INSERT INTO erase_floors VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)', (scope, now))
-            if all:
-                self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records')
-                self.db.execute('DELETE FROM source_records')
-                self.db.execute('DELETE FROM coverage')
-            else:
-                field = 'chat_id' if chat_id is not None else 'project_id'
-                self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records WHERE ' + field + '=?', (chat_id if chat_id is not None else project_id,))
-                self.db.execute('DELETE FROM source_records WHERE ' + field + '=?', (chat_id if chat_id is not None else project_id,))
             try:
+                if self.db.execute('SELECT COUNT(*) FROM erase_floors').fetchone()[0] >= 2000:
+                    # Bounded anti-resurrection ledger; a global floor is conservative. No floor ever moves back, even if
+                    # the clock does: most expired records are shut out by the 'all' floor alone.
+                    highest = self.db.execute('SELECT MAX(cutoff) FROM erase_floors').fetchone()[0]
+                    self.db.execute('DELETE FROM erase_floors')
+                    self.db.execute('INSERT INTO erase_floors VALUES (?,?)', ('all', max(now, highest)))
+                self._erased()
+                self.db.execute('INSERT INTO erase_floors VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)', (scope, now))
+                if all:
+                    self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records')
+                    self.db.execute('DELETE FROM source_records')
+                    self.db.execute('DELETE FROM coverage')
+                else:
+                    field = 'chat_id' if chat_id is not None else 'project_id'
+                    self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records WHERE ' + field + '=?', (chat_id if chat_id is not None else project_id,))
+                    self.db.execute('DELETE FROM source_records WHERE ' + field + '=?', (chat_id if chat_id is not None else project_id,))
                 self._cleanup()
                 self._gap('history_deleted')
                 self.reason = ''
-            except (sqlite3.Error, OSError):
+            except (sqlite3.Error, OSError) as error:
+                self._rollback()
                 self.active = False
-                self.reason = 'deletion_cleanup_failed'
+                self.reason = (error.reason if isinstance(error, StorageReserveShort)
+                               else 'deletion_cleanup_failed')
                 return dict(ok=False, reason=self.reason, capture_epoch=self.epoch, rearm_required=True)
             return dict(ok=True, capture_epoch=self.epoch, rearm_required=True)
 

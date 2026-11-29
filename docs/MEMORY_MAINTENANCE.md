@@ -42,16 +42,25 @@ the archive directory would miss VACUUM's temporary copy. RSS uses macOS
 process resident size and the process high-water mark. These are observed
 peaks on this fixture, not universal latency or disk-use guarantees.
 
-The reserve is now **three times the archive cap free beyond the database**:
-3 GiB at the default cap. That covers a full rollback journal, a disk-backed
-VACUUM copy and temporary sorting/FTS work, with headroom over the observed
-1,883.9 MiB extra use at 957.9 MiB. SQLite's temporary-file volume must also
-have twice the archive cap free; this matters when it differs from the archive
-volume. A measured shortage refuses room-making before expiry or planning,
-and the reserve is checked again between transactions. If disk space becomes
-short after a committed chunk, that chunk remains committed and no further
-history is dropped. Free-space checks cannot reserve space against other
-processes. The existing unknown-free-space fallback is retained.
+Cleanup for owner deletion, exclusions and ordinary retention requires **three
+times the actual archive size free beyond the database**, measured as SQLite's
+`page_count * page_size` before compaction, including free pages. SQLite's
+temporary-file volume must also have twice that size free. These multiples
+cover a full rollback journal, a disk-backed VACUUM copy and temporary
+sorting/FTS work, with headroom over the observed 1,883.9 MiB extra use at
+957.9 MiB. Small archives therefore need proportionally less free space.
+A reserve refusal rolls back an owner deletion and reports
+`storage_full_or_unavailable`; exclusions check before committing policy or
+cleanup intent, so a refused change leaves the stored settings unchanged.
+
+Room drops retain the fixed reserve based on the archive cap: three times the
+cap free on the archive volume (3 GiB at the default cap), and twice the cap
+on SQLite's temporary-file volume. A measured shortage refuses room-making
+before expiry or planning, and the reserve is checked again between
+transactions. If disk space becomes short after a committed chunk, that chunk
+remains committed and no further history is dropped. Free-space checks cannot
+reserve space against other processes. The existing unknown-free-space
+fallback is retained.
 
 Room-making uses `temp_store=FILE`, SQL grouping instead of an archive-sized
 Python Counter, and a temporary on-disk map from selected records to event and
@@ -85,58 +94,17 @@ work allowance is large; this is disclosed rather than presented as a total.
 Reproduce with `scripts/benchmark_memory.py`. Before editing code, save the
 baseline `src/deck_log.py` and `src/officer_evidence.py` into an ignored local
 directory. Set both `TMPDIR` and `SQLITE_TMPDIR` to a private directory inside
-the workspace. For example, the seed command is:
+the workspace. Set `BENCHMARK_DIR` to your ignored local measurement directory.
+For example, the seed command is:
 
 ```sh
-python3 scripts/benchmark_memory.py seed archive/memory-benchmark/seed --events 640000 --words 5
+python3 scripts/benchmark_memory.py seed "$BENCHMARK_DIR/seed" --events 640000 --words 5
 ```
 
 Copy the seed database into a fresh private directory for each operation,
 preserving mode 0600 on the database and 0700 on its directory. Run `drop`,
 `cleanup`, `search` and `query` separately, passing that directory as the second
-argument. Use `--module-dir archive/memory-benchmark/before` for the saved
-baseline and `--module-dir src` for the working tree. Do not run other tests
-concurrently with measurements. Generated fixtures and raw logs belong under
-ignored `archive/`, not in the publication set.
-
-The requested eight-module unittest command ran **242 tests**: 213 passed,
-six platform-specific tests were skipped, and 23 errors occurred, with no
-assertion failures. Sixteen errors were local socket-bind refusals. Two
-evaluation tests rejected temporary output inside their repository. Five
-later tests encountered a mock left installed by the socket-denied
-`OfficerMemoryTests.setUp` (also exercised by its mutation test).
-
-The five contaminated tests passed in a fresh process. The two evaluation
-tests passed unchanged in a copied harness inside the workspace, with its
-temporary output outside that copied repository but still inside the
-workspace. Across these runs: **220 passed, six skipped, sixteen socket-blocked**.
-No existing assertions were relaxed. Mutation targets were updated to the new
-implementations, with stronger assertions that low-disk refusal precedes expiry.
-Nine new tests cover bounded/deadline reads, canonical receipt inputs, SQL batch
-equivalence, targeted FTS deletion, raw-file erasure, reader access between
-chunks, expiry, and reserve checks.
-
-The socket-blocked tests were:
-
-- `test_deck_log_integration.IntegrationTests.test_http_auth_strict_filters_delete_and_deterministic_reads`
-- `test_officer_history.HistoryTests.test_backend_ask_restart_http_read_zero_actions`
-- `test_officer_memory.OfficerMemoryTests.test_ambiguity_invalid_filters_and_bounded_private_projection`
-- `test_officer_memory.OfficerMemoryTests.test_calendar_uses_local_dates_across_year_and_offset_boundary`
-- `test_officer_memory.OfficerMemoryTests.test_coverage_is_consistently_newest_first_and_recent_is_sent`
-- `test_officer_memory.OfficerMemoryTests.test_disabled_missing_archive_is_distinct_from_storage_failure`
-- `test_officer_memory.OfficerMemoryTests.test_http_authentication_precedes_dispatch_or_history`
-- `test_officer_memory.OfficerMemoryTests.test_http_off_paused_no_match_and_unavailable_status`
-- `test_officer_memory.OfficerMemoryTests.test_http_ordinary_question_dispatches_then_reads_restarted_archive`
-- `test_officer_memory.OfficerMemoryTests.test_past_day_coverage_does_not_assign_current_recording_gaps`
-- `test_officer_memory.OfficerMemoryTests.test_unadvertised_history_send_control_or_mutation_tools_cannot_act`
-- `test_officer_capabilities.OfficerCapabilityTests.test_delayed_http_response_holds_no_archive_gate_during_network_wait`
-- `test_officer_capabilities.OfficerCapabilityTests.test_http_publication_revalidates_after_model_return`
-- `test_officer_capabilities.OfficerCapabilityTests.test_http_validation_filters_deleted_answer_and_requires_auth`
-- `test_officer_capabilities.OfficerCapabilityTests.test_legacy_plain_answer_has_signed_lineage_and_deleted_arrival_is_filtered`
-- `test_officer_capabilities.OfficerCapabilityTests.test_source_erasure_before_source_publication_permit_returns_409`
-
-Review should focus on the new committed-chunk concurrency boundary, large
-multi-projection records, and FTS merge performance on the older SQLite builds
-supported by Motet. The measurements cover one macOS SQLite build and fictional
-content. An independent agent review could not run because the local subagent
-service failed to initialize; this working tree still needs that review.
+argument. Use `--module-dir "$BENCHMARK_DIR/before"` for the saved baseline and
+`--module-dir src` for the working tree. Do not run other tests concurrently
+with measurements. Keep generated fixtures and raw logs in the ignored local
+measurement directory, outside the publication set.
