@@ -790,5 +790,19 @@ class EvidenceWorkBoundTests(unittest.TestCase):
         self.assertEqual(session.work_bound('evidence_query', {}), expected)
         self.assertEqual(EvidenceService().start().work_bound('evidence_query', {}), 240000)
 
+    def test_memory_never_switched_on_is_charged_as_empty(self):
+        with tempfile.TemporaryDirectory() as root:
+            fresh = deck_log.DeckLog(os.path.join(root, 'never-enabled'))
+            try:
+                self.assertTrue(fresh.available)
+                self.assertFalse(os.path.lexists(fresh.path))
+                self.assertEqual(fresh.event_count(), 0)
+                slack = (fresh.limits['queue'] + 1) * fresh.limits['projections']
+                session = EvidenceService(fresh).start()
+                self.assertEqual(session.work_bound('evidence_query', {}), 4 * (slack + 60000))
+                self.assertLess(session.work_bound('evidence_query', {}), BudgetPolicy().max_query_rows)
+            finally:
+                fresh.close()
+
 
 if __name__=='__main__':unittest.main()

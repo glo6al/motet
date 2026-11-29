@@ -1296,6 +1296,8 @@ class DeckLog(OfficerHistoryMixin):
     def event_count(self):
         """Stored events for admission estimates; None if the archive cannot be read."""
         with self.lock:
+            if self.available and self.db is None and not os.path.lexists(self.path):
+                return 0        # Memory has never been switched on: there is no archive yet, so nothing is stored
             if not self.available or self.db is None:
                 return None
             try:
