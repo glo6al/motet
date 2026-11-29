@@ -66,9 +66,10 @@ class OfficerHistoryMixin:
 
     def _officer_erase(self, reason):
         row = self.db.execute('SELECT MIN(started),MAX(updated) FROM officer_entries').fetchone()
+        # Delete before writing the gap row, so a full archive has the freed room for it.
+        self.db.execute('DELETE FROM officer_entries')
         if row and row[0] is not None:
             self._officer_gap(reason, row[0], max(row[1], self.clock()))
-        self.db.execute('DELETE FROM officer_entries')
 
     def _officer_cleanup_pending(self):
         row = self.db.execute("SELECT value FROM settings WHERE key='officer_cleanup_pending'").fetchone() if self.db else None

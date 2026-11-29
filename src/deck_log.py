@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
 import threading
@@ -25,6 +26,10 @@ DEFAULTS = dict(enabled=False, paused=False, retention_days=30,
                 excluded_chats=[], excluded_projects=[])
 LIMITS = dict(queue=256, events=50000, records=100000, bytes=64 * 1024 * 1024,
               batch_bytes=32768, projections=32, prose_bytes=2048, fallback_rows=1000)
+# A full archive makes room from its oldest end instead of stopping. It drops the oldest source records until this
+# share of each limit (size, events, records) is free again, and records one coverage gap with this reason.
+ROOM_MARGIN = 0.1
+ROOM_GAP = 'oldest_dropped_storage_full'
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 CHAT = re.compile(r'[xcka]:[A-Za-z0-9_.:-]{1,196}\Z')
 KINDS = frozenset(('message', 'user', 'say', 'operation', 'read', 'write', 'edit',
@@ -56,6 +61,12 @@ def _plain(row):
     if value.get('attribution') == '':
         del value['attribution']
     return value
+
+
+def _sqlite_full(error):
+    """SQLite ran out of room: SQLITE_FULL (13). Python 3.9 and 3.10 carry no error code, only SQLite's fixed phrase."""
+    return isinstance(error, sqlite3.OperationalError) and (
+        getattr(error, 'sqlite_errorcode', None) == 13 or 'database or disk is full' in str(error))
 
 
 def _finite(value):
@@ -108,7 +119,7 @@ def _relative(value):
 
 def _error_summary(error, step):
     """Why the writer stopped, for diagnosing it later: the exception's type, its SQLite error name (Python 3.11+),
-    errno and Windows error code, and the step as a fixed word (write, verify, commit, gap, purge). Never record
+    errno and Windows error code, and the step as a fixed word (write, verify, commit, room, gap, purge). Never record
     content or a file path: a system OSError's message can name its file, so only the codes are kept; the message
     is kept only for SQLite's own fixed phrases and for this module's own OSError and OverflowError reasons, which
     carry neither. At most 300 characters, on one line. Internal: shown by no page, route or archive row."""
@@ -178,7 +189,14 @@ class DeckLog(OfficerHistoryMixin):
     def _initialize(self):
         try:
             self._private_open()
-            self._schema()
+            try:
+                self._schema()
+            except sqlite3.OperationalError as error:
+                # _schema made room before the upgrade. If the upgrade still ran short, make twice that and run it again.
+                if not self._archive_full(error):
+                    raise
+                self._room_before_upgrade(2 * ROOM_MARGIN)
+                self._schema()
             self.available = True
             self._purge()
             self._gap('offline_or_not_recording')
@@ -190,6 +208,9 @@ class DeckLog(OfficerHistoryMixin):
             # access-list reason of its own) stays the general storage reason the page and tests know.
             self.reason = (error.reason if isinstance(error, (UnsupportedArchiveVersion, ArchiveRecoveryPending))
                            else 'private_storage_unavailable')
+            if _sqlite_full(error):
+                # Room could not be made (or the disk itself is full). That is not a storage permission problem.
+                self.reason = 'storage_full_or_unavailable'
             if self.db:
                 self.db.close()
                 self.db = None
@@ -297,6 +318,7 @@ class DeckLog(OfficerHistoryMixin):
     def _schema(self):
         self._stored_version()
         self.db.execute('PRAGMA journal_mode=DELETE')
+        self._room_before_upgrade()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_records(key TEXT PRIMARY KEY,stream TEXT NOT NULL,chat_id TEXT NOT NULL,project_id TEXT NOT NULL,source_ts REAL NOT NULL,observed_ts REAL NOT NULL,age_ts REAL NOT NULL);
@@ -355,7 +377,63 @@ class DeckLog(OfficerHistoryMixin):
     def _save_setting(self, key, value):
         self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, json.dumps(value)))
 
+    def _room_before_upgrade(self, margin=ROOM_MARGIN):
+        """Before the upgrade writes anything, an archive at its size limit gets room, so the upgrade cannot fail for
+        lack of it. The version is already checked. Only tables every schema has had are needed, and the stored
+        settings must be valid before anything is removed."""
+        used, maximum = self._pages()
+        if used <= maximum * (1 - margin):
+            return
+        tables = self._tables()
+        if not {'settings', 'source_records', 'events'} <= tables:
+            return
+        stored = {r[0]: json.loads(r[1]) for r in self.db.execute('SELECT key,value FROM settings')}
+        settings = dict(DEFAULTS, **{key: stored[key] for key in DEFAULTS if key in stored})
+        self._validate_settings(settings)
+        self.settings = settings
+        self.fts = bool('event_fts' in tables and self.limits.get('fts', True))
+        self._make_room(margin=margin)
+
+    def _tables(self):
+        return {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+    def _pages(self):
+        """Pages in use (free pages are reused before the file grows) and the most the archive may have."""
+        count, free, maximum = (self.db.execute('PRAGMA ' + name).fetchone()[0]
+                                for name in ('page_count', 'freelist_count', 'max_page_count'))
+        return count - free, maximum
+
+    def _rollback(self):
+        self.db.rollback()
+        self._erasure_pending = None    # an erasure rolled back was never committed, so it is never announced
+
+    def _archive_full(self, error):
+        """Roll back, then say whether SQLite ran out of room because the archive met its own size limit. When the
+        disk has room to spare, it did; otherwise only an archive close to its limit counts, so a full disk never
+        drops history."""
+        if not _sqlite_full(error) or self.db is None:
+            return False
+        self._rollback()
+        try:
+            if shutil.disk_usage(self.root).free > 2 * self.limits['bytes']:
+                return True
+        except OSError:
+            pass
+        used, maximum = self._pages()
+        return used > maximum * (1 - ROOM_MARGIN)
+
     def _gap(self, reason, count=1):
+        try:
+            self._gap_row(reason, count)
+            self.db.commit()
+        except sqlite3.OperationalError as error:
+            if not self._archive_full(error):
+                raise
+            self._make_room()
+            self._gap_row(reason, count)
+            self.db.commit()
+
+    def _gap_row(self, reason, count=1):
         now = self.clock()
         row = self.db.execute('SELECT * FROM coverage ORDER BY id DESC LIMIT 1').fetchone()
         if row and row['reason'] == reason:
@@ -365,7 +443,6 @@ class DeckLog(OfficerHistoryMixin):
                 self.db.execute('UPDATE coverage SET ended=? WHERE id=?', (now, row['id']))
             self.db.execute('INSERT INTO coverage(reason,started,ended,count) VALUES (?,?,?,?)', (reason, now, now, count))
         self.db.execute('DELETE FROM coverage WHERE id NOT IN (SELECT id FROM coverage ORDER BY id DESC LIMIT 200)')
-        self.db.commit()
 
     @staticmethod
     def _validate_settings(value):
@@ -557,14 +634,39 @@ class DeckLog(OfficerHistoryMixin):
         age = min(record['source_ts'], observed)
         if age < self.clock() - self.settings['retention_days'] * 86400:
             return
-        scopes = ('all', self._scope_hash('chat', record['chat_id']), self._scope_hash('project', record['project_id']))
-        if any(age <= r[0] for scope in scopes for r in self.db.execute('SELECT cutoff FROM erase_floors WHERE scope=?', (scope,))):
+        if self._floored(record, age):
             return
         self._writer_step = 'verify'
         self._verify()
         self._writer_step = 'commit'
         if self.db.execute('SELECT 1 FROM erased_records WHERE key=?', (record['key'],)).fetchone():
             return
+        try:
+            if self._save(record, rows, observed, age):
+                return
+        except sqlite3.OperationalError as error:
+            if not self._archive_full(error):
+                raise
+        # At a limit. A record larger than an empty archive's limits can never fit: refuse it without dropping anything.
+        if len(rows) > self.limits['events'] or self.limits['records'] < 1:
+            raise OverflowError('storage_full')
+        # Otherwise make room from the oldest end and keep recording, unless the room made now shuts this record out.
+        self._writer_step = 'room'
+        self._make_room(len(rows), 1)
+        self._writer_step = 'commit'
+        if self._floored(record, age):
+            return
+        if not self._save(record, rows, observed, age):
+            raise OverflowError('storage_full')
+
+    def _floored(self, record, age):
+        """An erase floor shuts this record out: history at least as old was erased or expired."""
+        scopes = ('all', self._scope_hash('chat', record['chat_id']), self._scope_hash('project', record['project_id']))
+        return any(age <= r[0] for scope in scopes for r in self.db.execute('SELECT cutoff FROM erase_floors WHERE scope=?', (scope,)))
+
+    def _save(self, record, rows, observed, age):
+        """Save one record in one transaction. True once it is saved or was already saved; False, with nothing written,
+        when it would pass the event or record limit."""
         self.db.execute('BEGIN IMMEDIATE')
         try:
             # F1: deduplicate the COMPLETE source record before considering any slots.
@@ -572,14 +674,17 @@ class DeckLog(OfficerHistoryMixin):
                                      (record['key'], record['stream'], record['chat_id'], record['project_id'], record['source_ts'], observed, age))
             if cursor.rowcount == 0:
                 self.db.rollback()
-                return
-            if self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] + len(rows) > self.limits['events'] or self.db.execute('SELECT (SELECT COUNT(*) FROM source_records)+(SELECT COUNT(*) FROM erased_records)').fetchone()[0] > self.limits['records']:
-                raise OverflowError('storage_full')
+                return True
+            # Erased-record markers are not history and never count against the record limit (nor push history out).
+            if self.db.execute('SELECT COUNT(*) FROM events').fetchone()[0] + len(rows) > self.limits['events'] or self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0] > self.limits['records']:
+                self.db.rollback()
+                return False
             self.db.executemany('INSERT INTO events(' + EVENT_COLUMNS + ') VALUES (' + ','.join('?' * 22) + ')', rows)
             self.db.executemany('INSERT INTO event_ingest(event_id) VALUES (?)', [(r[0],) for r in rows])
             if self.fts:
                 self.db.executemany('INSERT INTO event_fts(id,text) VALUES (?,?)', [(r[0], ' '.join(str(r[i]) for i in (13, 11, 14, 17, 18, 5, 7, 20))) for r in rows])
             self.db.commit()
+            return True
         except BaseException:
             self.db.rollback()
             raise
@@ -616,7 +721,7 @@ class DeckLog(OfficerHistoryMixin):
                         self.queue.clear()
                     try:
                         self._gap(self.reason)
-                    except sqlite3.Error:
+                    except (sqlite3.Error, OSError):
                         pass
             finally:
                 with self.wake:
@@ -625,21 +730,26 @@ class DeckLog(OfficerHistoryMixin):
                     self.wake.notify_all()
 
     def _cleanup(self):
+        tables = self._tables()
         # This technical index has no prose; remove erased IDs without resetting its high-water mark.
-        self.db.execute('DELETE FROM event_ingest WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.id=event_ingest.event_id)')
+        if 'event_ingest' in tables:    # absent only while room is made before an upgrade from schema 3 or earlier
+            self.db.execute('DELETE FROM event_ingest WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.id=event_ingest.event_id)')
         # Recreate instead of relying on optional recent FTS5 secure-delete support.
-        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='event_fts'").fetchone():
+        if 'event_fts' in tables:
             self.db.execute('DROP TABLE event_fts')
         if self.fts:
+            # A schema 1 archive has no certainty column until its upgrade adds it with 'recorded' for every row.
+            certainty = 'certainty' if 'certainty' in {r[1] for r in self.db.execute('PRAGMA table_info(events)')} else "'recorded'"
             self.db.execute('CREATE VIRTUAL TABLE event_fts USING fts5(id UNINDEXED,text)')
-            self.db.execute("INSERT INTO event_fts(id,text) SELECT id,text||' '||kind||' '||operation||' '||outcome||' '||file_ref||' '||chat_name||' '||project_name||' '||certainty FROM events")
+            self.db.execute("INSERT INTO event_fts(id,text) SELECT id,text||' '||kind||' '||operation||' '||outcome||' '||file_ref||' '||chat_name||' '||project_name||' '||" + certainty + " FROM events")
         self.db.commit()
         self._notify_erasure()
         self.db.execute('VACUUM')
         self._verify()
 
     def _erased(self):
-        self._officer_erase('source_erased_or_expired')
+        if 'officer_entries' in self._tables():     # absent only before an upgrade from schema 3 or earlier
+            self._officer_erase('source_erased_or_expired')
         row = self.db.execute("SELECT value FROM settings WHERE key='erasure_generation'").fetchone()
         generation = json.loads(row[0]) if row else 0
         if type(generation) is not int or generation < 0:
@@ -661,19 +771,122 @@ class DeckLog(OfficerHistoryMixin):
                 pass
 
     def _purge(self):
+        """Remove what retention has expired. On an archive at its size limit, make room from the oldest end instead."""
+        try:
+            self._expire()
+        except sqlite3.OperationalError as error:
+            if not self._archive_full(error):
+                raise
+            self._make_room()
+
+    def _expire(self):
         cutoff = self.clock() - self.settings['retention_days'] * 86400
-        expired = self.db.execute('SELECT MIN(started),MAX(updated) FROM officer_entries WHERE started<?', (cutoff,)).fetchone()
-        if expired and expired[0] is not None:
-            self._officer_gap('officer_history_expired', expired[0], expired[1])
-            self.db.execute('DELETE FROM officer_entries WHERE started<?', (cutoff,))
-            self.db.commit()
-        count = self.db.execute('SELECT COUNT(*) FROM source_records WHERE age_ts<?', (cutoff,)).fetchone()[0]
-        if count:
+        if 'officer_entries' in self._tables():     # absent only before an upgrade from schema 3 or earlier
+            expired = self.db.execute('SELECT MIN(started),MAX(updated) FROM officer_entries WHERE started<?', (cutoff,)).fetchone()
+            if expired and expired[0] is not None:
+                self.db.execute('DELETE FROM officer_entries WHERE started<?', (cutoff,))
+                self._officer_gap('officer_history_expired', expired[0], expired[1])
+                self.db.commit()
+        self._remove_sources('age_ts<?', (cutoff,), cutoff)
+
+    def _make_room(self, events=0, records=0, margin=ROOM_MARGIN):
+        """Make room from the oldest end. First remove what retention has expired; then drop the oldest source records,
+        with their events, search rows and dependent rows, until `margin` of each limit is free with `events` more
+        events in `records` more records, noting what is dropped in one coverage gap. Dropping for room is not an
+        erasure: it sets no erase floor, so a record as old as a dropped one can still be saved. Expired records caught
+        in a drop get the retention floor, as expiry gives them. Erased-record markers and erase floors are only ever
+        added to. Returns how many source records it dropped."""
+        try:
+            self._expire()
+        except sqlite3.OperationalError as error:
+            if not _sqlite_full(error):
+                raise
+            self._rollback()    # too full even for that: dropping the oldest records below frees room first
+        dropped = at_least = 0
+        for _ in range(16):
+            batch = self._oldest_batch(events, records, margin)
+            if not batch:
+                break
+            batch = min(max(batch, at_least), self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0])
+            boundary = self.db.execute('SELECT age_ts FROM source_records ORDER BY age_ts,key LIMIT 1 OFFSET ?', (batch - 1,)).fetchone()[0]
+            cutoff = self.clock() - self.settings['retention_days'] * 86400
+            oldest = self.db.execute('SELECT MIN(age_ts) FROM source_records').fetchone()[0]
+            floor = min(boundary, cutoff) if oldest < cutoff else None
+            try:
+                dropped += self._remove_sources('age_ts<=?', (boundary,), floor, ROOM_GAP)
+            except sqlite3.OperationalError as error:
+                if not _sqlite_full(error):
+                    raise
+                at_least = 2 * batch    # rolled back: drop more at once, so the removal frees more than its writes need
+        if dropped:
+            self._expire()
+        return dropped
+
+    def _oldest_batch(self, events, records, margin):
+        """How many of the oldest source records to drop so `margin` of each limit is free again: 0 when none need to go
+        or none are left. The size share is an estimate, a quarter over; _make_room measures again after each drop."""
+        total_records = self.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0]
+        if not total_records:
+            return 0
+        per_record = collections.Counter(dict(self.db.execute('SELECT record_key,COUNT(*) FROM events GROUP BY record_key').fetchall()))
+        total_events = sum(per_record.values())
+        keep = 1 - margin
+        used, maximum = self._pages()
+        share = max(0.0, (used - maximum * keep) / used) * 1.25 if used else 0.0
+        need_records = total_records + records - math.floor(self.limits['records'] * keep)
+        need_events = total_events + events - math.floor(self.limits['events'] * keep)
+        if need_records <= 0 and need_events <= 0 and share <= 0:
+            return 0
+        if total_events:
+            need_events = max(need_events, math.ceil(total_events * share))
+        else:
+            need_records = max(need_records, math.ceil(total_records * share))
+        count = seen = 0
+        for (key,) in self.db.execute('SELECT key FROM source_records ORDER BY age_ts,key'):
+            count += 1
+            seen += per_record[key]
+            if count >= need_records and seen >= need_events:
+                break
+        return count
+
+    def _remove_sources(self, where, args, floor=None, gap=None):
+        """Remove the source records matching `where`, with their events, search rows, ingest rows and (as any source
+        removal does) the durable Motet history, in one transaction that frees room before it writes anything. With a
+        `floor`, the 'all' erase floor rises to it and shuts out every removed record at or below it. Returns how many
+        were removed."""
+        db = self.db
+        db.commit()
+        count = db.execute('SELECT COUNT(*) FROM source_records WHERE ' + where, args).fetchone()[0]
+        if not count:
+            return 0
+        # The floor shuts out every removed record whose own source time is at or below it, as its age can never be
+        # later than that time. Only a record whose source time is later (one seen before its source clock said, say)
+        # needs its own erased-record marker.
+        uncovered = [] if floor is None else [r[0] for r in db.execute(
+            'SELECT key FROM source_records WHERE (' + where + ') AND age_ts<=? AND source_ts>?', args + (floor, floor))]
+        tables = self._tables()
+        # Remove events directly: the cascade from source_records would scan every event once per record removed.
+        db.execute('PRAGMA foreign_keys=OFF')
+        try:
+            db.execute('DELETE FROM events WHERE record_key IN (SELECT key FROM source_records WHERE ' + where + ')', args)
+            db.execute('DELETE FROM source_records WHERE ' + where, args)
+            if 'event_fts' in tables:
+                db.execute('DROP TABLE event_fts')      # _cleanup rebuilds it from the events kept
+            # Only now write: the rows removed above have freed room for these.
             self._erased()
-            self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records WHERE age_ts<?', (cutoff,))
-            self.db.execute('DELETE FROM source_records WHERE age_ts<?', (cutoff,))
-            self.db.execute("INSERT INTO erase_floors VALUES ('all',?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)", (cutoff,))
+            db.executemany('INSERT OR IGNORE INTO erased_records VALUES (?)', [(key,) for key in uncovered])
+            if floor is not None:
+                db.execute("INSERT INTO erase_floors VALUES ('all',?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)", (floor,))
+            if gap:
+                self._gap_row(gap, count)
             self._cleanup()
+        except BaseException:
+            if db.in_transaction:
+                self._rollback()
+            raise
+        finally:
+            db.execute('PRAGMA foreign_keys=ON')
+        return count
 
     def delete(self, *, chat_id=None, project_id=None, all=False):
         if (chat_id is not None and not _text(chat_id, 200)) or (project_id is not None and not _text(project_id, 200)):
@@ -691,11 +904,13 @@ class DeckLog(OfficerHistoryMixin):
             scope = 'all' if all else self._scope_hash('chat' if chat_id is not None else 'project', chat_id if chat_id is not None else project_id)
             now = self.clock()
             if self.db.execute('SELECT COUNT(*) FROM erase_floors').fetchone()[0] >= 2000:
-                # Bounded anti-resurrection ledger; a global floor is conservative.
+                # Bounded anti-resurrection ledger; a global floor is conservative. No floor ever moves back, even if
+                # the clock does: most expired records are shut out by the 'all' floor alone.
+                highest = self.db.execute('SELECT MAX(cutoff) FROM erase_floors').fetchone()[0]
                 self.db.execute('DELETE FROM erase_floors')
-                self.db.execute('INSERT INTO erase_floors VALUES (?,?)', ('all', now))
+                self.db.execute('INSERT INTO erase_floors VALUES (?,?)', ('all', max(now, highest)))
             self._erased()
-            self.db.execute('INSERT OR REPLACE INTO erase_floors VALUES (?,?)', (scope, now))
+            self.db.execute('INSERT INTO erase_floors VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)', (scope, now))
             if all:
                 self.db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM source_records')
                 self.db.execute('DELETE FROM source_records')
@@ -736,7 +951,7 @@ class DeckLog(OfficerHistoryMixin):
             if self.db:
                 try:
                     self._gap('watch_stopped')
-                except sqlite3.Error:
+                except (sqlite3.Error, OSError):
                     pass
                 self.db.close()
                 self.db = None

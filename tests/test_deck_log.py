@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -235,10 +236,11 @@ class DeckTests(unittest.TestCase):
         self.offer()
         result = self.store.offer_record(self.record(), [self.prose('quota')], capture_epoch=self.epoch)
         self.assertEqual(result['status'], 'queued')
-        self.store.flush()
-        self.assertFalse(self.store.status()['recording'])
-        self.assertEqual(len(self.store.search()['events']), 1)
-        self.assertEqual(self.store.status()['reason'], 'storage_full_or_unavailable')
+        self.assertTrue(self.store.flush(), (self.store.status(), self.store.last_error))
+        # At the event limit the oldest record makes room: still exactly one event, the newest, and recording goes on.
+        self.assertTrue(self.store.status()['recording'])
+        self.assertEqual([e['text'] for e in self.store.search()['events']], ['quota'])
+        self.assertEqual(self.store.status()['reason'], '')
 
     def test_a_stopped_writer_says_why_without_content_or_paths(self):
         self.store.limits['events'] = 0
@@ -906,7 +908,7 @@ class DeckTests(unittest.TestCase):
         self.assertEqual(denied.reason, 'private_storage_unavailable')
         denied.close()
 
-    def test_sqlite_page_cap_and_corrupt_store_fail_visibly(self):
+    def test_sqlite_page_cap_makes_room_and_corrupt_store_fails_visibly(self):
         root = os.path.join(os.path.realpath(self.temp.name), 'small-store')
         archive = d.DeckLog(root, clock=lambda: self.now, limits={'bytes': 128 * 1024})
         try:
@@ -915,14 +917,14 @@ class DeckTests(unittest.TestCase):
             for n in range(200):
                 record = self.record(key=archive.opaque_identity('record', n))
                 result = archive.offer_record(record, [self.prose(('prose %d ' % n) * 230)], capture_epoch=epoch)
-                if result['status'] != 'queued':
-                    break
-                archive.flush()
-                if archive.reason:
-                    break
-            self.assertEqual(archive.status()['reason'], 'storage_full_or_unavailable')
+                self.assertEqual(result['status'], 'queued')
+                self.assertTrue(archive.flush(), (archive.status()['reason'], archive.last_error))
+            # The page cap still holds; reaching it drops the oldest history with a coverage gap instead of stopping.
+            self.assertEqual(archive.status()['reason'], '')
             self.assertLessEqual(os.path.getsize(archive.path), 128 * 1024)
-            self.assertFalse(archive.status()['recording'])
+            self.assertTrue(archive.status()['recording'])
+            self.assertTrue(any(c['reason'] == d.ROOM_GAP for c in archive.status()['coverage']))
+            self.assertEqual(len(archive.search(query='prose 199')['events']), 1)
         finally:
             archive.close()
         corrupt = os.path.join(os.path.realpath(self.temp.name), 'corrupt')
@@ -939,6 +941,279 @@ class DeckTests(unittest.TestCase):
         self.assertFalse(broken.status()['available'])
         self.assertEqual(broken.status()['reason'], 'private_storage_unavailable')
         broken.close()
+
+    # A full archive. Fictional archives only, with small limits: 64 pages of 4096 bytes.
+    SMALL = {'bytes': 256 * 1024}
+
+    def pad_until_full(self, path, pages=64):
+        """Fill the last free room with coverage rows, as restarts at the limit did, until SQLite refuses a write."""
+        database = sqlite3.connect(path)
+        try:
+            database.execute('PRAGMA max_page_count=%d' % pages)
+            while True:
+                try:
+                    database.execute("INSERT INTO coverage(reason,started,ended,count) VALUES ('offline_or_not_recording',?,?,1)", (self.now, self.now))
+                    database.commit()
+                except sqlite3.OperationalError as error:
+                    self.assertIn('database or disk is full', str(error))
+                    database.rollback()
+                    break
+            count, free = (database.execute('PRAGMA ' + name).fetchone()[0] for name in ('page_count', 'freelist_count'))
+            self.assertEqual(free, 0)
+            self.assertGreaterEqual(count, pages - 1)
+            return count
+        finally:
+            database.close()
+
+    def fill_and_close(self, store, epoch, *, label, start, count, words=40):
+        """Offer `count` fictional records, one event each and one minute apart from `start`, until the writer stops."""
+        records = []
+        for n in range(count):
+            record = dict(key=store.opaque_identity('record', '%s %d' % (label, n)), stream=store.opaque_identity('stream', 'fictional-log'),
+                          provider='codex', chat_id='x:chat-one', project_id=store.opaque_identity('project', 'Orchard'),
+                          source_ts=start + 60 * n, time_basis='source')
+            text = '%sword%03d ' % (label, n) + 'filler ' * words
+            if store.offer_record(record, [self.prose(text)], capture_epoch=epoch)['status'] != 'queued' or not store.flush() or store.reason:
+                break
+            records.append(record)
+        store.close()
+        return records
+
+    def test_a_full_archive_from_0_1_0_makes_room_then_upgrades_and_records(self):
+        """The reported fault: an archive at its size limit, written by 0.1.0 (schema 4), turned Memory off for good."""
+        old = released_0_1_0()
+        root = os.path.join(os.path.realpath(self.temp.name), 'full-0-1-0')
+        path = os.path.join(root, 'deck-log.sqlite3')
+        clock = [self.now - 31 * 86400]
+        store = old.DeckLog(root, clock=lambda: clock[0], limits=self.SMALL)
+        epoch = store.configure(enabled=True)['capture_epoch']
+        store.activate(epoch)
+        store.last_purge = float('inf')     # the fixture's own hourly purge would expire the oldest three at once
+        expired = []
+        for n in range(3):
+            record = dict(key=store.opaque_identity('record', 'expired %d' % n), stream=store.opaque_identity('stream', 'fictional-log'),
+                          provider='codex', chat_id='x:chat-one', project_id=store.opaque_identity('project', 'Orchard'),
+                          source_ts=clock[0] + n, time_basis='source')
+            self.assertEqual(store.offer_record(record, [self.prose('expiredword%d' % n)], capture_epoch=epoch)['status'], 'queued')
+            self.assertTrue(store.flush())
+            expired.append(record)
+        clock[0] = self.now
+        kept = self.fill_and_close(store, epoch, label='full', start=self.now - 86400, count=400)
+        self.assertEqual(store.reason, 'storage_full_or_unavailable', '0.1.0 stops at the limit')
+        self.assertLess(len(kept), 400)
+        self.assertEqual(self.stored_version(path), 4)
+        database = sqlite3.connect(path)
+        self.assertEqual(database.execute('PRAGMA user_version').fetchone()[0], 0)
+        database.close()
+        pages = self.pad_until_full(path)
+        stuck = old.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        self.assertFalse(stuck.available, 'the stuck state: 0.1.0 cannot open its own full archive either')
+        stuck.close()
+        self.pad_until_full(path)
+
+        # Freeing pages works inside the page limit: the freelist is reused, and the rollback journal is its own file.
+        proof = path + '-proof'
+        shutil.copyfile(path, proof)
+        database = sqlite3.connect(proof, isolation_level=None)
+        try:
+            database.execute('PRAGMA journal_mode=DELETE')
+            database.execute('PRAGMA secure_delete=ON')
+            database.execute('PRAGMA max_page_count=64')
+            pragma = lambda name: database.execute('PRAGMA ' + name).fetchone()[0]
+            large = ("INSERT INTO coverage(reason,started,ended,count) VALUES (?,0,0,1)", ('x' * 3000,))
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'database or disk is full'):
+                database.execute(*large)
+            database.execute('BEGIN IMMEDIATE')
+            database.execute('DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY rowid LIMIT 30)')
+            freed = pragma('freelist_count')
+            self.assertGreater(freed, 1)
+            self.assertTrue(os.path.exists(proof + '-journal'))
+            self.assertEqual(pragma('page_count'), pages, 'the journal is not counted in the page limit')
+            database.execute(*large)
+            self.assertLess(pragma('freelist_count'), freed, 'the write reused a freed page')
+            self.assertEqual(pragma('page_count'), pages, 'and the file did not grow')
+            database.execute('ROLLBACK')
+        finally:
+            database.close()
+        os.unlink(proof)
+
+        with patch.object(d.DeckLog, '_archive_full', autospec=True, side_effect=d.DeckLog._archive_full) as ran_short:
+            store = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        try:
+            self.assertTrue(store.available, store.reason)
+            self.assertEqual(store.reason, '')
+            ran_short.assert_not_called()   # room came first, so no step of the upgrade ever ran out of it
+            self.assertEqual(self.stored_version(path), 5)
+            self.assertIn('attribution', [r[1] for r in store.db.execute('PRAGMA table_info(events)')])
+            saved = {r[0] for r in store.db.execute('SELECT key FROM source_records')}
+            self.assertFalse(saved & {r['key'] for r in expired}, 'expired history goes first')
+            self.assertIn(kept[-1]['key'], saved)
+            dropped = [r for r in kept if r['key'] not in saved]
+            self.assertTrue(dropped, 'the oldest history made room')
+            self.assertEqual([r['key'] for r in kept if r['key'] in saved], [r['key'] for r in kept[len(dropped):]], 'only from the oldest end')
+            # One gap counts what was dropped for room. On a file this full even expiry can run short, and then the
+            # expired records are the first ones the room batch drops (still under the retention floor below).
+            gaps = [c for c in store.status()['coverage'] if c['reason'] == d.ROOM_GAP]
+            self.assertEqual(len(gaps), 1)
+            self.assertGreaterEqual(gaps[0]['count'], len(dropped))
+            self.assertLessEqual(gaps[0]['count'], len(dropped) + len(expired))
+            # Expiry shuts expired history out with the retention floor; dropping for room is not an erasure.
+            floor = store.db.execute("SELECT cutoff FROM erase_floors WHERE scope='all'").fetchone()[0]
+            self.assertEqual(floor, self.now - 30 * 86400)
+            used, maximum = store._pages()
+            self.assertLessEqual(maximum, 64)
+            self.assertLess(used, maximum)
+            self.assertEqual(len(store.search(query='fullword%03d' % (len(kept) - 1))['events']), 1)
+            self.assertTrue(self.cross_record(store, 'after the room was made'), store.status())
+        finally:
+            store.close()
+        data = pathlib.Path(path).read_bytes()
+        for record in expired:
+            self.assertNotIn(('expiredword%d' % expired.index(record)).encode(), data)
+        self.assertNotIn(b'fullword000', data, 'dropped text leaves the file and its free pages')
+
+    def test_room_is_made_from_the_oldest_end_with_a_gap(self):
+        self.store.limits['events'] = 10
+        records = []
+        for n in range(10):
+            self.now += 60
+            records.append(self.record())
+            self.offer(records[-1], [self.prose('roomword%02d' % n)])
+        self.now += 60
+        self.offer(candidates=[self.prose('roomword10')])
+        status = self.store.status()
+        self.assertTrue(status['recording'])
+        self.assertEqual(status['reason'], '')
+        # A tenth of the limit is free again for the new event: the two oldest made room, nothing newer did.
+        self.assertEqual(sorted(e['text'] for e in self.store.search(limit=100)['events']), ['roomword%02d' % n for n in range(2, 11)])
+        self.assertEqual([(c['reason'], c['count']) for c in status['coverage'] if c['reason'] == d.ROOM_GAP], [(d.ROOM_GAP, 2)])
+        count = lambda sql: self.store.db.execute(sql).fetchone()[0]
+        self.assertEqual((count('SELECT COUNT(*) FROM source_records'), count('SELECT COUNT(*) FROM event_ingest'),
+                          count('SELECT COUNT(*) FROM event_fts')), (9, 9, 9), 'search and ingest rows went with their events')
+        self.assertFalse(self.store.search(query='roomword01')['events'])
+        self.assertEqual(count('SELECT COUNT(*) FROM erase_floors'), 0, 'dropping for room is not an erasure')
+        self.assertEqual(count('SELECT COUNT(*) FROM erased_records'), 0)
+        # A record as old as the ones dropped is still saved. The next room is made from the oldest end by age, so it
+        # goes first, though it arrived last.
+        self.now += 60
+        self.offer(self.record(ts=records[0]['source_ts']), [self.prose('roomword11')])
+        self.assertEqual(len(self.store.search(query='roomword11')['events']), 1)
+        self.now += 60
+        self.offer(candidates=[self.prose('roomword12')])
+        self.assertEqual(sorted(e['text'] for e in self.store.search(limit=100)['events']),
+                         ['roomword%02d' % n for n in (3, 4, 5, 6, 7, 8, 9, 10, 12)])
+        self.assertTrue(self.store.status()['recording'])
+
+    def test_erased_records_stay_erased_when_room_is_made(self):
+        self.store.limits['events'] = 6
+        deleted = self.record(chat='x:erased-chat')
+        self.offer(deleted, [self.prose('deletedword')])
+        future = self.record(ts=self.now + 99999999)        # expires by the time it was seen, not its source clock
+        self.offer(future, [self.prose('futureword')])
+        result = self.store.delete(chat_id='x:erased-chat')
+        self.assertTrue(result['ok'])
+        self.epoch = result['capture_epoch']
+        self.store.activate(self.epoch)
+        self.now += 31 * 86400
+        self.assertFalse(self.store.search(query='futureword')['events'])
+        self.epoch = self.store.configure(retention_days=365)['capture_epoch']
+        self.store.activate(self.epoch)
+        markers = {r[0] for r in self.store.db.execute('SELECT key FROM erased_records')}
+        floors = dict(self.store.db.execute('SELECT scope,cutoff FROM erase_floors').fetchall())
+        self.assertLessEqual({deleted['key'], future['key']}, markers)
+        for n in range(20):
+            self.now += 60
+            self.offer(candidates=[self.prose('fillword%02d' % n)])
+        status = self.store.status()
+        self.assertTrue(status['recording'])
+        self.assertTrue(any(c['reason'] == d.ROOM_GAP for c in status['coverage']))
+        self.assertLessEqual(markers, {r[0] for r in self.store.db.execute('SELECT key FROM erased_records')}, 'no marker is ever removed')
+        after = dict(self.store.db.execute('SELECT scope,cutoff FROM erase_floors').fetchall())
+        for scope, cutoff in floors.items():
+            self.assertGreaterEqual(after[scope], cutoff, 'no floor moves back')
+        self.now += 60
+        self.offer(deleted, [self.prose('deletedword')])
+        self.offer(future, [self.prose('futureword')])
+        self.assertFalse(self.store.search(query='deletedword')['events'])
+        self.assertFalse(self.store.search(query='futureword')['events'])
+        self.assertEqual(len(self.store.search(query='fillword19')['events']), 1)
+        data = pathlib.Path(self.store.path).read_bytes()
+        for word in (b'deletedword', b'futureword', b'fillword00'):
+            self.assertNotIn(word, data)
+
+    def test_a_running_writer_at_the_size_limit_keeps_recording(self):
+        root = os.path.join(os.path.realpath(self.temp.name), 'size-limit')
+        archive = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        try:
+            epoch = archive.configure(enabled=True)['capture_epoch']
+            archive.activate(epoch)
+            for n in range(300):
+                self.now += 60
+                record = self.record(key=archive.opaque_identity('record', n))
+                result = archive.offer_record(record, [self.prose('sizeword%03d ' % n + 'filler ' * 200)], capture_epoch=epoch)
+                self.assertEqual(result['status'], 'queued')
+                self.assertTrue(archive.flush(), (archive.status()['reason'], archive.last_error))
+                self.assertTrue(archive.status()['recording'], n)
+            status = archive.status()
+            self.assertEqual(status['reason'], '')
+            self.assertLessEqual(os.path.getsize(archive.path), self.SMALL['bytes'])
+            kept = archive.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0]
+            self.assertEqual(sum(c['count'] for c in status['coverage'] if c['reason'] == d.ROOM_GAP) + kept, 300)
+            self.assertEqual(len(archive.search(query='sizeword299')['events']), 1)
+            self.assertFalse(archive.search(query='sizeword000')['events'])
+        finally:
+            archive.close()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permission bits')
+    def test_a_full_archive_behind_a_real_refusal_keeps_its_reason_and_is_left_alone(self):
+        root = os.path.join(os.path.realpath(self.temp.name), 'full-refused')
+        path = os.path.join(root, 'deck-log.sqlite3')
+        store = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        epoch = store.configure(enabled=True)['capture_epoch']
+        store.activate(epoch)
+        self.fill_and_close(store, epoch, label='refused', start=self.now - 3600, count=12)
+        self.pad_until_full(path)
+        os.chmod(path, 0o644)
+        before = pathlib.Path(path).read_bytes()
+        denied = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        self.assertFalse(denied.available)
+        self.assertEqual(denied.reason, 'private_storage_unavailable')
+        denied.close()
+        self.assertEqual(pathlib.Path(path).read_bytes(), before, 'a refused archive is never made room in')
+        os.chmod(path, 0o600)
+        newer = os.path.join(os.path.realpath(self.temp.name), 'full-newer')
+        os.mkdir(newer, 0o700)
+        shutil.copyfile(path, os.path.join(newer, 'deck-log.sqlite3'))
+        os.chmod(os.path.join(newer, 'deck-log.sqlite3'), 0o600)
+        database = sqlite3.connect(os.path.join(newer, 'deck-log.sqlite3'))
+        database.execute("UPDATE settings SET value='6' WHERE key='schema_version'")
+        database.commit()
+        database.close()
+        untouched = pathlib.Path(newer, 'deck-log.sqlite3').read_bytes()
+        refused = d.DeckLog(newer, clock=lambda: self.now, limits=self.SMALL)
+        self.assertEqual(refused.reason, 'archive_from_newer_motet')
+        refused.close()
+        self.assertEqual(pathlib.Path(newer, 'deck-log.sqlite3').read_bytes(), untouched)
+        opened = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
+        try:
+            self.assertTrue(opened.available, opened.reason)
+            self.assertEqual(opened.reason, '')
+            self.assertTrue(any(c['reason'] == d.ROOM_GAP for c in opened.status()['coverage']))
+        finally:
+            opened.close()
+
+    def test_a_full_disk_never_drops_history(self):
+        self.offer(candidates=[self.prose('kept on a full disk')])
+        full = sqlite3.OperationalError('database or disk is full')
+        with patch.object(d.shutil, 'disk_usage', return_value=types.SimpleNamespace(total=1, used=1, free=0)), \
+                patch.object(self.store, '_save', side_effect=full), \
+                patch.object(self.store, '_make_room', wraps=self.store._make_room) as room:
+            self.assertEqual(self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)['status'], 'queued')
+            self.assertFalse(self.store.flush())
+        room.assert_not_called()    # an archive far below its limit on a full disk is not a full archive
+        self.assertEqual(self.store.reason, 'storage_full_or_unavailable')
+        self.assertEqual([e['text'] for e in self.store.search()['events']], ['kept on a full disk'])
+        self.assertFalse(any(c['reason'] == d.ROOM_GAP for c in self.store.status()['coverage']))
 
     def test_busy_database_stops_capture_without_affecting_caller(self):
         other = sqlite3.connect(self.store.path)
@@ -972,6 +1247,11 @@ class MutationTests(unittest.TestCase):
             ('newer version reason', "    reason = 'archive_from_newer_motet'", "    reason = 'private_storage_unavailable'", 'test_newer_archive_is_refused_before_anything_is_written'),
             ('only archive refusals name a reason', "(error.reason if isinstance(error, (UnsupportedArchiveVersion, ArchiveRecoveryPending))\n                           else 'private_storage_unavailable')", "(getattr(error, 'reason', None) or 'private_storage_unavailable')", 'test_a_private_storage_refusal_keeps_the_general_reason'),
             ('swap check after the writable open', "        self._verify()      # the file opened for writing is still the one checked and probed\n", "", 'test_a_file_swapped_in_after_the_probe_is_refused'),
+            ('room before the upgrade', "        self._room_before_upgrade()\n        self.db.executescript", "        self.db.executescript", 'test_a_full_archive_from_0_1_0_makes_room_then_upgrades_and_records'),
+            ('room while recording', "        self._make_room(len(rows), 1)\n", "", 'test_room_is_made_from_the_oldest_end_with_a_gap'),
+            ('room at the size limit', "            if not self._archive_full(error):\n                raise\n        # At a limit.", "            raise\n        # At a limit.", 'test_a_running_writer_at_the_size_limit_keeps_recording'),
+            ('markers the floor does not cover', "        uncovered = [] if floor is None else", "        uncovered = [] if True else", 'test_erased_records_stay_erased_when_room_is_made'),
+            ('a full disk is not a full archive', "        return used > maximum * (1 - ROOM_MARGIN)", "        return True", 'test_a_full_disk_never_drops_history'),
         ]
         if os.name != 'nt':     # the sidecar fixtures are POSIX-only; without the probe, closing deletes the sidecars
             cases.append(('read-only probe', "        self._probe_version()\n", "", 'test_newer_wal_archive_with_its_sidecars_is_refused_untouched'))
