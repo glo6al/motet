@@ -559,10 +559,19 @@ class DeckLog(OfficerHistoryMixin):
                     # Durable fail-closed intent survives cleanup failure/restart.
                     self._save_setting('officer_cleanup_pending', True)
                     self.db.commit()
+                # A tighter owner policy invalidates prior archive answers; the
+                # same removals during ordinary retention do not. Exclusions keep
+                # existing source rows, but remove saved Motet conversations.
+                restricted = (value['retention_days'] < self.settings['retention_days'] or
+                              any(set(value[key]) - set(self.settings[key])
+                                  for key in ('excluded_chats', 'excluded_projects')))
+                if restricted:
+                    self._erased()
                 for key, val in value.items():
                     self._save_setting(key, val)
                 self.db.commit()
                 self.settings = value
+                self._notify_erasure()
                 if officer_cleanup:
                     self._officer_erase('excluded_scope')
                     self._cleanup(reserve_checked=True)
@@ -804,9 +813,15 @@ class DeckLog(OfficerHistoryMixin):
         self.db.execute('VACUUM')
         self._verify()
 
-    def _erased(self):
-        if 'officer_entries' in self._tables():     # absent only before an upgrade from schema 3 or earlier
-            self._officer_erase('source_erased_or_expired')
+    def _erased(self, *, owner=True):
+        """Only owner deletions or tighter policy discard saved prose and invalidate answers."""
+        if owner:
+            if 'officer_entries' in self._tables():     # absent only before an upgrade from schema 3 or earlier
+                self._officer_erase('source_erased_or_expired')
+            self._advance_erasure()
+
+    def _advance_erasure(self):
+        """Invalidate archive answers alongside an owner deletion or tighter policy."""
         row = self.db.execute("SELECT value FROM settings WHERE key='erasure_generation'").fetchone()
         generation = json.loads(row[0]) if row else 0
         if type(generation) is not int or generation < 0:
@@ -999,8 +1014,8 @@ class DeckLog(OfficerHistoryMixin):
         return count
 
     def _remove_sources(self, where, args, floor=None, gap=None, *, planned=False, room=False):
-        """Remove the source records matching `where`, with their events, search rows, ingest rows and (as any source
-        removal does) the durable Motet history, in one transaction that frees room before it writes anything. With a
+        """Remove the source records matching `where`, with their events, search rows and ingest rows, preserving
+        durable Motet history, in one transaction that frees room before it writes anything. With a
         `floor`, the 'all' erase floor rises to it and shuts out every removed record at or below it. Returns how many
         were removed."""
         db = self.db
@@ -1044,7 +1059,7 @@ class DeckLog(OfficerHistoryMixin):
             if not room and 'event_fts' in tables:
                 db.execute('DROP TABLE event_fts')      # _cleanup rebuilds it from the events kept
             # Only now write: the rows removed above have freed room for these.
-            self._erased()
+            self._erased(owner=False)
             db.execute('INSERT OR IGNORE INTO erased_records SELECT key FROM room_uncovered')
             if floor is not None:
                 db.execute("INSERT INTO erase_floors VALUES ('all',?) ON CONFLICT(scope) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)", (floor,))
@@ -1307,7 +1322,10 @@ class DeckLog(OfficerHistoryMixin):
                 return None
 
     def evidence_state(self):
-        """Metadata only. A live query never holds this lock across an Officer call."""
+        """Metadata only; erasure counts owner deletions, not routine expiry or room-making.
+
+        A live query never holds this lock across an Officer call.
+        """
         with self.lock:
             if not self._readable():
                 return dict(available=False, store=None, fence=0, erasure=None,

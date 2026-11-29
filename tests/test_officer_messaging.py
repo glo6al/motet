@@ -639,6 +639,197 @@ class StoreStorageCommon(unittest.TestCase):
         private_storage.check_private(self.state, directory=True)
 
 
+
+@unittest.skipIf(os.name == 'nt', 'Codex transcript checks require POSIX')
+class DirectoryMessagingTests(unittest.TestCase):
+    append = MessagingTests.append
+    tearDown = MessagingTests.tearDown
+
+    def setUp(self):
+        MessagingTests.setUp(self)
+        from test_shared_bridge import FixtureDirectory
+        mac = patch.object(sys, 'platform', 'darwin')
+        mac.start()
+        self.addCleanup(mac.stop)
+        self.project = os.path.realpath(self.temp.name)
+        with open(self.path, 'w') as source:
+            source.write(json.dumps({'type': 'session_meta', 'payload': {
+                'id': self.ident, 'cwd': self.project, 'source': 'vscode'}}) + '\n')
+        self.append('event_msg', {'type': 'task_started', 'turn_id': str(uuid.uuid4())})
+        identity = os.stat(self.path)
+        self.target = dict(agent_id=self.agent, native_id=self.ident, name='Aster', provider='codex',
+                           project=self.project, identity_revision='b' * 64, capability='reachable', reason='',
+                           identity=dict(path=os.path.realpath(self.path), inode=identity.st_ino, device=identity.st_dev))
+        self.directory = FixtureDirectory()
+        self.directory.targets[self.agent] = self.target
+        self.store.shared.directory = self.directory
+
+    def submit_directory(self, action='queue', request_id=None, **kwargs):
+        request_id = request_id or self.rid
+        if action == 'queue':
+            return self.store.submit(self.agent, self.question, request_id, {},
+                                     directory_revision='b' * 64, **kwargs)
+        return self.store.submit_control(action, self.agent, self.question, request_id, {},
+                                         directory_revision='b' * 64, **kwargs)
+
+    def test_partial_tail_waits_until_next_tick(self):
+        self.submit_directory()
+        self.append('event_msg', {'type': 'notice'}, partial=True)
+        with patch.object(self.store, '_send', return_value=('queued', '')) as send:
+            self.store.tick()
+            send.assert_not_called()
+            row = self.store._rows()[0]
+            self.assertEqual(row['state'], 'sending')
+            self.assertFalse(row['launched'])
+            with open(self.path, 'ab') as source:
+                source.write(b'\n')
+            self.store.tick()
+            send.assert_called_once()
+        self.assertEqual(self.store._rows()[0]['state'], 'queued')
+
+    def test_submit_partial_tail_is_plain_retry_refusal(self):
+        self.append('event_msg', {'type': 'notice'}, partial=True)
+        for action in ('queue', 'steer'):
+            with self.subTest(action=action), self.assertRaises(m.MessagingError) as error:
+                self.submit_directory(action)
+            self.assertIn('try again', str(error.exception))
+            self.assertEqual(str(error.exception).count('.'), 1)
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+
+    def test_tick_transient_preflight_errors_leave_row_retryable(self):
+        self.submit_directory()
+        for error in (m.sqlite3.OperationalError('busy'), m.OwnerGuardError('busy')):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.store.shared, '_preflight', side_effect=error), \
+                        patch.object(self.store, '_send') as send:
+                    self.store.tick()
+                send.assert_not_called()
+                self.assertEqual(self.store._rows()[0]['state'], 'sending')
+                self.assertFalse(self.store._rows()[0]['launched'])
+                self.assertFalse(self.store.worker_failed)
+        with patch.object(self.store, '_send', return_value=('queued', '')) as send:
+            self.store.tick()
+        send.assert_called_once()
+
+    def test_tick_failed_save_holds_lock_and_retries_storage_errors(self):
+        self.submit_directory()
+        self.target.update(capability='unavailable', reason='Chat unavailable')
+        save = self.store._save
+        for error in (m.sqlite3.OperationalError('busy'), m.OwnerGuardError('busy')):
+            def fail_once(row, *args, **kwargs):
+                self.assertTrue(self.store.lock._is_owned())
+                if row['state'] == 'failed':
+                    raise error
+                return save(row, *args, **kwargs)
+            with self.subTest(error=type(error).__name__), patch.object(self.store, '_save', side_effect=fail_once):
+                self.store.tick()
+            self.assertEqual(self.store._rows()[0]['state'], 'sending')
+        with patch.object(self.store, '_send') as send:
+            self.store.tick()
+        send.assert_not_called()
+        self.assertEqual(self.store._rows()[0]['state'], 'failed')
+        self.assertFalse(self.store.worker_failed)
+
+    def test_unexpected_directory_error_does_not_stop_other_rows(self):
+        self.submit_directory()
+        other_id = str(uuid.uuid4())
+        self.store.submit(self.agent, 'A different request', other_id, self.agents)
+        with patch.object(self.store.shared, '_preflight', side_effect=RuntimeError('capability failed')), \
+                patch.object(self.store, '_send', return_value=('queued', '')) as send:
+            self.store.tick()
+        send.assert_called_once()
+        rows = {row['request_id']: row for row in self.store._rows()}
+        self.assertEqual(rows[self.rid]['state'], 'failed')
+        self.assertEqual(rows[other_id]['state'], 'queued')
+        self.assertFalse(self.store.worker_failed)
+
+    def test_directory_preflight_does_not_block_snapshot_or_tick(self):
+        preflight = self.store.shared._preflight
+        for action in ('queue', 'steer'):
+            entered, release = threading.Event(), threading.Event()
+            def blocked(target):
+                self.assertFalse(self.store.lock._is_owned())
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return preflight(target)
+            with self.subTest(action=action), concurrent.futures.ThreadPoolExecutor(2) as pool, \
+                    patch.object(self.store.shared, '_preflight', side_effect=blocked), \
+                    patch.object(self.store, '_send', return_value=('queued', '')):
+                kwargs = {'execute': Mock(return_value={'state': 'acknowledged'})} if action == 'steer' else {}
+                submitted = pool.submit(self.submit_directory, action, str(uuid.uuid4()), **kwargs)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    pool.submit(self.store.snapshot).result(timeout=2)
+                    pool.submit(self.store.tick).result(timeout=2)
+                finally:
+                    release.set()
+                self.assertNotEqual(submitted.result(timeout=3)['state'], 'failed')
+                self.store.tick()  # Finish this case's pending row before blocking the next preflight.
+
+    def test_changed_cached_identity_refuses_admission(self):
+        preflight = self.store.shared._preflight
+        for action in ('queue', 'steer'):
+            self.target['identity_revision'] = 'b' * 64
+            def changed(target):
+                result = preflight(target)
+                with self.directory.lock:
+                    self.target['identity_revision'] = 'c' * 64
+                return result
+            execute = Mock()
+            with self.subTest(action=action), patch.object(self.store.shared, '_preflight', side_effect=changed), \
+                    self.assertRaisesRegex(m.MessagingError, 'selected chat changed'):
+                self.submit_directory(action, **({'execute': execute} if action == 'steer' else {}))
+            execute.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+
+    def test_replay_and_conflict_precede_directory_preflight(self):
+        for action in ('queue', 'steer'):
+            rid = str(uuid.uuid4())
+            kwargs = {'execute': Mock(return_value={'state': 'acknowledged'})} if action == 'steer' else {}
+            first = self.submit_directory(action, rid, **kwargs)
+            with self.subTest(action=action), patch.object(self.store, 'directory_owner_target', side_effect=AssertionError('replay preflight')):
+                self.assertEqual(self.submit_directory(action, rid, **kwargs), first)
+                with patch.object(self, 'question', 'Changed question'), self.assertRaises(m.MessagingError):
+                    self.submit_directory(action, rid, **kwargs)
+            if kwargs:
+                kwargs['execute'].assert_called_once()
+
+    def test_concurrent_same_id_admits_only_once_after_preflight(self):
+        preflight = self.store.shared._preflight
+        for action in ('queue', 'steer'):
+            barrier = threading.Barrier(2)
+            def together(target):
+                result = preflight(target)
+                barrier.wait(timeout=5)
+                return result
+            execute = Mock(return_value={'state': 'acknowledged'})
+            kwargs = {'execute': execute} if action == 'steer' else {}
+            rid = str(uuid.uuid4())
+            with self.subTest(action=action), patch.object(self.store.shared, '_preflight', side_effect=together), \
+                    concurrent.futures.ThreadPoolExecutor(2) as pool:
+                results = [pool.submit(self.submit_directory, action, rid, **kwargs) for _ in range(2)]
+                for result in results:
+                    self.assertEqual(result.result(timeout=6)['request_id'], rid)
+            rows = self.store._rows() if action == 'queue' else self.store._controls()
+            self.assertEqual(sum(row['request_id'] == rid for row in rows), 1)
+            if action == 'steer':
+                execute.assert_called_once()
+
+    def test_directory_managed_claude_uses_owner_send(self):
+        agent = 'c:' + str(uuid.uuid4())
+        managed = Mock()
+        managed.lookup_message.return_value = None
+        managed.owns_agent.return_value = True
+        managed.owner_send.return_value = {'request_id': self.rid, 'agent': agent, 'state': 'queued'}
+        with patch.object(self.store, 'managed', managed), \
+                patch.object(self.store, 'directory_owner_target', side_effect=AssertionError('plugin route')):
+            result = self.store.submit(agent, self.question, self.rid, {}, directory_revision='b' * 64)
+        self.assertEqual(result['agent'], agent)
+        managed.owner_send.assert_called_once_with(agent, self.question, self.rid, author='motet')
+        self.assertEqual(self.store._rows(), [])
+
 @unittest.skipIf(os.name == 'nt', 'POSIX owner and mode bits')
 class StoreStoragePosix(StoreStorageCommon):
     """The refusals and their texts, unchanged from the store's own POSIX checks before the shared layer."""

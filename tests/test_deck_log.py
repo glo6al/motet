@@ -15,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+import uuid
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
@@ -66,6 +67,12 @@ class DeckTests(unittest.TestCase):
         self.assertEqual(result['status'], 'queued', result)
         self.assertTrue(self.store.flush(), (self.store.status(), getattr(self.store, 'last_error', None)))
         return result
+
+    def saved_conversation(self):
+        token = self.store.officer_begin(str(uuid.uuid4()), 'What did Harbor report?', {'scope': 'room'})
+        self.assertEqual(token['status'], 'recorded')
+        self.assertTrue(self.store.officer_finish(token, {'text': 'Harbor reported a useful update.'}))
+        return token
 
     def test_default_missing_archive_is_read_only_and_lazy(self):
         root = os.path.join(os.path.realpath(self.temp.name), 'never-enabled')
@@ -1096,6 +1103,7 @@ class DeckTests(unittest.TestCase):
         self.assertFalse(self.store.search(query='roomword01')['events'])
         self.assertEqual(count('SELECT COUNT(*) FROM erase_floors'), 0, 'dropping for room is not an erasure')
         self.assertEqual(count('SELECT COUNT(*) FROM erased_records'), 0)
+        self.assertEqual(self.store.evidence_state()['erasure'], 0)
         # A record as old as the ones dropped is still saved. The next room is made from the oldest end by age, so it
         # goes first, though it arrived last.
         self.now += 60
@@ -1106,6 +1114,74 @@ class DeckTests(unittest.TestCase):
         self.assertEqual(sorted(e['text'] for e in self.store.search(limit=100)['events']),
                          ['roomword%02d' % n for n in (3, 4, 5, 6, 7, 8, 9, 10, 12)])
         self.assertTrue(self.store.status()['recording'])
+
+    def test_owner_policy_restrictions_advance_erasure_but_normal_settings_do_not(self):
+        self.offer(self.record(ts=self.now-10*86400))
+        seen = []
+        self.store.erasure_observer = seen.append
+        self.store.configure(retention_days=5)
+        self.assertEqual(self.store.evidence_state()['erasure'], 1)
+        self.assertEqual(self.store.event_count(), 0)
+        self.store.configure(retention_days=30)
+        self.assertEqual(self.store.evidence_state()['erasure'], 1)
+        self.store.configure(excluded_chats=['x:chat-one'])
+        self.assertEqual(self.store.evidence_state()['erasure'], 2)
+        self.store.configure(excluded_chats=['x:chat-one'])
+        self.assertEqual(seen, [1, 2])
+
+    def test_routine_source_expiry_preserves_recent_saved_conversation(self):
+        self.offer()
+        old = self.saved_conversation()
+        self.now += 29 * 86400
+        recent = self.saved_conversation()
+        self.now += 2 * 86400
+        with self.store.lock:
+            self.store._expire()
+        self.assertEqual(self.store.event_count(), 0)
+        entries = self.store.db.execute('SELECT id,payload FROM officer_entries').fetchall()
+        self.assertEqual([row['id'] for row in entries], [recent['id']])
+        self.assertNotEqual(old['id'], recent['id'])
+        self.assertEqual(json.loads(entries[0]['payload'])['answer'], 'Harbor reported a useful update.')
+        self.assertEqual(self.store.evidence_state()['erasure'], 0)
+
+    def test_room_making_preserves_saved_conversation(self):
+        self.store.limits['events'] = 1
+        self.offer(candidates=[self.prose('old source')])
+        token = self.saved_conversation()
+        self.now += 1
+        self.offer(candidates=[self.prose('new source')])
+        self.assertEqual([row['text'] for row in self.store.search()['events']], ['new source'])
+        row = self.store.db.execute('SELECT id,payload FROM officer_entries').fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row['id'], token['id'])
+        self.assertEqual(json.loads(row['payload'])['answer'], 'Harbor reported a useful update.')
+        self.assertEqual(self.store.evidence_state()['erasure'], 0)
+
+    def test_owner_erase_still_removes_saved_conversation(self):
+        self.offer()
+        self.saved_conversation()
+        self.assertTrue(self.store.delete(chat_id='x:chat-one')['ok'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_entries').fetchone()[0], 0)
+        self.assertEqual(self.store.evidence_state()['erasure'], 1)
+
+    def test_tighter_retention_still_removes_saved_conversation(self):
+        self.offer(self.record(ts=self.now - 10 * 86400))
+        self.saved_conversation()
+        self.store.configure(retention_days=5)
+        self.assertEqual(self.store.event_count(), 0)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_entries').fetchone()[0], 0)
+        self.assertEqual(self.store.evidence_state()['erasure'], 1)
+
+    def test_old_erasure_counter_survives_reopening_and_routine_expiry(self):
+        self.offer()
+        self.store.db.execute("UPDATE settings SET value='17' WHERE key='erasure_generation'")
+        self.store.db.commit()
+        self.store.close()
+        self.now += 31*86400
+        self.store = d.DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store.evidence_state()['erasure'], 17)
+        self.assertEqual(self.store.event_count(), 0)
 
     def test_room_among_equal_ages_drops_only_the_batch(self):
         self.store.limits['events'] = 10
@@ -1350,6 +1426,7 @@ class DeckTests(unittest.TestCase):
         with self.store.lock, patch.object(self.store, '_cleanup', side_effect=AssertionError('no room VACUUM')):
             self.store._make_room()
         self.assertEqual(self.store.event_count(), 0)
+        self.assertEqual(self.store.evidence_state()['erasure'], 0)
         self.assertEqual(self.store.db.execute("SELECT cutoff FROM erase_floors WHERE scope='all'").fetchone()[0],
                          self.now - 30 * 86400)
         self.assertNotIn(b'expiredroomtoken', pathlib.Path(self.store.path).read_bytes())

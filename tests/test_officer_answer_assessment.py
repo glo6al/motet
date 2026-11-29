@@ -111,6 +111,63 @@ class AnswerAssessmentTests(unittest.TestCase):
         self.assertEqual(len(replay), 2)
         self.assertEqual(replay[1]['content'], result['text'])
 
+    def archive_change_answer(self, change, *, expire_cited=False):
+        f = self.f
+        f.add('Old unrelated note.', chat='x:demo-old', stamp=f.now-30*86400+1)
+        f.add('Tallis sent: the tests passed.', chat='x:demo-tallis',
+              stamp=f.now-30*86400+1 if expire_cited else f.now-60)
+        f.settle_archive()
+        before = f.history.evidence_state()['erasure']
+        def model(body):
+            if len(f.calls) == 1:
+                return message([tool('evidence_query', f.query(scope={'sources':['retained'], 'chat_ids':['x:demo-tallis']}))])
+            result = f.supplied(body)[0]
+            change()
+            return message([f.finish(result, text='Tallis last said that the tests passed.', include_quantity=False)])
+        return f.execute(model), before
+
+    def test_unrelated_retention_expiry_keeps_answer_and_receipt(self):
+        result, before = self.archive_change_answer(lambda: setattr(self.f, 'now', self.f.now+2))
+        self.assertEqual(self.f.history.evidence_state()['erasure'], before)
+        self.assertEqual(result['verification'], 'supported')
+        self.assertEqual(result['text'], 'Tallis last said that the tests passed.')
+        assessment = server.officer_receipt_assessment(result['receipt'], result['text'])
+        self.assertEqual(assessment['status'], 'supported')
+        self.assertEqual(assessment['answer']['text'], result['text'])
+
+    def test_first_archive_read_expiring_unrelated_history_keeps_answer(self):
+        f = self.f
+        f.add('Old unrelated note.', chat='x:demo-old', stamp=f.now-30*86400+1)
+        f.add('Tallis sent: the tests passed.', chat='x:demo-tallis')
+        f.settle_archive()
+        def model(body):
+            if len(f.calls) == 1:
+                f.now += 2
+                return message([tool('evidence_query', f.query(scope={'sources':['retained'], 'chat_ids':['x:demo-tallis']}))])
+            return message([f.finish(f.supplied(body)[0], text='Tallis last said that the tests passed.', include_quantity=False)])
+        result = f.execute(model)
+        self.assertEqual(f.history.evidence_state()['erasure'], 0)
+        self.assertEqual(result['verification'], 'supported')
+        self.assertEqual(result['text'], 'Tallis last said that the tests passed.')
+
+    def test_owner_chat_deletion_still_filters_unrelated_archive_answer(self):
+        result, before = self.archive_change_answer(lambda: self.f.history.delete(chat_id='x:demo-old'))
+        self.assertEqual(self.f.history.evidence_state()['erasure'], before+1)
+        self.assertEqual(result['verification'], 'filtered')
+        self.assertIn('Saved history changed', result['text'])
+
+    def test_owner_erase_all_still_filters_archive_answer(self):
+        result, before = self.archive_change_answer(lambda: self.f.history.delete(all=True))
+        self.assertEqual(self.f.history.evidence_state()['erasure'], before+1)
+        self.assertEqual(result['verification'], 'filtered')
+        self.assertNotIn('the tests passed', result['text'])
+
+    def test_cited_retention_expiry_still_filters_answer(self):
+        result, before = self.archive_change_answer(lambda: setattr(self.f, 'now', self.f.now+2), expire_cited=True)
+        self.assertEqual(self.f.history.evidence_state()['erasure'], before)
+        self.assertEqual(result['verification'], 'filtered')
+        self.assertNotIn('the tests passed', result['text'])
+
     def test_changed_fact_keeps_original_observation_and_original_proof(self):
         f = self.f
         view = dict(boot=server.BOOT, events=[], subjects=[], facts=[dict(subject='x:demo-ada', field='model', value='fictional-small')])

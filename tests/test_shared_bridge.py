@@ -36,10 +36,12 @@ class BootstrapTests(unittest.TestCase):
 class FixtureDirectory:
     def __init__(self):
         self.targets = {}
+        self._entries = self.targets
+        self.lock = threading.RLock()
 
-    def resolve(self, ident, revision):
+    def resolve(self, ident, revision, require_reachable=True):
         target = self.targets[ident]
-        if target['identity_revision'] != revision or target['capability'] != 'reachable':
+        if target['identity_revision'] != revision or (require_reachable and target['capability'] != 'reachable'):
             raise p.PeerError(409, 'Stale or unavailable target')
         return copy.deepcopy(target)
 

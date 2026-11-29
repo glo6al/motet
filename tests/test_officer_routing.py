@@ -10,10 +10,11 @@ import sys
 import tempfile
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 import server
 from officer_messaging import MessagingStore
+from test_shared_bridge import FixtureDirectory
 
 
 @unittest.skipIf(os.name == 'nt', 'Codex routing needs Codex messaging, which needs the Mac app')
@@ -85,8 +86,207 @@ class RoutingTests(unittest.TestCase):
     def test_ambiguous_name_does_not_send(self):
         server.AGENTS['x:' + str(uuid.uuid4())] = {'runtime': 'Codex', 'name': 'Aster'}
         out = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
-        self.assertIn('one agent', out['text'])
+        self.assertIn('Which chat', out['text'])
         self.assertEqual(self.store.snapshot()['requests'], [])
+
+    def directory_target(self, name='Aster', aid=None, capability='reachable', reason=''):
+        aid = aid or self.aid
+        path = os.path.realpath(os.path.join(self.sessions, 'rollout-' + aid[2:] + '.jsonl'))
+        with open(path, 'w') as f:
+            f.write(json.dumps({'type':'session_meta', 'payload':{'id':aid[2:], 'cwd':os.path.realpath(self.tmp.name)}})+'\n')
+        st = os.stat(path)
+        target = dict(agent_id=aid, native_id=aid[2:], name=name, provider='codex', project=os.path.realpath(self.tmp.name),
+                      project_label='Orchard', project_id='a'*64, last_seen=1800000000,
+                      identity_revision='b'*64, capability=capability, reason=reason,
+                      identity=dict(path=path, inode=st.st_ino, device=st.st_dev))
+        if self.store.shared.directory is None:
+            self.store.shared.directory = FixtureDirectory()
+        self.store.shared.directory.targets[aid] = target
+        return target
+
+    def test_directory_only_name_uses_bridge_transport_and_preserves_owner_route(self):
+        target = self.directory_target(name='ASTER')
+        server.AGENTS.clear()
+        with patch.object(self.store.shared, '_preflight', wraps=self.store.shared._preflight) as preflight:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['messages'][0]['agent'], target['agent_id'])
+        self.assertEqual(result['messages'][0]['state'], 'sending')
+        preflight.assert_called_once()
+        row = self.store._rows()[0]
+        self.assertEqual(row['path'], target['identity']['path'])
+        self.assertEqual(row['directory_revision'], target['identity_revision'])
+        self.assertEqual(row['author'], 'motet')
+        with patch.object(self.store, '_queue_codex', return_value=('queued', '')) as send:
+            self.store.tick()
+        send.assert_called_once()
+        again = server.officer_dispatch('Ask Aster for progress', self.rid, lambda *a, **kw:self.fail('replanned'))
+        self.assertEqual(again['messages'][0]['state'], 'queued')
+        self.assertEqual(len(self.store._rows()), 1)
+
+    def test_duplicate_directory_names_ask_for_provider_project_time_and_id(self):
+        first = self.directory_target()
+        second = self.directory_target(aid='x:'+str(uuid.uuid4()))
+        second.update(provider='claude', project_label='Meadow', last_seen=1800001000)
+        server.AGENTS.clear()
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('Which chat', result['text'])
+        for text in ('codex', 'claude', 'Orchard', 'Meadow', 'last active', first['agent_id'], second['agent_id']):
+            self.assertIn(text, result['text'])
+        send.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+
+    def test_stage_name_does_not_hide_duplicate_in_directory(self):
+        self.directory_target(aid='x:'+str(uuid.uuid4()))
+        result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('Which chat', result['text'])
+        self.assertEqual(self.store._rows(), [])
+
+    def test_same_stage_and_directory_chat_keeps_stage_route(self):
+        self.directory_target()
+        with patch.object(self.store, 'directory_owner_target', side_effect=AssertionError('stage route')):
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['messages'][0]['agent'], self.aid)
+        self.assertNotIn('Which chat', result['text'])
+        self.assertNotIn('directory_revision', self.store._rows()[0])
+
+    def test_stage_subagent_sharing_parent_name_is_not_a_choice(self):
+        parent = 'c:' + str(uuid.uuid4())
+        child = 'c:' + str(uuid.uuid4())
+        server.AGENTS[parent] = {'runtime': 'Claude', 'name': 'Aster'}
+        server.AGENTS[child] = {'runtime': 'Claude', 'name': 'Aster', 'sub': True}
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('Which chat', result['text'])
+        self.assertIn(parent, result['text'])
+        self.assertIn(self.aid, result['text'])
+        self.assertNotIn(child, result['text'])
+        send.assert_not_called()
+
+    def test_observed_stage_chat_is_not_reintroduced_by_directory(self):
+        observed = 'x:' + str(uuid.uuid4())
+        server.AGENTS[observed] = {'runtime': 'Codex', 'name': 'Aster', 'observed': True}
+        self.directory_target(aid=observed)
+        with patch.object(self.store, 'directory_owner_target', side_effect=AssertionError('stage route')):
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['messages'][0]['agent'], self.aid)
+        self.assertNotIn('Which chat', result['text'])
+
+    def test_chat_choices_show_five_then_remaining_count_in_one_sentence(self):
+        server.AGENTS.clear()
+        targets = [self.directory_target(aid='x:' + str(uuid.uuid4())) for _ in range(8)]
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        text = result['text']
+        self.assertIn('Which chat', text)
+        self.assertIn('and 3 more', text)
+        self.assertEqual(sum(target['agent_id'] in text for target in targets), 5)
+        self.assertEqual(text.count('?'), 1)
+        self.assertNotIn('.', text)
+        self.assertNotIn('\n', text)
+        self.assertTrue(text.endswith('?'))
+        send.assert_not_called()
+
+    def test_directory_refusal_sends_nothing_and_never_starts_chat(self):
+        self.directory_target(capability='unverified', reason='This chat is idle. It can receive when active again.')
+        server.AGENTS.clear()
+        new_chat = Mock()
+        with patch.object(server, 'NEW_CHAT', new_chat), patch.object(self.store, '_send') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['error'], 'This chat is idle; nothing was sent.')
+        self.assertEqual(self.store._rows(), [])
+        send.assert_not_called()
+        self.assertEqual(new_chat.mock_calls, [])
+
+    def test_directory_readiness_is_rechecked_before_queue_delivery(self):
+        target = self.directory_target()
+        server.AGENTS.clear()
+        server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        target.update(capability='unverified', reason='This chat is idle')
+        with patch.object(self.store, '_send') as send:
+            self.store.tick()
+        send.assert_not_called()
+        self.assertEqual(self.store._rows()[0]['state'], 'failed')
+
+    def test_directory_claude_target_keeps_official_plugin_transport(self):
+        aid = 'c:'+str(uuid.uuid4())
+        target = self.directory_target(aid=aid)
+        target.update(provider='claude', supported_transport='claude_mod')
+        enrollment = str(uuid.uuid4())
+        target['identity']['mod_enrollment'] = enrollment
+        entry = dict(id=enrollment, project=target['project'], generation='fictional-generation', peer_envelope_limit=100000)
+        server.AGENTS.clear()
+        with patch.object(self.store.mods, 'peer_capability', return_value=(True, entry, '')) as ready:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['messages'][0]['agent'], aid)
+        ready.assert_called_once_with(aid, dict(runtime='Claude', cwd=target['project']))
+        row = self.store._rows()[0]
+        self.assertEqual(row['transport'], 'claude_mod')
+        self.assertEqual(row['mod_enrollment'], enrollment)
+        self.assertEqual(row['author'], 'motet')
+
+    def test_directory_pagination_does_not_hide_a_duplicate_name(self):
+        first = self.directory_target()
+        second = self.directory_target(aid='x:'+str(uuid.uuid4()))
+        server.AGENTS.clear()
+        pages = [{'agents':[first], 'next_cursor':'second'}, {'agents':[second], 'next_cursor':None}]
+        with patch.object(self.store.shared.directory, 'list_agents', side_effect=pages) as listed:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(listed.call_args.kwargs['cursor'], 'second')
+        self.assertIn('Which chat', result['text'])
+        self.assertEqual(self.store._rows(), [])
+
+    def test_directory_bridge_refusal_sends_nothing(self):
+        import peer_bridge
+        self.directory_target()
+        server.AGENTS.clear()
+        with patch.object(self.store.shared, '_preflight', side_effect=peer_bridge.PeerError(409, 'Transport is unavailable')):
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['error'], 'Transport is unavailable; nothing was sent.')
+        self.assertEqual(self.store._rows(), [])
+
+    def test_directory_choice_by_id_resolves_exact_chat(self):
+        target = self.directory_target(aid='x:'+str(uuid.uuid4()))
+        self.directory_target()
+        server.AGENTS.clear()
+        def model(body, **kwargs):
+            return {'content':[{'type':'tool_use', 'name':'relay_question',
+                                'input':{'agent':target['agent_id'], 'question':'Progress?'}}]}, ''
+        result = server.officer_dispatch('Ask '+target['agent_id']+' for progress', self.rid, model)
+        self.assertEqual(result['messages'][0]['agent'], target['agent_id'])
+
+    def test_stage_prefix_keeps_working_when_directory_is_unavailable(self):
+        import peer_bridge
+        with patch.object(self.store.shared, 'ensure_directory', side_effect=peer_bridge.PeerError(503, 'Unavailable')):
+            self.assertEqual(server.officer_message_target('Ast'), (self.aid, None, None))
+
+    def test_directory_does_not_match_a_partial_name(self):
+        self.directory_target(name='Aster Longer')
+        server.AGENTS.clear()
+        result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('could not find', result['text'])
+        self.assertEqual(self.store._rows(), [])
+
+    def test_stage_exact_id_and_prefix_keep_the_existing_route(self):
+        for target in ('Aster', 'Ast', self.aid):
+            with self.subTest(target=target), patch.object(self.store, 'directory_owner_target', side_effect=AssertionError('stage route')):
+                def relay(body, **kw):
+                    return {'content':[{'type':'tool_use', 'name':'relay_question',
+                                        'input':{'agent':target, 'question':'Progress '+target}}]}, ''
+                result = server.officer_dispatch('Ask '+target+' for progress', str(uuid.uuid4()), relay)
+                self.assertEqual(result['messages'][0]['agent'], self.aid)
+
+    def test_directory_controls_resolve_and_respect_readiness(self):
+        target = self.directory_target(capability='unverified', reason='This chat is idle')
+        server.AGENTS.clear()
+        for tool in ('steer_agent', 'interrupt_agent'):
+            with self.subTest(tool=tool):
+                def model(body, **kw):
+                    return {'content':[{'type':'tool_use', 'name':tool,
+                                        'input':{'agent':'Aster', 'instruction':'Focus on tests'}}]}, ''
+                result = server.officer_dispatch('Ask Aster to stop', str(uuid.uuid4()), model)
+                self.assertEqual(result['error'], 'This chat is idle; nothing was sent.')
+        self.assertEqual(self.store._controls(), [])
 
     def test_target_must_be_present_in_current_user_text(self):
         out = server.officer_dispatch('Ask somebody for progress', self.rid, self.relay)

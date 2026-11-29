@@ -274,7 +274,7 @@ class EvidenceTests(unittest.TestCase):
         session.mark_supplied(result)
         self.assertNotIn('particular',json.dumps(session.receipt()))
 
-    def test_erasure_hook_follows_committed_delete_and_retention(self):
+    def test_erasure_hook_follows_owner_delete_but_not_retention(self):
         self.seed()
         generations=[]
         def observer(generation):
@@ -287,8 +287,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(generations),1)
         self.seed(offset=-40*86400)
         self.archive.evidence_state()
-        self.assertEqual(len(generations),2)
-        self.assertGreater(generations[1],generations[0])
+        self.assertEqual(len(generations),1)
+        self.assertEqual(self.archive.evidence_state()['erasure'], generations[0])
 
     def test_calendar_convenience_filters_actual_population_and_normalizes(self):
         self.seed(text='Earlier observation',offset=-86400)
@@ -635,12 +635,27 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(session.receipt()['archive_used'])
         self.assertEqual(session.archive_input_generation(),0)
 
+    def test_unrelated_expiry_does_not_taint_supplied_archive_input(self):
+        self.seed(chat='x:old', offset=-30*86400+1)
+        keep = self.seed(chat='x:keep')[0]
+        session = self.service.start()
+        result = session.tool('evidence_query', dict(scope={'sources':['retained'], 'chat_ids':['x:keep']}))
+        session.mark_supplied(result)
+        self.now += 2
+        self.assertEqual(self.archive.evidence_state()['erasure'], 0)
+        self.assertEqual(session.assess_refs(['deck:'+keep])['refs']['deck:'+keep]['status'], 'supported')
+        self.assertFalse(session.validate()['needs_fallback'])
+        self.assertTrue(session.validate_pending([])['valid'])
+
     def test_expiry_is_confirmed_removed_and_requires_fresh_fallback(self):
         ref='deck:'+self.seed(offset=-29*86400)[0]
         session=self.service.start();result=self.query(session);session.mark_supplied(result)
         self.now+=2*86400
         assessment=session.assess_refs([ref])
         self.assertEqual(assessment['refs'][ref]['status'],'removed')
+        self.assertEqual(assessment['refs'][ref]['reason'], 'retained_record_absent')
+        self.assertFalse(assessment['erasure_changed'])
+        self.assertEqual(self.archive.evidence_state()['erasure'], 0)
         self.assertTrue(session.validate()['needs_fallback'])
 
     def test_committed_erasure_hint_survives_storage_unavailability(self):

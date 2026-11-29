@@ -3404,6 +3404,71 @@ def officer_find(name):
     return hits[0] if len(hits) == 1 else None
 
 
+def officer_message_target(name):
+    """Resolve owner messaging against stage names and the bridge's directory."""
+    from chat_directory import DirectoryError
+    from peer_bridge import PeerError
+    name = name.strip()
+    with LOCK:
+        agents = dict(AGENTS)
+    if name in agents:
+        return name, None, None
+    low = name.casefold()
+    eligible = {}
+    for aid, agent in agents.items():
+        try:
+            validate_target(aid, agents)
+        except MessagingError:
+            continue
+        eligible[aid] = agent
+    matches = {aid: dict(agent_id=aid, name=a.get('name', aid), provider=a.get('runtime', ''),
+                         project_label=os.path.basename(str(a.get('cwd') or '').rstrip('/\\')),
+                         last_seen=None)
+               for aid, a in eligible.items() if str(a.get('name', '')).casefold() == low}
+    shared = getattr(MESSAGING, 'shared', None)
+    if shared is not None:
+        try:
+            shared.ensure_directory()
+            if shared.directory is not None:
+                cursor = None
+                while True:
+                    page = shared.directory.list_agents(query=None if name[:2] in ('x:', 'c:') else name, cursor=cursor)
+                    for row in page['agents']:
+                        if row['agent_id'] in agents and row['agent_id'] not in eligible:
+                            continue
+                        if row['agent_id'] == name or row['name'].casefold() == low:
+                            matches[row['agent_id']] = row
+                    cursor = page.get('next_cursor')
+                    if not cursor:
+                        break
+        except (DirectoryError, PeerError, OSError, ValueError):
+            stage = officer_find(name)
+            if stage and all(aid in agents for aid in matches):
+                return stage, None, None
+            return None, None, 'The chat directory could not be checked; nothing was sent.'
+    if len(matches) > 1:
+        choices = []
+        for row in list(matches.values())[:5]:
+            stamp = row.get('last_seen')
+            if stamp is None and row['agent_id'] in agents:
+                with LOCK:
+                    stamp = max((e['ts'] for e in LOG if e.get('agent') == row['agent_id']
+                                 and type(e.get('ts')) in (int, float)), default=None)
+            seen = (datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec='seconds')
+                    if type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= stamp <= 253402300799
+                    else 'unknown')
+            choices.append(row['agent_id'] + ' (' + str(row.get('provider') or 'unknown provider') + ', ' +
+                           str(row.get('project_label') or 'unknown project') + ', last active ' + seen + ')')
+        if len(matches) > 5:
+            choices.append('and ' + str(len(matches) - 5) + ' more')
+        return None, None, 'Which chat named "' + name[:120] + '" should I use: ' + '; '.join(choices) + '?'
+    if matches:
+        aid, row = next(iter(matches.items()))
+        return aid, row.get('identity_revision') if aid not in agents else None, None
+    # Keep the stage's existing unique-prefix behavior.
+    return officer_find(name), None, None
+
+
 OFFICER_DELIVERIES = {}          # request ID -> (checked at, record): a short-lived read cache for labelling only
 DELIVERY_FIRST = {}              # (chat, request ID) -> seq of the first exact copy seen in this run
 # A delivered copy is confirmed only when it is the first exact copy in that chat, by log order (seq: the order Motet
@@ -4251,13 +4316,16 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                             if not isinstance(target, str) or not target.strip() or target not in user_text:
                                 decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.'}
                             else:
-                                aid = officer_find(target)
-                                if not aid:
+                                aid, revision, clarification = officer_message_target(target)
+                                if clarification:
+                                    decision = {'kind': 'clarify', 'text': clarification}
+                                elif not aid:
                                     decision = {'kind': 'clarify', 'text': 'I could not find one agent matching "' + target[:120] + '". Use its full name or chat ID. Nothing was sent.'}
                                 else:
                                     if tool['name'] == 'relay_question':
                                         validate_question(inp.get('question'))
-                                        validate_target(aid, dict(AGENTS))
+                                        if revision is None:
+                                            validate_target(aid, dict(AGENTS))
                                         decision = {'kind': 'relay', 'agent': aid, 'question': inp['question']}
                                     else:
                                         action = 'steer' if tool['name'] == 'steer_agent' else 'interrupt'
@@ -4265,6 +4333,8 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                                         if action == 'steer':
                                             validate_question(instruction)
                                         decision = {'kind': 'control', 'action': action, 'agent': aid, 'instruction': instruction}
+                                    if revision is not None:
+                                        decision['directory_revision'] = revision
                         else:
                             decision = {'kind': 'clarify', 'text': 'Motet could not interpret that request. Nothing was sent.'}
                     elif route_output is not None:
@@ -4279,9 +4349,11 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
             return {'text': decision['text'], 'actions': [], 'cites': []}
         if not MESSAGING:
             return {'error': MESSAGING_WHY}
+        directory = ({'directory_revision': decision['directory_revision']}
+                     if decision.get('directory_revision') else {})
         if decision['kind'] == 'control':
             # The Officer composed this instruction from the owner's message: it is recorded and sent as Motet's wording.
-            result = MESSAGING.owner_action(decision['action'], decision['agent'], decision['instruction'], request_id, dict(AGENTS), author='motet')
+            result = MESSAGING.owner_action(decision['action'], decision['agent'], decision['instruction'], request_id, dict(AGENTS), author='motet', **directory)
             name, state = result['name'], result['state']
             if state == 'acknowledged':
                 text = 'Codex acknowledged the steering request for ' + name + '. This does not confirm the agent has read or acted on it; Codex may apply it to the turn active at dispatch.'
@@ -4297,7 +4369,7 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                 text = 'The control for ' + name + ' failed. ' + result['error']
             return {'text': text, 'controls': [result], 'actions': [], 'cites': []}
         # The Officer composed this question from the owner's message: it is recorded and sent as Motet's wording.
-        result = MESSAGING.owner_action('queue', decision['agent'], decision['question'], request_id, dict(AGENTS), author='motet')
+        result = MESSAGING.owner_action('queue', decision['agent'], decision['question'], request_id, dict(AGENTS), author='motet', **directory)
         return {'text': 'The message and its delivery status are shown here.',
                 'messages': [result], 'actions': [], 'cites': []}
     except MessageNotSubmitted as e:

@@ -732,7 +732,44 @@ class MessagingStore:
             result['claude_setup'] = claude_setup
         return result
 
-    def owner_action(self, action, agent, text, request_id, agents, author='motet'):
+    def directory_owner_target(self, agent, revision):
+        """Use the bridge's pinned identity, eligibility and transport for an owner request."""
+        from chat_directory import DirectoryError
+        try:
+            self.shared.ensure_directory()
+            if self.shared.directory is None:
+                raise MessagingError(503, 'The chat directory is unavailable')
+            target = self.shared.directory.resolve(agent, revision, require_reachable=False)
+            if target.get('capability') != 'reachable':
+                raise MessagingError(409, target.get('reason') or 'That chat cannot receive messages right now')
+            transport = self.shared._preflight(target)
+        except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+            raise
+        except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
+            reason = str(error).split('. ', 1)[0].rstrip('.!?')
+            raise MessagingError(getattr(error, 'status', 409), reason + '; nothing was sent.') from None
+        agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude'}[target['provider']],
+                              name=target['name'], cwd=target['project'])}
+        validate_target(agent, agents)
+        return agents, transport
+
+    def _prepare_directory_owner(self, agent, revision):
+        try:
+            return self.directory_owner_target(agent, revision)
+        except peer_bridge.PeerRetry:
+            raise MessagingError(409, 'The chat is being updated; try again shortly; nothing was sent.') from None
+
+    def _check_directory_owner(self, agent, revision):
+        # Cached identity only: no filesystem preflight while holding the store lock.
+        directory = self.shared.directory
+        if directory is not None:
+            with directory.lock:
+                current = directory._entries.get(agent)
+                if current and current['identity_revision'] == revision:
+                    return
+        raise MessagingError(409, 'The selected chat changed; choose it again; nothing was sent.')
+
+    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None):
         """The authenticated owner gateway. Replay checks precede new-send eligibility.
 
         The ledger methods own atomic duplicate/conflict checks and dispatch preflight;
@@ -742,53 +779,71 @@ class MessagingStore:
         """
         if author not in AUTHORS:
             raise MessagingError(400, 'Unsupported message author.')
+        directory = {'directory_revision': directory_revision} if directory_revision is not None else {}
         if action == 'queue':
-            return self.submit(agent, text, request_id, agents, author=author)
+            return self.submit(agent, text, request_id, agents, author=author, **directory)
         if action in ('steer', 'interrupt'):
-            return self.submit_control(action, agent, text, request_id, agents, author=author)
+            return self.submit_control(action, agent, text, request_id, agents, author=author, **directory)
         raise MessagingError(400, 'Unsupported owner action. Promoting queued messages is unavailable.')
 
-    def submit(self, agent, question, request_id, agents, author='motet'):
+    def _existing_submission(self, agent, question, request_id, author):
+        self._reject_attachment_reservation(request_id)
+        self._reject_expired_control(request_id)
+        if self.managed is not None:
+            try:
+                retained = self.managed.lookup_message(request_id)
+                owned = self.managed.owns_agent(agent)
+                if retained or owned:
+                    if (self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()
+                            or self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone()):
+                        raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
+                    return self.managed.owner_send(agent, question, request_id, author=author)
+            except MessagingError:
+                raise
+            except Exception as error:
+                from claude_managed import ManagedError
+                if isinstance(error, ManagedError):
+                    raise MessagingError(error.status, str(error)) from None
+                raise MessagingError(503, 'Managed Claude state is unavailable; recovery is required.') from None
+        validate_question(question)
+        rows = self._rows()
+        old = next((r for r in rows if r['request_id'] == request_id), None)
+        if old:
+            if old.get('origin') == 'peer':
+                raise MessagingError(409, 'That identifier is reserved for a different origin.')
+            if old['agent'] != agent or old['question'] != question:
+                raise MessagingError(409, 'That request identifier belongs to a different question.')
+            if message_author(old) not in ('unknown', author):
+                raise MessagingError(409, 'That request identifier belongs to a message with a different author.')
+            return self._public_request(old)
+        if self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone():
+            raise MessagingError(409, 'That request identifier already belongs to a live control.')
+        return None
+
+    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None):
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
         if author not in AUTHORS:
             raise MessagingError(400, 'Unsupported message author.')
+        transport = None
+        if directory_revision is not None:
+            with self.lock:
+                old = self._existing_submission(agent, question, request_id, author)
+                if old is not None:
+                    return old
+            agents, transport = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
-            self._reject_attachment_reservation(request_id)
-            self._reject_expired_control(request_id)
-            if self.managed is not None:
-                try:
-                    retained = self.managed.lookup_message(request_id)
-                    owned = self.managed.owns_agent(agent)
-                    if retained or owned:
-                        if (self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()
-                                or self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone()):
-                            raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
-                        return self.managed.owner_send(agent, question, request_id, author=author)
-                except MessagingError:
-                    raise
-                except Exception as error:
-                    from claude_managed import ManagedError
-                    if isinstance(error, ManagedError):
-                        raise MessagingError(error.status, str(error)) from None
-                    raise MessagingError(503, 'Managed Claude state is unavailable; recovery is required.') from None
-            validate_question(question)
+            old = self._existing_submission(agent, question, request_id, author)
+            if old is not None:
+                return old
             rows = self._rows()
-            old = next((r for r in rows if r['request_id'] == request_id), None)
-            if old:
-                if old.get('origin') == 'peer':
-                    raise MessagingError(409, 'That identifier is reserved for a different origin.')
-                if old['agent'] != agent or old['question'] != question:
-                    raise MessagingError(409, 'That request identifier belongs to a different question.')
-                if message_author(old) not in ('unknown', author):
-                    raise MessagingError(409, 'That request identifier belongs to a message with a different author.')
-                return self._public_request(old)
-            if self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone():
-                raise MessagingError(409, 'That request identifier already belongs to a live control.')
+            if directory_revision is not None:
+                self._check_directory_owner(agent, directory_revision)
             name = validate_target(agent, agents)
-            queue = self.owner_capabilities(agent, agents)['actions']['queue']
-            if not queue['available']:
-                raise MessagingError(503, queue['reason'])
+            if directory_revision is None:
+                queue = self.owner_capabilities(agent, agents)['actions']['queue']
+                if not queue['available']:
+                    raise MessagingError(503, queue['reason'])
             now = time.time()
             guard = self._attachment_guard
             rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get('origin') != 'peer']
@@ -799,10 +854,10 @@ class MessagingStore:
                 raise MessagingError(409, 'This same message is still unresolved for that agent and may still run. Motet will not send it twice; no new message was sent.')
             if guard is None:
                 self._check_owner_slots(len(rows), len(active), sum(r['created'] > now - 60 for r in rows))
-                row = self._queue_row(agent, agents, request_id, question, name, now, active, author)
+                row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
                 self._save(row)
             else:
-                row = self._queue_row(agent, agents, request_id, question, name, now, active, author)
+                row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
                 try:
                     with guard.admission(int(now * 1000)) as (counts, proof):
                         self._reject_attachment_reservation(request_id)
@@ -826,12 +881,16 @@ class MessagingStore:
         if recent >= 10:
             raise MessagingError(429, 'Too many messages were submitted in the last minute. No new message was sent.')
 
-    def _queue_row(self, agent, agents, request_id, question, name, now, active, author):
+    def _queue_row(self, agent, agents, request_id, question, name, now, active, author, transport=None, directory_revision=None):
         # ``author`` is stored with the row: who wrote the words (owner or motet). Version 3 says so in the envelope.
         row = dict(request_id=request_id, agent=agent, name=name, question=question, state='sending', reply='', error='',
                    created=now, launched=False, author=author)
         if any(r['agent'] == agent for r in active):
             row['delivery_warning'] = 'When this message was submitted, older messages to this agent were unresolved and could still run. This request did not cancel them.'
+        if transport is not None:
+            row.update(transport, directory_revision=directory_revision,
+                       envelope=envelope(request_id, question, version=3, author=author))
+            return row
         if agent.startswith('c:'):
             ready, enrollment, _ = self.mods.capability(agent, agents[agent])
             if not ready:
@@ -912,33 +971,47 @@ class MessagingStore:
             raise MessagingError(409, 'The chat working directory is not recorded safely.')
         return next(iter(active)), cwd, {'path': path, 'inode': after.st_ino, 'device': after.st_dev, 'size': after.st_size, 'mtime_ns': after.st_mtime_ns}
 
-    def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet'):
+    def _existing_control(self, action, agent, instruction, request_id, author):
+        self._reject_attachment_reservation(request_id)
+        self._reject_expired_control(request_id)
+        if self.managed is not None:
+            try:
+                if self.managed.lookup_message(request_id) or self.managed.owns_agent(agent):
+                    raise MessagingError(409, 'Live controls are unavailable for managed Claude sessions.')
+            except MessagingError:
+                raise
+            except Exception:
+                raise MessagingError(503, 'Managed Claude state is unavailable; recovery is required.') from None
+        existing = self.db.execute('SELECT data FROM controls WHERE id=?', (request_id,)).fetchone()
+        if existing:
+            old = json.loads(existing[0])
+            if ((old['action'], old['agent'], old['instruction']) != (action, agent, instruction)
+                    or message_author(old) not in ('unknown', author)):
+                raise MessagingError(409, 'That request identifier belongs to a different control.')
+            return self._public_control(old)
+        if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
+            raise MessagingError(409, 'That request identifier already belongs to a queued message.')
+        return None
+
+    def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None):
         if action not in ('steer', 'interrupt') or not valid_uuid(request_id) or not isinstance(agent, str) or author not in AUTHORS:
             raise MessagingError(400, 'Invalid control request.')
         if action == 'steer':
             validate_question(instruction)
         elif instruction != '':
             raise MessagingError(400, 'An interrupt cannot include another instruction.')
+        if directory_revision is not None:
+            with self.lock:
+                old = self._existing_control(action, agent, instruction, request_id, author)
+                if old is not None:
+                    return old
+            agents, _ = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
-            self._reject_attachment_reservation(request_id)
-            self._reject_expired_control(request_id)
-            if self.managed is not None:
-                try:
-                    if self.managed.lookup_message(request_id) or self.managed.owns_agent(agent):
-                        raise MessagingError(409, 'Live controls are unavailable for managed Claude sessions.')
-                except MessagingError:
-                    raise
-                except Exception:
-                    raise MessagingError(503, 'Managed Claude state is unavailable; recovery is required.') from None
-            existing = self.db.execute('SELECT data FROM controls WHERE id=?', (request_id,)).fetchone()
-            if existing:
-                old = json.loads(existing[0])
-                if ((old['action'], old['agent'], old['instruction']) != (action, agent, instruction)
-                        or message_author(old) not in ('unknown', author)):
-                    raise MessagingError(409, 'That request identifier belongs to a different control.')
-                return self._public_control(old)
-            if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
-                raise MessagingError(409, 'That request identifier already belongs to a queued message.')
+            old = self._existing_control(action, agent, instruction, request_id, author)
+            if old is not None:
+                return old
+            if directory_revision is not None:
+                self._check_directory_owner(agent, directory_revision)
             if sys.platform != 'darwin':
                 # Live controls drive the Codex desktop app's local bridge, which only exists on a Mac. Refuse
                 # before reading any transcript or saving a control, so nothing is left 'sending'.
@@ -1869,6 +1942,18 @@ class MessagingStore:
                         else:
                             self.peers.authorize(row)
                     else:
+                        if row.get('directory_revision'):
+                            try:
+                                self.directory_owner_target(row['agent'], row['directory_revision'])
+                            except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+                                raise  # The outer loop rolls back transient failures and retries next tick.
+                            except Exception as error:
+                                reason = (str(error) if isinstance(error, MessagingError) else
+                                          'The selected chat could not be checked; nothing was sent.')
+                                row.update(state='failed', error=reason)
+                                with self.lock:
+                                    self._save(row)
+                                continue
                         with self.lock:
                             row['launched'] = True
                             self._save(row)
