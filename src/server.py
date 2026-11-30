@@ -4034,7 +4034,8 @@ def anthropic_call(body, end=None):
 
 def save_engine_choice(choice):
     global ENGINE_CHOICE, OFFICER_MODEL, OFFICER_MODEL_ERROR
-    save_officer_model(choice)
+    # The marker says labels and notices were written with spelled effort labels; choices without it predate that.
+    save_officer_model(dict(choice, labels_spelled=True))
     ENGINE_CHOICE = dict(choice)
     OFFICER_MODEL = choice['model']
     OFFICER_MODEL_ERROR = ''
@@ -4186,9 +4187,9 @@ def load_officer_model():
         officer_private_model_file(path)
         fd, info = private_storage.open_private_file(path, folder=True, single_link=True)
         try:
-            if info.st_size > 4096:
+            if info.st_size > OFFICER_MODEL_FILE_MAX:
                 raise ValueError()
-            value = json.loads(os.read(fd, 4097).decode('utf-8'))
+            value = json.loads(os.read(fd, OFFICER_MODEL_FILE_MAX + 1).decode('utf-8'))
         finally:
             os.close(fd)
         if not isinstance(value, dict):
@@ -4198,19 +4199,29 @@ def load_officer_model():
                 raise ValueError()
             choice = value['choice']
             required = {'source', 'model', 'effort', 'effort_order', 'notice'}
-            if (not isinstance(choice, dict) or not required <= choice.keys() <= required | {'display_name', 'effort_label'}
+            if (not isinstance(choice, dict) or not required <= choice.keys() <= required | {'display_name', 'effort_label', 'labels_spelled'}
                     or choice['source'] not in engines.SOURCES):
                 raise ValueError()
             engines.word(choice['model'])
             engines.model_row(choice['model'], choice.get('display_name', choice['model']), [])
-            engines.levels(choice['effort_order'])
+            engines.levels(choice['effort_order'], engines.MAX_ORDER_LEVELS)
             if choice['effort'] is not None:
                 engines.word(choice['effort'])
             label = choice.get('effort_label')
-            if label is not None and (choice['effort'] is None or engines.effort_label(None, label) is None):
-                raise ValueError()
+            if label is not None:
+                if choice['effort'] is None or engines.effort_label(None, label) is None:
+                    raise ValueError()
             if not isinstance(choice['notice'], str) or len(choice['notice']) > 800:
                 raise ValueError()
+            spelled = choice.pop('labels_spelled', False)
+            if spelled is not True and spelled is not False:
+                raise ValueError()
+            if not spelled:
+                # Saved before effort levels were spelled in words: respell the label, and drop a pending notice,
+                # which may name raw ids, rather than show codes (the owner still sees the level in use).
+                if label is not None and label == choice['effort']:
+                    choice['effort_label'] = engines.effort_label(choice['effort'])
+                choice['notice'] = ''
             ENGINE_CHOICE = choice
             OFFICER_MODEL = choice['model']
             return
@@ -4321,8 +4332,16 @@ def officer_models_view(models=None, error=''):
         return out
 
 
+# One limit for writing and reading the saved model choice, so anything saved can be loaded again after a restart
+# (an engine choice carries its effort order, labels, notice and marker).
+OFFICER_MODEL_FILE_MAX = 65536
+
+
 def save_officer_model(model):
     """Publish a private atomic selection file; no active state changes here."""
+    body = json.dumps({'schema_version': 3, 'choice': model} if isinstance(model, dict) else {'schema_version': 2, 'model': model})
+    if len(body.encode('utf-8')) > OFFICER_MODEL_FILE_MAX:
+        raise OSError('Motet settings unavailable')
     temporary = None
     try:
         path = officer_model_path()
@@ -4330,7 +4349,7 @@ def save_officer_model(model):
         fd, temporary = private_storage.create_private_temp(os.path.dirname(path), '.officer-model-')
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                json.dump({'schema_version': 3, 'choice': model} if isinstance(model, dict) else {'schema_version': 2, 'model': model}, out)
+                out.write(body)
                 out.flush()
                 os.fsync(out.fileno())
         except BaseException:

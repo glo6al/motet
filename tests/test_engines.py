@@ -154,10 +154,27 @@ class CatalogTests(unittest.TestCase):
                                           {'reasoningEffort': 'm'}]}]}
         row = engines.parse_codex(payload)[0]
         self.assertEqual(row['efforts'], ['z', 'a', 'm'])
-        self.assertEqual(row['effort_labels'], {'z': 'Quick', 'a': 'Thorough', 'm': 'm'})
+        self.assertEqual(row['effort_labels'], {'z': 'Quick', 'a': 'Thorough', 'm': 'M'})
         self.provider.catalog.return_value = [row]
         self.catalog.refresh('claude')
         self.assertEqual(self.catalog.view()['sources']['claude']['models'][0], row)
+
+    def test_effort_label_spells_ids_and_preserves_provider_label(self):
+        self.assertEqual(engines.effort_label('xhigh'), 'Extra High')
+        self.assertEqual(engines.effort_label('max'), 'Max')
+        self.assertEqual(engines.effort_label('ultra'), 'Ultra')
+        self.assertEqual(engines.effort_label('extra_high'), 'Extra High')
+        self.assertEqual(engines.effort_label('extra-high'), 'Extra High')
+        self.assertEqual(engines.effort_label('extra high'), 'Extra High')
+        self.assertEqual(engines.effort_label('xturbo'), 'Extra Turbo')
+        self.assertEqual(engines.effort_label('xl'), 'Xl')
+        for level in (None, 42, ['high']):
+            with self.subTest(level=level):
+                self.assertIs(engines.effort_label(level), level)
+        self.assertEqual(engines.effort_label('low', 'Provider wording'), 'Provider wording')
+        # A label identical to its id has no words of its own: spelled the same live and after a reload.
+        self.assertEqual(engines.effort_label('xhigh', 'xhigh'), 'Extra High')
+        self.assertEqual(engines.effort_label('xhigh', 'Very high'), 'Very high')
 
     def test_invalid_provider_effort_labels_fall_back_without_losing_catalog(self):
         payload = {'data': [{'hidden': False, 'model': 'fictional', 'displayName': 'Fictional',
@@ -173,7 +190,7 @@ class CatalogTests(unittest.TestCase):
         row, = source['models']
         self.assertEqual(row['default_effort'], 'steady')
         self.assertEqual(row['efforts'], ['gentle', 'steady', 'deep', 'thorough'])
-        self.assertEqual(row['effort_labels'], dict(gentle='G' * 200, steady='steady', deep='deep', thorough='thorough'))
+        self.assertEqual(row['effort_labels'], dict(gentle='G' * 200, steady='Steady', deep='Deep', thorough='Thorough'))
 
     def test_cli_effort_labels_are_derived_in_one_place(self):
         def label(level, supplied=None):
@@ -246,7 +263,7 @@ class CatalogTests(unittest.TestCase):
         self.now += engines.TTL
         choice, _ = self.catalog.prepare(self.saved.append)
         self.assertEqual(choice['effort'], 'deep')
-        self.assertEqual(choice['notice'], "Motet used deep because Orbit doesn't offer Quick.")
+        self.assertEqual(choice['notice'], "Motet used Deep because Orbit doesn't offer Quick.")
 
     def test_model_without_effort_omits_it_and_unknown_level_refused(self):
         self.choose()
@@ -376,7 +393,7 @@ class CatalogTests(unittest.TestCase):
              patch.object(server, 'anthropic_request', return_value=(response, '')):
             row = server.engine_api_catalog()[0]
             self.assertEqual(row['efforts'], ['gentle', 'deep'])
-            self.assertEqual(row['effort_labels'], {'gentle': 'Gentle', 'deep': 'deep'})
+            self.assertEqual(row['effort_labels'], {'gentle': 'Gentle', 'deep': 'Deep'})
 
     def test_same_or_earlier_reset_cannot_repeat_automatic_attempt(self):
         self.choose()
@@ -932,6 +949,78 @@ class OfficerEngineTests(unittest.TestCase):
                 server.load_officer_model()
                 self.assertEqual(server.ENGINE_CHOICE, old)
 
+    def test_loads_pre_change_choice_with_spelled_effort_label(self):
+        old = dict(self.manager.choice, effort='xhigh', effort_label='xhigh', effort_order=['steady', 'xhigh'],
+                   notice="Motet used xhigh because Orbit doesn't offer max.")
+        server.save_officer_model(old)            # written without the marker, as before the spelling rule
+        server.load_officer_model()
+        # The label is respelled and a pending notice saved before the rule (it may name raw ids) is dropped.
+        self.assertEqual(server.ENGINE_CHOICE, dict(old, effort_label='Extra High', notice=''))
+
+    def test_pre_change_notice_is_dropped_even_with_a_provider_label(self):
+        old = dict(self.manager.choice, effort='quick', effort_label='Quick', effort_order=['quick', 'xhigh'],
+                   notice="Motet used Quick because Orbit doesn't offer xhigh.")
+        server.save_officer_model(old)
+        server.load_officer_model()
+        self.assertEqual(server.ENGINE_CHOICE, dict(old, notice=''))
+
+    def test_large_saved_choice_with_marker_survives_restart(self):
+        levels = ['level%02d%s' % (i, 'x' * 110) for i in range(32)]
+        choice = dict(self.manager.choice, effort=levels[0], effort_order=levels,
+                      effort_label=engines.effort_label(levels[0]), notice='n' * 800)
+        self.assertGreater(len(json.dumps({'schema_version': 3, 'choice': dict(choice, labels_spelled=True)}).encode()), 4096)
+        server.save_engine_choice(choice)
+        server.load_officer_model()
+        self.assertEqual(server.ENGINE_CHOICE, choice)
+
+    def test_choice_with_merged_order_over_32_levels_reloads(self):
+        first = ['a%02d' % i for i in range(32)]
+        second = ['b%02d' % i for i in range(32)]
+        self.provider.catalog.return_value = [dict(rows(first)[0]), dict(rows(second)[0], id='fictional-lark', display_name='Lark')]
+        self.now += engines.TTL
+        choice = self.manager.select('claude', 'fictional-orbit', first[0], server.save_engine_choice, intent='effort')
+        self.assertGreater(len(choice['effort_order']), 32)
+        server.load_officer_model()
+        self.assertEqual(server.ENGINE_CHOICE, choice)
+        # Effort resolution after the reload still works with the long saved order: switch to the other model.
+        self.manager.choice = server.ENGINE_CHOICE
+        switched = self.manager.select('claude', 'fictional-lark', first[0], server.save_engine_choice, intent='model')
+        self.assertEqual(switched['model'], 'fictional-lark')
+        self.assertIn(switched['effort'], second)
+
+    def test_new_choice_keeps_its_pending_notice_across_reload(self):
+        choice = dict(self.manager.choice, notice="Motet used Steady because Orbit doesn't offer Deep.")
+        server.save_engine_choice(choice)
+        server.load_officer_model()
+        self.assertEqual(server.ENGINE_CHOICE, choice)
+
+    def test_oversized_saved_notice_is_refused_before_any_clearing(self):
+        old = dict(self.manager.choice, effort='xhigh', effort_label='xhigh', effort_order=['xhigh'], notice='n' * 801)
+        server.save_officer_model(old)
+        server.load_officer_model()
+        self.assertIsNone(server.ENGINE_CHOICE)
+
+    def test_number_only_effort_ids_are_shown_as_sent(self):
+        self.assertEqual(engines.effort_label('123'), '123')
+        self.assertEqual(engines.effort_label('level_2'), 'Level 2')
+
+    def test_notice_spells_raw_effort_label_from_pre_change_choice(self):
+        self.manager.choice.update(effort='xhigh', effort_label='xhigh', effort_order=['steady', 'xhigh'])
+        self.provider.catalog.return_value = rows(['steady'])
+        self.now += engines.TTL
+        choice, _ = self.manager.prepare(server.save_engine_choice)
+        self.assertEqual(choice['notice'], "Motet used Steady because Orbit doesn't offer Extra High.")
+
+    def test_long_generated_effort_label_survives_restart(self):
+        level = 'x' + 'a' * 199
+        self.provider.catalog.return_value = rows([level])
+        self.now += engines.TTL
+        choice = self.manager.select('claude', 'fictional-orbit', level, server.save_engine_choice, intent='effort')
+        self.assertEqual(choice['effort'], level)
+        self.assertEqual(choice['effort_label'], 'Extra A' + 'a' * 193)
+        server.load_officer_model()
+        self.assertEqual(server.ENGINE_CHOICE, choice)
+
     def test_unadjusted_post_announces_server_selected_effort_once(self):
         self.manager.choice.update(effort='deep', effort_label='Thorough')
         self.provider.catalog.return_value = rows() + [
@@ -976,7 +1065,7 @@ class OfficerEngineTests(unittest.TestCase):
                 out = self.read_engines()[1]
                 self.assertEqual(out['choice']['source'], 'api')
                 self.assertEqual(out['choice']['effort'], expected)
-                self.assertEqual(out['choice']['effort_label'], 'Automatic' if model == server.AUTOMATIC else expected)
+                self.assertEqual(out['choice']['effort_label'], 'Automatic' if model == server.AUTOMATIC else (expected and expected.capitalize()))
 
     def test_effort_notice_once_after_successful_publication(self):
         self.manager.choice['notice'] = 'The effort is now steady.'

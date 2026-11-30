@@ -5633,8 +5633,8 @@ function officerEngineSelected(){
   const state=missing?'no_longer_offered':reading?.state||'running';
   const name=automatic?'Automatic by job':(state==='no_longer_offered'&&c?.display_name)||row?.display_name||
     (source==='api'&&id===OMODEL.selected&&OMODEL.name)||c?.display_name||id||officerModelDisplayName();
-  return {source,model:id,row,name,effort:c?.effort??null,effortLabel:c?.effort_label||
-    (automatic?'Automatic':row&&state!=='no_longer_offered'?officerEngineLabel(row,c?.effort):''),legacy:c?.legacy,state,reason:reading?.reason||''};
+  const effortLabel=automatic?'Automatic':row?officerEngineLabel(row,c?.effort):c?.effort_label||'';
+  return {source,model:id,row,name,effort:c?.effort??null,effortLabel,legacy:c?.legacy,state,reason:reading?.reason||''};
 }
 function officerEngineStopped(){if(typeof OENGINE==='undefined'||OENGINE.key!==KEY)return false;return ['cant_run','no_longer_offered'].includes(officerEngineSelected().state);}
 function officerEngineLabel(row,level){return typeof level==='string'?(row?.effort_labels?.[level]||''):'';}

@@ -703,7 +703,7 @@ class CodexOfficerTests(unittest.TestCase):
             return {'result': 'Fictional answer.'}
         out = self.ask(run)
         self.assertEqual(choices[0]['effort'], 'gentle')
-        self.assertTrue(out['text'].startswith("Motet used gentle because Orbit doesn't offer steady."))
+        self.assertTrue(out['text'].startswith("Motet used Gentle because Orbit doesn't offer Steady."))
         self.assertNotIn('Motet used', self.ask(run)['text'])
 
     def test_unknown_effort_cannot_reach_program(self):

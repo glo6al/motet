@@ -131,7 +131,7 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   const h=harness(),v=catalog();v.choice.display_name='Retained Orbit';v.sources.north.state='no_longer_offered';v.sources.north.reason_code='model_removed';
   await h.ready(v);assert.equal(h.node('#ofModelButton').textContent,'Retained Orbit no longer offered');
   assert.equal(h.node('#ofModelButton').querySelector('.of-model-dot').getAttribute('aria-label'),'No longer offered');
-  assert.equal(h.find('effort').textContent,'Effort');
+  assert.equal(h.find('effort').textContent,'EffortDeep');
   assert(!h.find('north:n1'));assert(h.find('north:n2'));h.activate('more');assert(!h.find('north:n1'));
   v.sources.north.models.shift();v.choice.effort_label='Retained Deep';
   await h.api.officerEngineApply(v);assert.equal(h.find('effort').textContent,'EffortRetained Deep');assert(h.find('effort').disabled);
@@ -154,12 +154,14 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
  });
  await test('effort rows and caption use server labels and legacy API effort',async()=>{
   const h=harness(),v=catalog(),row=v.sources.north.models[0];
-  row.efforts=['gentle','unlabelled','xhigh'];row.effort_labels={gentle:'Gentle',unlabelled:'unlabelled',xhigh:'Extra high'};row.default_effort='gentle';v.choice.effort='xhigh';
-  await h.ready(v);assert.equal(h.node('#ofModelButton').textContent,'Orbit Extra high');
-  h.activate('effort');assert.equal(h.find('effort:xhigh').textContent,'Extra high');assert.equal(h.find('effort:unlabelled').textContent,'unlabelled');
+  row.efforts=['gentle','unlabelled','xhigh'];row.effort_labels={gentle:'Gentle',unlabelled:'unlabelled',xhigh:'Extra High'};row.default_effort='gentle';
+  Object.assign(v.choice,{effort:'xhigh',effort_label:'xhigh'});
+  await h.ready(v);assert.equal(h.node('#ofModelButton').textContent,'Orbit Extra High');
+  h.activate('effort');assert.equal(h.find('effort:xhigh').textContent,'Extra High');assert.equal(h.find('effort:unlabelled').textContent,'unlabelled');
   h.activate('effort');
+  Object.assign(v.sources.api.models[0],{efforts:['low'],effort_labels:{low:'Low'},default_effort:'low'});
   v.choice={source:'api',model:'api1',display_name:'Meadow',effort:'low',effort_label:'low',legacy:true};
-  await h.api.officerEngineApply(v);assert.equal(h.node('#ofModelButton').textContent,'Meadow low');assert.equal(h.find('effort').textContent,'Effortlow');
+  await h.api.officerEngineApply(v);assert.equal(h.node('#ofModelButton').textContent,'Meadow Low');assert.equal(h.find('effort').textContent,'EffortLow');
   const save=h.activate('north:n1');
   assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'north',model:'n1',effort:null,intent:'model'});
   h.answer(h.requests[0],{},false);await save;

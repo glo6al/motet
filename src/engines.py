@@ -29,6 +29,7 @@ TTL = 180
 POLL_BACKOFF = 30
 PROBE_WAIT = 2.0
 TOOL_CAP = 24
+MAX_EFFORT_LABEL = 200
 MAX_STREAM = 8 * 1024 * 1024
 MAX_INPUT = 8 * 1024 * 1024
 MAX_COMMAND_UNITS = 30000
@@ -106,8 +107,11 @@ def word(value):
     return value
 
 
-def levels(values):
-    if not isinstance(values, list) or len(values) > 32:
+MAX_ORDER_LEVELS = 256        # the merged order across every listed model, saved with the choice and checked on reload
+
+
+def levels(values, limit=32):
+    if not isinstance(values, list) or len(values) > limit:
         raise ValueError('invalid effort list')
     out = [word(v) for v in values]
     if len(set(out)) != len(out):
@@ -116,9 +120,23 @@ def levels(values):
 
 
 def effort_label(level, label=None):
-    if isinstance(label, str) and label.strip() and len(label) <= 200 and not re.search(r'[\x00-\x1f\x7f-\x9f]', label):
+    # A label identical to its id carries no words of its own, so it is spelled like a bare id (the owner wants
+    # "Extra High", not "xhigh"); this also respells labels saved before the spelling rule existed.
+    if (isinstance(label, str) and label.strip() and label != level and len(label) <= MAX_EFFORT_LABEL
+            and not re.search(r'[\x00-\x1f\x7f-\x9f]', label)):
         return label
-    return level
+    if not isinstance(level, str):
+        return level
+    # Parts with no letters (e.g. "123") have no words to spell and are shown as sent.
+    words = []
+    for part in re.split(r'[_\- ]+', level):
+        if not part:
+            continue
+        if part[0] in 'xX' and len(part) >= 4 and part[1:].isalpha():
+            words += ['Extra', part[1:].capitalize()]
+        else:
+            words.append(part.capitalize())
+    return (' '.join(words) or level)[:MAX_EFFORT_LABEL].rstrip()
 
 
 def model_row(model, name, effort, default=None, labels=None):
@@ -166,6 +184,11 @@ def parse_codex(payload):
     return rows
 
 
+def bounded_order(order, own):
+    """The merged order when it fits what a reload accepts; otherwise the chosen model's own list."""
+    return order if len(order) <= MAX_ORDER_LEVELS else list(own)
+
+
 def effort_order(sequences):
     """Merge the provider's ordered lists, including the previous selection's list.
 
@@ -174,7 +197,7 @@ def effort_order(sequences):
     """
     edges, insertion = {}, []
     for seq in sequences:
-        for item in levels(seq):
+        for item in levels(seq, MAX_ORDER_LEVELS):   # a saved merged order can be longer than one model's list
             if item not in edges:
                 edges[item] = set()
                 insertion.append(item)
@@ -229,7 +252,8 @@ def effort_notice(row, selected, previous, previous_label):
     if previous is None or selected == previous:
         return ''
     label = row['effort_labels'].get(selected) or 'Automatic'
-    return f"Motet used {label} because {row['display_name']} doesn't offer {effort_label(previous, previous_label)}."
+    old_label = effort_label(previous, None if previous_label == previous else previous_label)
+    return f"Motet used {label} because {row['display_name']} doesn't offer {old_label}."
 
 
 def environment(source, folder):
@@ -731,7 +755,7 @@ class Catalog:
                     notice = previous.get('notice', '')
                 choice = dict(source=source, model=model, display_name=row['display_name'], effort=selected,
                               effort_label=row['effort_labels'].get(selected),
-                              effort_order=effort_order([r['efforts'] for r in reading['models']]),
+                              effort_order=bounded_order(effort_order([r['efforts'] for r in reading['models']]), row['efforts']),
                               notice=notice)
                 save(choice)
                 self.choice = choice
