@@ -38,6 +38,58 @@ def rows(efforts=None):
     return [engines.model_row('fictional-orbit', 'Orbit', efforts or ['gentle', 'steady', 'deep'])]
 
 
+class EnvironmentTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'POSIX account lookup')
+    def test_posix_account_home_identity_and_provider_isolation(self):
+        import pwd
+        inherited = dict(PATH='/fictional/bin', HOME='/fictional/server-home',
+                         USER='fictional-user', LOGNAME='fictional-login',
+                         ANTHROPIC_API_KEY='secret', OPENAI_API_KEY='secret',
+                         CLAUDE_CODE_OAUTH_TOKEN='secret', ANTHROPIC_AUTH_TOKEN='secret',
+                         ANTHROPIC_BASE_URL='override', OPENAI_BASE_URL='override',
+                         CLAUDE_CONFIG_DIR='/old/claude', CODEX_HOME='/old/codex',
+                         CLAUDECODE='1', OTHER_PROVIDER_SETTING='excluded')
+        account_home = pwd.getpwuid(os.getuid()).pw_dir
+        for source, config in (('claude', 'CLAUDE_CONFIG_DIR'), ('codex', 'CODEX_HOME')):
+            with self.subTest(source=source), patch.dict(os.environ, inherited, clear=True):
+                self.assertEqual(engines.environment(source, '/fictional/engine'),
+                                 dict(PATH='/fictional/bin', HOME=account_home,
+                                      USER='fictional-user', LOGNAME='fictional-login',
+                                      **{config: '/fictional/engine'}))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX account lookup')
+    def test_absent_identity_variables_stay_absent(self):
+        import pwd
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(engines.environment('claude', '/fictional/engine'),
+                             dict(HOME=pwd.getpwuid(os.getuid()).pw_dir,
+                                  CLAUDE_CONFIG_DIR='/fictional/engine'))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX account lookup')
+    def test_missing_account_uses_inherited_home(self):
+        for source in ('claude', 'codex'):
+            with self.subTest(source=source), patch('pwd.getpwuid', side_effect=KeyError), \
+                 patch.dict(os.environ, {'HOME': '/fictional/inherited'}, clear=True):
+                self.assertEqual(engines.environment(source, '/fictional/engine')['HOME'],
+                                 '/fictional/inherited')
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX account lookup')
+    def test_missing_account_without_home_fails_cleanly(self):
+        for inherited in ({}, {'HOME': ''}):
+            with self.subTest(inherited=inherited), patch('pwd.getpwuid', side_effect=KeyError), \
+                 patch.dict(os.environ, inherited, clear=True), self.assertRaises(engines.EngineFailure) as raised:
+                engines.environment('claude', '/fictional/engine')
+            self.assertEqual(raised.exception.code, 'signed_out')
+
+    def test_windows_environment_unchanged(self):
+        inherited = dict(HOME='/fictional/server-home', USERPROFILE='/fictional/profile',
+                         USER='excluded', LOGNAME='excluded', OPENAI_API_KEY='excluded')
+        with patch.dict(os.environ, inherited, clear=True), patch.object(engines.os, 'name', 'nt'):
+            self.assertEqual(engines.environment('codex', '/fictional/engine'),
+                             dict(HOME='/fictional/server-home', USERPROFILE='/fictional/profile',
+                                  CODEX_HOME='/fictional/engine'))
+
+
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.provider = Mock()
@@ -461,6 +513,61 @@ class RunTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'tools_refused')
         self.assertEqual(self.keys.runs, {})
         self.assertEqual(len(self.usage), 1)
+
+    def test_structured_output_startup_allowed_with_schema(self):
+        out = self.run_fake('structured-output')
+        self.assertEqual(out['subtype'], 'success')
+        self.assertIn('--json-schema', out['launch_probe']['args'])
+        self.assertEqual(self.keys.runs, {})
+
+    def test_structured_output_refused_without_schema_flag(self):
+        proc = Mock()
+        proc.receive.return_value = fixture('claude-structured-init.json')
+        def launch(argv, *args, **kwargs):
+            index = argv.index('--json-schema')
+            del argv[index:index + 2]
+            return proc
+        with patch.object(engines, 'Process', side_effect=launch), self.assertRaises(engines.EngineFailure) as raised:
+            self.run_fake()
+        self.assertEqual(raised.exception.code, 'tools_refused')
+        self.assertEqual(self.keys.runs, {})
+        proc.close.assert_called_once()
+
+    def test_structured_output_does_not_allow_other_extras_or_missing_motet(self):
+        for roster in (['StructuredOutput', 'mcp__motet__room_snapshot', 'Bash'], ['StructuredOutput']):
+            init = dict(fixture('claude-structured-init.json'), tools=roster)
+            proc = Mock()
+            proc.receive.return_value = init
+            with self.subTest(roster=roster), patch.object(engines, 'Process', return_value=proc), \
+                 self.assertRaises(engines.EngineFailure) as raised:
+                self.run_fake()
+            self.assertEqual(raised.exception.code, 'tools_refused')
+
+    def test_codex_status_matches_stderr_only(self):
+        provider = engines.Provider('codex', 'fictional-codex', str(self.home))
+        status = 'Logged in using ChatGPT'
+        for code, out, err, expected in (
+                (0, '', status + '\n', None),
+                (0, 'fictional diagnostic', status, None),
+                (0, status, '', 'not_subscription'),
+                (0, '', status + ' extra', 'not_subscription'),
+                (0, '', 'Logged in using an API key', 'not_subscription'),
+                (1, '', status, 'signed_out')):
+            with self.subTest(code=code, out=out, err=err), patch.object(
+                    engines, 'short_command', side_effect=[(0, '0.167.0', ''), (code, out, err)]):
+                if expected is None:
+                    provider.check()
+                else:
+                    with self.assertRaises(engines.EngineFailure) as raised:
+                        provider.check()
+                    self.assertEqual(raised.exception.code, expected)
+
+    def test_claude_auth_json_on_stderr_is_not_accepted(self):
+        auth = '{"loggedIn":true,"authMethod":"claude.ai"}'
+        with patch.object(engines, 'short_command', side_effect=[(0, '2.1.323', ''), (0, '', auth)]), \
+             self.assertRaises(engines.EngineFailure) as raised:
+            self.provider.check()
+        self.assertEqual(raised.exception.code, 'signed_out')
 
     def test_timeout_kills_process_and_revokes_key(self):
         with self.assertRaises(engines.EngineFailure) as raised:

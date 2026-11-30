@@ -211,6 +211,15 @@ def environment(source, folder):
     env = {k: v for k, v in os.environ.items() if k in (
         'PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
         'LANG', 'LC_ALL', 'LC_CTYPE', 'COMSPEC', 'PATHEXT')}
+    if os.name == 'posix':
+        import pwd
+        env.update({k: os.environ[k] for k in ('USER', 'LOGNAME') if k in os.environ})
+        # Login-keychain authentication needs the account home, not a server override.
+        try:
+            env['HOME'] = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            if not env.get('HOME'):
+                raise EngineFailure('signed_out') from None
     env['CLAUDE_CONFIG_DIR' if source == 'claude' else 'CODEX_HOME'] = folder
     return env
 
@@ -423,7 +432,7 @@ class Provider:
                 if auth.get('authMethod') != 'claude.ai':
                     raise EngineFailure('not_subscription')
             else:
-                status = (out + err).strip()
+                status = err.strip()
                 if code:
                     raise EngineFailure('signed_out')
                 if status != 'Logged in using ChatGPT':
@@ -892,9 +901,12 @@ def run_claude(provider, keys, generation, choice, system, prompt, schema, tools
                         break
                     if event.get('type') == 'system' and event.get('subtype') == 'init':
                         expected = {'mcp__motet__' + t['name'] for t in tools}
+                        # Claude adds this built-in to return a schema-bound answer.
+                        optional = {'StructuredOutput'} if '--json-schema' in argv else set()
                         servers = event.get('mcp_servers')
                         if (roster or not isinstance(event.get('tools'), list)
-                                or not all(isinstance(t, str) for t in event['tools']) or set(event['tools']) != expected
+                                or not all(isinstance(t, str) for t in event['tools'])
+                                or set(event['tools']) - optional != expected
                                 or not isinstance(servers, list) or len(servers) != 1
                                 or not isinstance(servers[0], dict)
                                 or servers[0].get('name') != 'motet' or servers[0].get('status') != 'connected'

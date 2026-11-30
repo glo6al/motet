@@ -18,7 +18,7 @@ if '--version' in args:
 elif args[:2] == ['auth', 'status']:
     emit({'loggedIn': True, 'authMethod': 'claude.ai'})
 elif args[:2] == ['login', 'status']:
-    print('Logged in using ChatGPT')
+    print('Logged in using ChatGPT', file=sys.stderr)
 elif '--help' in args:
     print((FIXTURES / 'claude-2.1.323-help.txt').read_text())
 elif '--input-format' in args and '--allowedTools' not in args:
@@ -39,6 +39,8 @@ else:
     init['tools'] = args[args.index('--allowedTools') + 1].split(',')
     request = json.loads(sys.stdin.readline())
     mode = request['message']['content']
+    if mode == 'structured-output':
+        init = fixture('claude-structured-init.json')
     stdin_tail = sys.stdin.read()
     system_path = Path(args[args.index('--system-prompt-file') + 1])
     system_text = system_path.read_text()

@@ -142,6 +142,8 @@ Owner questions can use a saved Claude engine choice. Codex only supplies its mo
 
 Set `MOTET_CLAUDE_ENGINE_FOLDER` or `MOTET_CODEX_ENGINE_FOLDER` to an absolute path for a separate, signed-in engine profile. Set the matching `MOTET_CLAUDE_ENGINE_BINARY` or `MOTET_CODEX_ENGINE_BINARY` to select the program. Motet asks that program about sign-in. It does not inspect the profile files. The version checks require Claude Code 2.1.323 and Codex 0.167.0.
 
+On POSIX, engine processes use the operating-system account's home as `HOME` and inherit `USER` and `LOGNAME` when present for saved sign-in; `CLAUDE_CONFIG_DIR` / `CODEX_HOME` still select the engine folder, and Windows behavior is unchanged.
+
 These server endpoints require owner authentication:
 
 - `GET /officer/engines` returns model lists, their last successful reading times, the saved choice and any stop reason. `reset_at` is a validated allowance reset time in Unix seconds. The reason shown to the owner uses local time, with a date if needed. `generation` is a counter that changes when the owner changes the model choice. It prevents an old run from publishing after a new choice. A completed background answer appears once in `answer`, after the server checks that it is still safe to show.
