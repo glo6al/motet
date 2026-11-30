@@ -2981,6 +2981,41 @@ html.workspace[data-theme=original] :is(#workspaceControlsDialog,#workspaceNavDi
 html.workspace[data-theme=original] #agDialog:focus-visible{outline:1px solid rgb(232,233,236);outline-offset:-3px}
 html.workspace[data-theme=original] #workspaceSettingsModel #ofModelRetry:focus-visible{outline-color:rgb(232,233,236)}
 html.workspace[data-theme=original] .st.idle>.flag.r:has(:focus-visible){opacity:1}
+/* Live model picker: shared by the composer and Settings. */
+:root{--model-ink:var(--ink);--model-mute:var(--mute);--model-effort:#9da3ae;--model-panel:var(--panel);--model-line:var(--line);--model-rule:var(--line);--model-hover:var(--action-hover);--model-stop:#ffb68c;--model-dot:#ef8d55;--model-spin:#91b3ff}
+html[data-theme=neutral]{--model-ink:#1c1b19;--model-mute:#66635d;--model-effort:#8f8c85;--model-panel:#fff;--model-line:#d9d9d9;--model-rule:#e9e7e2;--model-hover:#f1efea;--model-stop:#9b4b16;--model-dot:#b8430a;--model-spin:#2459d6;--model-retry-underline:#c9c6be}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu{box-sizing:border-box;width:280px;max-width:calc(100vw - 40px);max-height:none;overflow:visible;padding:6px;border:1px solid var(--model-line);border-radius:10px;background:var(--model-panel);color:var(--model-ink)}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu[hidden],html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelOptions[hidden],html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelFlyout[hidden]{display:none}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelOptions{display:block;max-height:var(--of-model-height,420px);overflow:auto;overscroll-behavior:contain}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row{display:flex;align-items:center;gap:10px;box-sizing:border-box;width:100%;min-height:34px;padding:7px 10px;margin:0;border:0;border-radius:8px;background:transparent;box-shadow:none;color:var(--model-ink);font:400 14px/20px system-ui;text-transform:none;letter-spacing:0;text-align:left;white-space:nowrap}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row::before{display:none}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row[aria-pressed=true]{background:transparent;font-weight:400;color:var(--model-ink)}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row:not(:disabled):hover,html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row[aria-expanded=true]{background:var(--model-hover)}
+#ofModelMenu .of-model-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#ofModelMenu .of-model-value{font:400 13px/20px system-ui;color:var(--model-mute);max-width:60%;overflow:hidden;text-overflow:ellipsis}
+#ofModelMenu .of-model-key{width:16px;height:16px;flex:none;display:flex;color:inherit}
+#ofModelMenu [aria-expanded]>.of-model-key{color:var(--model-mute)}
+#ofModelMenu .of-model-rule{height:1px;background:var(--model-rule);margin:5px 10px}
+#ofModelMenu .of-model-reason{display:flex;align-items:baseline;gap:10px;padding:0 10px 7px;margin-top:-6px;font:400 12.5px/18px system-ui;color:var(--model-stop)}
+#ofModelMenu .of-model-reason>span{min-width:0;overflow-wrap:anywhere}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-retry{display:inline;width:auto;min-height:18px;padding:0;border:0;background:transparent;color:var(--model-mute);font:500 12.5px/18px system-ui;text-transform:none;letter-spacing:0;white-space:nowrap;text-decoration:underline;text-decoration-color:var(--model-retry-underline,var(--model-line));text-underline-offset:3px}
+#ofModelPicker .of-model-dot{display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;background:var(--model-dot)}
+#ofModelMenu .of-model-dot{margin:0 2px}
+#ofModelPicker .of-model-spinner{display:inline-block;box-sizing:border-box;flex:none;width:10px;height:10px;border:1.5px solid var(--model-spin);border-right-color:transparent;border-radius:50%;animation:workspace-spin 1.1s linear infinite}
+#ofModelButton .of-model-dot{width:7px;height:7px;margin-right:7px;vertical-align:1px}
+#ofModelButton .of-model-effort{color:var(--model-effort)}
+#ofModelButton .of-model-stopped{color:var(--model-stop)}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelFlyout{position:absolute;left:calc(100% + 5px);bottom:-1px;width:176px;box-sizing:border-box;padding:6px;border:1px solid var(--model-line);border-radius:10px;background:var(--model-panel);max-height:420px;overflow:auto;overscroll-behavior:contain}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-back{font-weight:600}
+#ofModelMenu .of-model-back>.of-model-key:first-child{color:var(--model-mute)}
+html.workspace #workspaceControlsBody #ofModelPicker #ofModelMenu:not([hidden]){position:relative;width:280px;max-width:100%;padding:6px}
+html.workspace #workspaceControlsBody #ofModelPicker #ofModelOptions{gap:0}
+html.workspace body:not(.stepped):not(.workspace-officer-desk) #officer[data-workspace-composer] #ofRow>#ofModelPicker{max-width:calc(100% - 100px)}
+html #officer[data-engine-stopped=true] #ofSend{opacity:.35}
+@media(max-width:599px){html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelFlyout{display:none}}
+@media(prefers-reduced-motion:reduce){#ofModelPicker .of-model-spinner{animation:none}}
+/* End live model picker. */
+
 </style>
 </head>
 <body>
@@ -3036,7 +3071,7 @@ html.workspace[data-theme=original] .st.idle>.flag.r:has(:focus-visible){opacity
 <div id="deskT" hidden><span class="lbl">Chain of command</span><div id="crumb"></div><div id="deskChainTools"><button type="button" data-drawer="facts" aria-controls="deskFacts" aria-expanded="false">Details</button><span class="theme-choices" role="group" aria-label="Visual theme"><button type="button" data-theme="original" aria-pressed="true">Original</button><button type="button" data-theme="neutral" aria-pressed="false">Neutral</button></span></div></div>
 <div id="deskB" class="hud" hidden><div class="in"><div id="bay"><div id="bayH"><button data-pg="-1" aria-label="Previous panel">‹</button><span id="bayT"></span><button id="bayN" hidden></button><span id="bayD"></span><button data-pg="1" aria-label="Next panel">›</button></div><div id="fleet"></div></div><div id="badge"></div></div></div>
 <div id="empty" hidden></div>
-<span id="officerHome" hidden></span><div id="officer" class="hud fold" role="region" aria-label="Motet"><div class="in"><button id="ofB" aria-expanded="false" aria-controls="ofBody" title="Motet: ask about the stage, in plain English"><span class="lamp"></span><b>Motet</b><i id="ofSt">listening</i><u id="ofLine"></u><s>▴</s></button><div id="ofBody"><div id="ofContext"><div id="ofScope" role="group" aria-label="Motet question scope"><button type="button" data-scope="station" aria-pressed="false">Station</button><button type="button" data-scope="room" aria-pressed="true" aria-label="Whole stage">Stage</button></div><div id="ofTarget"><b id="ofSubject">Whole stage</b><span id="ofProgress" role="status" hidden>Ready</span></div></div><div id="ofLog" role="log" aria-label="Conversation history"></div><div id="ofTools"><details id="ofSuggestions"><summary>Suggestions ▾</summary><div id="ofQuick"><button data-q="What did I miss?">What did I miss?</button><button data-q="Is anything stuck?">Anything stuck?</button><button data-q="Who is waiting on me?">Who is waiting on me?</button></div></details><div id="nativeCheckArea"><button type="button" id="nativeCheck">Check for questions</button><small id="nativeCheckStatus" role="status" hidden></small></div></div><section id="responseCard" aria-label="Agent request" hidden><header><div><b id="responseTitle"></b><small id="responseAgent"></small></div><button type="button" id="responseToggle" aria-expanded="true" aria-controls="responseBody" aria-label="Collapse request">⌄</button></header><div id="responseBody"><pre id="responseEvidence" tabindex="0" aria-label="Request details"></pre><div id="responseActions"><span id="responseDecisions"><button type="button" class="response-allow" disabled>Allow</button><button type="button" class="response-deny" disabled>Deny</button></span><button type="button" id="responseOpenApp">Answer in app ↗</button><button type="button" id="responseDismiss" hidden>Dismiss notice</button></div><small id="responseNote" role="status"></small></div></section><section id="nativeCard" aria-label="Questions from app" tabindex="0" hidden><header><b>Questions from app</b><button type="button" id="nativeRefresh">Refresh</button></header><p id="nativeStatus" role="status"></p><small id="nativeRequestStatus"></small><div id="nativeQuestions"></div><button type="button" id="nativeOpenApp">Answer in app ↗</button></section><div id="ofAddress"><div id="recipient" role="group" aria-label="Message recipient"><span>TO</span><button type="button" data-recipient="watch" aria-pressed="true">Motet</button><button type="button" data-recipient="agent" aria-pressed="false" aria-expanded="false" aria-controls="cuAgentChoices">Choose agent</button><div id="cuAgentChoices" role="group" aria-label="Choose message recipient agent" hidden></div></div><div id="cuAgentPicker" hidden><button id="cuChooseAgent" type="button" tabindex="-1" aria-hidden="true" hidden>Choose agent</button></div><div id="ofModelPicker"><button id="ofModelButton" type="button" aria-expanded="false" aria-controls="ofModelMenu" aria-label="Motet model">Choose model ▾</button><div id="ofModelMenu" role="group" aria-label="Motet model choices" hidden><p id="ofModelStatus" role="status"></p><div id="ofModelOptions"></div><button id="ofModelRetry" type="button" hidden>Retry</button><small>Applies to the next Motet question.</small></div></div></div><div id="ofRow"><div id="ofCompose"><section id="pendingQueue" aria-label="Pending messages" hidden><div id="pendingQueueHeading"><div id="pendingQueueTitle" role="status"></div><button type="button" id="pendingQueueDismissAll" title="Hide these notices; messages are not canceled." hidden>Dismiss all</button></div><div id="pendingQueueList"></div></section><textarea id="ofIn" rows="2" placeholder="Ask about the stage…" autocomplete="off" maxlength="4000"></textarea></div><button id="ofSend">Ask Motet</button></div><div id="sendHint"></div><section id="claudeSetup" aria-label="Claude connection" hidden><p id="claudeConnectNote" role="status"></p><button id="claudeConnect" type="button">Set up Claude</button> <button id="claudeRevoke" type="button" hidden>Disconnect automatic Claude connections</button><code id="claudeConnectCommand" tabindex="0" hidden></code><a id="claudeSetupHelp" href="https://github.com/glo6al/motet/tree/main/integrations/claude-mod#install-once-for-your-user-account" target="_blank" rel="noopener noreferrer">One-time installation instructions ↗</a></section></div></div></div>
+<span id="officerHome" hidden></span><div id="officer" class="hud fold" role="region" aria-label="Motet"><div class="in"><button id="ofB" aria-expanded="false" aria-controls="ofBody" title="Motet: ask about the stage, in plain English"><span class="lamp"></span><b>Motet</b><i id="ofSt">listening</i><u id="ofLine"></u><s>▴</s></button><div id="ofBody"><div id="ofContext"><div id="ofScope" role="group" aria-label="Motet question scope"><button type="button" data-scope="station" aria-pressed="false">Station</button><button type="button" data-scope="room" aria-pressed="true" aria-label="Whole stage">Stage</button></div><div id="ofTarget"><b id="ofSubject">Whole stage</b><span id="ofProgress" role="status" hidden>Ready</span></div></div><div id="ofLog" role="log" aria-label="Conversation history"></div><div id="ofTools"><details id="ofSuggestions"><summary>Suggestions ▾</summary><div id="ofQuick"><button data-q="What did I miss?">What did I miss?</button><button data-q="Is anything stuck?">Anything stuck?</button><button data-q="Who is waiting on me?">Who is waiting on me?</button></div></details><div id="nativeCheckArea"><button type="button" id="nativeCheck">Check for questions</button><small id="nativeCheckStatus" role="status" hidden></small></div></div><section id="responseCard" aria-label="Agent request" hidden><header><div><b id="responseTitle"></b><small id="responseAgent"></small></div><button type="button" id="responseToggle" aria-expanded="true" aria-controls="responseBody" aria-label="Collapse request">⌄</button></header><div id="responseBody"><pre id="responseEvidence" tabindex="0" aria-label="Request details"></pre><div id="responseActions"><span id="responseDecisions"><button type="button" class="response-allow" disabled>Allow</button><button type="button" class="response-deny" disabled>Deny</button></span><button type="button" id="responseOpenApp">Answer in app ↗</button><button type="button" id="responseDismiss" hidden>Dismiss notice</button></div><small id="responseNote" role="status"></small></div></section><section id="nativeCard" aria-label="Questions from app" tabindex="0" hidden><header><b>Questions from app</b><button type="button" id="nativeRefresh">Refresh</button></header><p id="nativeStatus" role="status"></p><small id="nativeRequestStatus"></small><div id="nativeQuestions"></div><button type="button" id="nativeOpenApp">Answer in app ↗</button></section><div id="ofAddress"><div id="recipient" role="group" aria-label="Message recipient"><span>TO</span><button type="button" data-recipient="watch" aria-pressed="true">Motet</button><button type="button" data-recipient="agent" aria-pressed="false" aria-expanded="false" aria-controls="cuAgentChoices">Choose agent</button><div id="cuAgentChoices" role="group" aria-label="Choose message recipient agent" hidden></div></div><div id="cuAgentPicker" hidden><button id="cuChooseAgent" type="button" tabindex="-1" aria-hidden="true" hidden>Choose agent</button></div><div id="ofModelPicker"><button id="ofModelButton" type="button" aria-expanded="false" aria-controls="ofModelMenu" aria-label="Motet model">Choose model ▾</button><div id="ofModelMenu" role="group" aria-label="Motet model choices" hidden><div id="ofModelOptions"></div><div id="ofModelFlyout" role="group" aria-label="Model options" hidden></div></div></div></div><div id="ofRow"><div id="ofCompose"><section id="pendingQueue" aria-label="Pending messages" hidden><div id="pendingQueueHeading"><div id="pendingQueueTitle" role="status"></div><button type="button" id="pendingQueueDismissAll" title="Hide these notices; messages are not canceled." hidden>Dismiss all</button></div><div id="pendingQueueList"></div></section><textarea id="ofIn" rows="2" placeholder="Ask about the stage…" autocomplete="off" maxlength="4000"></textarea></div><button id="ofSend">Ask Motet</button></div><div id="sendHint"></div><section id="claudeSetup" aria-label="Claude connection" hidden><p id="claudeConnectNote" role="status"></p><button id="claudeConnect" type="button">Set up Claude</button> <button id="claudeRevoke" type="button" hidden>Disconnect automatic Claude connections</button><code id="claudeConnectCommand" tabindex="0" hidden></code><a id="claudeSetupHelp" href="https://github.com/glo6al/motet/tree/main/integrations/claude-mod#install-once-for-your-user-account" target="_blank" rel="noopener noreferrer">One-time installation instructions ↗</a></section></div></div></div>
 <div id="lock" hidden><div class="workspace-lock-card"><img src="/static/watch-lookout-lockup.svg?v=motet2" alt=""><h1>Motet is locked</h1>This window has no key. Press Unlock and the server will open a new tab in your default browser with the stage unlocked. The key is kept on this computer in <code>~/.live-room/key</code> and is never sent to a window that merely asks for it.<br><button id="unlock">Unlock</button><br><span id="lockMsg"></span></div></div>
 
 <script>
@@ -5549,28 +5584,249 @@ function cuSendReason(id){
   return 'Checking messaging availability…';
 }
 /* Officer model picker: only the server's saved WATCH choice, never a native agent setting. */
-const OMODEL={signature:'',key:'',token:0,attempted:false,loading:false,saving:false,available:false,complete:false,models:[],selected:'',name:'',error:''};
+const OMODEL={signature:'',key:'',token:0,loading:false,saving:false,available:false,complete:false,models:[],selected:'',name:'',error:''};
 function officerModelVisible(){return (typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())||OFUI.recipient==='watch'&&(OFUI.docked||!ofEl.classList.contains('fold'))}
-function officerModelContext(){const signature=JSON.stringify([KEY,OFUI.epoch,OFUI.recipient,officerModelVisible()]);if(signature!==OMODEL.signature){if(KEY!==OMODEL.key){OMODEL.selected='';OMODEL.name=''}OMODEL.key=KEY;OMODEL.signature=signature;OMODEL.token++;OMODEL.attempted=false;OMODEL.loading=false;OMODEL.models=[];OMODEL.available=false;OMODEL.error='';$('#ofModelMenu').hidden=true}officerModelPaint()}
+function officerModelContext(){const signature=JSON.stringify([KEY,OFUI.epoch,OFUI.recipient,officerModelVisible()]);if(signature!==OMODEL.signature){if(KEY!==OMODEL.key){OMODEL.selected='';OMODEL.name=''}OMODEL.key=KEY;OMODEL.signature=signature;OMODEL.token++;OMODEL.loading=false;OMODEL.models=[];OMODEL.available=false;OMODEL.complete=false;OMODEL.error='';$('#ofModelMenu').hidden=true}officerModelPaint()}
 function officerModelValue(value){if(!value||typeof value.available!=='boolean'||typeof value.complete!=='boolean'||!Array.isArray(value.models)||typeof value.selected_model!=='string'||typeof value.selected_name!=='string'||value.models.some(r=>!r||typeof r.id!=='string'||!r.id||typeof r.display_name!=='string'||!r.display_name)||new Set(value.models.map(r=>r.id)).size!==value.models.length)throw Error('Invalid model list.');return value}
-function officerModelDisplayName(){const live=typeof workspaceLiveDocumentsModelDisplay==='function'?workspaceLiveDocumentsModelDisplay():null,proof=OMODEL.displayProof;if(!live)return OMODEL.name;if(live.file)return live.label;if(proof&&proof.key===KEY&&proof.epoch===OFUI.epoch&&proof.signature===OMODEL.signature&&proof.scope===OFUI.scope&&proof.station===cuTarget()&&proof.selected===live.selected)return proof.label;return live.label}
-function officerModelApply(value,selectionConfirmed=true){if(selectionConfirmed&&typeof workspaceLiveDocumentsModelPublished==='function')workspaceLiveDocumentsModelPublished(value.selected_model);if(selectionConfirmed){const selected=value.models.find(model=>model.id===value.selected_model);if(selected)OMODEL.displayProof={key:KEY,epoch:OFUI.epoch,signature:OMODEL.signature,scope:OFUI.scope,station:cuTarget(),selected:selected.id,label:selected.display_name};}OMODEL.models=value.models;OMODEL.available=value.available;OMODEL.complete=value.complete;OMODEL.selected=value.selected_model;OMODEL.name=value.selected_name;OMODEL.error=typeof value.error==='string'?value.error.slice(0,300):''}
-function officerModelPaint(){const displayName=officerModelDisplayName(),host=$('#ofModelPicker'),menu=$('#ofModelMenu'),button=$('#ofModelButton');host.hidden=OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned());if(typeof WSO!=='undefined'&&WSO.active)button.setAttribute('aria-disabled',String(OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())));txt(button,(displayName||'Choose model')+((typeof WSO!=='undefined'&&WSO.active)||(typeof WORKSPACE!=='undefined'&&WORKSPACE)?'':' ▾'));button.title='Motet model: '+(displayName||'Choose model')+' · applies to the next Motet question';button.setAttribute('aria-label','Motet model: '+(displayName||'Choose model')+((typeof WSO!=='undefined'&&WSO.active)||(typeof WORKSPACE!=='undefined'&&WORKSPACE)?' · applies to the next Motet question':''));button.setAttribute('aria-expanded',String(!menu.hidden));if(menu.hidden)return;txt($('#ofModelStatus'),DEMO?'Model selection is unavailable in the demo.':!KEY||claiming||locked?'Unlock the stage to load Motet models.':OMODEL.saving?'Saving model…':OMODEL.loading?'Loading models…':OMODEL.error||(!OMODEL.available?'Models are unavailable. Retry to check again.':!OMODEL.complete?'Model list may be incomplete. Retry to refresh.':'Choose the model for Motet.'));$('#ofModelRetry').hidden=OMODEL.loading||OMODEL.saving||OMODEL.available&&OMODEL.complete&&!OMODEL.error;const list=$('#ofModelOptions'),signature=JSON.stringify([OMODEL.models,OMODEL.selected,OMODEL.loading,OMODEL.saving,OMODEL.available]);if(list.dataset.signature===signature)return;const focused=list.contains(document.activeElement),target=document.activeElement?.dataset?.model;list.dataset.signature=signature;list.replaceChildren();for(const model of OMODEL.models){const b=document.createElement('button');b.type='button';b.dataset.model=model.id;b.textContent=model.display_name;b.setAttribute('aria-pressed',String(model.id===OMODEL.selected));b.disabled=OMODEL.loading||OMODEL.saving||!OMODEL.available;b.onclick=()=>officerModelSave(model.id);list.appendChild(b)}if(focused){const next=[...list.children].find(b=>b.dataset.model===target&&!b.disabled);(next||$('#ofModelButton')).focus()}}
-async function officerModelEnsure(force=false){if(!force&&typeof WORKSPACE!=='undefined'&&WORKSPACE&&typeof document!=='undefined'&&(document.body?.classList.contains('workspace-officer-desk')||document.body?.classList.contains('workspace-officer-desk-opening')))return;if(!force&&typeof WORKSPACE!=='undefined'&&WORKSPACE&&typeof WS!=='undefined'&&(WS.controls?.open||WS.subflow))return;officerModelContext();if(!officerModelVisible()||DEMO||!KEY||claiming||locked||OMODEL.loading||OMODEL.saving||OMODEL.attempted&&!force)return;OMODEL.attempted=true;OMODEL.loading=true;OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;officerModelPaint();try{const response=await fetch('/officer/models',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;if(!response.ok){officerModelApply(value,false);OMODEL.available=false;OMODEL.error=value.error||'Models could not be loaded. Retry.'}else officerModelApply(value)}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature){OMODEL.available=false;OMODEL.error='Models could not be loaded. Retry.'}}finally{if(token===OMODEL.token){OMODEL.loading=false;officerModelPaint()}}}
-async function officerModelSave(id){if(OMODEL.saving||OMODEL.loading||!OMODEL.available||!OMODEL.models.some(r=>r.id===id)||!officerModelVisible())return;OMODEL.saving=true;if(typeof workspaceLiveDocumentsInvalidate==='function')workspaceLiveDocumentsInvalidate('model');OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;officerModelPaint();try{const response=await fetch('/officer/model',{method:'POST',headers:{'Content-Type':'application/json','X-Live-Room-Key':key},body:JSON.stringify({model:id}),signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;officerModelApply(value,response.ok);if(!response.ok)OMODEL.error=value.error||'Model could not be saved. The saved choice is unchanged.';else{OMODEL.error=value.selected_model===id?'':'The server kept the previous model choice.';if(!OMODEL.error&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned()))officerModelClose(true,false)}}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature)OMODEL.error='Saving could not be confirmed. Retry to read the saved choice.'}finally{OMODEL.saving=false;if(typeof workspaceLiveDocumentsModel==='function')workspaceLiveDocumentsModel();if(token===OMODEL.token)officerModelPaint();else if(officerModelVisible()){OMODEL.attempted=false;officerModelEnsure()}}}
-function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate){OMODEL.token++;OMODEL.loading=false;if(!OMODEL.attempted||OMODEL.error)OMODEL.attempted=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus()}
-function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();officerModelClose();return true}
+function officerModelDisplayName(){if(typeof OENGINE!=='undefined'&&OENGINE.key===KEY&&OENGINE.view?.choice)return officerEngineSelected().name;const live=typeof workspaceLiveDocumentsModelDisplay==='function'?workspaceLiveDocumentsModelDisplay():null,proof=OMODEL.displayProof;if(!live)return OMODEL.name;if(live.file)return live.label;if(proof&&proof.key===KEY&&proof.epoch===OFUI.epoch&&proof.signature===OMODEL.signature&&proof.scope===OFUI.scope&&proof.station===cuTarget()&&proof.selected===live.selected)return proof.label;return live.label}
+function officerModelApply(value,selectionConfirmed=true,publish=selectionConfirmed){if(publish&&typeof workspaceLiveDocumentsModelPublished==='function')workspaceLiveDocumentsModelPublished(value.selected_model);if(selectionConfirmed){const selected=value.models.find(model=>model.id===value.selected_model);if(selected)OMODEL.displayProof={key:KEY,epoch:OFUI.epoch,signature:OMODEL.signature,scope:OFUI.scope,station:cuTarget(),selected:selected.id,label:selected.display_name};}OMODEL.models=value.models;OMODEL.available=value.available;OMODEL.complete=value.complete;OMODEL.selected=value.selected_model;OMODEL.name=value.selected_name;OMODEL.error=typeof value.error==='string'?value.error.slice(0,300):''}
+function officerModelPaint(){const displayName=officerModelDisplayName(),host=$('#ofModelPicker'),menu=$('#ofModelMenu'),button=$('#ofModelButton');host.hidden=OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned());if(typeof WSO!=='undefined'&&WSO.active)button.setAttribute('aria-disabled',String(OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())));txt(button,displayName||'Choose model');button.title='Motet model: '+(displayName||'Choose model');button.setAttribute('aria-label',button.title);button.setAttribute('aria-expanded',String(!menu.hidden));if(typeof officerEnginePaint==='function')officerEnginePaint()}
+
+async function officerModelEnsure(afterSave=false){if(!afterSave&&$('#ofModelMenu').hidden)return;officerModelContext();if(!officerModelVisible()||DEMO||!KEY||claiming||locked||OMODEL.loading||OMODEL.saving)return;OMODEL.loading=true;OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;officerModelPaint();try{const response=await fetch('/officer/models',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;if(!response.ok){officerModelApply(value,false);OMODEL.available=false;OMODEL.error=value.error||'Models could not be loaded. Retry.'}else{const engine=typeof OENGINE!=='undefined'?OENGINE.view?.choice:null;const known=engine?.model===value.selected_model;officerModelApply(value,true,!known&&(!afterSave||OMODEL.selected!==value.selected_model))}}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature){OMODEL.available=false;OMODEL.error='Models could not be loaded. Retry.'}}finally{if(token===OMODEL.token){OMODEL.loading=false;officerModelPaint()}}}
+async function officerModelSave(id){if(DEMO||!KEY||locked||claiming||OMODEL.saving||OMODEL.loading||!OMODEL.available||!OMODEL.models.some(r=>r.id===id)||!officerModelVisible())return;OMODEL.saving=true;if(typeof OENGINE!=='undefined'){OENGINE.token++;OENGINE.loading=false;}if(typeof workspaceLiveDocumentsInvalidate==='function')workspaceLiveDocumentsInvalidate('model');OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;let saved=false;officerModelPaint();try{const response=await fetch('/officer/model',{method:'POST',headers:{'Content-Type':'application/json','X-Live-Room-Key':key},body:JSON.stringify({model:id}),signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());saved=response.ok&&value.selected_model===id;if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;officerModelApply(value,response.ok);if(!response.ok)OMODEL.error=value.error||'Model could not be saved. The saved choice is unchanged.';else{OMODEL.error=value.selected_model===id?'':'The server kept the previous model choice.';if(!OMODEL.error&&typeof OENGINE!=='undefined'){if(OENGINE.view)OENGINE.view={...OENGINE.view,choice:null};OENGINE.submenu='';OENGINE.attempted=false;}if(!OMODEL.error&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned()))officerModelClose(true,false)}}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature)OMODEL.error='Saving could not be confirmed. Retry to read the saved choice.'}finally{OMODEL.saving=false;if(typeof workspaceLiveDocumentsModel==='function')workspaceLiveDocumentsModel();if(token===OMODEL.token)officerModelPaint();if(saved&&key===KEY&&officerModelVisible()){if(typeof officerEngineRead==='function')officerEngineRead(true);officerModelEnsure(true)}}}
+function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof OENGINE!=='undefined'){OENGINE.submenu='';OENGINE.error='';}if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate){OMODEL.token++;OMODEL.loading=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus();if(typeof officerEngineSchedule==='function')officerEngineSchedule()}
+function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu);else officerModelClose();return true}
+/* Engine picker state is owner-scoped; the API picker retains its existing save path. */
+const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',timer:null,pending:null,optimistic:null};
+function officerEngineDemoCatalog(){
+  const source=(models,effort_labels,state='running',reason='')=>{
+    const efforts=Object.keys(effort_labels);
+    return {state,reason,models:models.map(([id,display_name])=>({id,display_name,efforts,effort_labels,default_effort:efforts[0]??null}))};
+  };
+  return {generation:0,choice:{source:'orchard',model:'pip',effort:'simmer'},sources:{
+    orchard:source([['pip','Pip'],['quince','Quince'],['bosc','Bosc']],{glance:'Glance',simmer:'Simmer',ponder:'Ponder'}),
+    tidewater:source([['skiff','Skiff'],['shoal','Shoal'],['narrows','Narrows']],{glance:'Glance',chart:'Chart'},'cant_run','Tidewater is out of allowance.'),
+    api:source([['@automatic','Automatic by job'],['wick','Wick'],['glow','Glow'],['beacon','Beacon']],{})
+  }};
+}
+function officerEngineContext(){
+  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',timer:null,pending:null,optimistic:null});}
+  if(DEMO&&!OENGINE.view)OENGINE.view=officerEngineDemoCatalog();
+}
+function officerEngineValue(v){
+  const string=x=>typeof x==='string'&&x.length>0&&x.length<=300;
+  if(!v||!v.sources||typeof v.sources!=='object'||!Number.isSafeInteger(v.generation)||!(v.choice===null||v.choice&&string(v.choice.source)&&string(v.choice.model)&&(v.choice.effort===null||string(v.choice.effort))))throw Error('Invalid engine list.');
+  for(const s of Object.values(v.sources)){
+    if(!s||!Array.isArray(s.models)||!['running','starting','cant_run','no_longer_offered'].includes(s.state)||typeof s.reason!=='string')throw Error('Invalid engine source.');
+    if(s.models.some(m=>!m||!string(m.id)||!string(m.display_name)||!Array.isArray(m.efforts)||m.efforts.some(e=>!string(e))||new Set(m.efforts).size!==m.efforts.length||m.default_effort!=null&&!m.efforts.includes(m.default_effort))||new Set(s.models.map(m=>m.id)).size!==s.models.length)throw Error('Invalid engine models.');
+  }
+  if(v.choice&&!v.sources[v.choice.source])throw Error('Invalid engine choice.');
+  return v;
+}
+function officerEngineSelected(){
+  if(OENGINE.optimistic)return OENGINE.optimistic;
+  const v=OENGINE.view,c=v?.choice;
+  const id=c?.model??OMODEL.selected,source=c?.source||'api',reading=v?.sources[source];
+  const row=reading?.models.find(m=>m.id===id),automatic=id==='@automatic';
+  const missing=!automatic&&!!id&&!row&&(c&&!c.legacy&&!reading.error||
+    source==='api'&&(reading?.read_at!=null&&!reading.error||OMODEL.complete&&!OMODEL.models.some(m=>m.id===id)));
+  const state=missing?'no_longer_offered':reading?.state||'running';
+  const name=automatic?'Automatic by job':(state==='no_longer_offered'&&c?.display_name)||row?.display_name||
+    (source==='api'&&id===OMODEL.selected&&OMODEL.name)||c?.display_name||id||officerModelDisplayName();
+  return {source,model:id,row,name,effort:c?.effort??null,effortLabel:c?.effort_label||
+    (automatic?'Automatic':row&&state!=='no_longer_offered'?officerEngineLabel(row,c?.effort):''),legacy:c?.legacy,state,reason:reading?.reason||''};
+}
+function officerEngineStopped(){if(typeof OENGINE==='undefined'||OENGINE.key!==KEY)return false;return ['cant_run','no_longer_offered'].includes(officerEngineSelected().state);}
+function officerEngineLabel(row,level){return typeof level==='string'?(row?.effort_labels?.[level]||''):'';}
+function officerEngineMark(spin,reason,stoppedLabel='Can’t run'){const n=document.createElement('span');n.className=spin?'of-model-spinner':'of-model-dot';const label=spin?'Starting':stoppedLabel+(reason?': '+reason:'');n.setAttribute('role','img');n.setAttribute('aria-label',label);n.title=label;return n;}
+function officerEngineIcon(kind){const n=document.createElement('span');n.className='of-model-key';n.setAttribute('aria-hidden','true');n.innerHTML='<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="'+({tick:'m3.5 8.5 3 3 6-7',go:'m6 4 4 4-4 4',back:'m10 4-4 4 4 4'}[kind]||'')+'"/></svg>';return n;}
+function officerEngineRule(){const n=document.createElement('div');n.className='of-model-rule';n.setAttribute('role','separator');return n;}
+function officerEngineRow(name,key,action,{value='',selected=false,arrow=false,disabled=false,mark=null}={}){
+  const b=document.createElement('button'),label=document.createElement('span');b.type='button';b.className='of-model-row';b.dataset.pickerKey=key;label.className='of-model-name';label.textContent=name;b.append(label);
+  if(value){const v=document.createElement('span');v.className='of-model-value';v.textContent=value;b.append(v);}
+  if(mark)b.append(mark);b.append(officerEngineIcon(arrow?'go':selected?'tick':''));
+  if(arrow){b.setAttribute('aria-expanded',String(OENGINE.submenu===key));b.setAttribute('aria-controls','ofModelFlyout');}else b.setAttribute('aria-pressed',String(selected));
+  b.disabled=disabled||OMODEL.saving||OENGINE.saving;b.onclick=action;return b;
+}
+function officerEngineModelRow(source,model,selected){
+  const state=OENGINE.view.sources[source],chosen=selected.source===source&&selected.model===model.id,spin=chosen&&selected.state==='starting',reason=state.reason,bad=state.state==='cant_run'&&!!reason&&!spin;
+  const item=document.createElement('div');item.className='of-model-item';
+  item.append(officerEngineRow(model.display_name,source+':'+model.id,()=>officerEngineSave(source,model.id),{selected:chosen,mark:bad?officerEngineMark(false,reason):spin?officerEngineMark(true):null}));
+  if(chosen&&bad){const line=document.createElement('div'),why=document.createElement('span'),retry=document.createElement('button');line.className='of-model-reason';why.textContent=reason;retry.type='button';retry.className='of-model-retry';retry.dataset.pickerKey='retry:'+source;retry.textContent='Try again';retry.disabled=OMODEL.saving||OENGINE.saving;retry.onclick=()=>officerEngineRetry(source);line.append(why,retry);item.append(line);}
+  return item;
+}
+function officerEngineGroups(){
+  const selected=officerEngineSelected(),main=[],more=[];
+  for(const [source,state]of Object.entries(OENGINE.view?.sources||{})){if(source==='api')continue;const models=state.models.filter(m=>source!==selected.source||m.id!==selected.model||selected.state!=='no_longer_offered');const first=models.slice(0,2),chosen=models.find(m=>source===selected.source&&m.id===selected.model);if(chosen&&!first.includes(chosen))first.push(chosen);main.push(...first.map(model=>({source,model})));const rest=models.filter(m=>!first.includes(m));if(rest.length)more.push({source,models:rest});}
+  return {main,more};
+}
+function officerEngineSubmenu(name){
+  const closing=OENGINE.submenu===name;
+  OENGINE.submenu=closing?'':name;officerModelPaint();
+  const menu=$('#ofModelMenu');
+  const next=closing?menu.querySelector('[data-picker-key="'+name+'"]'):
+    (innerWidth<600?$('#ofModelOptions'):$('#ofModelFlyout')).querySelector('button');
+  (next&&!next.disabled?next:$('#ofModelButton')).focus();
+}
+function officerEngineMenuPaint(){
+  const menu=$('#ofModelMenu'),list=$('#ofModelOptions'),fly=$('#ofModelFlyout'),selected=officerEngineSelected(),phone=innerWidth<600,sub=OENGINE.submenu;
+  const signature=JSON.stringify([OENGINE.view?.sources,OENGINE.view?.choice,OMODEL.models,selected.model,selected.name,selected.effortLabel,selected.state,OMODEL.available,OMODEL.saving,OENGINE.saving,OENGINE.error,OENGINE.optimistic,sub,phone]);
+  if(list.dataset.signature!==signature){
+    const focused=menu.contains(document.activeElement),key=document.activeElement?.dataset?.pickerKey,scroll=fly.scrollTop;list.dataset.signature=signature;list.replaceChildren();fly.replaceChildren();fly.hidden=!sub||phone;list.hidden=!!sub&&phone;
+    const {main,more}=officerEngineGroups(),branch=name=>event=>{event.stopPropagation();officerEngineSubmenu(name)};
+    for(const {source,model}of main)list.append(officerEngineModelRow(source,model,selected));
+    list.append(officerEngineRule(),officerEngineRow('Effort','effort',branch('effort'),{value:selected.effortLabel,arrow:true,disabled:!selected.row?.efforts.length||selected.state==='no_longer_offered'}),officerEngineRule(),officerEngineRow('More models','more',branch('more'),{arrow:true,disabled:!more.length}),officerEngineRow('API','api',branch('api'),{value:selected.source==='api'&&selected.model!=='@automatic'?selected.name:'',arrow:true}));
+    if(sub){
+      const target=phone?list:fly;if(phone){list.hidden=false;list.replaceChildren();const back=officerEngineRow(({effort:'Effort',more:'More models',api:'API'})[sub],'back',()=>officerEngineSubmenu(sub));back.classList.add('of-model-back');back.prepend(officerEngineIcon('back'));target.append(back,officerEngineRule());}
+      if(sub==='effort')for(const level of selected.row?.efforts||[])target.append(officerEngineRow(officerEngineLabel(selected.row,level),'effort:'+level,()=>officerEngineSave(selected.source,selected.model,level),{selected:level===selected.effort}));
+      if(sub==='more')more.forEach((group,i)=>{if(i)target.append(officerEngineRule());for(const model of group.models)target.append(officerEngineModelRow(group.source,model,selected));});
+      if(sub==='api'){
+        const models=DEMO?OENGINE.view.sources.api.models:OMODEL.models,disabled=!DEMO&&!OMODEL.available;
+        const row=model=>{
+          const chosen=selected.source==='api'&&selected.model===model.id;
+          return officerEngineRow(model.display_name,'api:'+model.id,()=>{if(!chosen)return DEMO?officerEngineSave('api',model.id):officerModelSave(model.id)},{selected:chosen,disabled});
+        };
+        const automatic=models.find(m=>m.id==='@automatic');
+        if(automatic)target.append(row({...automatic,display_name:'Automatic by job'}),officerEngineRule());
+        for(const model of models)if(model.id!=='@automatic'&&(selected.source!=='api'||selected.state!=='no_longer_offered'||model.id!==selected.model))target.append(row(model));
+      }
+    }
+    if(OENGINE.error){
+      const status=document.createElement('p');status.id='ofModelStatus';status.setAttribute('role','status');status.textContent=OENGINE.error;
+      (sub&&!phone?fly:list).append(status);
+    }
+    fly.scrollTop=scroll;if(focused)([...menu.querySelectorAll('button')].find(b=>b.dataset.pickerKey===key&&!b.disabled)||$('#ofModelButton')).focus({preventScroll:true});
+  }
+  officerEnginePlace();
+}
+function officerEnginePaint(){
+  officerEngineContext();const selected=officerEngineSelected(),button=$('#ofModelButton');
+  if(OENGINE.view?.choice||OMODEL.selected||OENGINE.optimistic){button.replaceChildren();const stopped=['cant_run','no_longer_offered'].includes(selected.state),suffix=selected.state==='no_longer_offered'?'no longer offered':selected.state==='cant_run'?'can’t run':selected.state==='starting'?'starting…':'';
+    if(stopped)button.append(officerEngineMark(false,selected.reason,suffix[0].toUpperCase()+suffix.slice(1)));const name=document.createElement('span');name.textContent=selected.name||selected.model||'Choose model';button.append(name);
+    if(suffix||selected.effortLabel&&selected.model!=='@automatic'){const level=document.createElement('span');level.className=stopped?'of-model-stopped':'of-model-effort';level.textContent=' '+(suffix||selected.effortLabel);button.append(level);}
+    button.title='Motet model: '+button.textContent;button.setAttribute('aria-label',button.title);
+  }
+  if(!$('#ofModelMenu').hidden)officerEngineMenuPaint();officerEngineSchedule();
+}
+function officerEnginePlace(){
+  const menu=$('#ofModelMenu'),host=$('#ofModelPicker'),fly=$('#ofModelFlyout');if(menu.hidden)return;
+  const settings=typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned();
+  if(settings){menu.style.right='0px';menu.style.maxHeight='none';}else{
+    const r=host.getBoundingClientRect(),width=Math.min(280,innerWidth-40),left=Math.max(20,Math.min(innerWidth-20-width,r.right-width)),above=Math.max(0,r.top-12),below=Math.max(0,innerHeight-r.bottom-12),up=above>=Math.min(280,below);
+    menu.style.right=(r.right-left-width)+'px';menu.style.top=up?'auto':'calc(100% + 4px)';menu.style.bottom=up?'calc(100% + 4px)':'auto';menu.style.maxHeight='none';menu.style.setProperty('--of-model-height',Math.max(0,Math.min(420,up?above:below)-14)+'px');
+  }
+  if(!fly.hidden){const r=menu.getBoundingClientRect(),anchor=menu.querySelector('[data-picker-key="'+OENGINE.submenu+'"]')?.getBoundingClientRect();fly.style.left=r.right+181<=innerWidth-12?'calc(100% + 5px)':'auto';fly.style.right=r.right+181<=innerWidth-12?'auto':'calc(100% + 5px)';fly.style.bottom=(anchor?Math.round(r.bottom-anchor.bottom-8):0)+'px';fly.style.maxHeight=Math.min(420,Math.max(34,(anchor?.bottom||r.bottom)-20))+'px';}
+}
+function officerEngineNeedsPoll(){
+  return !$('#ofModelMenu').hidden||['starting','cant_run','no_longer_offered'].includes(officerEngineSelected().state);
+}
+function officerEngineSchedule(){
+  const needed=!DEMO&&!!KEY&&!locked&&!claiming&&!document.hidden&&!OENGINE.loading&&!OENGINE.saving&&!OMODEL.saving&&officerEngineNeedsPoll();
+  if(!needed){clearTimeout(OENGINE.timer);OENGINE.timer=null;return;}if(OENGINE.timer!==null)return;
+  const delay=5000*2**OENGINE.failures;
+  OENGINE.timer=setTimeout(()=>{OENGINE.timer=null;officerEngineRead(true)},delay);
+}
+async function officerEngineRead(force=false){
+  officerEngineContext();if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
+  OENGINE.attempted=true;OENGINE.loading=true;officerEngineSchedule();
+  const token=++OENGINE.token,key=KEY;
+  try{
+    const r=await fetch('/officer/engines',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(20000)});
+    if(!r.ok)throw Error('Engine list unavailable.');
+    const v=await officerEngineResponse(r,token,key);
+    if(!v)return;
+    OENGINE.failures=0;OENGINE.optimistic=null;officerEngineApply(v,key);
+  }catch(e){if(token===OENGINE.token)OENGINE.failures=Math.min(OENGINE.failures+1,3);}
+  finally{if(token===OENGINE.token){OENGINE.loading=false;officerModelPaint();}}
+}
+async function officerEngineResponse(response,token,key){
+  const v=await response.json();
+  // The server delivers held answers once. A pick can supersede the catalog
+  // while this response is in flight, but the answer still belongs to its request.
+  if(v?.answer&&key===KEY&&!locked&&!claiming)await officerEngineAnswer(v.answer,key);
+  if(token!==OENGINE.token||key!==KEY||locked||claiming)return null;
+  return officerEngineValue(v);
+}
+function officerEngineApply(v,key=KEY){
+  if(key!==KEY)return;
+  if(!v.pending_question&&!v.answer)OENGINE.pending=null;
+  const old=OENGINE.view?.choice,choice=v.choice;
+  OENGINE.view=v;
+  if(!DEMO&&choice&&(choice.source!==old?.source||choice.model!==old?.model)&&
+    !(choice.legacy&&choice.model===OMODEL.selected)&&typeof workspaceLiveDocumentsModelPublished==='function'){
+    workspaceLiveDocumentsModelPublished(choice.model);
+  }
+  officerModelPaint();if(typeof ofContextPaint==='function')ofContextPaint();
+}
+async function officerEngineSave(source,model,effort){
+  const row=OENGINE.view?.sources[source]?.models.find(m=>m.id===model),selected=officerEngineSelected();
+  const sameModel=selected.source===source&&selected.model===model;
+  if(!row||sameModel&&(selected.state==='no_longer_offered'||effort===undefined||effort===selected.effort))return;
+  if(effort!==undefined&&!row.efforts.includes(effort))return;
+  const body={source,model,effort:effort??(selected.legacy?null:selected.effort),intent:effort===undefined?'model':'effort'};
+  if(DEMO){
+    const choice={source,model,effort:row.efforts.includes(body.effort)?body.effort:row.default_effort};
+    return officerEngineApply({...OENGINE.view,choice});
+  }
+  return officerEnginePost('/officer/engines/choice',body);
+}
+async function officerEngineRetry(source){
+  if(DEMO){
+    Object.assign(OENGINE.view.sources[source],{state:'running',reason:''});
+    return officerEngineApply(OENGINE.view);
+  }
+  return officerEnginePost('/officer/engines/retry',{source});
+}
+async function officerEnginePost(path,body){
+  if(DEMO||!KEY||locked||claiming||OMODEL.saving||OENGINE.saving||!officerModelVisible())return;
+  OENGINE.saving=true;OENGINE.error='';OMODEL.saving=true;OMODEL.token++;OMODEL.loading=false;const token=++OENGINE.token,key=KEY;let accepted=false;
+  if(path.endsWith('/choice')){const row=OENGINE.view.sources[body.source].models.find(m=>m.id===body.model);OENGINE.optimistic={...body,row,name:row.display_name,state:'starting',reason:''};}
+  OENGINE.loading=false;clearTimeout(OENGINE.timer);OENGINE.timer=null;officerModelPaint();if(typeof ofContextPaint==='function')ofContextPaint();
+  if(typeof workspaceLiveDocumentsSync==='function')workspaceLiveDocumentsSync();
+  try{
+    const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Live-Room-Key':key},body:JSON.stringify(body),signal:AbortSignal.timeout(180000)});
+    if(!r.ok){
+      if(r.status===400){const value=await r.json();if(token===OENGINE.token&&key===KEY&&!locked&&!claiming&&typeof value?.error==='string')OENGINE.error=value.error.slice(0,300);}
+      return;
+    }
+    const v=await officerEngineResponse(r,token,key);
+    if(!v)return;
+    accepted=true;OENGINE.failures=0;OENGINE.optimistic=null;officerEngineApply(v,key);
+  }
+  catch(e){/* Read back an uncertain choice; never repeat a POST automatically. */if(token===OENGINE.token)OENGINE.attempted=false;}
+  finally{
+    if(token===OENGINE.token){
+      OENGINE.saving=false;OENGINE.optimistic=null;OMODEL.saving=false;
+      if((accepted||!OENGINE.attempted)&&typeof workspaceLiveDocumentsModel==='function')workspaceLiveDocumentsModel();
+      if(typeof workspaceLiveDocumentsSync==='function')workspaceLiveDocumentsSync();
+      officerModelPaint();if(typeof ofContextPaint==='function')ofContextPaint();
+      if(accepted&&path.endsWith('/choice'))officerModelEnsure(true);
+      if(!OENGINE.attempted)officerEngineRead(true);
+    }
+  }
+}
+async function officerEngineAnswer(answer,key){
+  const pending=OENGINE.pending,matched=!!pending&&!!answer.request_id&&pending.dispatchId===answer.request_id;
+  const request=matched?pending:{...ofSnapshot(answer.context?.scope,answer.context?.agent,A,-1),dispatchId:answer.request_id,evidenceEpoch:OFE.eraseEpoch};
+  if(matched&&!answer.engine_state)OENGINE.pending=null;
+  if(answer.error){ofAdd('of',ofAttributed(request.history,'<p class="k">'+esc(answer.error)+'</p>'),{context:request.history,ts:Date.now()/1000});return;}
+  const r=await ofAcceptEvidence(answer,request.evidenceEpoch);if(!r||key!==KEY||locked||claiming)return;
+  request.replyUI=cuTurnMeta();OF.turns.push({role:'assistant',content:String(r.text||'').slice(0,12000),context:request.history,ui:request.replyUI,...(r.receipt&&ofReceipt(r.receipt)?{receipt:ofReceipt(r.receipt)}:{}),...(ofVerification(r.verification)?{verification:r.verification}:{}),...(ofWarnings(r.warnings).length?{warnings:ofWarnings(r.warnings)}:{})});OF.turns=OF.turns.slice(-40);ofShow(r,request);ofSave();
+}
+function officerEngineHeld(answer,request){if(!answer?.engine_state)return;officerEngineContext();OENGINE.pending=request;const c=OENGINE.view?.choice;if(c)Object.assign(OENGINE.view.sources[c.source],answer.engine_state);officerModelPaint();officerEngineRead(true);}
+
 /* end Officer model picker */
 function ofContextPaint(){
   cuCapabilityRefresh();const id=cuTarget(),c=ofCurrent().history,direct=OFUI.recipient==='agent',blocked=direct?cuSendReason(id):'',name=A[id]?.name||(id===OFUI.target?OFUI.targetName:'')||'Choose agent';
   txt($('#ofSubject'),direct?name:c.scope==='station'?ofLabel(c):'Whole stage');$('#ofSubject').title=$('#ofSubject').textContent;
-  ofIn.placeholder=direct?'Message '+name+'…':c.scope==='station'?'Ask Motet about '+ofLabel(c)+'…':'Ask Motet about the stage…';ofIn.setAttribute('aria-label',ofIn.placeholder.replace('…',''));ofIn.maxLength=direct?2000:4000;
+  ofIn.placeholder=direct?'Message '+name+'…':typeof officerEngineStopped==='function'&&officerEngineStopped()?'Motet has stopped':c.scope==='station'?'Ask Motet about '+ofLabel(c)+'…':'Ask Motet about the stage…';ofIn.setAttribute('aria-label',ofIn.placeholder.replace('…',''));ofIn.maxLength=direct?2000:4000;
   $('#ofScope').hidden=direct;for(const b of $('#ofScope').querySelectorAll('button')){b.setAttribute('aria-pressed',String(b.dataset.scope===c.scope));b.disabled=b.dataset.scope==='station'&&!id}
   for(const b of $('#recipient').querySelectorAll('[data-recipient]')){b.setAttribute('aria-pressed',String(b.dataset.recipient===OFUI.recipient));if(b.dataset.recipient==='agent')b.textContent=name}
-  $('#cuChooseAgent').hidden=true;if(focus&&!(typeof workspaceOfficerUnifiedMenu==='function'&&workspaceOfficerUnifiedMenu()))cuChooserClose(false);if(typeof officerModelContext==='function'){officerModelContext();officerModelEnsure()}
-  $('#ofQuick').hidden=direct;$('#ofSuggestions').hidden=direct||OFUI.docked;if(direct||OFUI.docked)$('#ofSuggestions').open=false;txt($('#ofSend'),direct?'Send ↗':'Ask Motet ↗');$('#ofSend').disabled=direct?CU.busy.has(id)||!!blocked:OF.busy||(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable());if(typeof workspaceOfficerOffPaint==='function')workspaceOfficerOffPaint(direct);if(typeof workspaceStationAboutPaint==='function')workspaceStationAboutPaint(direct,c);
+  $('#cuChooseAgent').hidden=true;if(focus&&!(typeof workspaceOfficerUnifiedMenu==='function'&&workspaceOfficerUnifiedMenu()))cuChooserClose(false);if(typeof officerModelContext==='function')officerModelContext();if(typeof officerEngineRead==='function')officerEngineRead()
+  $('#ofQuick').hidden=direct;$('#ofSuggestions').hidden=direct||OFUI.docked;if(direct||OFUI.docked)$('#ofSuggestions').open=false;txt($('#ofSend'),direct?'Send ↗':'Ask Motet ↗');$('#ofSend').disabled=direct?CU.busy.has(id)||!!blocked:OF.busy||(typeof OMODEL!=='undefined'&&OMODEL.saving)||(typeof officerEngineStopped==='function'&&officerEngineStopped())||(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable());if(typeof workspaceOfficerOffPaint==='function')workspaceOfficerOffPaint(direct);if(typeof workspaceStationAboutPaint==='function')workspaceStationAboutPaint(direct,c);
   const hint=direct?(blocked||'Messages queue for the agent; sending does not steer its current turn.'):'Motet answers from logs and can act on explicit requests.';txt($('#sendHint'),hint);$('#sendHint').hidden=!direct;if(typeof workspaceOfficerSetBlocked==='function')workspaceOfficerSetBlocked(!!blocked);$('#ofSend').title=hint;
   if(!focus&&A[id])cuSources(A[id]);cuClaudeSetupPaint();cuChooserPaint();ofProgressPaint();cuPaint();if(typeof workspaceOfficerPaint==='function')workspaceOfficerPaint();if(typeof workspaceStationPaint==='function')workspaceStationPaint();if(typeof workspaceManagedComposerPaint==='function')workspaceManagedComposerPaint();if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync();if(typeof workspaceLiveDocumentsSync==='function')workspaceLiveDocumentsSync();if(typeof workspaceNativeAttachments==='function')workspaceNativeAttachments()?.sync();if(typeof workspaceDictationRefresh==='function')workspaceDictationRefresh();
+  if(typeof officerEngineStopped==='function'){const stopped=!direct&&officerEngineStopped();ofEl.dataset.engineStopped=String(stopped);if(stopped){ofIn.placeholder='Motet has stopped';ofIn.setAttribute('aria-label',ofIn.placeholder);$('#ofSend').disabled=true;}}
 }
 function cuSelectRecipient(recipient){if(recipient!==OFUI.recipient&&typeof workspaceDictationContextChanging==='function')workspaceDictationContextChanging('recipient');$('#ofSuggestions').open=false;cuDraftSave();OFUI.recipient=recipient;OFUI.epoch++;cuDraftRestore();ofContextPaint()}
 function cuChooserClose(restore=true){const list=$('#cuAgentChoices');if(!list||list.hidden)return;list.hidden=true;$('#recipient [data-recipient="agent"]').setAttribute('aria-expanded','false');if(restore)$('#recipient [data-recipient="agent"]').focus()}
@@ -5580,7 +5836,7 @@ function cuChooserPaint(){
   if(held){const next=[...list.children].find(b=>b.dataset.target===target)||list.querySelector('button')||(typeof workspaceOfficerChooserFallback==='function'&&workspaceOfficerChooserFallback())||$('#recipient [data-recipient="agent"]');next.focus()}
 }
 function ofTab(tab,interaction=true){if(interaction)OFUI.epoch++;OFUI.tab='officer';$('#officerSlot').hidden=false;}
-function ofInit(){if(typeof officerModelEnsure==='function')officerModelEnsure();if(OF.loaded)return;OF.loaded=true;ofLoad();ofMessageLoad()}
+function ofInit(){if(typeof officerEngineRead==='function')officerEngineRead();if(OF.loaded)return;OF.loaded=true;ofLoad();ofMessageLoad()}
 function ofPlace(){if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())return;if(focus&&typeof workspaceOfficerRestore==='function')workspaceOfficerRestore();if(!focus&&typeof workspaceStationRestore==='function')workspaceStationRestore();const docked=!!focus;if(docked!==OFUI.docked){OFUI.docked=docked;if(docked){$('#officerSlot').appendChild(ofEl);ofEl.classList.add('docked');ofEl.classList.remove('fold');ofInit()}else{$('#officerHome').after(ofEl);ofEl.classList.remove('docked');ofEl.classList.add('fold');$('#ofB').setAttribute('aria-expanded','false')}}ofTab(OFUI.tab,false);ofContextPaint();if(typeof workspaceOfficerLayout==='function')workspaceOfficerLayout();if(typeof workspaceStationLayout==='function')workspaceStationLayout();if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync()}
 function ofReveal(){cuSelectRecipient('watch');if(focus){deskReveal('conversation');ofTab('officer');if(STATION.compact)$('#deskR').scrollIntoView({block:'start'})}ofToggle(true)}
 function ofOwnsFocus(request){return request.epoch===OFUI.epoch&&(OFUI.recipient==='watch')&&!ofEl.classList.contains('fold')&&(document.activeElement===ofIn||document.activeElement===$('#ofSend'))}
@@ -5592,9 +5848,16 @@ function cuChooserOpen(){if(focus){cuSelectRecipient('agent');return}const list=
 $('#cuChooseAgent').onclick=cuChooserOpen;
 $('#cuAgentPicker').onkeydown=e=>{e.stopPropagation();if(e.key==='Escape') {e.preventDefault();cuChooserClose()} };
 addEventListener('pointerdown',e=>{if(!$('#recipient').contains(e.target)&&!(typeof workspaceOfficerOwnsRecipient==='function'&&workspaceOfficerOwnsRecipient(e.target)))cuChooserClose(false)});
-$('#ofModelButton').onclick=()=>{if(typeof WSO!=='undefined'&&WSO.active&&OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned()))return;if(!$('#ofModelMenu').hidden){officerModelClose();return}cuChooserClose(false);officerModelContext();$('#ofModelMenu').hidden=false;if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()||typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())){responseInvalidate();if(WSO.active)workspaceOfficerPlaceModel()}officerModelPaint();officerModelEnsure(true)};
-$('#ofModelRetry').onclick=()=>officerModelEnsure(true);
-$('#ofModelPicker').onkeydown=e=>{e.stopPropagation();if(e.key==='Escape'){e.preventDefault();officerModelClose()}};
+$('#ofModelButton').onclick=()=>{if(typeof WSO!=='undefined'&&WSO.active&&OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned()))return;if(!$('#ofModelMenu').hidden){officerModelClose();return}cuChooserClose(false);officerModelContext();$('#ofModelMenu').hidden=false;if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()||typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())){responseInvalidate();if(WSO.active)workspaceOfficerPlaceModel()}officerModelPaint();if(typeof officerEngineRead==='function')officerEngineRead(true);officerModelEnsure()};
+addEventListener('resize',()=>{if(!$('#ofModelMenu').hidden)officerModelPaint()});
+let officerEngineScrollFrame=null;
+addEventListener('scroll',e=>{
+  const menu=$('#ofModelMenu');
+  if(menu.hidden||menu.contains(e.target)||officerEngineScrollFrame!==null)return;
+  officerEngineScrollFrame=requestAnimationFrame(()=>{officerEngineScrollFrame=null;officerEnginePlace()});
+},true);
+document.addEventListener('visibilitychange',()=>{officerEngineSchedule();if(!document.hidden&&officerEngineNeedsPoll())officerEngineRead(true)});
+$('#ofModelPicker').onkeydown=e=>{e.stopPropagation();if(e.key==='Escape')officerModelEscape(e)};
 addEventListener('pointerdown',e=>{if(typeof workspaceForeground==='function'&&workspaceForeground())return;if(typeof agDialogForeground==='function'&&agDialogForeground())return;if(typeof deckForeground==='function'&&deckForeground())return;if(!$('#ofModelPicker').contains(e.target))officerModelClose(false)});
 $('#recipient').onkeydown=e=>e.stopPropagation();
 ofIn.addEventListener('input',cuDraftSave);
@@ -5862,6 +6125,7 @@ function ofAct(x,request){      /* [done, words]: done only when the screen actu
 /* Direct sending is an explicit transport choice; it never passes through the Officer. */
 async function cuSend(){
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
+  if(typeof officerEngineStopped==='function'&&OFUI.recipient==='watch'&&(officerEngineStopped()||OMODEL.saving))return;
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   if(typeof workspaceNativeAttachments==='function'&&workspaceNativeAttachments()?.blocksSend())return;
@@ -5898,11 +6162,13 @@ async function cuSend(){
 }
 async function ofSend(){
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
+  if(typeof officerEngineStopped==='function'&&OFUI.recipient==='watch'&&(officerEngineStopped()||OMODEL.saving))return;
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   return ofSendOrdinary();
 }
 async function ofSendOrdinary(suggestion=null){
+  if(typeof officerEngineStopped==='function'&&(officerEngineStopped()||OMODEL.saving))return;
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
   if(typeof workspaceOfficerHistoryActive==='function'&&workspaceOfficerHistoryActive())return;
   if(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable())return;const q=(suggestion??ofIn.value).trim();if(!q||OF.busy)return;if([...q].length>4000){ofAdd('k','Question is too long; nothing was sent.',{context:ofCurrent().history});if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();return;}
@@ -5916,7 +6182,7 @@ async function ofSendOrdinary(suggestion=null){
     request.evidenceEpoch=OFE.eraseEpoch;
     const res=await post('/ask',{turns:ofRequestHistory(OF.turns.filter(t=>cuVisible(t.context,request.context.scope==='station'?request.context.agent:null))),context:request.context,...(request_id?{request_id}:{})});
     if(!res.ok){const t=await res.text();ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(t||('Motet could not answer ('+res.status+').'))}</p>`),{context:request.history,ts:Date.now()/1000});if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&res.status===503){if(requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')workspaceOfficerReportOff(t||'Motet could not answer (503).',requestKey)}else ofStatus(res.status===503?'off':'listening');return}
-    const answer=await res.json();if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
+    const answer=await res.json();if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){if(typeof officerEngineHeld==='function')officerEngineHeld(answer,request);ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
     const r=await ofAcceptEvidence(answer,request.evidenceEpoch);if(!r){ofSave();return}
     request.replyUI=cuTurnMeta();OF.turns.push({role:'assistant',content:String(r.text||'').slice(0,12000),context:request.history,ui:request.replyUI,...(r.receipt&&ofReceipt(r.receipt)?{receipt:ofReceipt(r.receipt)}:{}),...(ofVerification(r.verification)?{verification:r.verification}:{}),...(ofWarnings(r.warnings).length?{warnings:ofWarnings(r.warnings)}:{})});OF.turns=OF.turns.slice(-40);ofShow(r,request);ofSave();
   }catch(err){/* workspace reachability notice */ const workspaceFailure=typeof WORKSPACE!=='undefined'&&WORKSPACE;ofSave();ofAdd('of',ofAttributed(request.history,workspaceFailure?'<p class="k workspace-unreachable"><b>Motet could not be reached.</b> <span>If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</span></p>':'<p class="k">Motet could not be reached. If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</p>'),{context:request.history,ts:Date.now()/1000});if(workspaceFailure&&requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')ofStatus('could not be reached')}
@@ -8962,7 +9228,7 @@ function workspaceOfficerDesktopPaint(){
 function workspaceOfficerInlineSuggestions(){return !!(WSO.active&&innerWidth>1100)}
 function workspaceOfficerCovered(){return !!(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive()&&(!$('#ofModelMenu').hidden||WOD.recipient&&!WOD.recipient.hidden||WOD.mobile&&WOD.panelOpen)||WSR.popover&&!WSR.popover.hidden||WSR.toolbar&&!$('#ofModelMenu').hidden||WSO.active&&(!WSO.popover.hidden||!$('#ofModelMenu').hidden||(innerWidth<=1100&&$('#ofSuggestions').open)))}
 function workspaceOfficerPlacePopup(popup,anchor,cap=300){const r=anchor.getBoundingClientRect(),above=Math.max(0,r.top-64),below=Math.max(0,innerHeight-r.bottom-12),up=above>=Math.min(240,below);popup.style.top=up?'auto':'calc(100% + 4px)';popup.style.bottom=up?'calc(100% + 4px)':'auto';popup.style.maxHeight=Math.max(0,Math.min(cap,up?above:below))+'px'}
-function workspaceOfficerPlaceModel(){if(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())return;if(WSO.active&&!$('#ofModelMenu').hidden)workspaceOfficerPlacePopup($('#ofModelMenu'),$('#ofModelPicker'))}
+function workspaceOfficerPlaceModel(){if(typeof officerEnginePlace==='function'){officerEnginePlace();return}if(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())return;if(WSO.active&&!$('#ofModelMenu').hidden)workspaceOfficerPlacePopup($('#ofModelMenu'),$('#ofModelPicker'))}
 function workspaceOfficerSizeInput(){if(!WSO.active)return;const input=$('#ofIn');input.style.height='auto';const cap=Math.max(38,innerHeight*.28),height=Math.max(38,Math.min(cap,input.scrollHeight));input.style.height=height+'px';input.style.overflowY=input.scrollHeight>cap?'auto':'hidden';if(typeof workspaceDictationRefresh==='function')workspaceDictationRefresh();}
 function workspaceOfficerPaint(){if(!WSO.active)return;workspaceOfficerHistoryPaint();if(typeof workspaceOfficerDesktopPaint==='function')workspaceOfficerDesktopPaint();workspaceOfficerNarrowPaint();const base=$('#ofSubject').textContent||'Whole stage',subject=typeof workspaceLiveDocumentsScopeLabel==='function'?workspaceLiveDocumentsScopeLabel(base):base;txt(WSO.trigger,subject);const send=$('#ofSend'),label=send.textContent;send.setAttribute('aria-label',label);send.title=label;const model=$('#ofModelPicker'),modelButton=$('#ofModelButton');model.hidden=OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned());modelButton.setAttribute('aria-disabled',String(OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())));modelButton.setAttribute('aria-label',(modelButton.title||modelButton.textContent));workspaceOfficerSizeInput();WSO.trigger.title=subject;WSO.trigger.setAttribute('aria-label','Recipient and scope: '+subject);const inline=innerWidth>1100&&!$('#ofSuggestions').hidden;if(inline)$('#ofSuggestions').open=true;else if(WSO.inlineSuggestions)$('#ofSuggestions').open=false;WSO.inlineSuggestions=inline;if(!WSO.popover.hidden){workspaceOfficerSyncScope();workspaceOfficerPlacePopup(WSO.popover,WSO.header,520)}workspaceOfficerPlaceModel()}
 function workspaceOfficerActivate(target){if(!WSO.active||WSO.activating||!ofEl.classList.contains('fold'))return;const value=ofIn.value,start=ofIn.selectionStart,end=ofIn.selectionEnd,direction=ofIn.selectionDirection;WSO.activating=true;try{ofToggle(true);if(target?.isConnected&&!target.disabled&&target.getClientRects?.().length){target.focus({preventScroll:true});if(target===ofIn&&ofIn.value===value&&Number.isInteger(start)&&Number.isInteger(end))ofIn.setSelectionRange(start,end,direction)}}finally{WSO.activating=false}}
@@ -10432,7 +10698,7 @@ function workspaceNativeAttachments(){
     setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:timer=>clearTimeout(timer),
     attachmentStylesInUse:()=>document.documentElement.classList.contains('workspace-live-documents')||!!workspaceAttachmentsInstall.current?.owned,
     setHintHidden:hidden=>{$('#sendHint').hidden=hidden},
-    restoreSend:()=>{const direct=OFUI.recipient==='agent';$('#sendHint').hidden=!direct;$('#ofSend').disabled=direct?CU.busy.has(cuTarget())||!!cuSendReason(cuTarget()):OF.busy||workspaceOfficerUnavailable()},
+    restoreSend:()=>{const direct=OFUI.recipient==='agent';$('#sendHint').hidden=!direct;$('#ofSend').disabled=direct?CU.busy.has(cuTarget())||!!cuSendReason(cuTarget()):OF.busy||workspaceOfficerUnavailable()||(typeof officerEngineStopped==='function'&&officerEngineStopped())},
   });
   workspaceNativeAttachments.current=page;
   return page;

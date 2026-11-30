@@ -2,7 +2,8 @@
 """Private stdio MCP adapter. Its capability reaches only one Motet run.
 
 No files, shell tools, account credentials, resources or prompt discovery. The
-parent puts these variables in the private per-run MCP configuration.
+parent puts these variables in the private per-run MCP configuration. Codex
+passes that file's path rather than exposing the run key on its command line.
 """
 import http.client
 import json
@@ -61,4 +62,13 @@ def serve(input_stream=sys.stdin.buffer, output_stream=sys.stdout):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 2:
+        with open(sys.argv[1], encoding='utf-8') as stream:
+            config = json.load(stream)
+        names = {'MOTET_ENGINE_PORT', 'MOTET_RUN_KEY', 'MOTET_RUN_ID', 'MOTET_ENGINE_GENERATION'}
+        if not isinstance(config, dict) or set(config) != names or any(not isinstance(v, str) for v in config.values()):
+            raise ValueError('invalid run configuration')
+        os.environ.update(config)
+    elif len(sys.argv) != 1:
+        raise ValueError('invalid run configuration')
     serve()

@@ -1,4 +1,4 @@
-"""Engine slice 1, local fakes only. No real provider executable is invoked."""
+"""Shared engines and Claude, local fakes only. No real provider executable is invoked."""
 import copy
 import io
 import json
@@ -147,6 +147,50 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.provider.catalog.call_count, count + 1)
         self.assertEqual(self.provider.check.call_count, 2)
 
+    def test_provider_effort_labels_keep_provider_order(self):
+        payload = {'data': [{'hidden': False, 'model': 'fictional', 'displayName': 'Fictional',
+            'supportedReasoningEfforts': [{'reasoningEffort': 'z', 'displayName': 'Quick'},
+                                          {'reasoningEffort': 'a', 'label': 'Thorough'},
+                                          {'reasoningEffort': 'm'}]}]}
+        row = engines.parse_codex(payload)[0]
+        self.assertEqual(row['efforts'], ['z', 'a', 'm'])
+        self.assertEqual(row['effort_labels'], {'z': 'Quick', 'a': 'Thorough', 'm': 'm'})
+        self.provider.catalog.return_value = [row]
+        self.catalog.refresh('claude')
+        self.assertEqual(self.catalog.view()['sources']['claude']['models'][0], row)
+
+    def test_invalid_provider_effort_labels_fall_back_without_losing_catalog(self):
+        payload = {'data': [{'hidden': False, 'model': 'fictional', 'displayName': 'Fictional',
+            'defaultReasoningEffort': 'steady',
+            'supportedReasoningEfforts': [{'reasoningEffort': 'gentle', 'displayName': 'G' * 200},
+                                          {'reasoningEffort': 'steady', 'label': 'S' * 201},
+                                          {'reasoningEffort': 'deep', 'label': 'Deep\x7f'},
+                                          {'reasoningEffort': 'thorough', 'label': 'Thorough\n'}]}]}
+        self.provider.catalog.side_effect = lambda: engines.parse_codex(payload)
+        self.catalog.refresh('claude')
+        source = self.catalog.view()['sources']['claude']
+        self.assertIsNone(source['error'])
+        row, = source['models']
+        self.assertEqual(row['default_effort'], 'steady')
+        self.assertEqual(row['efforts'], ['gentle', 'steady', 'deep', 'thorough'])
+        self.assertEqual(row['effort_labels'], dict(gentle='G' * 200, steady='steady', deep='deep', thorough='thorough'))
+
+    def test_cli_effort_labels_are_derived_in_one_place(self):
+        def label(level, supplied=None):
+            self.assertIsNone(supplied)
+            return 'Display ' + level
+
+        with patch.object(engines, 'effort_label', side_effect=label) as derive:
+            for parser, name, field in ((engines.parse_claude, 'claude-init.json', 'models'),
+                                        (engines.parse_codex, 'appserver-models.json', 'data')):
+                derive.reset_mock()
+                models = parser({field: fixture(name)[field][:1]})
+                offered = [level for row in models for level in row['efforts']]
+                self.assertTrue(offered)
+                self.assertEqual([call.args for call in derive.call_args_list], [(level, None) for level in offered])
+                for row in models:
+                    self.assertEqual(row['effort_labels'], {level: 'Display ' + level for level in row['efforts']})
+
     def test_effort_order_uses_provider_order_not_spelling(self):
         offered = ['z-small', 'm-medium', 'a-large']
         self.assertEqual(engines.effort_order([offered[:2], offered[1:]]), offered)
@@ -188,17 +232,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.provider.catalog.call_count, 1)
 
     def test_effort_down_and_up_from_live_order(self):
+        self.provider.catalog.return_value = [
+            engines.model_row('fictional-orbit', 'Orbit', ['gentle', 'steady', 'deep'], labels={'steady': 'Balanced'})]
         self.choose()
-        self.provider.catalog.return_value = rows(['gentle', 'deep'])
+        self.provider.catalog.return_value = [
+            engines.model_row('fictional-orbit', 'Orbit', ['gentle', 'deep'], labels={'gentle': 'Quick'})]
         self.now += engines.TTL
         choice, _ = self.catalog.prepare(self.saved.append)
         self.assertEqual(choice['effort'], 'gentle')
-        self.assertEqual(choice['notice'], 'The effort is now gentle.')
+        self.assertEqual(choice['effort_label'], 'Quick')
+        self.assertEqual(choice['notice'], "Motet used Quick because Orbit doesn't offer Balanced.")
         self.provider.catalog.return_value = rows(['deep'])
         self.now += engines.TTL
         choice, _ = self.catalog.prepare(self.saved.append)
         self.assertEqual(choice['effort'], 'deep')
-        self.assertEqual(choice['notice'], 'The effort is now deep.')
+        self.assertEqual(choice['notice'], "Motet used deep because Orbit doesn't offer Quick.")
 
     def test_model_without_effort_omits_it_and_unknown_level_refused(self):
         self.choose()
@@ -216,6 +264,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_allowance_clears_at_reset_once_with_choice_unchanged(self):
         original = self.choose()
+        self.provider.check.reset_mock()
         generation = self.catalog.generation
         self.catalog.stop('claude', engines.EngineFailure('allowance', 1100))
         self.assertEqual(self.catalog.view()['sources']['claude']['reset_at'], 1100)
@@ -246,6 +295,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_invalid_reset_times_never_guess_a_deadline(self):
         self.choose()
+        self.provider.check.reset_mock()
         for reset in ('4:00 PM', True, float('nan'), float('inf'), {}, []):
             with self.subTest(reset=reset):
                 self.catalog.stop('claude', engines.EngineFailure('allowance', reset))
@@ -254,6 +304,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_reset_recheck_refusal_replaces_stop_and_deadline(self):
         self.choose()
+        self.provider.check.reset_mock()
         self.catalog.stop('claude', engines.EngineFailure('allowance', 1000))
         self.provider.check.side_effect = engines.EngineFailure('allowance', 1200)
         self.assertFalse(self.catalog.retry('claude', automatic=True))
@@ -289,27 +340,47 @@ class CatalogTests(unittest.TestCase):
         for code, line in {'signed_out': 'Signed out of ChatGPT', 'binary_missing': "Codex isn't installed", 'binary_version': 'Codex needs updating', 'provider_unavailable': "ChatGPT isn't answering"}.items():
             self.assertEqual(engines.reason('codex', code), line)
 
-    def test_starting_phase_tracks_each_choice_and_api_run(self):
+    def test_choice_is_starting_during_probe_and_running_without_a_question(self):
+        states = []
+        self.provider.check.side_effect = lambda **kwargs: states.append(self.catalog.view()['sources']['claude']['state'])
         self.choose()
-        self.assertEqual(self.catalog.view()['sources']['claude']['state'], 'starting')
-        self.catalog.prepare(self.saved.append)
+        self.provider.check.assert_called_once_with(launch=True)
+        self.assertEqual(states, ['starting'])
         self.assertEqual(self.catalog.view()['sources']['claude']['state'], 'running')
-        self.choose('deep')
-        self.assertEqual(self.catalog.view()['sources']['claude']['state'], 'starting')
         self.catalog.select('api', 'fictional-orbit', 'steady', self.saved.append)
-        self.assertEqual(self.catalog.view()['sources']['api']['state'], 'starting')
-        self.catalog.prepare(self.saved.append)
         self.assertEqual(self.catalog.view()['sources']['api']['state'], 'running')
+
+    def test_newer_stop_wins_during_choice_probe(self):
+        def check(**kwargs):
+            self.catalog.stop('claude', engines.EngineFailure('allowance', 1200))
+        self.provider.check.side_effect = check
+        self.choose()
+        source = self.catalog.view()['sources']['claude']
+        self.assertEqual((source['state'], source['reset_at']), ('cant_run', 1200))
+
+    def test_failed_choice_preflight_stops_and_retry_recovers_without_a_question(self):
+        self.provider.check.side_effect = engines.EngineFailure('tools_refused')
+        choice = self.choose()
+        stopped = self.catalog.view()['sources']['claude']
+        self.assertEqual((stopped['state'], stopped['reason_code']), ('cant_run', 'tools_refused'))
+        self.provider.check.side_effect = None
+        self.assertTrue(self.catalog.retry('claude'))
+        self.provider.check.assert_called_with(launch=True)
+        self.assertEqual(self.catalog.view()['sources']['claude']['state'], 'running')
+        self.assertEqual(self.catalog.choice, choice)
 
     def test_api_catalog_retains_every_effort(self):
         response = dict(data=[dict(id='fictional-orbit', display_name='Orbit', capabilities={'effort': {'supported': True,
-                        'gentle': {'supported': True}, 'steady': {'supported': False}, 'deep': {'supported': True}}})], has_more=False)
+                        'gentle': {'supported': True, 'label': 'Gentle'}, 'steady': {'supported': False}, 'deep': {'supported': True}}})], has_more=False)
         with patch.object(server, 'OFFICER_KEY', 'fictional-key'), patch.object(server, 'OFFICER_CATALOG', dict(key='', at=0, models=[])), \
              patch.object(server, 'anthropic_request', return_value=(response, '')):
-            self.assertEqual(server.engine_api_catalog()[0]['efforts'], ['gentle', 'deep'])
+            row = server.engine_api_catalog()[0]
+            self.assertEqual(row['efforts'], ['gentle', 'deep'])
+            self.assertEqual(row['effort_labels'], {'gentle': 'Gentle', 'deep': 'deep'})
 
     def test_same_or_earlier_reset_cannot_repeat_automatic_attempt(self):
         self.choose()
+        self.provider.check.reset_mock()
         for reset in (900, 900, 800, 900):
             self.catalog.stop('claude', engines.EngineFailure('allowance', reset))
             self.catalog.retry('claude', automatic=True)
@@ -363,7 +434,7 @@ class CatalogTests(unittest.TestCase):
         self.choose()
         self.catalog.checked.add('claude')
         self.catalog.refresh('api')
-        for operation in ('refresh', 'retry', 'prepare'):
+        for operation in ('refresh', 'retry', 'prepare', 'select'):
             with self.subTest(operation=operation):
                 entered, finish = threading.Event(), threading.Event()
                 errors = []
@@ -379,6 +450,7 @@ class CatalogTests(unittest.TestCase):
                     try:
                         if operation == 'refresh': self.catalog.refresh('claude', force=True)
                         elif operation == 'retry': self.catalog.retry('claude')
+                        elif operation == 'select': self.choose()
                         else: self.catalog.prepare(self.saved.append)
                     except engines.EngineFailure as failure:
                         errors.append(failure.code)
@@ -397,11 +469,14 @@ class CatalogTests(unittest.TestCase):
                     target.side_effect = None
                 self.assertFalse(worker.is_alive())
                 if operation == 'prepare': self.assertEqual(errors, ['superseded'])
+                self.assertEqual(self.catalog.choice['source'], 'api')
+                self.assertEqual(self.catalog.view()['sources']['api']['state'], 'running')
                 self.choose()
 
     def test_prepare_waits_for_poll_without_stopping_or_locking_view(self):
         self.choose()
         self.catalog.checked.add('claude')
+        self.catalog.launch_checked.clear()
         entered, finish, prepared = threading.Event(), threading.Event(), threading.Event()
         errors = []
         def slow():
@@ -432,7 +507,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_retry_cannot_clear_stop_recorded_during_slow_check(self):
         self.choose()
-        def check():
+        def check(**kwargs):
             self.catalog.stop('claude', engines.EngineFailure('allowance', 1200))
         self.provider.check.side_effect = check
         self.assertFalse(self.catalog.retry('claude'))
@@ -743,6 +818,7 @@ class OfficerEngineTests(unittest.TestCase):
         self.now = 1000
         self.manager = engines.Catalog({'claude': self.provider}, lambda: rows(), clock=lambda: self.now)
         self.manager.select('claude', 'fictional-orbit', 'steady', lambda c: None)
+        self.provider.check.reset_mock()
         self.patches = [patch.object(server, 'ENGINES', self.manager), patch.object(server, 'ENGINE_CHOICE', self.manager.choice),
                         patch.object(server, 'HOME', self.f.home), patch.object(server, 'OFFICER_MODEL', 'fictional-orbit'),
                         patch.object(server, 'OFFICER_MODEL_ERROR', '')]
@@ -832,6 +908,75 @@ class OfficerEngineTests(unittest.TestCase):
             out = self.ask(run)
         self.assertEqual(out['actions'], [])
         self.assertNotIn('receipt', out)
+
+    def test_removed_choice_keeps_saved_name_after_restart(self):
+        self.manager.choice['effort_label'] = 'Balanced'
+        server.save_engine_choice(self.manager.choice)
+        server.load_officer_model()
+        self.manager.choice = server.ENGINE_CHOICE
+        self.provider.catalog.return_value = []
+        self.manager.refresh('claude', force=True)
+        status, out = self.read_engines()
+        self.assertEqual(status, 200)
+        self.assertEqual(out['choice']['display_name'], 'Orbit')
+        self.assertEqual(out['choice']['effort_label'], 'Balanced')
+        self.assertEqual(out['sources']['claude']['state'], 'no_longer_offered')
+
+    def test_loads_existing_choices_with_no_effort_label(self):
+        old = {k: v for k, v in self.manager.choice.items() if k != 'effort_label'}
+        for with_display_name in (True, False):
+            with self.subTest(with_display_name=with_display_name):
+                if not with_display_name:
+                    old.pop('display_name')
+                server.save_engine_choice(old)
+                server.load_officer_model()
+                self.assertEqual(server.ENGINE_CHOICE, old)
+
+    def test_unadjusted_post_announces_server_selected_effort_once(self):
+        self.manager.choice.update(effort='deep', effort_label='Thorough')
+        self.provider.catalog.return_value = rows() + [
+            engines.model_row('fictional-lark', 'Lark', ['gentle', 'steady'], labels={'steady': 'Steady'})]
+        self.now += engines.TTL
+        status, out = self.engine_handler('/officer/engines/choice',
+            dict(source='claude', model='fictional-lark', effort='deep', intent='model')).engines_http('POST')
+        self.assertEqual(status, 200)
+        self.assertEqual(out['choice']['effort'], 'steady')
+        notice = "Motet used Steady because Lark doesn't offer Thorough."
+        self.assertEqual(out['choice']['notice'], notice)
+        for intent in ('model', 'effort'):
+            with self.subTest(intent=intent):
+                same = dict(source='claude', model='fictional-lark', effort='steady', intent=intent)
+                status, out = self.engine_handler('/officer/engines/choice', same).engines_http('POST')
+                self.assertEqual(status, 200)
+                self.assertEqual(out['choice']['notice'], notice)
+        run = lambda *a, **kw: {'result': 'Fictional answer.'}
+        self.assertTrue(self.ask(run)['text'].startswith(notice))
+        self.assertNotIn('Motet used', self.ask(run)['text'])
+
+    def test_explicit_effort_pick_does_not_announce_an_adjustment(self):
+        self.manager.choice['effort'] = 'deep'
+        self.provider.catalog.return_value = rows() + [
+            engines.model_row('fictional-lark', 'Lark', ['gentle', 'steady'])]
+        self.now += engines.TTL
+        body = dict(source='claude', model='fictional-lark', effort='deep', intent='effort')
+        self.assertEqual(self.engine_handler('/officer/engines/choice', body).engines_http('POST')[0], 400)
+        self.assertEqual(self.manager.choice['effort'], 'deep')
+        body['effort'] = 'gentle'
+        status, out = self.engine_handler('/officer/engines/choice', body).engines_http('POST')
+        self.assertEqual(status, 200)
+        self.assertEqual(out['choice']['effort'], 'gentle')
+        self.assertEqual(out['choice']['notice'], '')
+        self.assertEqual(self.ask(lambda *a, **kw: {'result': 'Fictional answer.'})['text'], 'Fictional answer.')
+
+    def test_legacy_get_exposes_active_effort_and_automatic(self):
+        self.manager.choice = None
+        for model, low, expected in (('fictional-orbit', True, 'low'), ('fictional-orbit', False, None), (server.AUTOMATIC, True, None)):
+            with patch.object(server, 'OFFICER_MODEL', model), patch.object(server, 'ENGINE_CHOICE', None), patch.object(server, 'OFFICER_CATALOG',
+                    dict(key=server.officer_model_key(), at=time.monotonic(), models=[dict(rows()[0], low_effort=low)])):
+                out = self.read_engines()[1]
+                self.assertEqual(out['choice']['source'], 'api')
+                self.assertEqual(out['choice']['effort'], expected)
+                self.assertEqual(out['choice']['effort_label'], 'Automatic' if model == server.AUTOMATIC else expected)
 
     def test_effort_notice_once_after_successful_publication(self):
         self.manager.choice['notice'] = 'The effort is now steady.'
@@ -1022,14 +1167,38 @@ class OfficerEngineTests(unittest.TestCase):
         handler.send = lambda code, body, *a: (code, json.loads(body))
         return handler.engines_http('GET')
 
+    def test_allowance_resume_keeps_picker_waiting_until_answer_is_deliverable(self):
+        context = {'scope': 'room'}
+        request_id = '49d96f8a-1d21-47de-8398-4d839f529b05'
+        self.manager.pending_question = dict(turns=self.turns, context=context, request_id=request_id)
+        self.manager.stop('claude', engines.EngineFailure('allowance', 900))
+
+        def resume(*args, **kwargs):
+            status, view = self.read_engines()
+            self.assertEqual(status, 200)
+            self.assertEqual(view['sources']['claude']['state'], 'starting')
+            self.assertNotIn('answer', view)
+            return {'result': 'Recovered answer.'}
+
+        with patch.object(engines, 'run_claude', side_effect=resume) as run:
+            self.assertIn('Recovered answer.', server.engine_allowance_tick()['text'])
+            run.assert_called_once()
+        _, view = self.read_engines()
+        self.assertEqual(view['sources']['claude']['state'], 'running')
+        self.assertEqual(view['answer']['request_id'], request_id)
+        self.assertEqual(view['answer']['context'], context)
+        self.assertNotIn('answer', self.read_engines()[1])
+
     def test_background_answer_delivered_once_without_history(self):
-        self.manager.pending_question = {'turns': self.turns, 'context': {'scope': 'room'}}
+        self.manager.pending_question = {'turns': self.turns, 'context': {'scope': 'room'}, 'request_id': 'fictional-origin'}
         self.manager.stop('claude', engines.EngineFailure('allowance', 1000))
         with patch.object(server, 'HISTORY', None), patch.object(engines, 'run_claude', return_value={'result': 'Recovered.'}):
             server.engine_allowance_tick()
             status, out = self.read_engines()
             self.assertEqual(status, 200)
             self.assertEqual(out['answer']['text'], "Your Claude allowance is back, so I've carried on.\n\nRecovered.")
+            self.assertEqual(out['answer']['request_id'], 'fictional-origin')
+            self.assertEqual(out['answer']['context'], {'scope': 'room'})
             self.assertNotIn('answer', self.read_engines()[1])
 
     def test_background_answer_is_revalidated_at_delivery(self):
@@ -1094,11 +1263,14 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn('OLD GENERATION', str(out))
         self.assertEqual(out['actions'], [])
 
-    def test_codex_selection_does_not_run_or_fall_back(self):
+    def test_codex_selection_uses_codex_without_claude_or_api_fallback(self):
         self.manager.choice['source'] = 'codex'
         self.manager.providers['codex'] = self.provider
-        out = self.ask(lambda *a, **kw: self.fail('Claude started'))
-        self.assertEqual(out['engine_state']['reason_code'], 'not_implemented')
+        with patch.object(engines, 'run_codex', return_value={'result': 'Fictional Codex answer.'}) as run:
+            out = self.ask(lambda *a, **kw: self.fail('Claude started'))
+        run.assert_called_once()
+        self.assertEqual(out['engine'], 'codex')
+        self.assertEqual(out['text'], 'Fictional Codex answer.')
 
     def test_late_old_generation_failure_does_not_stop_new_choice(self):
         def run(*args, **kwargs):
@@ -1146,7 +1318,7 @@ class OfficerEngineTests(unittest.TestCase):
         handler.headers = {'X-Live-Room-Key': 'fictional-owner'}
         status, raw = handler.engines_http('GET')
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw)['sources']['claude']['state'], 'starting')
+        self.assertEqual(json.loads(raw)['sources']['claude']['state'], 'running')
         handler.path = '/officer/engines/choice'
         handler.body = lambda: dict(source='claude', model='fictional-orbit', effort='deep')
         self.assertEqual(handler.engines_http('POST')[0], 200)

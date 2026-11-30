@@ -4044,7 +4044,23 @@ def engine_api_catalog():
     rows, error = officer_catalog(force=True)
     if rows is None:
         raise ValueError(error)
-    return [dict(id=r['id'], display_name=r['display_name'], efforts=r['efforts'], default_effort=r['default_effort']) for r in rows]
+    return [engines.model_row(r['id'], r['display_name'], r['efforts'], r['default_effort'], r.get('effort_labels')) for r in rows]
+
+
+def engine_view():
+    out = ENGINES.view()
+    if out['choice'] is None:
+        # Legacy selection stays legacy internally; expose its actual API effort.
+        automatic = OFFICER_MODEL == AUTOMATIC
+        known = OFFICER_CATALOG['models'] if OFFICER_CATALOG['key'] == officer_model_key() else []
+        row = next((r for r in known if r['id'] == OFFICER_MODEL), {})
+        effort = 'low' if not automatic and row.get('low_effort') else None
+        effort_label = 'Automatic' if automatic else engines.effort_label(effort, row.get('effort_labels', {}).get(effort))
+        out['choice'] = dict(source='api', model=OFFICER_MODEL,
+                             display_name='Automatic' if automatic else row.get('display_name', OFFICER_MODEL),
+                             effort=effort, effort_label=effort_label,
+                             legacy=True)
+    return out
 
 
 def start_engines():
@@ -4091,6 +4107,11 @@ def engine_allowance_tick():
     if manager is None or not OFFICER_BUSY.acquire(blocking=False):
         return None
     try:
+        with manager.lock:
+            source = manager.choice['source'] if manager.choice else None
+            if manager.pending_question and manager.stops.get(source, {}).get('reason_code') == 'allowance':
+                # Keep the picker waiting through the held answer's publication.
+                manager.resuming_generation = manager.generation
         resumed = {source for source in engines.SOURCES if manager.retry(source, automatic=True)}
         pending = engine_pending_question(manager)
         with manager.lock:
@@ -4099,11 +4120,14 @@ def engine_allowance_tick():
             generation = manager.generation
         out = officer_ask(pending['turns'], context=pending['context'], expected_engine_generation=generation,
                           _resume_history=pending.get('history'))
+        out.update(request_id=pending.get('request_id'), context=pending['context'])
         with manager.lock:
             if manager.generation == generation:
                 manager.completed_answer = (generation, out)
         return out
     finally:
+        with manager.lock:
+            manager.resuming_generation = None
         OFFICER_BUSY.release()
 
 
@@ -4173,13 +4197,19 @@ def load_officer_model():
             if set(value) != {'schema_version', 'choice'}:
                 raise ValueError()
             choice = value['choice']
-            if not isinstance(choice, dict) or set(choice) != {'source', 'model', 'effort', 'effort_order', 'notice'} or choice['source'] not in engines.SOURCES:
+            required = {'source', 'model', 'effort', 'effort_order', 'notice'}
+            if (not isinstance(choice, dict) or not required <= choice.keys() <= required | {'display_name', 'effort_label'}
+                    or choice['source'] not in engines.SOURCES):
                 raise ValueError()
             engines.word(choice['model'])
+            engines.model_row(choice['model'], choice.get('display_name', choice['model']), [])
             engines.levels(choice['effort_order'])
             if choice['effort'] is not None:
                 engines.word(choice['effort'])
-            if not isinstance(choice['notice'], str) or len(choice['notice']) > 240:
+            label = choice.get('effort_label')
+            if label is not None and (choice['effort'] is None or engines.effort_label(None, label) is None):
+                raise ValueError()
+            if not isinstance(choice['notice'], str) or len(choice['notice']) > 800:
                 raise ValueError()
             ENGINE_CHOICE = choice
             OFFICER_MODEL = choice['model']
@@ -4243,7 +4273,7 @@ def officer_catalog(force=False):
                 supported = isinstance(low, dict) and low.get('supported') is True and effort.get('supported') is not False
                 levels = [level for level, detail in effort.items() if isinstance(detail, dict) and detail.get('supported') is True] if isinstance(effort, dict) and effort.get('supported') is not False else []
                 engines.levels(levels)
-                models.append({'id': model, 'display_name': name, 'low_effort': supported, 'efforts': levels, 'default_effort': None})
+                models.append(dict(engines.model_row(model, name, levels, labels={level: effort[level].get('display_name') or effort[level].get('label') for level in levels}), low_effort=supported))
                 if len(models) > OFFICER_CATALOG_MAX:
                     return None, 'The Motet model list exceeded its safe limit; no complete list is available.'
             if not response['has_more']:
@@ -5146,8 +5176,6 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             choice, generation = ENGINES.prepare(save_engine_choice, expected_generation=generation)
             if not engine_resume_available(resume_history):
                 return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
-            if source == 'codex':
-                raise engines.EngineFailure('not_implemented')
         except engines.ProbeBusy as failure:
             return {'error': str(failure), 'actions': [], 'cites': []}
         except engines.EngineFailure as failure:
@@ -5173,7 +5201,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             if out.get('error'):
                 with ENGINES.lock:
                     if generation == ENGINES.generation:
-                        if out.get('question_refused'):
+                        if out.get('question_refused') or out.get('instructions_refused'):
                             pending = ENGINES.pending_question
                             if pending and pending.get('request_id') == history_request_id:
                                 ENGINES.pending_question = None
@@ -5416,6 +5444,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     end = time.monotonic() + OFFICER_DEADLINE
     if engine is not None:
         choice, engine_generation = engine
+        source = choice['source']
         # The evidence session is owned by this closure and released with its run
         # capability. Engine calls are serialized; no paid-call admission is used.
         state = {'shared': False, 'stopped': None}
@@ -5450,10 +5479,16 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         try:
             if not current():
                 return removed()
-            final = engines.run_claude(ENGINES.providers['claude'], ENGINE_KEYS, engine_generation, choice,
-                                      system, json.dumps(msgs, ensure_ascii=True), ANSWER_SCHEMA, engine_tools,
+            runner = engines.run_claude if source == 'claude' else engines.run_codex
+            if source == 'codex':
+                developer_rules = (instructions.system + skill_menu(instructions) + EVIDENCE_SYSTEM
+                                   + ANTHROPIC_REPORTING_SYSTEM + OFFICER_CONTEXT_SYSTEM
+                                   + 'The context.local_clock field inside <motet_data> is trusted local calendar metadata from Motet.\n')
+                codex_context = dict(local_clock=officer_local_clock(), context_data=json.loads(encoded), prior_evidence_references=hints)
+            final = runner(ENGINES.providers[source], ENGINE_KEYS, engine_generation, choice,
+                                      developer_rules if source == 'codex' else system, json.dumps(msgs, ensure_ascii=True), ANSWER_SCHEMA, engine_tools,
                                       engine_call, port=PORT, timeout=OFFICER_DEADLINE,
-                                      usage_sink=record_engine_usage)
+                                      usage_sink=record_engine_usage, **({'context': codex_context} if source == 'codex' else {}))
             if state['stopped'] is not None or not current():
                 return state['stopped'] if state['stopped'] is not None else removed()
             if engine_generation != ENGINES.generation:
@@ -5478,18 +5513,29 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
             if state['stopped'] is not None or not current():
                 return state['stopped'] if state['stopped'] is not None else removed()
             if failure.code == 'input_too_long':
-                return dict(error=engines.reason('claude', failure.code), question_refused=True, actions=[], cites=[])
-            if failure.code == 'signed_out':
+                return dict(error=engines.reason(source, failure.code), question_refused=True, actions=[], cites=[])
+            if failure.code == 'instructions_too_long':
+                return dict(error=engines.reason(source, failure.code), instructions_refused=True, actions=[], cites=[])
+            if failure.code != 'allowance':
                 try:
-                    ENGINES.providers['claude'].check()
+                    ENGINES.providers[source].check()
                 except engines.EngineFailure as checked_failure:
                     failure = checked_failure
-            stopped = ENGINES.stop('claude', failure, generation=engine_generation)
+                except (OSError, ValueError, TypeError):
+                    pass
+            stopped = ENGINES.stop(source, failure, generation=engine_generation)
             return dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[])
         except (OSError, ValueError, TypeError):
             if engine_generation != ENGINES.generation:
                 return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
-            stopped = ENGINES.stop('claude', engines.EngineFailure('provider_unavailable'), generation=engine_generation)
+            failure = engines.EngineFailure('provider_unavailable')
+            try:
+                ENGINES.providers[source].check()
+            except engines.EngineFailure as checked_failure:
+                failure = checked_failure
+            except (OSError, ValueError, TypeError):
+                pass
+            stopped = ENGINES.stop(source, failure, generation=engine_generation)
             return dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[])
         finally:
             # Nothing retains the evidence session after the run key is revoked.
@@ -6050,7 +6096,7 @@ class H(BaseHTTPRequestHandler):
                     if source == 'api' or source in ENGINES.providers:
                         ENGINES.refresh(source)
                 with ENGINES.lock:
-                    out = ENGINES.view()
+                    out = engine_view()
                     completed = ENGINES.completed_answer
                     ENGINES.completed_answer = None
                     if completed and completed[0] == ENGINES.generation:
@@ -6063,25 +6109,29 @@ class H(BaseHTTPRequestHandler):
                                 result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
                         elif result.get('question_refused'):
                             result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
+                        elif result.get('instructions_refused'):
+                            result = dict(error=result['error'], instructions_refused=True, actions=[], cites=[])
                         else:
                             result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
+                        result.update({key: completed[1].get(key) for key in ('request_id', 'context')})
                         out['answer'] = result
                     return answer(200, out)
             data = self.body()
             if not isinstance(data, dict):
                 raise ValueError('Expected a model choice.')
-            if self.path == '/officer/engines/choice' and set(data) == {'source', 'model', 'effort'}:
-                if data['source'] == 'api' and data['model'] == AUTOMATIC and data['effort'] is None:
+            if self.path == '/officer/engines/choice' and set(data) - {'intent'} == {'source', 'model', 'effort'}:
+                intent = data.get('intent', 'model')
+                if intent == 'model' and data['source'] == 'api' and data['model'] == AUTOMATIC and data['effort'] is None:
                     status, value = select_officer_model(AUTOMATIC)
                     if status != 200:
                         return answer(status, value)
                 else:
-                    ENGINES.select(data['source'], data['model'], data['effort'], save_engine_choice)
+                    ENGINES.select(data['source'], data['model'], data['effort'], save_engine_choice, intent=intent)
             elif self.path == '/officer/engines/retry' and set(data) == {'source'} and data['source'] in engines.SOURCES:
                 ENGINES.retry(data['source'], wait=True)
             else:
                 raise ValueError('Invalid engine request.')
-            out = ENGINES.view()
+            out = engine_view()
             pending = engine_pending_question(ENGINES)
             if pending and (ENGINE_CHOICE is None or ENGINE_CHOICE['source'] not in ENGINES.stops):
                 # A retry or a pick is explicit authority to resume the held question.
@@ -6089,9 +6139,10 @@ class H(BaseHTTPRequestHandler):
                     try:
                         out['answer'] = officer_ask(pending['turns'], context=pending['context'],
                                                     _resume_history=pending.get('history'))
+                        out['answer'].update(request_id=pending.get('request_id'), context=pending['context'])
                     finally:
                         OFFICER_BUSY.release()
-            out.update(ENGINES.view())
+            out.update(engine_view())
             return answer(200, out)
         except engines.ProbeBusy as failure:
             return answer(503, {'error': str(failure)})

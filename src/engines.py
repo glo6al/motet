@@ -1,6 +1,6 @@
 """Subscription engines. No model or effort vocabulary is compiled into Motet.
 
-Catalog protocols use stdin; inference closes it. Profiles are configured explicitly
+Catalog protocols use stdin; inference closes it after its input. Profiles are configured explicitly
 and are only opened by the provider program, never inspected by Motet.
 """
 from __future__ import annotations
@@ -32,9 +32,19 @@ TOOL_CAP = 24
 MAX_STREAM = 8 * 1024 * 1024
 MAX_INPUT = 8 * 1024 * 1024
 MAX_COMMAND_UNITS = 30000
+MAX_DEVELOPER_ARG_BYTES = 100 * 1024  # Leave headroom below Linux's 128 KiB per-argument limit.
 CLAUDE_FLAGS = ('--setting-sources', '--strict-mcp-config', '--tools', '--allowedTools',
                 '--permission-prompts', '--no-session-persistence', '--json-schema', '--disable-slash-commands',
                 '--input-format', '--system-prompt-file')
+CODEX_FLAGS = ('--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config',
+               '--sandbox', '--model', '--config', '--output-schema')
+# The help check only proves the -c settings parse. Live 0.167.0 probes
+# confirmed that Codex honours them.
+CODEX_CONFIG = ('features.shell_tool=false', 'features.unified_exec=false',
+                'web_search="disabled"', 'features.apps=false')
+CODEX_CONFIG_ARGS = [arg for setting in CODEX_CONFIG for arg in ('-c', setting)]
+# Motet can't confirm Codex offers no other tools. exec --json reports tool
+# activity, not the offered roster.
 
 
 class ProbeBusy(Exception):
@@ -73,6 +83,7 @@ def reason(source, code, reset=None):
     return {
         'allowance': 'Out of allowance' + (' until ' + reset_label(reset) if reset_label(reset) else ''),
         'input_too_long': 'This question is too long for the engine.',
+        'instructions_too_long': "Motet's instructions are too long for this engine",
         'signed_out': 'Signed out of ' + name,
         'not_subscription': 'Not signed in with your subscription',
         'binary_missing': program + " isn't installed",
@@ -104,13 +115,23 @@ def levels(values):
     return out
 
 
-def model_row(model, name, effort, default=None):
+def effort_label(level, label=None):
+    if isinstance(label, str) and label.strip() and len(label) <= 200 and not re.search(r'[\x00-\x1f\x7f-\x9f]', label):
+        return label
+    return level
+
+
+def model_row(model, name, effort, default=None, labels=None):
     if not isinstance(name, str) or not name.strip() or len(name) > 200 or any(ord(c) < 32 for c in name):
         raise ValueError('invalid display name')
     effort = levels(effort)
     if default is not None and default not in effort:
         raise ValueError('invalid default effort')
-    return dict(id=word(model), display_name=name, efforts=effort, default_effort=default)
+    labels = {} if labels is None else labels
+    if not isinstance(labels, dict):
+        raise ValueError('invalid effort labels')
+    display = {level: effort_label(level, labels.get(level)) for level in effort}
+    return dict(id=word(model), display_name=name, efforts=effort, effort_labels=display, default_effort=default)
 
 
 def catalog_items(payload, field):
@@ -140,7 +161,8 @@ def parse_codex(payload):
             continue
         efforts = catalog_items(item, 'supportedReasoningEfforts')
         rows.append(model_row(item['model'], item['displayName'],
-                              [e['reasoningEffort'] for e in efforts], item.get('defaultReasoningEffort')))
+                              [e['reasoningEffort'] for e in efforts], item.get('defaultReasoningEffort'),
+                              {e['reasoningEffort']: e.get('displayName') or e.get('label') for e in efforts}))
     return rows
 
 
@@ -201,6 +223,13 @@ def checked_effort(row, effort, previous_order, all_rows):
     if effort in below(offered[0]):
         return offered[0]
     raise EngineFailure('effort_unchecked')
+
+
+def effort_notice(row, selected, previous, previous_label):
+    if previous is None or selected == previous:
+        return ''
+    label = row['effort_labels'].get(selected) or 'Automatic'
+    return f"Motet used {label} because {row['display_name']} doesn't offer {effort_label(previous, previous_label)}."
 
 
 def environment(source, folder):
@@ -448,6 +477,14 @@ class Provider:
                     # In particular, do not guess a replacement for the note's
                     # --permission-prompts none if this binary lacks it.
                     raise EngineFailure('tools_refused')
+            elif self.source == 'codex' and launch:
+                code, root_help, _ = short_command([self.binary, '--help'], env, cwd)
+                exec_code, exec_help, _ = short_command([self.binary, 'exec', '--help'] + CODEX_CONFIG_ARGS, env, cwd)
+                self.unsupported_flags = [f for f in CODEX_FLAGS if f not in exec_help]
+                if '--ask-for-approval' not in root_help:
+                    self.unsupported_flags.append('--ask-for-approval')
+                if code or exec_code or self.unsupported_flags:
+                    raise EngineFailure('tools_refused')
 
     def catalog(self):
         env = environment(self.source, self.folder)
@@ -457,7 +494,7 @@ class Provider:
                         '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                         '--tools', '', '--no-session-persistence', '--disable-slash-commands']
             else:
-                argv = [self.binary, 'app-server']
+                argv = [self.binary, 'app-server'] + CODEX_CONFIG_ARGS
             proc = Process(argv, env, cwd, time.monotonic() + 15, input_open=True)
             try:
                 if self.source == 'claude':
@@ -517,6 +554,7 @@ class Catalog:
         self.phase = 'running'
         self.choice = None
         self.pending_question = None
+        self.resuming_generation = None
         self.allowance_notices = {}
         self.completed_answer = None
         self.usage = []
@@ -539,8 +577,9 @@ class Catalog:
             models = self.api_reader() if source == 'api' else self.providers[source].catalog()
             if not isinstance(models, list) or len(models) > 2000 or any(not isinstance(r, dict) for r in models):
                 raise ValueError('invalid catalog')
+            models = copy.deepcopy(models)
             for row in models:
-                model_row(row['id'], row['display_name'], row['efforts'], row.get('default_effort'))
+                row.update(model_row(row['id'], row['display_name'], row['efforts'], row.get('default_effort'), row.get('effort_labels')))
             if len({r['id'] for r in models}) != len(models):
                 raise ValueError('duplicate models')
             return copy.deepcopy(models)
@@ -607,9 +646,10 @@ class Catalog:
                     # Reserve before starting a program, even if that program fails.
                     self.auto_attempted[source] = reset
                 generation, revision = self.generation, self.revisions[source]
+                selected = self.choice is not None and self.choice['source'] == source
             try:
                 if source != 'api':
-                    self.providers[source].check()
+                    self._check_provider(source, launch=selected)
                 models, failure = self._models(source), None
             except EngineFailure as error:
                 models, failure = None, error
@@ -627,6 +667,8 @@ class Catalog:
                 self.rows[source].update(models=models, read_at=self.clock(), error=None)
                 self.checked.add(source)
                 self.launch_checked.discard(source)
+                if selected:
+                    self.launch_checked.add(source)
                 if self.choice and self.choice['source'] == source:
                     row = next((r for r in models if r['id'] == self.choice['model']), None)
                     if row is None:
@@ -644,8 +686,8 @@ class Catalog:
                 if automatic:
                     name = 'Claude' if source == 'claude' else 'ChatGPT'
                     self.allowance_notices[source] = "Your " + name + " allowance is back, so I've carried on."
-                if self.choice and self.choice['source'] == source:
-                    self.phase = 'starting'
+                if selected:
+                    self.phase = 'running'
                 return True
         finally:
             self.probes[source].release()
@@ -657,30 +699,78 @@ class Catalog:
             else:
                 self.stop(source, EngineFailure('signed_out'))
 
-    def select(self, source, model, effort, save):
+    def select(self, source, model, effort, save, *, intent='model'):
         if source not in SOURCES:
             raise ValueError('Unknown model source.')
+        if intent not in ('model', 'effort'):
+            raise ValueError('Unknown selection intent.')
         self.refresh(source, wait=True)
-        with self.lock:
-            reading = self.rows[source]
-            row = next((r for r in reading['models'] if r['id'] == model), None)
-            if reading['error'] or row is None:
-                raise ValueError('Choose an available model.')
-            previous = self.choice or {}
-            old = effort if effort is not None else previous.get('effort')
-            selected = checked_effort(row, old, previous.get('effort_order', []), reading['models'])
-            choice = dict(source=source, model=model, effort=selected,
-                          effort_order=effort_order([r['efforts'] for r in reading['models']]),
-                          notice=('The effort is now ' + (selected or "this model's default") + '.') if selected != old and old is not None else '')
-            save(choice)
-            self.choice = choice
-            self.generation += 1
-            self.completed_answer = None
-            self.allowance_notices.clear()
-            self.phase = 'starting'
-            if self.stops.get(source, {}).get('reason_code') == 'model_removed':
-                self.stops.pop(source, None)
+        self._acquire_probe(source, wait=True)
+        try:
+            with self.lock:
+                reading = self.rows[source]
+                row = next((r for r in reading['models'] if r['id'] == model), None)
+                if reading['error'] or row is None:
+                    raise ValueError('Choose an available model.')
+                previous = self.choice or {}
+                if intent == 'effort':
+                    if effort not in row['efforts']:
+                        raise ValueError('Choose an available effort.')
+                    selected, notice = effort, ''
+                else:
+                    old = effort if effort is not None else previous.get('effort')
+                    selected = checked_effort(row, old, previous.get('effort_order', []), reading['models'])
+                    previous_label = previous.get('effort_label') if old == previous.get('effort') else None
+                    if old is not None and previous_label is None and previous:
+                        previous_rows = self.rows[previous['source']]['models']
+                        previous_row = next((r for r in previous_rows if r['id'] == previous['model']), None)
+                        if previous_row is not None:
+                            previous_label = previous_row['effort_labels'].get(old)
+                    notice = effort_notice(row, selected, old, previous_label)
+                if (source, model, selected) == (previous.get('source'), previous.get('model'), previous.get('effort')):
+                    notice = previous.get('notice', '')
+                choice = dict(source=source, model=model, display_name=row['display_name'], effort=selected,
+                              effort_label=row['effort_labels'].get(selected),
+                              effort_order=effort_order([r['efforts'] for r in reading['models']]),
+                              notice=notice)
+                save(choice)
+                self.choice = choice
+                self.generation += 1
+                self.completed_answer = None
+                self.allowance_notices.clear()
+                self.phase = 'starting'
+                self.launch_checked.discard(source)
+                if self.stops.get(source, {}).get('reason_code') == 'model_removed':
+                    self.stops.pop(source, None)
+                if source in self.stops:
+                    return copy.deepcopy(choice)
+                generation, revision = self.generation, self.revisions[source]
+            try:
+                if source != 'api':
+                    self._check_provider(source, launch=True)
+                failure = None
+            except EngineFailure as error:
+                failure = error
+            with self.lock:
+                if self._current(source, generation, revision):
+                    if failure:
+                        self.stop(source, failure)
+                    else:
+                        self.checked.add(source)
+                        self.launch_checked.add(source)
+                        self.phase = 'running'
             return copy.deepcopy(choice)
+        finally:
+            self.probes[source].release()
+
+    def _check_provider(self, source, *, launch):
+        try:
+            if launch:
+                self.providers[source].check(launch=True)
+            else:
+                self.providers[source].check()
+        except (OSError, ValueError, KeyError, TypeError):
+            raise EngineFailure('provider_unavailable') from None
 
     def prepare(self, save, *, expected_generation=None):
         with self.lock:
@@ -702,7 +792,7 @@ class Catalog:
         with self.lock:
             if generation != self.generation:
                 raise EngineFailure('superseded')
-            launch_check = source == 'claude' and source not in self.launch_checked
+            launch_check = source in ('claude', 'codex') and source not in self.launch_checked
         if launch_check:
             with self.probes[source]:
                 with self.lock:
@@ -713,10 +803,7 @@ class Catalog:
                     launch_check = source not in self.launch_checked
                     revision = self.revisions[source]
                 if launch_check:
-                    try:
-                        self.providers[source].check(launch=True)
-                    except (OSError, ValueError, KeyError, TypeError):
-                        raise EngineFailure('provider_unavailable') from None
+                    self._check_provider(source, launch=True)
                     with self.lock:
                         if not self._current(source, generation, revision):
                             raise EngineFailure('superseded')
@@ -735,7 +822,9 @@ class Catalog:
             if effort != choice['effort'] and source in self.allowance_notices:
                 raise EngineFailure('effort_unchecked')
             if effort != choice['effort']:
-                changed = dict(choice, effort=effort, notice='The effort is now ' + (effort or "this model's default") + '.')
+                changed = dict(choice, display_name=row['display_name'], effort=effort,
+                               effort_label=row['effort_labels'].get(effort),
+                               notice=effort_notice(row, effort, choice['effort'], choice.get('effort_label')))
                 save(changed)
                 self.choice = choice = changed
             self.phase = 'running'
@@ -743,7 +832,8 @@ class Catalog:
 
     def view(self):
         with self.lock:
-            return dict(sources={s: dict(copy.deepcopy(self.rows[s]), **self.stops.get(s, dict(state=self.phase if self.choice and self.choice['source'] == s else 'running', reason_code=None, reason='')))
+            phase = 'starting' if self.resuming_generation == self.generation else self.phase
+            return dict(sources={s: dict(copy.deepcopy(self.rows[s]), **self.stops.get(s, dict(state=phase if self.choice and self.choice['source'] == s else 'running', reason_code=None, reason='')))
                                  for s in SOURCES}, choice=copy.deepcopy(self.choice), generation=self.generation,
                         pending_question=self.pending_question is not None,
                         unsupported_flags={s: list(p.unsupported_flags) for s, p in self.providers.items()})
@@ -849,6 +939,248 @@ def result_failure(event):
             return EngineFailure('allowance')
         return EngineFailure('provider_unavailable')
     return None
+
+
+def codex_reset(value):
+    """Accept epoch seconds or an explicit-zone ISO timestamp, never guessed prose."""
+    numeric = reset_epoch(value)
+    if numeric is not None:
+        return numeric
+    if isinstance(value, str) and len(value) <= 64:
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is not None:
+                return reset_epoch(parsed.timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def codex_failure(event):
+    """Decode exec's error envelopes, including JSON inside error.message.
+
+    The checked recordings establish the envelope, not the allowance payload.
+    Allowance codes/phrases below are conservative compatibility matches; unknown
+    errors remain provider_unavailable and never start an automatic retry clock.
+    """
+    if event.get('type') not in ('error', 'turn.failed'):
+        return None
+    pending, records, messages = [event], [], []
+    for _ in range(8):
+        if not pending:
+            break
+        item = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        records.append(item)
+        for field in ('error', 'plan', 'plan_details'):
+            if isinstance(item.get(field), dict):
+                pending.append(item[field])
+        message = item.get('message')
+        if isinstance(message, str):
+            try:
+                decoded = json.loads(message)
+            except ValueError:
+                decoded = None
+            if isinstance(decoded, dict):
+                pending.append(decoded)
+            else:
+                messages.append(message.lower())
+    codes = {r.get(field) for r in records for field in ('code', 'type') if isinstance(r.get(field), str)}
+    statuses = {r.get('status') for r in records if type(r.get('status')) is int}
+    text = ' '.join(messages)
+    if (codes & {'usage_limit_reached', 'rate_limit_exceeded'}
+            or any(s in text for s in ('usage limit', 'rate limit', 'out of allowance', "you've hit your limit"))):
+        reset = next((value for r in reversed(records) for field in ('resets_at', 'reset_at')
+                      if (value := codex_reset(r.get(field))) is not None), None)
+        if reset is None:
+            reset = next((reset_epoch(time.time() + r['resets_in_seconds']) for r in reversed(records)
+                          if type(r.get('resets_in_seconds')) in (int, float)
+                          and math.isfinite(r['resets_in_seconds']) and r['resets_in_seconds'] >= 0), None)
+        return EngineFailure('allowance', reset)
+    if (codes & {'invalid_api_key', 'token_expired', 'authentication_error'} or 401 in statuses
+            or any(s in text for s in ('not logged in', 'authentication', 'sign in', 'oauth token'))):
+        return EngineFailure('signed_out')
+    return EngineFailure('provider_unavailable')
+
+
+def strict_schema(schema):
+    """Require all object keys; optional keys use null as an absence sentinel."""
+    out = copy.deepcopy(schema)
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        for child in node.get('properties', {}).values():
+            visit(child)
+        visit(node.get('items'))
+        for key in ('anyOf', 'allOf', 'oneOf'):
+            for child in node.get(key, []):
+                visit(child)
+        if node.get('type') == 'object':
+            properties = node.setdefault('properties', {})
+            required = node.get('required', [])
+            for key, child in list(properties.items()):
+                if key not in required:
+                    properties[key] = {'anyOf': [child, {'type': 'null'}]}
+            node['required'] = list(properties)
+            node['additionalProperties'] = False
+    visit(out)
+    return out
+
+
+def restore_answer(value, schema):
+    """Remove only optional null sentinels; preserve required nulls and unknown keys.
+
+    The existing registry remains responsible for validating the result.
+    """
+    if isinstance(value, dict):
+        props, required = schema.get('properties', {}), schema.get('required', [])
+        return {key: restore_answer(child, props.get(key, {})) for key, child in value.items()
+                if not (key in props and key not in required and child is None)}
+    if isinstance(value, list):
+        return [restore_answer(child, schema.get('items', {})) for child in value]
+    return value
+
+
+def toml_string(value):
+    # JSON's basic string escapes are TOML-compatible except \/ and surrogate
+    # pairs. Emit Unicode directly, with DEL escaped as TOML requires.
+    return json.dumps(value, ensure_ascii=False).replace(chr(127), r'\u007f')
+
+
+def codex_data(prompt, context):
+    # JSON escapes every angle bracket, so data cannot close these delimiters.
+    payload = json.dumps({'context': context, 'conversation': prompt}, ensure_ascii=False)
+    payload = payload.replace('<', r'\u003c').replace('>', r'\u003e')
+    return ('Context and conversation data follow. Apply the developer rules.\n'
+            '<motet_data>\n' + payload + '\n</motet_data>').encode('utf-8')
+
+
+def run_codex(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None, context=None):
+    if os.name == 'nt':
+        raise EngineFailure('windows')
+    developer_arg = 'developer_instructions=' + toml_string(system)
+    developer_arg_bytes = len(os.fsencode(developer_arg)) + 1  # Include the terminating NUL.
+    if developer_arg_bytes > MAX_DEVELOPER_ARG_BYTES:
+        LOG.warning("Motet's instructions are too long for this engine (Codex argument: %d bytes, limit: %d)",
+                    developer_arg_bytes, MAX_DEVELOPER_ARG_BYTES)
+        raise EngineFailure('instructions_too_long')
+    user_input = codex_data(prompt, context)
+    if len(user_input) > MAX_INPUT:
+        raise EngineFailure('input_too_long')
+    started = time.monotonic()
+    end = started + timeout
+    key, run = keys.open(generation, end, tools, call)
+    proc, usage, succeeded = None, {}, False
+    try:
+        with tempfile.TemporaryDirectory(prefix='motet-engine-') as cwd:
+            import private_storage
+            config_path = os.path.join(cwd, 'mcp.json')
+            config = {'MOTET_RUN_KEY': key, 'MOTET_RUN_ID': run['id'], 'MOTET_ENGINE_GENERATION': str(generation),
+                      'MOTET_ENGINE_PORT': str(port)}
+            schema_path = os.path.join(cwd, 'answer-schema.json')
+            for path, value in ((config_path, config), (schema_path, strict_schema(schema))):
+                fd = private_storage.create_private_file(path)
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                    json.dump(value, stream)
+            argv = [provider.binary, '-a', 'never', 'exec', '--json', '--ephemeral', '--skip-git-repo-check',
+                    '--ignore-user-config', '-s', 'read-only', '-m', choice['model'], '--output-schema', schema_path,
+                    '-c', 'approval_policy="never"',
+                    '-c', developer_arg,
+                    *CODEX_CONFIG_ARGS,
+                    '-c', 'mcp_servers.motet.command=' + toml_string(sys.executable),
+                    '-c', 'mcp_servers.motet.args=' + toml_string([os.path.join(os.path.dirname(__file__), 'engine_mcp.py'), config_path]),
+                    '-c', 'mcp_servers.motet.default_tools_approval_mode="approve"']
+            if choice['effort'] is not None:
+                argv += ['-c', 'model_reasoning_effort=' + json.dumps(choice['effort'])]
+            argv.append('-')
+            try:
+                keys.valid(key, run['id'], generation)
+                # Codex emits no startup roster. Set ready before launch so its
+                # first Motet call cannot deadlock waiting for a nonexistent
+                # event. Disabled native tools plus the endpoint allow-list
+                # prevent known paths; stream inspection is defence in depth.
+                run['ready'].set()
+                proc = Process(argv, environment('codex', provider.folder), cwd, end, input_open=True)
+                proc.write_input(user_input, close=True)
+                final_text, completed, warning_failure = None, False, None
+                expected = {t['name'] for t in tools}
+                def guard():
+                    keys.valid(key, run['id'], generation)
+                    if run['failure']:
+                        raise run['failure']
+                while True:
+                    event = proc.receive(guard)
+                    if event is None:
+                        break
+                    kind = event.get('type')
+                    if kind == 'error':
+                        warning_failure = codex_failure(event)
+                        LOG.warning('Codex warning event (%s)', warning_failure.code)
+                        continue
+                    if kind == 'turn.failed':
+                        raise codex_failure(event)
+                    if kind in ('item.started', 'item.updated', 'item.completed'):
+                        item = event.get('item')
+                        if not isinstance(item, dict):
+                            raise EngineFailure('tools_refused')
+                        item_type = item.get('type')
+                        if item_type == 'error':
+                            warning_failure = codex_failure(dict(item, type='error'))
+                            LOG.warning('Codex warning item (%s)', warning_failure.code)
+                            continue
+                        if item_type == 'mcp_tool_call':
+                            if (completed or item.get('server') != 'motet' or not isinstance(item.get('tool'), str)
+                                    or item['tool'] not in expected
+                                    or item.get('error') is not None or item.get('status') == 'failed'):
+                                raise EngineFailure('tools_refused')
+                        elif item_type not in ('agent_message', 'reasoning'):
+                            # Includes command_execution, file_change, web_search,
+                            # and future tool types we cannot establish as Motet's.
+                            raise EngineFailure('tools_refused')
+                        if completed:
+                            raise EngineFailure('provider_unavailable')
+                        if kind == 'item.completed' and item_type == 'agent_message':
+                            final_text = item.get('text')
+                    elif kind == 'turn.completed':
+                        if completed or not isinstance(event.get('usage', {}), dict):
+                            raise EngineFailure('provider_unavailable')
+                        usage = usage_numbers(event.get('usage', {}))
+                        completed = True
+                    elif kind not in ('thread.started', 'turn.started') or completed:
+                        raise EngineFailure('tools_refused')
+                if not completed or not isinstance(final_text, str):
+                    raise warning_failure or EngineFailure('provider_unavailable')
+                try:
+                    code = proc.proc.wait(timeout=max(.001, end - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise EngineFailure('timeout') from None
+                guard()
+                if code:
+                    raise warning_failure or EngineFailure('provider_unavailable')
+                final = {'result': final_text, 'usage': usage}
+                try:
+                    structured = json.loads(final_text)
+                except ValueError:
+                    structured = None
+                if isinstance(structured, dict):
+                    final['structured_output'] = restore_answer(structured, schema)
+                succeeded = True
+                return final
+            finally:
+                retired = keys.revoke(key)
+                if proc:
+                    proc.close()
+                keys.reconcile(retired)
+                # A handler may have failed after the final stream guard but
+                # before revocation. Reconcile joins it before trusting success.
+                if succeeded and run['failure']:
+                    raise run['failure']
+    finally:
+        keys.close(key)
+        if usage_sink:
+            usage_sink(dict(engine='codex', model=choice['model'], effort=choice['effort'],
+                            elapsed=time.monotonic() - started, tool_calls=run['count'], usage=usage))
 
 
 def run_claude(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None):

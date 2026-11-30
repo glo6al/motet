@@ -25,7 +25,7 @@ elif '--input-format' in args and '--allowedTools' not in args:
     request = json.loads(sys.stdin.readline())
     emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': request['request_id'], 'response': fixture('claude-init.json')}})
     sys.stdin.read()
-elif args == ['app-server']:
+elif args[:1] == ['app-server']:
     for line in sys.stdin:
         request = json.loads(line)
         if request['method'] == 'initialize':
