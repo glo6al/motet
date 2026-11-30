@@ -3472,6 +3472,39 @@ def officer_message_target(name):
     stage = officer_find(name)
     if not stage and not directory_complete:
         return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
+    if not stage:
+        names = [str(a.get('name') or '') for a in eligible.values()]
+        # Only an unresolved name needs the unfiltered list; keep exact routing unchanged.
+        if shared is not None and shared.directory is not None:
+            try:
+                cursor = None
+                while True:
+                    page = shared.directory.list_agents(query=None, cursor=cursor)
+                    if page.get('directory', {}).get('complete') is not True:
+                        return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
+                    names.extend(row['name'] for row in page['agents']
+                                 if row['agent_id'] not in agents or row['agent_id'] in eligible)
+                    cursor = page.get('next_cursor')
+                    if not cursor:
+                        break
+            except (DirectoryError, PeerError, OSError, ValueError):
+                return None, None, 'The chat directory could not be checked; nothing was sent.'
+
+        def embedded(short, long):
+            return re.search(r'(?<!\w)' + re.escape(short) + r'(?!\w)', long) is not None
+
+        found = {}
+        for candidate in names:
+            folded = candidate.casefold()
+            if len(candidate) >= 3 and folded in low and embedded(folded, low):
+                found.setdefault(folded, candidate)
+        # A full name such as Carl Jr. takes precedence over Carl.
+        suggestions = [display for folded, display in found.items()
+                       if not any(folded != other and embedded(folded, other) for other in found)]
+        if 1 <= len(suggestions) <= 5:
+            retry = 'that name' if len(suggestions) == 1 else 'one name'
+            return None, None, ('Did you mean ' + ' or '.join(suggestions) +
+                                '? Nothing was sent; ask again using ' + retry + '.')
     return stage, None, None
 
 
