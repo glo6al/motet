@@ -454,7 +454,8 @@ def process_image_identity(process_handle):
     return tuple(ps.path_identity(name.value))
 
 
-def start_in_job(args, cwd, image=None, image_of=None):
+def start_in_job(args, cwd, image=None, image_of=None, *, env=None, stdin=subprocess.PIPE,
+                 stderr=subprocess.DEVNULL, bufsize=0):
     """Start Claude suspended and without a window, put it in a new kill-on-close job, then resume its thread.
     Returns (Popen, Job). If any step fails the suspended process is ended (it never ran) and JobError is raised.
 
@@ -467,8 +468,8 @@ def start_in_job(args, cwd, image=None, image_of=None):
     delete sharing, and refusing to rename any folder above such a file (the real-Windows tests check both). So
     while the caller's handle is open, neither the file nor any folder on its path can be moved or replaced, and a
     file found at that path whose volume and index are the checked file's is the checked file."""
-    process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, bufsize=0,
+    process = subprocess.Popen(args, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE,
+                               stderr=stderr, bufsize=bufsize,
                                creationflags=CREATE_SUSPENDED | CREATE_NO_WINDOW)
     job = None
     try:

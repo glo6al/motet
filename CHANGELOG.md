@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 — Unreleased
+
+- Add server groundwork for live model catalogs and Claude engine answers, with checked evidence, automatic allowance-reset recovery, explicit retry and no automatic API fallback; the page is unchanged.
+
 ## 0.2.0 — 2026-11-29
 
 Changes since 0.1.0 and its follow-up fixes.

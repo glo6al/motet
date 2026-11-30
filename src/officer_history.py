@@ -163,6 +163,14 @@ class OfficerHistoryMixin:
                                 qualification='Historical record only. Queue acceptance and acknowledgement do not establish that work was completed.'))
         return out[:32]
 
+    def officer_resume_available(self, token):
+        """A held recorded question must still have its original history row."""
+        with self.lock:
+            if not self.available or self.db is None or token['epoch'] != self.epoch:
+                return False
+            return self.db.execute('SELECT 1 FROM officer_entries WHERE id=? AND generation=?',
+                                   (token['id'], token['generation'])).fetchone() is not None
+
     def officer_finish(self, token, result, actual_model=None):
         from deck_log import _prose, _text
         if token.get('status') != 'recorded' or not isinstance(result, dict):
