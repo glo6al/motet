@@ -7,6 +7,7 @@
 - **Clear stops.** When a model can't run, Motet stops and says why, with Try again. It never switches model, plan or the API by itself. After an allowance reset it carries on once with the same model and says so.
 - With a mouse, picker submenus open on hover and the picker closes as soon as you choose.
 - Motet conversations open at the newest message and follow new answers while you stay at the bottom.
+- Claude chats started by another chat in Claude Desktop appear under the chat that launched them.
 
 ## 0.2.0 — 2026-11-29
 

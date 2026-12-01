@@ -55,6 +55,7 @@ function harness(mutate=x=>x,{microphone=false,motion=false,reduced=false}={}){
   const source=[line('workspaceSettingsMove'),line('workspaceSettingsRestore'),line('workspaceSettingsModelOwned'),mutate(block)].join('\n');
   if(motion){ctx.matchMedia=()=>preference;ctx.getComputedStyle=el=>({height:el===officer?(api.WSO.historyOpen?'400px':'120px'):'0px',opacity:'1'})}
   const api=vm.runInNewContext(source+';({WSO,workspaceOfficerLayout,workspaceOfficerPaint,workspaceOfficerRestore,workspaceOfficerHistoryIntent,workspaceOfficerDesktopPaint,workspaceOfficerPlaceModel,workspaceOfficerDesktopHistoryPaint,workspaceOfficerMotionBefore,workspaceOfficerMotionAfter,workspaceOfficerMotionCancel,workspaceOfficerShowHistory})',ctx);
+  ctx.ofScrollToLatest=()=>{};   // the page's jump-to-newest helper; geometry is not modelled here
   ctx.ofToggle=on=>{calls.push('history '+on);api.workspaceOfficerHistoryIntent(on);if(on)officer.classList.remove('fold');else officer.classList.add('fold')};
   return {api,ctx,node,animations,preference,document,officer,host,body,headButton,scope,station,room,progress,log,tools,suggestions,quick,address,recipient,model,row,compose,input,send,mic,caret,summary,original,originalHandlers,calls};
 }

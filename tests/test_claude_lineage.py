@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Recorded Claude Desktop launches from fictional transcripts."""
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+import server
+
+
+CHILD = '11111111-1111-4111-8111-111111111111'
+PARENT = '22222222-2222-4222-8222-222222222222'
+OTHER = '33333333-3333-4333-8333-333333333333'
+CHILD_AID = 'c:' + CHILD
+PARENT_AID = 'c:' + PARENT
+OTHER_AID = 'c:' + OTHER
+VIA = 'launched by it in Claude Desktop'
+
+
+def derived(child=CHILD, parent=PARENT, via='launch'):
+    return {'type': 'derived-from', 'v': 1, 'sessionId': child,
+            'sessions': [{'type': 'claude_code_session', 'id': parent, 'via': via, 'started': OTHER}]}
+
+
+class ClaudeLineageTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.links_path = self.root / 'links.json'
+        patches = patch.multiple(server, AGENTS={}, LINKS={}, LINKS_PATH=str(self.links_path),
+                                 SEEN_SAVED={}, KNOWN_NAMES={}, LOG=[], HISTORY=None)
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def transcript(self, session, *records):
+        path = self.root / (session + '.jsonl')
+        path.write_bytes(b''.join((json.dumps(record) + '\n').encode() if not isinstance(record, bytes)
+                                  else record for record in records))
+        return path
+
+    def read(self, session, *records):
+        tail = server.ClaudeTail(str(self.transcript(session, *records)))
+        tail.poll()
+        return tail
+
+    def assert_recorded(self):
+        child = server.AGENTS[CHILD_AID]
+        self.assertEqual((child['parent'], child['via']), (PARENT_AID, VIA))
+        self.assertFalse(child.get('soft'))
+        self.assertFalse(child.get('sub'))
+        link = server.LINKS[CHILD_AID]
+        self.assertEqual((link['parent'], link['how'], link['soft'], link['sub']),
+                         (PARENT_AID, 'recorded', False, False))
+        self.assertEqual(json.loads(self.links_path.read_text())[CHILD_AID]['how'], 'recorded')
+
+    def test_parent_already_seen(self):
+        self.read(PARENT, {'type': 'custom-title', 'customTitle': 'Fictional Orchard'})
+        self.read(CHILD, derived())
+        self.assert_recorded()
+        event = next(e for e in reversed(server.LOG) if e['agent'] == CHILD_AID and e['kind'] == 'agent')
+        self.assertEqual(event['parent'], PARENT_AID)
+        self.assertFalse(event.get('soft'))
+
+    def test_parent_seen_later(self):
+        self.read(CHILD, derived())
+        self.assertNotIn(PARENT_AID, server.AGENTS)
+        self.read(PARENT, {'type': 'custom-title', 'customTitle': 'Fictional Orchard'})
+        self.assertIn(PARENT_AID, server.AGENTS)
+        self.assert_recorded()
+
+    def test_parent_never_seen(self):
+        self.read(CHILD, derived())
+        self.assertEqual(set(server.AGENTS), {CHILD_AID})
+        self.assert_recorded()
+
+    def test_other_via_is_ignored(self):
+        self.read(CHILD, derived(via='resume'))
+        self.assertNotIn('parent', server.AGENTS[CHILD_AID])
+        self.assertNotIn(CHILD_AID, server.LINKS)
+
+    def test_malformed_records_are_ignored(self):
+        record = derived()
+        session = record['sessions'][0]
+        malformed = [
+            b'{invalid JSON}\n', [], dict(record, type='user'), dict(record, v=True),
+            dict(record, v=1.0), dict(record, v=2), dict(record, sessionId=OTHER),
+            dict(record, sessions=session), dict(record, sessions=[None]),
+            dict(record, sessions=[dict(session, type='another_session')]),
+            dict(record, sessions=[dict(session, id='bad-uuid')]),
+            dict(record, sessions=[dict(session, via=None)]),
+        ]
+        for bad in malformed:
+            with self.subTest(record=bad):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.read(CHILD, bad)
+                self.assertEqual(output.getvalue(), '')
+                self.assertNotIn('parent', server.AGENTS[CHILD_AID])
+                self.assertNotIn(CHILD_AID, server.LINKS)
+
+    def test_unknown_or_malformed_entries_are_skipped_one_by_one(self):
+        record = derived()
+        session = record['sessions'][0]
+        self.read(CHILD, dict(record, sessions=['malformed entry', dict(session, type='another_session', via='launch'), session]))
+        self.assert_recorded()
+
+    def test_long_first_record_that_is_not_derived_from_is_not_parsed(self):
+        path = self.transcript(CHILD, {'type': 'user', 'text': 'x' * (server.ClaudeTail.HEAD_RECORD_MAX * 4)},
+                               {'type': 'ignored', 'padding': 'x' * server.BACKLOG})
+        with patch.object(server.ClaudeTail, 'first_record', autospec=True) as head, \
+                patch.object(server.json, 'loads', side_effect=AssertionError('the long first record was parsed')) as loads:
+            server.ClaudeTail(str(path))
+            head.assert_not_called()
+
+    def test_only_the_first_sixteen_entries_are_looked_at(self):
+        record = derived()
+        session = record['sessions'][0]
+        self.read(CHILD, dict(record, sessions=['filler'] * 16 + [session]))
+        self.assertNotIn('parent', server.AGENTS[CHILD_AID])
+        self.read(CHILD, dict(record, sessions=['filler'] * 15 + [session]))
+        self.assert_recorded()
+
+    def test_only_the_first_record_counts(self):
+        self.read(CHILD, {'type': 'custom-title', 'customTitle': 'Fictional Seedling'}, derived())
+        self.assertNotIn('parent', server.AGENTS[CHILD_AID])
+        self.assertNotIn(CHILD_AID, server.LINKS)
+
+    def test_cycle_is_refused(self):
+        self.read(PARENT, derived(child=PARENT, parent=CHILD))
+        self.read(CHILD, derived())
+        self.assertEqual(server.LINKS[PARENT_AID]['parent'], CHILD_AID)
+        self.assertNotIn('parent', server.AGENTS[CHILD_AID])
+        self.assertNotIn(CHILD_AID, server.LINKS)
+
+    def test_recorded_link_outranks_soft_links(self):
+        for via in ('matched a launch', 'related work in the same folder'):
+            with self.subTest(via=via):
+                server.unlink(CHILD_AID)
+                server.describe(CHILD_AID, parent=OTHER_AID, via=via, soft=True)
+                self.assertEqual(server.AGENTS[CHILD_AID]['parent'], OTHER_AID)
+                self.read(CHILD, derived())
+                self.assert_recorded()
+                server.describe(CHILD_AID, parent=OTHER_AID, via='matched a later launch', soft=True)
+                self.assert_recorded()
+
+    def test_tail_replay_reads_the_head_once(self):
+        path = self.transcript(CHILD, derived(), {'type': 'ignored', 'padding': 'x' * server.BACKLOG},
+                               {'type': 'custom-title', 'customTitle': 'Fictional Seedling'})
+        with patch.object(server.ClaudeTail, 'first_record', autospec=True,
+                          side_effect=server.ClaudeTail.first_record) as head:
+            tail = server.ClaudeTail(str(path))
+            self.assertGreater(tail.off, path.read_bytes().index(b'\n'))
+            tail.poll()
+            tail.poll()
+            head.assert_called_once()
+        self.assertEqual(server.AGENTS[CHILD_AID]['name'], 'Fictional Seedling')
+        self.assert_recorded()
+
+    def test_first_record_can_arrive_in_pieces(self):
+        raw = (json.dumps(derived()) + '\n').encode()
+        path = self.transcript(CHILD, raw[:30])
+        tail = server.ClaudeTail(str(path))
+        tail.poll()
+        self.assertNotIn(CHILD_AID, server.LINKS)
+        with path.open('ab') as stream:
+            stream.write(raw[30:])
+        tail.poll()
+        self.assert_recorded()
+
+
+if __name__ == '__main__':
+    unittest.main()

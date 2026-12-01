@@ -2090,6 +2090,9 @@ class Tail:
         except OSError:
             pass
 
+    def first_record(self, record):
+        """Handle metadata that is meaningful only at the start of the file."""
+
     def poll(self):
         self.caught_up = False
         st = os.stat(self.path)             # a vanished or unreadable log is reported by the watcher, not hidden
@@ -2144,6 +2147,8 @@ class Tail:
             except Exception:
                 continue
             try:
+                if start == 0:
+                    self.first_record(d)
                 history_handle(self, d, start, record_start, raw)
             except Exception as e:
                 print('skip record:', type(e).__name__, e)
@@ -2176,10 +2181,43 @@ class ClaudeTail(Tail):
         self.seen_prompt = False
         super().__init__(path)
         if not self.sub:
+            if self.off:
+                self.read_transcript_head()
             self.backfill(b'"subtype":"compact_boundary"', n=1)       # the size it last summarised itself at, for the context gauge
             self.backfill(b'"type":"user"', b'tool_result')
             self.backfill_work()
         self.backfill_launches()
+
+    HEAD_RECORD_MAX = 65536
+
+    def read_transcript_head(self):
+        """A tail replay skips the first record, where Claude puts launch metadata."""
+        try:
+            # A derived-from record is tiny; a first record that is not one (say a long pasted prompt) is not read in full.
+            with open(self.path, 'rb') as f:
+                raw = f.readline(self.HEAD_RECORD_MAX + 1)
+            if len(raw) <= self.HEAD_RECORD_MAX and raw.endswith(b'\n') and b'"derived-from"' in raw:
+                self.first_record(json.loads(raw))
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    def first_record(self, record):
+        if (self.sub or not isinstance(record, dict) or record.get('type') != 'derived-from'
+                or type(record.get('v')) is not int or record['v'] != 1 or record.get('sessionId') != self.aid[2:]):
+            return
+        sessions = record.get('sessions')
+        if not isinstance(sessions, list):
+            return
+        for session in sessions[:16]:
+            # Entries of another kind, or malformed ones, are skipped one by one, so a newer Claude Desktop that adds
+            # other entries still links a valid launch entry.
+            if (not isinstance(session, dict) or session.get('type') != 'claude_code_session'
+                    or not isinstance(session.get('via'), str) or not isinstance(session.get('id'), str)
+                    or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', session['id'], re.I)):
+                continue
+            if session['via'] == 'launch':
+                describe(self.aid, True, parent='c:' + session['id'].lower(), via='launched by it in Claude Desktop')
+                return
 
     def backfill_work(self):
         """Which folders this session has been working in, from a few megabytes before the replayed tail. Only the
@@ -2209,6 +2247,8 @@ class ClaudeTail(Tail):
             pass
 
     def handle(self, d, old):
+        if not isinstance(d, dict) or d.get('type') == 'derived-from':
+            return
         t, ts, aid, msg = d.get('type'), ts_of(d), self.aid, as_dict(d.get('message'))
         if text_of(d.get('cwd')):                     # metadata reaches the page only as strings; anything else is dropped here
             describe(aid, old, cwd=text_of(d.get('cwd')), branch=text_of(d.get('gitBranch')))
@@ -7515,6 +7555,8 @@ def admit_managed_claude(identity, folder, tails, permit):
             return None
         with LINKS_LOCK:
             row = AGENTS.get(aid)
+            # A chat with any known parent (a sub-agent, a chat Claude Desktop launched from another chat, or an inferred
+            # parent) was not started by Motet, so it is never adopted as a Motet-run chat.
             if (LINKS.get(aid, {}).get('parent') or row is not None and
                     (row.get('cwd') != folder.path or row.get('runtime') != 'Claude'
                      or row.get('parent') or row.get('sub'))):
