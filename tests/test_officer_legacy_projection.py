@@ -1,6 +1,7 @@
 """Legacy room references remain checkable for busy-room structural events."""
 import json
 import unittest
+from unittest.mock import patch
 
 import test_officer_capabilities as fixtures
 from test_officer_capabilities import message, tool
@@ -67,13 +68,37 @@ class LegacyProjectionTests(unittest.TestCase):
             self.assertTrue(supplied.get('steps') or supplied.get('hits'))
             server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-tallis',
                                    kind='say', text='Later activity.', ts=f.now + 1))
-            return message([dict(type='text', text='Tallis told Virgil that the tests passed.')], 'end_turn')
+            self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+            return message([dict(type='text', text=json.dumps(dict(text='Tallis told Virgil that the tests passed.', references=supplied['references'], assertions=[])))], 'end_turn')
         result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Tallis sent Virgil?')])
         self.assertEqual(len(f.calls), 3)
         self.assertTrue(result['evidence_checked'], result)
         self.assertEqual(result['verification'], 'supported')
         self.assertEqual(result['text'], 'Tallis told Virgil that the tests passed.')
         self.assertEqual(f.history.evidence_state()['erasure'], 0)
+
+    def test_api_older_reads_advertise_schema_and_refuse_free_prose(self):
+        for name in server.LEGACY_EVIDENCE_READS:
+            for structured in (False, True):
+                with self.subTest(name=name, structured=structured):
+                    self.f.calls.clear()
+                    def model(body):
+                        self.assertIn(name, body['system'])
+                        if len(self.f.calls) == 1:
+                            return message([tool(name, {})])
+                        self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+                        text = 'Fictional result.'
+                        if structured:
+                            text = json.dumps(dict(text=text, references=[], assertions=[]))
+                        return message([dict(type='text', text=text)], 'end_turn')
+                    with patch.object(server, 'officer_tool', return_value={'error': 'No matching records.'}):
+                        out = self.f.execute(model)
+                    if structured:
+                        self.assertEqual(out['text'], 'Fictional result.')
+                        self.assertTrue(out['evidence_checked'])
+                    else:
+                        self.assertTrue(out['partial'])
+                        self.assertNotIn('Fictional result.', str(out))
 
     def test_timeline_accepts_busy_structural_events(self):
         self.busy_case('agent_timeline', dict(agent='Tallis'))

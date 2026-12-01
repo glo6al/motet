@@ -101,7 +101,7 @@ class CoreInstructionsTests(InstructionFixture):
             if len(calls) == 1:
                 (self.root / 'INSTRUCTIONS.md').write_text('\nChanged after snapshot')
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'read', 'name': 'list_agents', 'input': {}}]}, ''
-            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'Recorded answer.'}]}, ''
+            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps(dict(text='Recorded answer.', references=[], assertions=[]))}]}, ''
         out = server.officer_exchange([{'role': 'user', 'content': 'What happened?'}], call,
                                       context={'scope': 'room'}, model_snapshot=('fictional-test-model', False))
         self.assertEqual(out['text'], 'Recorded answer.')

@@ -138,16 +138,15 @@ class ClaudeLineageTests(unittest.TestCase):
         self.assertNotIn('parent', server.AGENTS[CHILD_AID])
         self.assertNotIn(CHILD_AID, server.LINKS)
 
-    def test_recorded_link_outranks_soft_links(self):
+    def test_report_never_replaces_inferred_or_related_links(self):
         for via in ('matched a launch', 'related work in the same folder'):
             with self.subTest(via=via):
                 server.unlink(CHILD_AID)
                 server.describe(CHILD_AID, parent=OTHER_AID, via=via, soft=True)
                 self.assertEqual(server.AGENTS[CHILD_AID]['parent'], OTHER_AID)
                 self.read(CHILD, derived())
-                self.assert_reported()
-                server.describe(CHILD_AID, parent=OTHER_AID, via='matched a later launch', soft=True)
-                self.assert_reported()
+                self.assertEqual(server.decision_parent(server.AGENTS[CHILD_AID]), OTHER_AID)
+                self.assertEqual(server.LINKS[CHILD_AID]['via'], via)
 
     def test_report_cannot_replace_recorded_link(self):
         server.describe(CHILD_AID, parent=OTHER_AID, via='runtime metadata')
@@ -163,6 +162,72 @@ class ClaudeLineageTests(unittest.TestCase):
             self.assertEqual(server.AGENTS[CHILD_AID]['parent'], parent)
             self.assertEqual(server.LINKS[CHILD_AID]['how'], 'recorded')
             self.assertEqual(server.officer_relation(server.AGENTS[CHILD_AID])['how'], 'recorded')
+
+    def test_inferred_link_replaces_report(self):
+        self.read(CHILD, derived())
+        server.describe(CHILD_AID, parent=OTHER_AID, via='matched launch', soft=True)
+        self.assertEqual(server.decision_parent(server.AGENTS[CHILD_AID]), OTHER_AID)
+        self.assertEqual(server.LINKS[CHILD_AID]['how'], 'inferred')
+
+    def test_stronger_link_drops_only_reports_closing_cycle(self):
+        for soft in (False, True):
+            with self.subTest(soft=soft):
+                server.AGENTS.clear(); server.LINKS.clear()
+                server.describe(PARENT_AID, parent=CHILD_AID, via=VIA)
+                server.describe(CHILD_AID, parent=PARENT_AID, via='runtime' if not soft else 'matched launch', soft=soft)
+                self.assertEqual(server.decision_parent(server.AGENTS[CHILD_AID]), PARENT_AID)
+                self.assertNotIn(PARENT_AID, server.LINKS)
+                self.assertNotIn('parent', server.AGENTS[PARENT_AID])
+                self.assertNotIn(PARENT_AID, json.loads(self.links_path.read_text()))
+                cleared = [e for e in server.LOG if e['agent'] == PARENT_AID and e['kind'] == 'agent'][-1]
+                self.assertNotIn('parent', cleared)
+        # A loop wholly made of stronger edges is still refused.
+        server.AGENTS.clear(); server.LINKS.clear()
+        server.describe(PARENT_AID, parent=CHILD_AID, via='runtime')
+        server.describe(CHILD_AID, parent=PARENT_AID, via='runtime')
+        self.assertNotIn(CHILD_AID, server.LINKS)
+
+    def test_reported_evidence_and_claude_eligibility(self):
+        import claude_mod
+        import officer_capabilities
+        server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
+        child = server.AGENTS[CHILD_AID]
+        self.assertTrue(claude_mod.eligible(CHILD_AID, child))
+        projected = officer_capabilities.live_view('fictional', server.AGENTS, [], {})
+        fact = next(f for f in projected['facts'] if f['chat_id'] == CHILD_AID and f['field'] == 'parent')
+        self.assertEqual(fact['value']['qualification'], 'reported')
+        server.describe(CHILD_AID, parent=PARENT_AID, via='runtime')
+        self.assertFalse(claude_mod.eligible(CHILD_AID, child))
+
+    def test_receiving_capability_ignores_reported_parent(self):
+        import sqlite3
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE claude_mod_enrollments (id TEXT, active INTEGER)')
+        db.execute("INSERT INTO claude_mod_enrollments VALUES ('fictional', 1)")
+        mods = Mock()
+        mods.get.return_value = dict(id='fictional', agent=CHILD_AID, project=str(self.root))
+        mods.peer_ready.return_value = True
+        store = SimpleNamespace(available=False, codex_available=False, worker_failed=False,
+                                lock=threading.RLock(), db=db, mods=mods)
+        server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
+        self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')
+        server.describe(CHILD_AID, parent=PARENT_AID, via='matched launch', soft=True)
+        self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'unavailable')
+
+    def test_loading_cycle_discards_reports_in_either_file_order(self):
+        for reverse in (False, True):
+            rows = [(CHILD_AID, dict(parent=PARENT_AID, via='runtime')),
+                    (PARENT_AID, dict(parent=CHILD_AID, via=VIA))]
+            if reverse:
+                rows.reverse()
+            self.links_path.write_text(json.dumps(dict(rows)))
+            server.LINKS.clear()
+            server.load_links()
+            self.assertEqual(set(server.LINKS), {CHILD_AID})
 
     def test_legacy_saved_link_loads_as_reported(self):
         self.links_path.write_text(json.dumps({CHILD_AID: dict(parent=PARENT_AID, via=VIA, how='recorded')}))

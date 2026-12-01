@@ -10,7 +10,7 @@
           {
             "type": "custom",
             "name": "exec",
-            "description": "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided JavaScript code in a fresh V8 isolate as an async module.\n- All nested tools are available on the global `tools` object, \n### `apply_patch`\n(trimmed)\n### `list_mcp_resource_templates`\n(trimmed)\n### `list_mcp_resources`\n(trimmed)\n### `read_mcp_resource`\n(trimmed)\n### `clock__curr_time`\n(trimmed)"
+            "description": "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided JavaScript code in a fresh V8 isolate as an async module.\n- All nested tools are available on the global `tools` object, \n### `apply_patch`\nexec tool declaration:\n(trimmed)\n### `list_mcp_resource_templates`\nexec tool declaration:\n(trimmed)\n### `list_mcp_resources`\nexec tool declaration:\n(trimmed)\n### `read_mcp_resource`\nexec tool declaration:\n(trimmed)\n### `clock__curr_time`\nexec tool declaration:\n(trimmed)"
           },
           {
             "type": "function",

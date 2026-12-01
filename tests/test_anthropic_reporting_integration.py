@@ -64,12 +64,16 @@ class AnthropicReportingIntegrationTests(unittest.TestCase):
             self.calls.append(copy.deepcopy(body))
             if len(self.calls) == 1:
                 return response(first, 'tool_use')
+            self.assertNotIn('format', body.get('output_config', {}))
             supplied = [json.loads(block['content']) for block in body['messages'][-1]['content']
                         if block.get('type') == 'tool_result']
             return response([{'type': 'text', 'text': finish(supplied)}])
-        return server.officer_exchange(
+        result = server.officer_exchange(
             [{'role': 'user', 'content': 'What does Anthropic report for yesterday?'}],
             model, context={'scope': 'room'}, model_snapshot=(MODEL, False), budget=budget)
+        self.assertTrue(result['evidence_checked'])
+        self.assertIn('receipt', result)
+        return result
 
     def test_reporting_tool_is_separate_read_capability_with_bounded_schema(self):
         definition = server.OFFICER_ANTHROPIC_USAGE_TOOL

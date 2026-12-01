@@ -383,7 +383,7 @@ class IntegrationTests(unittest.TestCase):
     def test_archive_citations_only_after_tool_result_is_sent(self):
         self.arm(); self.append('durable evidence'); server.ClaudeTail(self.path).poll(); event = self.events()[0]
         responses = [({'content': [{'type': 'tool_use', 'id': 'lookup', 'name': 'search_history', 'input': {'query': 'durable'}}], 'stop_reason': 'tool_use'}, None),
-                     ({'content': [{'type': 'text', 'text': 'Recorded evidence.'}], 'stop_reason': 'end_turn'}, None)]
+                     ({'content': [{'type': 'text', 'text': json.dumps(dict(text='Recorded evidence.', references=['deck:' + event['id']], assertions=[]))}], 'stop_reason': 'end_turn'}, None)]
         out = server.officer_exchange([{'role': 'user', 'content': 'Find durable evidence'}], lambda *a, **k: responses.pop(0))
         self.assertEqual(out['cites'][0]['event_id'], event['id'])
         responses = [({'content': [{'type': 'tool_use', 'id': 'lookup', 'name': 'search_history', 'input': {'query': 'durable'}}], 'stop_reason': 'tool_use'}, None), (None, 'synthetic failure')]

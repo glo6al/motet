@@ -59,9 +59,9 @@ else:
         emit({'type': 'error', 'message': nested})
         emit({'type': 'turn.failed', 'error': {'message': nested}})
         sys.exit(1)
-    if mode in ('command', 'file_change', 'web_search', 'unknown_tool', 'todo_list', 'other_mcp', 'bad_mcp', 'failed_mcp', 'good_mcp'):
+    if mode in ('command', 'file_change', 'web_search', 'unknown_tool', 'collaboration', 'todo_list', 'other_mcp', 'bad_mcp', 'failed_mcp', 'good_mcp'):
         kinds = {'command': 'command_execution', 'file_change': 'file_change', 'web_search': 'web_search',
-                 'unknown_tool': 'future_tool', 'todo_list': 'todo_list'}
+                 'unknown_tool': 'future_tool', 'collaboration': 'collab_tool_call', 'todo_list': 'todo_list'}
         item = dict(id='fictional-item', type=kinds.get(mode, 'mcp_tool_call'))
         if item['type'] == 'mcp_tool_call':
             item.update(server='other' if mode == 'other_mcp' else 'motet',

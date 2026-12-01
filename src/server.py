@@ -732,16 +732,20 @@ def load_links():
         e = link_entry(v['parent'], v.get('via') if isinstance(v.get('via'), str) else '', v.get('soft'), v.get('sub'))
         for f in ('at', 'seen'):             # when it was made and when its child was last seen; 0 when the file does not say
             e[f] = v[f] if isinstance(v.get(f), (int, float)) and not isinstance(v.get(f), bool) else 0
-        if not reported_link(e) and v.get('how') in ('recorded', 'inferred', 'related') and (v['how'] == 'recorded') == (not e['soft']):
+        if not reported_link(e) and v.get('how') in ('recorded', 'inferred', 'related', 'reported') and (v['how'] in ('recorded', 'reported')) == (not e['soft']):
             e['how'] = v['how']
         ok[k] = e
-    for k in list(ok):                                  # a chain that comes back to its start is dropped from the start
-        node, seen = k, set()
-        while node in ok and node not in seen:
-            seen.add(node)
+    for k in list(ok):
+        node, path, positions = k, [], {}
+        while node in ok and node not in positions:
+            positions[node] = len(path)
+            path.append(node)
             node = ok[node]['parent']
-        if node in seen:
-            ok.pop(k, None)
+        if node in positions:
+            loop = path[positions[node]:]
+            # Persisted reports cannot displace recorded/inferred relationships.
+            for child in [child for child in loop if reported_link(ok[child])] or [node]:
+                ok.pop(child, None)
     with LINKS_LOCK:
         LINKS.update(ok)
 
@@ -805,18 +809,24 @@ def touch_link(aid, now=None):
             save_links()
 
 
-def would_cycle(aid, parent):
-    """Would making `parent` the parent of `aid` close a loop? The chain above `parent` is followed through the live
-    graph and the stored one; the same rule load_links applies to the file, applied before a live link is accepted.
-    Called under LINKS_LOCK, which every change to either graph's parent edges is made under, so the chain it
-    follows is the graph the new edge would be committed into."""
-    node, seen = parent, set()
+def cycle_reports(aid, parent):
+    """Return reported edges on the proposed loop, or None. Caller holds LINKS_LOCK."""
+    node, seen, reports = parent, set(), []
     while node and node not in seen:
         if node == aid:
-            return True
+            return reports
         seen.add(node)
-        node = AGENTS.get(node, {}).get('parent') or (LINKS.get(node) or {}).get('parent')
-    return False
+        row = AGENTS.get(node, {})
+        if not row.get('parent'):
+            row = LINKS.get(node) or {}
+        if reported_link(row):
+            reports.append(node)
+        node = row.get('parent')
+    return None
+
+
+def would_cycle(aid, parent):
+    return cycle_reports(aid, parent) is not None
 
 
 def describe(aid, old=False, **kw):
@@ -831,29 +841,43 @@ def describe(aid, old=False, **kw):
             kw = dict(kw, managed_stop=stop)          # the owner stopped this chat: its row says so from the first event
         if aid in LINKS:
             LINKS[aid]['seen'] = time.time()          # the child is still about: its link is worth keeping (see prune_links)
-        if kw.get('parent') and kw['parent'] != aid and AID_RX.match(str(kw['parent'])) and not would_cycle(aid, kw['parent']):
-            # A link, once made, is kept on disk and never dropped by a restart or by a launch falling out of a log's
-            # search window. Recorded metadata always wins; a chat's report cannot replace it.
-            # An inferred link never replaces an existing association. A link that would close a loop is refused outright, whatever
-            # its provenance (so a recorded link arriving after an inferred one in the other direction is refused too).
-            if kw.get('soft'):
-                kw = dict(kw, sub=None)
-            have = LINKS.get(aid)
-            new = link_entry(kw['parent'], kw.get('via'), kw.get('soft'), kw.get('sub'))
-            # Recorded metadata outranks reports; reports outrank inferred associations.
-            rank = lambda row: 1 if reported_link(row) else 0 if row.get('soft') else 2
-            if not have or rank(new) > rank(have) or (rank(new) == rank(have) and not kw.get('soft')):
-                if not have or any(have.get(f) != new[f] for f in ('parent', 'via', 'soft', 'sub', 'how')):
+        if kw.get('parent'):
+            parent = kw['parent']
+            new = link_entry(parent, kw.get('via'), kw.get('soft'), kw.get('sub'))
+            have = LINKS.get(aid) or (a if a.get('parent') else None)
+            rank = lambda row: 0 if reported_link(row) else 1 if row.get('soft') else 2
+            replace = (not have or rank(new) > rank(have)
+                       or (rank(new) == rank(have) == 2))
+            valid = parent != aid and AID_RX.match(str(parent))
+            reports = cycle_reports(aid, parent) if valid and replace else None
+            accepted = valid and replace and (reports is None or (bool(reports) and not reported_link(new)))
+            if accepted:
+                for child in reports or []:
+                    LINKS.pop(child, None)
+                    SEEN_SAVED.pop(child, None)
+                    live = AGENTS.get(child)
+                    if live is not None:
+                        for field in ('parent', 'via', 'soft', 'sub', 'how'):
+                            live.pop(field, None)
+                        emit(child, 'agent', old, **live)
+                fields = ('parent', 'via', 'soft', 'sub', 'how')
+                if aid not in LINKS or reports or any(have.get(f) != new[f] for f in fields):
                     LINKS[aid] = new
                     SEEN_SAVED[aid] = new['seen']
                     save_links()
+                # Clear stale provenance only when the live relationship changes.
+                if any(a.get(f) != new[f] for f in ('parent', 'via', 'how')) or bool(a.get('soft')) != new['soft'] or bool(a.get('sub')) != new['sub']:
+                    for field in fields:
+                        a.pop(field, None)
+                kw = dict(kw, **{f: new[f] for f in fields})
             else:
-                kw = dict(kw, parent=have['parent'], via=have.get('via'), soft=have.get('soft'), sub=have.get('sub'))
-        elif kw.get('parent'):
-            kw = dict(kw, parent=None, via=None, soft=None, sub=None)
+                # A refused proposal cannot alter the live graph either.
+                kw = {k: v for k, v in kw.items() if k not in ('parent', 'via', 'soft', 'sub', 'how')}
+                if have and not a.get('parent'):
+                    kw.update({f: have.get(f) for f in ('parent', 'via', 'soft', 'sub', 'how')})
         elif aid in LINKS and not a.get('parent') and not would_cycle(aid, LINKS[aid]['parent']):
             have = LINKS[aid]            # an agent seen again after a restart gets its link back before anything else
-            kw = dict(kw, parent=have['parent'], via=have.get('via') or None, soft=have.get('soft') or None, sub=have.get('sub') or None)
+            kw = dict(kw, parent=have['parent'], via=have.get('via') or None, soft=have.get('soft') or None, sub=have.get('sub') or None, how=have.get('how'))
         if kw.get('parent') and not kw.get('soft') and a.get('parent') not in (None, kw['parent']):
             a.pop('parent', None); a.pop('via', None); a.pop('soft', None); a.pop('sub', None)     # newer recorded evidence names another parent
         if kw.get('parent') or a.get('parent'):
@@ -930,7 +954,7 @@ def unlink(child):
         save_links()
         a = AGENTS.get(child)
         if a:
-            for f in ('parent', 'via', 'soft', 'sub'):
+            for f in ('parent', 'via', 'soft', 'sub', 'how'):
                 a.pop(f, None)
             emit(child, 'agent', False, **dict(a, parent='', via='', soft=False, sub=False))
         return a
@@ -5170,39 +5194,54 @@ def officer_history_outcome(row, kind='message'):
 
 
 SCREEN_ACTION_WORDS = {
-    'go_to': ('go to', 'take me to', 'open', 'show me', 'step up to', 'jump to', 'focus on'),
-    'dismiss': ('dismiss', 'hide', 'remove', 'clear', 'close'),
-    'filter': ('filter', 'only', 'just show', 'show only'),
-    'all_projects': ('all projects', 'every project', 'show all', 'clear the filter'),
+    'go_to': ('go to', 'take me to', 'jump to', 'step up to'),
+    'dismiss': ('dismiss', 'hide'),
+    'filter': ('show only', 'only show', 'filter to', 'just show'),
 }
+SCREEN_TARGET_STOP = frozenset(('it', 'me', 'all', 'this', 'that', 'them', 'here', 'there', 'everyone'))
 
 
 def officer_screen_actions(result, owner_text=None):
-    """Finalize every backend's actions using only this live owner's message.
+    """Only an exact whole-message owner command authorizes a screen action."""
+    command = owner_text.strip().casefold() if isinstance(owner_text, str) else ''
+    if command.endswith(('.', '!')):
+        command = command[:-1]
+    if command.startswith('please '):
+        command = command[7:]
+    if command.endswith(' please'):
+        command = command[:-7]
 
-    No message means background delivery. Always overwrite any proposed mark.
-    """
-    def contains(words):
-        return bool(words) and re.search(r'(?<!\w)' + re.escape(words) + r'(?!\w)', owner_text or '', re.I) is not None
+    def matches(kind, target):
+        if not isinstance(target, str):
+            return False
+        target = target.casefold()
+        if len(target) < 2 or target in SCREEN_TARGET_STOP:
+            return False
+        targets = (target, target + "'s desk") if kind == 'go_to' else (target,)
+        return any(command == verb + ' ' + name for verb in SCREEN_ACTION_WORDS[kind] for name in targets)
 
     actions = []
     for action in result.get('actions', []):
         action = dict(action)
         kind = action.get('do')
-        if kind in ('go_to', 'dismiss', 'filter'):
-            verbs = any(contains(word) for word in SCREEN_ACTION_WORDS[kind])
+        if kind in SCREEN_ACTION_WORDS:
             if kind == 'filter':
-                target = str(action.get('project') or '').strip()
-                asked = verbs and contains(target) if target else any(contains(word) for word in SCREEN_ACTION_WORDS['all_projects'])
+                target = action.get('project') or ''
+                asked = matches(kind, target) if target else command in (
+                    'show all projects', 'show every project', 'clear the filter')
             else:
-                aid = str(action.get('agent') or '')
-                name = AGENTS.get(aid, {}).get('name')
-                asked = verbs and (contains(aid) or contains(name))
+                aid = action.get('agent') or ''
+                asked = matches(kind, aid) or matches(kind, AGENTS.get(aid, {}).get('name'))
             action['asked_for'] = bool(owner_text and asked)
             action['suggestion'] = not action['asked_for']
         actions.append(action)
     result['actions'] = actions
     return result
+
+
+def officer_question_not_held():
+    return dict(error='Motet is busy with an earlier question. Ask again in a moment.',
+                question_refused=True, actions=[], cites=[])
 
 
 def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None):
@@ -5339,8 +5378,9 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             with ENGINES.lock:
                 if generation != ENGINES.generation:
                     return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
-                ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
-                                     generation, resume_claim, history_request_id)
+                if not ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
+                                            generation, resume_claim, history_request_id):
+                    return officer_question_not_held()
                 stopped = ENGINES.stops.get(source) or ENGINES.stop(source, failure, generation=generation)
                 return dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[])
         except (ValueError, OSError):
@@ -5362,8 +5402,9 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                             if pending and pending.get('request_id') == history_request_id:
                                 ENGINES.set_question(None, generation, resume_claim, history_request_id)
                         else:
-                            ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
-                                                 generation, resume_claim, history_request_id)
+                            if not ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
+                                                        generation, resume_claim, history_request_id):
+                                return officer_question_not_held()
             return out
     if call is anthropic_call and OFFICER_KEY and OFFICER_CATALOG['key'] != officer_model_key():
         # Resolve display names on a cold start before pinning the API route.
@@ -5450,7 +5491,7 @@ def officer_bound_result(result, allowance, shared):
 
 LEGACY_EVIDENCE_READS = frozenset({
     'search_history', 'session_day_summary', 'list_agents', 'agent_timeline', 'search_events',
-    'events_since', 'open_session_link', 'officer_spend', 'anthropic_spend',
+    'events_since', 'open_session_link',
 })
 
 
@@ -5491,30 +5532,36 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
     else:
         legacy_read = name in LEGACY_EVIDENCE_READS
         evidence_used = legacy_read
+        budgeted_read = legacy_read or name in ('officer_spend', 'anthropic_spend')
+        legacy_refs = []
         try:
-            if legacy_read:
+            if budgeted_read:
                 budget.claim_query(12000 if name == 'anthropic_spend' else evidence.work_bound(name, inp))
             legacy_generation = evidence.current_generation() if name in ('search_history', 'session_day_summary') else None
             r = scrub(load_skill(instructions, inp, OFFICER_TOOL_CHARS) if name == 'load_skill'
                       else officer_tool(name, inp, actions, **({'end': min(end, time.monotonic() + budget.remaining())} if name == 'anthropic_spend' else {})))
-            if legacy_read:
+            if budgeted_read:
                 r = officer_bound_result(r, round_allowance - round_items, False)
                 if r.get('omitted_by_supply_limit'):
                     evidence._officer_partial = True
             if legacy_generation is not None and not r.get('error'):
                 evidence._officer_archive_dependencies.append(legacy_generation)
-            if legacy_read:
+            legacy_refs = ['deck:' + event['id'] for event in r.get('events', [])
+                           if isinstance(event, dict) and isinstance(event.get('id'), str) and re.fullmatch('[0-9a-f]{64}', event['id'])]
+            legacy_refs += ['live:' + BOOT + ':' + str(step['n']) for step in (r.get('steps') or r.get('hits') or [])
+                            if isinstance(step, dict) and type(step.get('n')) is int]
+            if legacy_refs:
+                # Expose the exact registered handles, including live boot identity.
+                r['references'] = legacy_refs
+            if budgeted_read:
                 rows = sum(len(r.get(k, [])) for k in ('events', 'steps', 'hits', 'agents') if isinstance(r.get(k), list))
                 if name == 'anthropic_spend':
                     rows += sum(1 + len(section.get('by_model', [])) for section in (r.get('usage'), r.get('cost')) if isinstance(section, dict))
                 budget.supply_evidence(rows, len(json.dumps(r, separators=(',', ':'), ensure_ascii=True).encode()))
         except BudgetExceeded:
+            legacy_refs = []
             evidence._officer_partial = True
             r = {'error': 'The evidence/query allowance is exhausted. No complete review is available.', 'partial': True}
-        legacy_refs = ['deck:' + event['id'] for event in r.get('events', [])
-                       if isinstance(event, dict) and isinstance(event.get('id'), str) and re.fullmatch('[0-9a-f]{64}', event['id'])]
-        legacy_refs += ['live:' + BOOT + ':' + str(step['n']) for step in (r.get('steps') or r.get('hits') or [])
-                        if isinstance(step, dict) and type(step.get('n')) is int]
         if legacy_refs:
             prepared = evidence.prepare_pending_refs(legacy_refs)
             if prepared.get('valid') is not True:

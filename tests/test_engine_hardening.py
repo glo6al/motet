@@ -46,7 +46,7 @@ class HardeningTests(unittest.TestCase):
         calls = []
         def command(argv, env, cwd, **kwargs):
             self.assertEqual(argv, [self.binary, 'debug', 'prompt-input', '-c', 'model="fictional-orbit"',
-                                   *[a for setting in settings for a in ('-c', setting)], 'hi'])
+                                   *[a for setting in [*settings, 'approval_policy="never"', 'sandbox_mode="read-only"'] for a in ('-c', setting)], 'hi'])
             self.assertEqual(env, engines.environment('codex', self.tmp.name))
             self.assertEqual(kwargs, {'timeout': 20})
             self.assertEqual(list(Path(cwd).iterdir()), [])
@@ -83,7 +83,7 @@ class HardeningTests(unittest.TestCase):
                 with self.assertRaises(engines.EngineFailure) as error:
                     self.check_roster(json.dumps(payload))
                 self.assertEqual(error.exception.code, 'codex_tools_unchecked')
-        self.assertEqual(self.provider.tool_checks, set())
+        self.assertEqual(self.provider.tool_checks, {})
 
     def test_roster_checks_every_additional_item_and_namespace(self):
         for extra in ({'type': 'function', 'name': 'unexpected'},
@@ -140,7 +140,7 @@ class HardeningTests(unittest.TestCase):
         proc.proc.wait.return_value = 0
         proc.receive.side_effect = [dict(type='item.completed', item=dict(type='agent_message', text='[' * 3000 + '0' + ']' * 3000)),
                                     dict(type='turn.completed'), None]
-        with patch.object(engines, 'Process', return_value=proc), self.assertRaises(engines.RunFailure) as error:
+        with patch.object(engines, 'Process', return_value=proc), patch.object(engines, 'wait_process', return_value=0), self.assertRaises(engines.RunFailure) as error:
             self.run_codex()
         self.assertEqual(error.exception.code, 'broken_answer')
         proc.close.assert_called_once()
@@ -157,13 +157,59 @@ class HardeningTests(unittest.TestCase):
 
     def test_group_signal_skips_collected_children_and_uses_saved_group(self):
         for collected in (True, False):
-            proc = Mock(spec=['poll', 'wait', 'pid', '_engine_pgid'])
+            proc = Mock(spec=['returncode', 'wait', 'pid', '_engine_pgid'])
             proc.pid, proc._engine_pgid = 999, 321
-            proc.poll.return_value = 0 if collected else None
-            with patch.object(engines.os, 'name', 'posix'), patch.object(engines.os, 'killpg') as kill:
+            proc.returncode = 0 if collected else None
+            with patch.object(engines.os, 'name', 'posix'), patch.object(engines, 'process_exit_observed', return_value=False), patch.object(engines.os, 'killpg') as kill:
                 engines.kill_process(proc)
             if collected: kill.assert_not_called()
             else: kill.assert_called_once_with(321, engines.signal.SIGKILL)
+
+    def test_roster_all_heading_styles_and_declaration_counts(self):
+        for level in range(1, 7):
+            for indent in ('', '  ', '\t'):
+                for quoted in (True, False):
+                    payload = copy.deepcopy(self.roster)
+                    runner = payload[0]['tools'][0]['tools'][0]
+                    heading = indent + '#' * level + ' ' + ('`view_image`' if quoted else 'view_image')
+                    runner['description'] += '\n' + heading + '\nexec tool declaration:\n'
+                    with self.subTest(heading=heading), self.assertRaises(ValueError):
+                        engines.check_codex_roster(json.dumps(payload))
+                    runner['description'] = runner['description'].replace('view_image', 'apply_patch')
+                    engines.check_codex_roster(json.dumps(payload))
+        for extra in ('\nexec tool declaration:\n', '\n### `apply_patch`\n'):
+            payload = copy.deepcopy(self.roster)
+            payload[0]['tools'][0]['tools'][0]['description'] += extra
+            with self.assertRaises(ValueError):
+                engines.check_codex_roster(json.dumps(payload))
+        with self.assertRaises(ValueError):
+            engines.check_codex_roster(json.dumps(self.roster + [{'type': 'other', 'tools': []}]))
+
+    def test_roster_cache_expires_and_refresh_clears_it(self):
+        raw = json.dumps(self.roster)
+        with patch.object(engines, 'short_command', return_value=(0, raw, '')) as probe:
+            with patch.object(engines.time, 'monotonic', return_value=100):
+                self.check_roster(raw)
+            with patch.object(engines.time, 'monotonic', return_value=100 + engines.TOOL_CHECK_TTL - 1):
+                self.provider.check_codex_tools('fictional-orbit', engines.CODEX_CONFIG)
+                probe.assert_not_called()
+            with patch.object(engines.time, 'monotonic', return_value=100 + engines.TOOL_CHECK_TTL):
+                self.provider.check_codex_tools('fictional-orbit', engines.CODEX_CONFIG)
+                probe.assert_called_once()
+        manager = engines.Catalog({'codex': self.provider}, lambda: [])
+        with patch.object(self.provider, 'catalog', return_value=rows()):
+            manager.refresh('codex', force=True)
+        self.assertFalse(self.provider.tool_checks)
+
+    def test_windows_command_refuses_shell_shims(self):
+        for binary in ('C:/npm/claude.CMD', 'C:/npm/claude.bat', 'C:/WindowsApps/claude.exe'):
+            with self.subTest(binary=binary), patch.object(engines.os, 'name', 'nt'), \
+                 patch.object(engines.shutil, 'which', return_value=binary), self.assertRaises(engines.EngineFailure) as error:
+                self.provider.command()
+            self.assertEqual(error.exception.code, 'binary_location')
+            self.assertEqual(engines.Catalog({}, lambda: []).stop('claude', error.exception)['state'], 'cant_run')
+        with patch.object(engines.os, 'name', 'nt'), patch.object(engines.shutil, 'which', return_value='C:/tools/claude.exe'):
+            self.assertTrue(self.provider.command().endswith('claude.exe'))
 
     def test_private_folder_cleanup_on_success_and_exception(self):
         for fail in (False, True):

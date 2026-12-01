@@ -290,7 +290,9 @@ def local_parent(agent, item):
     """Local observation is required; registration never creates room members."""
     return (isinstance(agent, str) and agent.startswith('c:') and ident(agent[2:])
             and isinstance(item, dict) and item.get('runtime') == 'Claude'
-            and not any(item.get(k) for k in ('observed', 'sub', 'parent')))
+            and not any(item.get(k) for k in ('observed', 'sub'))
+            and (not item.get('parent')
+                 or item.get('how') == 'reported' or item.get('via') == 'launched by it in Claude Desktop'))
 
 
 def eligible(agent, item):

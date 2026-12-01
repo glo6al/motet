@@ -762,7 +762,7 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(server.OFFICER_ASKS, [])
             ask.assert_not_called()
             self.assertEqual(self.post(dict(turns=self.turns, context={'scope': 'station', 'agent': self.aid}))[0], 200)
-            ask.assert_called_once_with(self.turns, request_id=None, context={'scope': 'station', 'agent': self.aid})
+            ask.assert_called_once_with(self.turns, request_id=None, context={'scope': 'station', 'agent': self.aid}, _screen_owner_text='Why did it stop?')
             self.assertEqual(len(server.OFFICER_ASKS), 1)
             server.OFFICER_ASKS[:] *= server.OFFICER_RATE
             self.assertEqual(self.post(dict(turns=self.turns))[0], 429)

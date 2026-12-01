@@ -66,8 +66,8 @@ class OfficerMemoryTests(unittest.TestCase):
         self.calls, self.results = [], []
         self.model = None
         self.original_ask = server.officer_ask
-        def ask(turns, request_id=None, context=server.OFFICER_CONTEXT_MISSING):
-            return self.original_ask(turns, call=self.call, request_id=request_id, context=context)
+        def ask(turns, request_id=None, context=server.OFFICER_CONTEXT_MISSING, **kwargs):
+            return self.original_ask(turns, call=self.call, request_id=request_id, context=context, **kwargs)
         self.ask_patch = patch.object(server, 'officer_ask', side_effect=ask)
         self.ask_patch.start()
         self.srv = server.Server(('127.0.0.1', 0), server.H)
@@ -159,7 +159,12 @@ class OfficerMemoryTests(unittest.TestCase):
                 return {'content': [{'type': 'tool_use', 'id': 'memory-read', 'name': tool, 'input': inp}], 'stop_reason': 'tool_use'}, None
             result = json.loads(body['messages'][-1]['content'][0]['content'])
             self.results.append(result)
-            return {'content': [{'type': 'text', 'text': final}], 'stop_reason': 'end_turn'}, None
+            if 'format' in body.get('output_config', {}):
+                self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+                answer = json.dumps(dict(text=final, references=result.get('references', []), assertions=[]))
+            else:
+                answer = final
+            return {'content': [{'type': 'text', 'text': answer}], 'stop_reason': 'end_turn'}, None
         self.model = model
 
     def test_http_ordinary_question_dispatches_then_reads_restarted_archive(self):

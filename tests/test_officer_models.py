@@ -314,7 +314,7 @@ class OfficerModelTests(unittest.TestCase):
                 with patch.object(server, 'anthropic_request', return_value=(page, '')):
                     self.assertIsNotNone(server.officer_catalog(force=True)[0])
                 return {'content': [{'type': 'tool_use', 'id': 'read', 'name': 'list_agents', 'input': {}}], 'stop_reason': 'tool_use'}, ''
-            return {'content': [{'type': 'text', 'text': 'Pinned answer.'}], 'stop_reason': 'end_turn'}, ''
+            return {'content': [{'type': 'text', 'text': json.dumps(dict(text='Pinned answer.', references=[], assertions=[]))}], 'stop_reason': 'end_turn'}, ''
         out = server.officer_exchange([{'role': 'user', 'content': 'What happened?'}], call, context={'scope': 'room'})
         self.assertEqual(out['text'], 'Pinned answer.')
         self.assertEqual([b['model'] for b in calls], ['claude-fixture-a', 'claude-fixture-a'])
@@ -333,11 +333,12 @@ class OfficerModelTests(unittest.TestCase):
             if len(calls) == 2:
                 return {'content': [opaque_thinking, {'type': 'tool_use', 'id': 'read', 'name': 'list_agents', 'input': {}}], 'stop_reason': 'tool_use'}, ''
             self.assertEqual(body['messages'][-2]['content'][0], opaque_thinking)
-            return {'content': [{'type': 'text', 'text': 'Recorded answer.'}], 'stop_reason': 'end_turn'}, ''
+            return {'content': [{'type': 'text', 'text': json.dumps(dict(text='Recorded answer.', references=[], assertions=[]))}], 'stop_reason': 'end_turn'}, ''
         result = server.officer_ask([{'role': 'user', 'content': 'What happened?'}], call=call, request_id=str(uuid.uuid4()), context={'scope': 'room'})
         self.assertEqual(result['text'], 'Recorded answer.')
         self.assertEqual([b['model'] for b in calls], ['claude-fixture-a'] * 3)
-        self.assertTrue(all(b['output_config'] == {'effort': 'low'} for b in calls))
+        self.assertTrue(all(b['output_config']['effort'] == 'low' for b in calls))
+        self.assertEqual(calls[-1]['output_config']['format']['schema'], server.ANSWER_SCHEMA)
         following = []
         server.officer_ask([{'role': 'user', 'content': 'Next question'}], call=lambda body, **kwargs: (following.append(body) or {'content': [{'type': 'text', 'text': 'Next.'}], 'stop_reason': 'end_turn'}, ''), context={'scope': 'room'})
         self.assertEqual(following[0]['model'], 'claude-fixture-b')

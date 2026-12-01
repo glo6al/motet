@@ -1,5 +1,6 @@
 """Busy-room answer regressions; fictional recording archive and scripted models."""
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -42,7 +43,8 @@ class BusyRoomTests(unittest.TestCase):
             supplied = f.supplied(body)
             self.assertIn('Tallis to Virgil: the tests passed.', str(supplied))
             append('Unrelated newer room update.')
-            return message([dict(type='text', text='Tallis last told Virgil that the tests passed.')], 'end_turn')
+            self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+            return message([dict(type='text', text=json.dumps(dict(text='Tallis last told Virgil that the tests passed.', references=supplied[-1]['references'], assertions=[])))], 'end_turn')
         with patch.object(EvidenceSession, 'prepare_pending_refs', observe):
             result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Tallis sent Virgil?')])
         self.assertEqual(f.history.evidence_state()['erasure'], before['erasure'])

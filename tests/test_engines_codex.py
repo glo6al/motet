@@ -289,10 +289,12 @@ class CodexProcessTests(unittest.TestCase):
         self.assertIsNone(self.run_fake().get('structured_output'))
 
     def test_non_motet_tool_events_are_refused_and_keys_revoked(self):
-        for mode in ('command', 'file_change', 'web_search', 'unknown_tool', 'todo_list', 'other_mcp', 'bad_mcp', 'failed_mcp', 'late_command'):
+        for mode in ('command', 'file_change', 'web_search', 'unknown_tool', 'collaboration', 'todo_list', 'other_mcp', 'bad_mcp', 'failed_mcp', 'late_command'):
             with self.subTest(mode=mode), self.assertRaises(engines.EngineFailure) as raised:
                 self.run_fake(mode)
             self.assertEqual(raised.exception.code, 'unsafe_run')
+            self.assertEqual(isinstance(raised.exception, engines.RunFailure),
+                             mode not in ('command', 'file_change', 'web_search', 'other_mcp', 'late_command'))
             self.assertEqual(self.keys.runs, {})
             self.assertFalse(Path(self.probe()['cwd']).exists())
 

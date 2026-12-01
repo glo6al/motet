@@ -41,7 +41,8 @@ class OfficerAccountingTests(unittest.TestCase):
                 return response(''), ''
             if len(calls) == 2:
                 return response(tools=[{'type': 'tool_use', 'id': 'fleet', 'name': 'list_agents', 'input': {}}]), ''
-            return response(), ''
+            self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+            return response(json.dumps(dict(text='Recorded answer.', references=[], assertions=[]))), ''
         with patch.object(server, 'OFFICER_USAGE', self.ledger), patch.object(server, 'MESSAGING', None), \
              patch.object(server, 'officer_routing_snapshot', return_value=server.RoutingSnapshot(
                  'claude-haiku-5-5', ('claude-haiku-5-5', False), ('claude-haiku-5-5', False))):

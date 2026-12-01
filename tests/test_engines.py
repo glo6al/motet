@@ -917,11 +917,43 @@ class OfficerEngineTests(unittest.TestCase):
     def test_open_session_link_free_text_is_not_published(self):
         self.assert_legacy_free_text_refused('open_session_link')
 
-    def test_officer_spend_free_text_is_not_published(self):
-        self.assert_legacy_free_text_refused('officer_spend')
+    def assert_usage_report_checked(self, name):
+        def run(*args, **kwargs):
+            args[8](name, {})
+            return {'result': 'Fictional usage report.'}
+        with patch.object(server, 'officer_tool', return_value={'report': 'fictional'}):
+            out = self.ask(run)
+        self.assertEqual(out['text'], 'Fictional usage report.')
+        self.assertTrue(out['evidence_checked'])
+        self.assertIn('receipt', out)
 
-    def test_anthropic_spend_free_text_is_not_published(self):
-        self.assert_legacy_free_text_refused('anthropic_spend')
+    def test_officer_spend_keeps_existing_checked_path(self):
+        self.assert_usage_report_checked('officer_spend')
+
+    def test_anthropic_spend_keeps_existing_checked_path(self):
+        self.assert_usage_report_checked('anthropic_spend')
+
+    def test_new_question_not_held_while_resumed_question_has_claim(self):
+        for phase in ('prepare', 'exchange'):
+            with self.subTest(phase=phase):
+                pending = dict(turns=self.turns, context={'scope': 'room'}, request_id='earlier')
+                self.manager.pending_question = pending
+                claim = self.manager.claim_question(pending, self.manager.generation)
+                try:
+                    with patch.object(self.manager, 'prepare', side_effect=engines.EngineFailure('allowance')) if phase == 'prepare' else patch.object(server, 'officer_exchange', return_value={'error': 'Motet has stopped'}):
+                        out = self.ask(lambda *a, **kw: self.fail('run should not happen'))
+                    self.assertTrue(out['question_refused'])
+                    self.assertEqual(out['error'], 'Motet is busy with an earlier question. Ask again in a moment.')
+                    self.assertNotIn('engine_state', out)
+                    self.assertIs(self.manager.pending_question, pending)
+                    self.assertEqual(self.manager.pending_claim, claim)
+                finally:
+                    self.manager.release_question(claim)
+
+    def test_stream_breach_stops_engine(self):
+        out = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('unsafe_run')))
+        self.assertEqual(out['engine_state']['state'], 'cant_run')
+        self.assertEqual(out['engine_state']['reason_code'], 'unsafe_run')
 
     def test_legacy_structured_references_validate_and_erasure_filters_answer(self):
         self.f.seed()

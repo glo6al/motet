@@ -104,6 +104,83 @@ class EngineTransportTests(unittest.TestCase):
             engines.short_command([sys.executable, '-c', script], {}, self.tmp.name)
         self.assertEqual(raised.exception.code, 'provider_unavailable')
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX process groups')
+    def test_exited_leader_does_not_leave_background_sleep(self):
+        for cleanup in ('kill', 'wait', 'short', 'stream'):
+            with self.subTest(cleanup=cleanup):
+                pidfile = Path(self.tmp.name) / ('sleep-' + cleanup)
+                argv = ['/bin/sh', '-c', 'sleep 60 & echo $! > "$1"; exit 0', 'fixture', str(pidfile)]
+                if cleanup == 'short':
+                    self.assertEqual(engines.short_command(argv, {}, self.tmp.name, timeout=3)[0], 0)
+                else:
+                    if cleanup == 'stream':
+                        transport = engines.Process(argv, {}, self.tmp.name, time.monotonic() + 3)
+                        self.addCleanup(transport.close)
+                        proc = transport.proc
+                    else:
+                        proc = engines.spawn_process(argv, {}, self.tmp.name, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        self.addCleanup(proc.stdout.close)
+                        self.addCleanup(engines.kill_process, proc)
+                    deadline = time.monotonic() + 3
+                    while not engines.process_exit_observed(proc.pid):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    self.assertIsNone(proc.returncode, 'exit observation must not collect the leader')
+                    if cleanup == 'stream':
+                        self.assertIsNone(transport.receive())
+                        self.assertEqual(proc.returncode, 0)
+                    elif cleanup == 'wait':
+                        self.assertEqual(engines.wait_process(proc, 3), 0)
+                    else:
+                        engines.kill_process(proc)
+                        self.assertEqual(proc.returncode, 0)
+                child = int(pidfile.read_text().strip())
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        os.kill(child, 0)
+                    except ProcessLookupError:
+                        break
+                    # Linux init can leave an exited orphan as a zombie.
+                    if sys.platform.startswith('linux'):
+                        try:
+                            if Path('/proc', str(child), 'stat').read_text().split(') ', 1)[1].startswith('Z '):
+                                break
+                        except FileNotFoundError:
+                            break
+                    self.assertLess(time.monotonic(), deadline, 'background sleep survived cleanup')
+                    time.sleep(.01)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'older macOS Python libc fallback')
+    def test_mac_waitid_fallback_cleans_exited_leader(self):
+        with patch.object(engines.os, 'waitid', None, create=True):
+            self.test_exited_leader_does_not_leave_background_sleep()
+
+    def test_wait_observes_then_signals_then_collects(self):
+        order = []
+        proc = Mock(spec=['pid', 'returncode', 'wait', '_engine_pgid'])
+        proc.pid = proc._engine_pgid = 123
+        proc.returncode = None
+        def collect(**kwargs):
+            order.append('collect'); proc.returncode = 0
+        proc.wait.side_effect = collect
+        with patch.object(engines.os, 'name', 'posix'), \
+             patch.object(engines, 'process_exit_observed', side_effect=lambda *a: order.append('observe') or True), \
+             patch.object(engines.os, 'killpg', side_effect=lambda *a: order.append('signal')):
+            self.assertEqual(engines.wait_process(proc, 1), 0)
+        self.assertEqual(order, ['observe', 'observe', 'signal', 'collect'])
+
+    def test_collected_leader_never_signals_reused_group(self):
+        proc = Mock(spec=['pid', 'returncode', 'wait', '_engine_pgid'])
+        proc.pid = proc._engine_pgid = 123
+        proc.returncode = None
+        with patch.object(engines.os, 'name', 'posix'), \
+             patch.object(engines, 'process_exit_observed', side_effect=ChildProcessError()), \
+             patch.object(engines.os, 'killpg') as kill:
+            engines.kill_process(proc)
+        kill.assert_not_called()
+        proc.wait.assert_called_once_with(timeout=2)
+
     def test_windows_launch_uses_existing_suspended_job_and_isolated_environment(self):
         proc, job = Mock(), Mock()
         with patch.object(engines.os, 'name', 'nt'), patch.object(windows, 'start_in_job', return_value=(proc, job)) as launch:

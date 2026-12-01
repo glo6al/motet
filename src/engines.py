@@ -27,6 +27,7 @@ import uuid
 LOG = logging.getLogger(__name__)
 VERSIONS = {'claude': '2.1.323', 'codex': '0.167.0'}
 SOURCES = ('claude', 'codex', 'api')
+TOOL_CHECK_TTL = 6 * 60 * 60
 TTL = 180
 POLL_BACKOFF = 30
 PROBE_WAIT = 2.0
@@ -97,6 +98,8 @@ def reason(source, code, reset=None):
         'binary_version': program + ' needs updating',
         'provider_unavailable': name + " isn't answering",
         'timeout': 'Took too long',
+        'unsafe_run': 'Unexpected engine tool',
+        'binary_location': 'Unsupported program location',
         'tools_refused': "Motet's tools didn't load",
         'catalog_unreadable': "Motet couldn't read the model list",
         'windows': 'Not on Windows yet',
@@ -336,6 +339,48 @@ def spawn_process(argv, env, cwd, *, stdin, stderr):
     return proc
 
 
+def process_exit_observed(pid):
+    """Check exit without reaping, including stock macOS Python 3.9."""
+    waitid = getattr(os, 'waitid', None)
+    flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+    if waitid is not None:
+        return waitid(os.P_PID, pid, flags) is not None
+    # Older macOS Python exposes the constants but not the libc wrapper.
+    # A zeroed, aligned buffer exceeds Darwin siginfo_t; only si_signo (the
+    # first int) is needed. WNOHANG leaves it zero when the child is running.
+    import ctypes
+    import errno
+    libc_waitid = ctypes.CDLL(None, use_errno=True).waitid
+    libc_waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int)
+    libc_waitid.restype = ctypes.c_int
+    info = (ctypes.c_longlong * 128)()
+    while libc_waitid(os.P_PID, pid, ctypes.byref(info), flags) != 0:
+        code = ctypes.get_errno()
+        if code != errno.EINTR:
+            raise OSError(code, os.strerror(code))
+    return ctypes.cast(info, ctypes.POINTER(ctypes.c_int))[0] != 0
+
+
+def wait_process(proc, timeout):
+    """Observe exit without collecting the POSIX leader, then kill its group.
+
+    The unreaped child reserves the group ID until kill_process signals it.
+    Never poll/wait before that signal: Popen.poll also reaps exited children.
+    """
+    if proc.returncode is not None:
+        return proc.returncode
+    if os.name == 'nt':
+        return proc.wait(timeout=timeout)
+    end = time.monotonic() + timeout
+    while True:
+        if process_exit_observed(proc.pid):
+            kill_process(proc)
+            return proc.returncode
+        if time.monotonic() >= end:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(.01)
+
+
 def kill_process(proc):
     job = getattr(proc, '_engine_job', None)
     try:
@@ -344,14 +389,16 @@ def kill_process(proc):
                 job.terminate()
             finally:
                 job.close()
+        elif os.name != 'nt':
+            pgid = getattr(proc, '_engine_pgid', None)
+            if pgid is not None and proc.returncode is None:
+                # WNOWAIT proves this is still our child, even after exit.
+                # ECHILD means somebody collected it: never signal a reused ID.
+                process_exit_observed(proc.pid)
+                os.killpg(pgid, signal.SIGKILL)
         elif proc.poll() is None:
-            if os.name != 'nt':
-                pgid = getattr(proc, '_engine_pgid', None)
-                if pgid is not None:
-                    os.killpg(pgid, signal.SIGKILL)
-            else:
-                proc.kill()
-    except (OSError, ProcessLookupError):
+            proc.kill()
+    except OSError:
         pass
     try:
         proc.wait(timeout=2)
@@ -441,6 +488,8 @@ class Process:
                 item = self.events.get(timeout=min(.1, remaining))
                 break
             except queue.Empty:
+                if os.name != 'nt' and self.proc.returncode is None and process_exit_observed(self.proc.pid):
+                    kill_process(self.proc)
                 continue
         if isinstance(item, Exception):
             raise item
@@ -484,9 +533,13 @@ def short_command(argv, env, cwd, timeout=10):
             if remaining <= 0:
                 raise EngineFailure('timeout')
             try:
-                index, chunk = chunks.get(timeout=remaining)
+                index, chunk = chunks.get(timeout=min(.1, remaining))
             except queue.Empty:
-                raise EngineFailure('timeout') from None
+                # Descendants can retain pipes after the leader exits. Release
+                # those pipes before waiting for their reader EOFs.
+                if os.name != 'nt' and proc.returncode is None and process_exit_observed(proc.pid):
+                    kill_process(proc)
+                continue
             if not chunk:
                 finished.add(index)
                 continue
@@ -494,7 +547,7 @@ def short_command(argv, env, cwd, timeout=10):
             if sum(map(len, data)) > MAX_STREAM:
                 raise EngineFailure('provider_unavailable')
         try:
-            code = proc.wait(timeout=max(.001, end - time.monotonic()))
+            code = wait_process(proc, timeout=max(.001, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             raise EngineFailure('timeout') from None
         return code, data[0].decode('utf-8'), data[1].decode('utf-8', errors='replace')
@@ -557,6 +610,8 @@ def check_codex_roster(raw):
     for item in payload:
         if not isinstance(item, dict):
             raise ValueError('invalid prompt item')
+        if item.get('type') != 'additional_tools' and isinstance(item.get('tools'), list):
+            raise ValueError('tools outside additional_tools')
         if item.get('type') == 'additional_tools':
             if not isinstance(item.get('tools'), list):
                 raise ValueError('invalid tool list')
@@ -580,8 +635,16 @@ def check_codex_roster(raw):
             description = tool.get('description')
             if not isinstance(description, str):
                 raise ValueError('missing nested roster')
-            nested = re.findall(r'^###\s+`([^`]+)`', description, re.MULTILINE)
-            if not nested or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested):
+            headings = re.findall(r'^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$', description, re.MULTILINE)
+            nested = []
+            for heading in headings:
+                match = re.fullmatch(r'(?:`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*))(?:[ \t]+#+)?', heading)
+                if not match:
+                    raise ValueError('unrecognised nested heading')
+                nested.append(match.group(1) or match.group(2))
+            declarations = len(re.findall(r'^[ \t]*exec tool declaration:[ \t]*$', description, re.MULTILINE))
+            if (not nested or declarations != len(nested)
+                    or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested)):
                 raise ValueError('unexpected nested tool')
     if not names:
         raise ValueError('empty tool roster')
@@ -592,7 +655,7 @@ class Provider:
     def __init__(self, source, binary, folder, *, data_folder=None):
         self.source, self.binary, self.folder = source, binary, folder
         self.data_folder = data_folder
-        self.tool_checks = set()
+        self.tool_checks = {}
         self.tool_check_lock = threading.Lock()
         self.unsupported_flags = []
 
@@ -600,15 +663,27 @@ class Provider:
         binary = shutil.which(self.binary)
         if not binary:
             raise EngineFailure('binary_missing')
+        if os.name == 'nt':
+            from claude_managed_windows import refused_location
+            if refused_location(binary):
+                raise EngineFailure('binary_location')
         return os.path.abspath(binary)
 
+    def clear_tool_checks(self):
+        with self.tool_check_lock:
+            self.tool_checks.clear()
+
     def check_codex_tools(self, model, settings):
+        # debug prompt-input cannot take --ignore-user-config. It sees a
+        # superset of the run's tools, which only makes this check stricter.
+        settings = [*settings, 'approval_policy="never"', 'sandbox_mode="read-only"']
         binary = self.command()
         try:
             info = os.stat(binary)
             cache_key = (binary, info.st_size, info.st_mtime_ns, model, tuple(settings))
             with self.tool_check_lock:
-                if cache_key in self.tool_checks:
+                checked_at = self.tool_checks.get(cache_key)
+                if checked_at is not None and 0 <= time.monotonic() - checked_at < TOOL_CHECK_TTL:
                     return binary
                 with private_run_folder(self.data_folder) as cwd:
                     code, out, _ = short_command(
@@ -618,7 +693,7 @@ class Provider:
                 if code:
                     raise ValueError('tool check failed')
                 check_codex_roster(out)
-                self.tool_checks.add(cache_key)
+                self.tool_checks[cache_key] = time.monotonic()
                 return binary
         except (OSError, ValueError, TypeError, RecursionError, EngineFailure, subprocess.TimeoutExpired):
             raise EngineFailure('codex_tools_unchecked') from None
@@ -790,6 +865,8 @@ class Catalog:
 
     def _models(self, source):
         try:
+            if source != 'api':
+                self.providers[source].clear_tool_checks()
             models = self.api_reader() if source == 'api' else self.providers[source].catalog()
             if not isinstance(models, list) or len(models) > 2000 or any(not isinstance(r, dict) for r in models):
                 raise ValueError('invalid catalog')
@@ -1363,13 +1440,16 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                             LOG.warning('Codex warning item (%s)', warning_failure.code)
                             continue
                         if item_type == 'mcp_tool_call':
-                            if (completed or item.get('server') != 'motet' or not isinstance(item.get('tool'), str)
+                            if item.get('server') != 'motet':
+                                raise EngineFailure('unsafe_run')
+                            if (completed or not isinstance(item.get('tool'), str)
                                     or item['tool'] not in expected
                                     or item.get('error') is not None or item.get('status') == 'failed'):
                                 raise RunFailure('unsafe_run')
+                        elif item_type in ('command_execution', 'file_change', 'web_search'):
+                            raise EngineFailure('unsafe_run')
                         elif item_type not in ('agent_message', 'reasoning'):
-                            # Includes command_execution, file_change, web_search,
-                            # and future tool types we cannot establish as Motet's.
+                            # Collaboration and harmless unknown items end only this answer.
                             raise RunFailure('unsafe_run')
                         if completed:
                             raise EngineFailure('provider_unavailable')
@@ -1385,7 +1465,7 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                 if not completed or not isinstance(final_text, str):
                     raise warning_failure or EngineFailure('provider_unavailable')
                 try:
-                    code = proc.proc.wait(timeout=max(.001, end - time.monotonic()))
+                    code = wait_process(proc.proc, timeout=max(.001, end - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     raise EngineFailure('timeout') from None
                 guard()

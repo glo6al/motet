@@ -169,10 +169,13 @@ Report concerns and dependencies only when an observation actually states them. 
 not justify speculating that two changes affect each other. Preserve agent-report attribution when grouping reports.
 Ordinary unfinished review is not a task waiting on the owner. Only an explicit recorded owner question/decision
 or held permission request belongs under waiting on you. Do not call a sampled change the only real change.
-After using ANY shared evidence tool, finish with the required structured JSON answer containing text, supporting
+After using ANY shared evidence tool or recorded-material read (search_history, session_day_summary,
+list_agents, agent_timeline, search_events, events_since, open_session_link), finish with the required structured JSON answer containing text, supporting
 references, and assertions, or call finish_answer with the same fields. Do not end with unchecked plain prose.
 Read a result in an earlier round before citing it. Material qualitative findings
 need supplied supporting references and preserve probably/inferred/source/observation-time qualifications.
+For older reads, copy the exact handles from the result references array. Usage/cost reports have their own
+reporting rules and do not require this recorded-material answer format.
 Use exact short ev: handles from evidence/facts as source references. They are local to this question; never guess a
 hash or reuse an old handle. Python keeps stable source identity. Relationship-only handles do not establish that
 omitted messages were read. Quantity assertions still copy their complete registered fields.
@@ -222,7 +225,7 @@ def live_view(boot, agents, log, pending, history=None, floor=0, now=None):
             'model': (_text(a.get('model'), 200) or None, a.get('model_recorded_at'), 'last recorded selection; current native selection is not verified'),
             'context': ({key: a.get(key) for key in ('ctx', 'ctxmax', 'ctxpart', 'ctx_model')}, a.get('ctx_recorded_at'), 'recorded usage, not a live provider measurement'),
             'branch': (_text(a.get('branch'), 200) or None, None, 'last observed branch; observation time unavailable'),
-            'parent': ({'chat_id': a.get('parent'), 'qualification': 'inferred' if a.get('soft') else 'recorded' if a.get('parent') else 'unknown'}, None, 'relationship qualification belongs to the observation'),
+            'parent': ({'chat_id': a.get('parent'), 'qualification': 'reported' if a.get('how') == 'reported' or a.get('via') == 'launched by it in Claude Desktop' else 'inferred' if a.get('soft') else 'recorded' if a.get('parent') else 'unknown'}, None, 'relationship qualification belongs to the observation'),
             'last_activity': (latest.get(aid), latest.get(aid), 'latest activity still in the live ring'),
             'owner_request': (any(p.get('aid') == aid and p.get('allow') is None for p in pending.values()), None, 'currently held permission request, not all unanswered questions'),
         }
