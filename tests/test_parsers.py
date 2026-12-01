@@ -1506,7 +1506,10 @@ def test_officer():
             calls.append(body)
             if len(calls) == 1:
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'tu1', 'name': 'agent_timeline', 'input': {'agent': 'Rowan', 'limit': 3}}]}, ''
-            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'Rowan read the server file a minute ago.'}]}, ''
+            # After a recorded read the answer must be the checked form, citing the references the read returned.
+            result = next(c for m in body['messages'] if isinstance(m.get('content'), list) for c in m['content'] if c.get('type') == 'tool_result')
+            supplied = json.loads(result['content'] if isinstance(result['content'], str) else result['content'][0]['text'])
+            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps({'text': 'Rowan read the server file a minute ago.', 'references': supplied['references'], 'assertions': []})}]}, ''
         out = server.officer_ask([{'role': 'user', 'content': "what's Rowan doing?"}], call=fake_api)
         check('the loop runs the tool and returns the answer with exactly the entries the model was sent', out['text'].startswith('Rowan read') and len(out['cites']) == 3 and all(c['agent'] == 'Rowan' and c['aid'] == 'c:aaaaaaaa-1' for c in out['cites']) and out['actions'] == [])
         check('the request names the model and system prompt, omits unadvertised effort, and never the key', calls[0]['model'] == 'claude-haiku-5-5' and calls[0]['system'].startswith('Plain English rule') and
@@ -1526,7 +1529,8 @@ def test_officer():
             n[0] += 1
             return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 't%d' % n[0], 'name': 'list_agents', 'input': {}}]}, ''
         out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=endless)
-        check('the tool loop is bounded', n[0] == server.OFFICER_ROUNDS and 'did not get to an answer' in out['text'])
+        # list_agents hands over recorded material, so running out of rounds ends as an unchecked partial review.
+        check('the tool loop is bounded', n[0] == server.OFFICER_ROUNDS and out.get('partial') is True and 'request limit' in out['text'])
         from unittest.mock import patch
         m, supplied_refs, read_refs = [0], set(), []
         canonical_refs = lambda result: {'live:' + server.BOOT + ':' + str(step['n']) for step in result.get('steps', [])}

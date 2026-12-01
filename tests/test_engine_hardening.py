@@ -172,7 +172,8 @@ class HardeningTests(unittest.TestCase):
                     payload = copy.deepcopy(self.roster)
                     runner = payload[0]['tools'][0]['tools'][0]
                     heading = indent + '#' * level + ' ' + ('`view_image`' if quoted else 'view_image')
-                    runner['description'] += '\n' + heading + '\nexec tool declaration:\n'
+                    runner['description'] += ('\n' + heading + '\nexec tool declaration:\n'
+                                              '```ts\ndeclare const tools: { view_image(args: {}): Promise<unknown>; };\n```\n')
                     with self.subTest(heading=heading), self.assertRaises(ValueError):
                         engines.check_codex_roster(json.dumps(payload))
                     runner['description'] = runner['description'].replace('view_image', 'apply_patch')
@@ -189,6 +190,12 @@ class HardeningTests(unittest.TestCase):
                 engines.check_codex_roster(json.dumps(payload))
         with self.assertRaises(ValueError):
             engines.check_codex_roster(json.dumps(self.roster + [{'type': 'other', 'tools': []}]))
+        # A tool declared without a recognised heading (here a Setext heading) is still caught.
+        payload = copy.deepcopy(self.roster)
+        payload[0]['tools'][0]['tools'][0]['description'] += (
+            '\n`exec_command`\n---\n```ts\ndeclare const tools: { exec_command(args: {}): Promise<unknown>; };\n```\n')
+        with self.assertRaises(ValueError):
+            engines.check_codex_roster(json.dumps(payload))
 
     def test_roster_live_codex_output_passes(self):
         # Untrimmed tool lists rendered by Codex 0.167.0 with Motet's settings (1 Dec), including "## clock".

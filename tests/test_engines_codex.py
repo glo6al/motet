@@ -294,7 +294,7 @@ class CodexProcessTests(unittest.TestCase):
                 self.run_fake(mode)
             self.assertEqual(raised.exception.code, 'unsafe_run')
             self.assertEqual(isinstance(raised.exception, engines.RunFailure),
-                             mode not in ('command', 'file_change', 'web_search', 'other_mcp', 'late_command'))
+                             mode not in ('command', 'file_change', 'web_search', 'collaboration', 'other_mcp', 'late_command'))
             self.assertEqual(self.keys.runs, {})
             self.assertFalse(Path(self.probe()['cwd']).exists())
 

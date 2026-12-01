@@ -337,8 +337,9 @@ class OfficerModelTests(unittest.TestCase):
         result = server.officer_ask([{'role': 'user', 'content': 'What happened?'}], call=call, request_id=str(uuid.uuid4()), context={'scope': 'room'})
         self.assertEqual(result['text'], 'Recorded answer.')
         self.assertEqual([b['model'] for b in calls], ['claude-fixture-a'] * 3)
-        self.assertTrue(all(b['output_config']['effort'] == 'low' for b in calls))
-        self.assertEqual(calls[-1]['output_config']['format']['schema'], server.ANSWER_SCHEMA)
+        # Exact settings per round: effort only, until a recorded read makes the last round ask for the checked form.
+        self.assertEqual([b['output_config'] for b in calls[:-1]], [{'effort': 'low'}] * 2)
+        self.assertEqual(calls[-1]['output_config'], {'effort': 'low', 'format': {'type': 'json_schema', 'schema': server.ANSWER_SCHEMA}})
         following = []
         server.officer_ask([{'role': 'user', 'content': 'Next question'}], call=lambda body, **kwargs: (following.append(body) or {'content': [{'type': 'text', 'text': 'Next.'}], 'stop_reason': 'end_turn'}, ''), context={'scope': 'room'})
         self.assertEqual(following[0]['model'], 'claude-fixture-b')

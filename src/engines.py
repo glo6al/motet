@@ -650,7 +650,9 @@ def check_codex_roster(raw):
                 else:
                     raise ValueError('unrecognised nested heading')
             declarations = len(re.findall(r'^[ \t]*exec tool declaration:[ \t]*$', description, re.MULTILINE))
-            if (not nested or declarations != len(nested)
+            # Every declared method must be one of the headed tools, whatever the headings look like.
+            declared = re.findall(r'declare\s+const\s+tools\s*:\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(', description)
+            if (not nested or declarations != len(nested) or sorted(declared) != sorted(nested)
                     or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested)):
                 raise ValueError('unexpected nested tool')
     if not names:
@@ -1461,10 +1463,12 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                                     or item['tool'] not in expected
                                     or item.get('error') is not None or item.get('status') == 'failed'):
                                 raise RunFailure('unsafe_run')
-                        elif item_type in ('command_execution', 'file_change', 'web_search'):
+                        elif item_type in ('command_execution', 'file_change', 'web_search', 'collab_tool_call'):
+                            # Helper agents cannot be switched off in Codex 0.167.0 and its own rules say not to
+                            # start them unasked, so one appearing stops the engine like a command would.
                             raise EngineFailure('unsafe_run')
                         elif item_type not in ('agent_message', 'reasoning'):
-                            # Collaboration and harmless unknown items end only this answer.
+                            # Harmless unknown items end only this answer.
                             raise RunFailure('unsafe_run')
                         if completed:
                             raise EngineFailure('provider_unavailable')
