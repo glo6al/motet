@@ -652,7 +652,11 @@ def check_codex_roster(raw):
             declarations = len(re.findall(r'^[ \t]*exec tool declaration:[ \t]*$', description, re.MULTILINE))
             # Every declared method must be one of the headed tools, whatever the headings look like.
             declared = re.findall(r'declare\s+const\s+tools\s*:\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(', description)
+            # Every call-shaped name in any code block must be a headed tool too (one method per block in 0.167.0),
+            # so a second method hidden in a declaration is caught.
+            called = re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*\(', ''.join(re.findall(r'```[A-Za-z]*\n(.*?)```', description, re.S)))
             if (not nested or declarations != len(nested) or sorted(declared) != sorted(nested)
+                    or sorted(called) != sorted(nested)
                     or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested)):
                 raise ValueError('unexpected nested tool')
     if not names:

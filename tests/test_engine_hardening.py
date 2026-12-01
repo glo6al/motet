@@ -190,6 +190,14 @@ class HardeningTests(unittest.TestCase):
                 engines.check_codex_roster(json.dumps(payload))
         with self.assertRaises(ValueError):
             engines.check_codex_roster(json.dumps(self.roster + [{'type': 'other', 'tools': []}]))
+        # A second method hidden inside a real declaration block is caught.
+        payload = copy.deepcopy(self.roster)
+        runner = payload[0]['tools'][0]['tools'][0]
+        runner['description'] = runner['description'].replace(
+            'clock__curr_time(args: {}): Promise<unknown>;', 'clock__curr_time(args: {}): Promise<unknown>; exec_command(args: {}): Promise<unknown>;')
+        self.assertIn('exec_command', runner['description'])
+        with self.assertRaises(ValueError):
+            engines.check_codex_roster(json.dumps(payload))
         # A tool declared without a recognised heading (here a Setext heading) is still caught.
         payload = copy.deepcopy(self.roster)
         payload[0]['tools'][0]['tools'][0]['description'] += (

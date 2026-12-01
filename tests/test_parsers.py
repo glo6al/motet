@@ -1562,6 +1562,24 @@ def test_officer():
               out.get('partial') is True and 'request limit' in out['text'] and
               bool(supplied_refs) and bool(unsupplied_refs) and
               cited_refs == [] and not (set(cited_refs) & unsupplied_refs))
+        # Citation staging with a published answer: two reads reach the model, then a checked answer cites
+        # exactly the entries it was sent.
+        m2, sent_refs = [0], set()
+        def two_reads(body, end=None):
+            m2[0] += 1
+            for message in body['messages']:
+                for block in message.get('content', []) if isinstance(message.get('content'), list) else []:
+                    if block.get('type') == 'tool_result':
+                        sent_refs.update(canonical_refs(json.loads(block['content'])))
+            if m2[0] <= 2:
+                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 's%d' % m2[0], 'name': 'agent_timeline', 'input': {'agent': 'codex', 'limit': m2[0]}}]}, ''
+            handles = [ref for message in body['messages'] for block in (message.get('content') if isinstance(message.get('content'), list) else [])
+                       if block.get('type') == 'tool_result' for ref in json.loads(block['content']).get('references', [])]
+            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps({'text': 'Codex ran two steps.', 'references': handles, 'assertions': []})}]}, ''
+        out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=two_reads)
+        check('a checked answer after two reads cites exactly the entries the model was sent',
+              m2[0] == 3 and bool(sent_refs) and not out.get('partial') and
+              sorted(cite['ref'] for cite in out['cites']) == sorted(sent_refs))
         def leak(body, end=None):
             if len(body['messages']) == 1:
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'k1', 'name': 'search_events', 'input': {'text': 'the key is'}}]}, ''
