@@ -99,6 +99,13 @@ class ScreenActionsTests(unittest.TestCase):
         out = server.officer_screen_actions({'actions': [{'do': 'dismiss', 'agent': 'c:carl', 'name': 'Someone'}]}, 'dismiss Someone')
         self.assertFalse(out['actions'][0]['asked_for'])
 
+    def test_shared_name_authorizes_nothing_but_the_id_does(self):
+        with patch.dict(server.AGENTS, {'c:carl-two': {'name': 'Carl'}}):
+            for text, ok in (('dismiss Carl', False), ('dismiss c:carl', True)):
+                out = server.officer_screen_actions({'actions': [{'do': 'dismiss', 'agent': 'c:carl'}]}, text)
+                with self.subTest(text=text):
+                    self.assertEqual(out['actions'][0]['asked_for'], ok)
+
 
 if __name__ == '__main__':
     unittest.main()

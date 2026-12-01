@@ -599,6 +599,7 @@ CODEX_NESTED_TOOLS = frozenset({
     'apply_patch', 'list_mcp_resource_templates', 'list_mcp_resources',
     'read_mcp_resource', 'clock__curr_time',
 })
+CODEX_NESTED_SECTIONS = frozenset({'clock', 'motet'})
 
 
 def check_codex_roster(raw):
@@ -635,13 +636,19 @@ def check_codex_roster(raw):
             description = tool.get('description')
             if not isinstance(description, str):
                 raise ValueError('missing nested roster')
-            headings = re.findall(r'^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$', description, re.MULTILINE)
+            # Each nested tool is a level-3 heading naming it in backticks, followed by its declaration.
+            # Level-2 headings only group tools (Codex 0.167.0 prints "## clock" above clock__curr_time);
+            # any other heading, level or name is refused.
             nested = []
-            for heading in headings:
-                match = re.fullmatch(r'(?:`([A-Za-z_][A-Za-z0-9_]*)`|([A-Za-z_][A-Za-z0-9_]*))(?:[ \t]+#+)?', heading)
-                if not match:
+            for level, heading in re.findall(r'^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*$', description, re.MULTILINE):
+                tool_heading = re.fullmatch(r'`([A-Za-z_][A-Za-z0-9_]*)`', heading)
+                section = re.fullmatch(r'`?([A-Za-z_][A-Za-z0-9_]*)`?', heading)
+                if level == '###' and tool_heading:
+                    nested.append(tool_heading.group(1))
+                elif level == '##' and section and section.group(1) in CODEX_NESTED_SECTIONS:
+                    continue
+                else:
                     raise ValueError('unrecognised nested heading')
-                nested.append(match.group(1) or match.group(2))
             declarations = len(re.findall(r'^[ \t]*exec tool declaration:[ \t]*$', description, re.MULTILINE))
             if (not nested or declarations != len(nested)
                     or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested)):
@@ -656,6 +663,7 @@ class Provider:
         self.source, self.binary, self.folder = source, binary, folder
         self.data_folder = data_folder
         self.tool_checks = {}
+        self.catalog_fingerprint = None
         self.tool_check_lock = threading.Lock()
         self.unsupported_flags = []
 
@@ -672,6 +680,12 @@ class Provider:
     def clear_tool_checks(self):
         with self.tool_check_lock:
             self.tool_checks.clear()
+
+    def note_catalog(self, fingerprint):
+        with self.tool_check_lock:
+            if fingerprint != self.catalog_fingerprint:
+                self.catalog_fingerprint = fingerprint
+                self.tool_checks.clear()
 
     def check_codex_tools(self, model, settings):
         # debug prompt-input cannot take --ignore-user-config. It sees a
@@ -865,11 +879,12 @@ class Catalog:
 
     def _models(self, source):
         try:
-            if source != 'api':
-                self.providers[source].clear_tool_checks()
             models = self.api_reader() if source == 'api' else self.providers[source].catalog()
             if not isinstance(models, list) or len(models) > 2000 or any(not isinstance(r, dict) for r in models):
                 raise ValueError('invalid catalog')
+            if source != 'api':
+                # A changed model list drops earlier tool checks; an unchanged refresh keeps them.
+                self.providers[source].note_catalog(json.dumps(models, sort_keys=True, default=str))
             models = copy.deepcopy(models)
             for row in models:
                 row.update(model_row(row['id'], row['display_name'], row['efforts'], row.get('default_effort'), row.get('effort_labels')))

@@ -744,7 +744,9 @@ def load_links():
         if node in positions:
             loop = path[positions[node]:]
             # Persisted reports cannot displace recorded/inferred relationships.
-            for child in [child for child in loop if reported_link(ok[child])] or [node]:
+            # Otherwise the weakest link goes: one inferred or related link before any recorded one.
+            for child in ([child for child in loop if reported_link(ok[child])]
+                          or [child for child in loop if ok[child].get('soft')][:1] or [node]):
                 ok.pop(child, None)
     with LINKS_LOCK:
         LINKS.update(ok)
@@ -5231,7 +5233,11 @@ def officer_screen_actions(result, owner_text=None):
                     'show all projects', 'show every project', 'clear the filter')
             else:
                 aid = action.get('agent') or ''
-                asked = matches(kind, aid) or matches(kind, AGENTS.get(aid, {}).get('name'))
+                name = AGENTS.get(aid, {}).get('name')
+                # A name shared by two agents on the stage authorizes nothing; the id still does.
+                shared = isinstance(name, str) and sum(
+                    1 for row in list(AGENTS.values()) if str(row.get('name') or '').casefold() == name.casefold()) > 1
+                asked = matches(kind, aid) or (not shared and matches(kind, name))
             action['asked_for'] = bool(owner_text and asked)
             action['suggestion'] = not action['asked_for']
         actions.append(action)

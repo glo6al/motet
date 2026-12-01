@@ -229,6 +229,18 @@ class ClaudeLineageTests(unittest.TestCase):
             server.load_links()
             self.assertEqual(set(server.LINKS), {CHILD_AID})
 
+    def test_loading_cycle_without_reports_drops_the_inferred_link(self):
+        for reverse in (False, True):
+            rows = [(CHILD_AID, dict(parent=PARENT_AID, via='runtime')),
+                    (PARENT_AID, dict(parent=CHILD_AID, via='matched launch', soft=True))]
+            if reverse:
+                rows.reverse()
+            self.links_path.write_text(json.dumps(dict(rows)))
+            server.LINKS.clear()
+            server.load_links()
+            with self.subTest(reverse=reverse):
+                self.assertEqual(set(server.LINKS), {CHILD_AID})
+
     def test_legacy_saved_link_loads_as_reported(self):
         self.links_path.write_text(json.dumps({CHILD_AID: dict(parent=PARENT_AID, via=VIA, how='recorded')}))
         server.load_links()

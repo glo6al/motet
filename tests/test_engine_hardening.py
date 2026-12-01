@@ -176,7 +176,12 @@ class HardeningTests(unittest.TestCase):
                     with self.subTest(heading=heading), self.assertRaises(ValueError):
                         engines.check_codex_roster(json.dumps(payload))
                     runner['description'] = runner['description'].replace('view_image', 'apply_patch')
-                    engines.check_codex_roster(json.dumps(payload))
+                    with self.subTest(heading=heading.replace('view_image', 'apply_patch')):
+                        if level == 3 and quoted:
+                            engines.check_codex_roster(json.dumps(payload))
+                        else:
+                            # Only a level-3 heading naming the tool in backticks counts as a tool.
+                            self.assertRaises(ValueError, engines.check_codex_roster, json.dumps(payload))
         for extra in ('\nexec tool declaration:\n', '\n### `apply_patch`\n'):
             payload = copy.deepcopy(self.roster)
             payload[0]['tools'][0]['tools'][0]['description'] += extra
@@ -184,6 +189,42 @@ class HardeningTests(unittest.TestCase):
                 engines.check_codex_roster(json.dumps(payload))
         with self.assertRaises(ValueError):
             engines.check_codex_roster(json.dumps(self.roster + [{'type': 'other', 'tools': []}]))
+
+    def test_roster_live_codex_output_passes(self):
+        # Untrimmed tool lists rendered by Codex 0.167.0 with Motet's settings (1 Dec), including "## clock".
+        for name in ('codex-roster-live-luna.json', 'codex-roster-live-sol.json'):
+            with self.subTest(name=name):
+                raw = (FIXTURES / name).read_text()
+                self.assertIn('## clock', raw)
+                self.assertIn('functions.exec', engines.check_codex_roster(raw))
+
+    def test_roster_section_headings_are_a_closed_list(self):
+        live = json.loads((FIXTURES / 'codex-roster-live-luna.json').read_text())
+        for heading, ok in (('## clock', True), ('## `clock`', True), ('## shell', False), ('## exec_command', False),
+                            ('# clock', False), ('### clock', False), ('#### `clock__curr_time`', False)):
+            payload = copy.deepcopy(live)
+            payload[0]['tools'][0]['tools'][0]['description'] += '\n' + heading + '\n'
+            with self.subTest(heading=heading):
+                if ok:
+                    engines.check_codex_roster(json.dumps(payload))
+                else:
+                    self.assertRaises(ValueError, engines.check_codex_roster, json.dumps(payload))
+
+    def test_roster_cache_kept_on_unchanged_refresh_and_dropped_on_change(self):
+        raw = json.dumps(self.roster)
+        manager = engines.Catalog({'codex': self.provider}, lambda: [])
+        with patch.object(self.provider, 'catalog', return_value=rows()):
+            manager.refresh('codex', force=True)
+        self.check_roster(raw)
+        self.assertTrue(self.provider.tool_checks)
+        with patch.object(self.provider, 'catalog', return_value=rows()):
+            manager.refresh('codex', force=True)
+        self.assertTrue(self.provider.tool_checks)
+        changed = rows()
+        changed[0] = dict(changed[0], display_name=str(changed[0].get('display_name')) + ' changed')
+        with patch.object(self.provider, 'catalog', return_value=changed):
+            manager.refresh('codex', force=True)
+        self.assertFalse(self.provider.tool_checks)
 
     def test_roster_cache_expires_and_refresh_clears_it(self):
         raw = json.dumps(self.roster)
@@ -196,8 +237,10 @@ class HardeningTests(unittest.TestCase):
             with patch.object(engines.time, 'monotonic', return_value=100 + engines.TOOL_CHECK_TTL):
                 self.provider.check_codex_tools('fictional-orbit', engines.CODEX_CONFIG)
                 probe.assert_called_once()
+        changed = rows()
+        changed[0] = dict(changed[0], display_name=str(changed[0].get('display_name')) + ' changed')
         manager = engines.Catalog({'codex': self.provider}, lambda: [])
-        with patch.object(self.provider, 'catalog', return_value=rows()):
+        with patch.object(self.provider, 'catalog', return_value=changed):
             manager.refresh('codex', force=True)
         self.assertFalse(self.provider.tool_checks)
 
