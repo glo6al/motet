@@ -1557,16 +1557,17 @@ def test_officer():
         unsupplied_refs = read_refs[-1] - supplied_refs
         cited_refs = [cite['ref'] for cite in out['cites']]
         check('entries in a result the model never received are not cited',
+              # After a recorded read, running out of rounds publishes no answer, so nothing is cited at all.
               m[0] == server.OFFICER_ROUNDS and len(read_refs) == server.OFFICER_ROUNDS and
-              'did not get to an answer' in out['text'] and
+              out.get('partial') is True and 'request limit' in out['text'] and
               bool(supplied_refs) and bool(unsupplied_refs) and
-              len(cited_refs) == len(supplied_refs) and set(cited_refs) == supplied_refs and
-              not (set(cited_refs) & unsupplied_refs))
+              cited_refs == [] and not (set(cited_refs) & unsupplied_refs))
         def leak(body, end=None):
             if len(body['messages']) == 1:
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'k1', 'name': 'search_events', 'input': {'text': 'the key is'}}]}, ''
             sent = body['messages'][-1]['content'][0]['content']
-            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'It said ' + sent[:600]}]}, ''
+            refs = json.loads(sent).get('references', [])
+            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps({'text': 'It said ' + sent[:600], 'references': refs, 'assertions': []})}]}, ''
         out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=leak)
         check('a key-shaped string in a log reaches neither the model nor the page', 'sk-ant' not in json.dumps(out) and '[a key]' in out['text'])
         def draft_then_refuse(body, end=None):
