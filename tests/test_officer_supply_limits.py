@@ -46,7 +46,8 @@ class SupplyLimitTests(unittest.TestCase):
                 quantity = first['quantities'][0]
                 return message([tool('finish_answer', dict(
                     text='Observed {{quantity:' + quantity['ref'] + '}}.', references=[], assertions=[quantity]))])
-            return message([dict(type='text', text='Only the supplied reports were reviewed.')], 'end_turn')
+            return message([tool('finish_answer', dict(text='Only the supplied reports were reviewed.',
+                                                       references=[], assertions=[]))])
         budget = lambda: RequestBudget(BudgetPolicy(max_queries=100, max_query_rows=100000000,
             max_evidence_rows=100000, max_evidence_bytes=10000000, max_input_bytes=10000000))
         if not generous:

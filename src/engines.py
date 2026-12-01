@@ -6,6 +6,8 @@ and are only opened by the provider program, never inspected by Motet.
 from __future__ import annotations
 
 import copy
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import logging
@@ -15,9 +17,9 @@ import queue
 import re
 import secrets
 import signal
+import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -30,6 +32,7 @@ POLL_BACKOFF = 30
 PROBE_WAIT = 2.0
 TOOL_CAP = 24
 MAX_EFFORT_LABEL = 200
+MAX_EFFORT_VOCABULARY = 64
 MAX_STREAM = 8 * 1024 * 1024
 MAX_INPUT = 8 * 1024 * 1024
 MAX_COMMAND_UNITS = 30000
@@ -42,10 +45,9 @@ CODEX_FLAGS = ('--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-
 # The help check only proves the -c settings parse. Live 0.167.0 probes
 # confirmed that Codex honours them.
 CODEX_CONFIG = ('features.shell_tool=false', 'features.unified_exec=false',
-                'web_search="disabled"', 'features.apps=false')
+                'web_search="disabled"', 'features.apps=false', 'features.view_image=false',
+                'features.sleep_tool=false', 'project_doc_max_bytes=0')
 CODEX_CONFIG_ARGS = [arg for setting in CODEX_CONFIG for arg in ('-c', setting)]
-# Motet can't confirm Codex offers no other tools. exec --json reports tool
-# activity, not the offered roster.
 
 
 class ProbeBusy(Exception):
@@ -56,6 +58,10 @@ class EngineFailure(Exception):
     def __init__(self, code, reset=None):
         self.code, self.reset = code, reset
         super().__init__(code)
+
+
+class RunFailure(EngineFailure):
+    """This answer failed; the provider remains available for the next question."""
 
 
 def reset_epoch(value):
@@ -95,6 +101,9 @@ def reason(source, code, reset=None):
         'catalog_unreadable': "Motet couldn't read the model list",
         'windows': 'Not on Windows yet',
         'model_removed': '',
+        'effort_vocabulary': 'Too many effort levels',
+        'codex_tools_unchecked': 'Codex tools not checked',
+        'run_folder_unavailable': 'Private run folder unavailable',
         'effort_unchecked': 'Motet could not check the effort level',
         'not_implemented': 'This engine is not available yet',
         'superseded': 'The model choice changed',
@@ -211,21 +220,28 @@ def effort_order(sequences):
     A contradictory order cannot justify a silent effort change. No alphabetical
     or hard-coded ranking is used; unrelated levels cannot be compared.
     """
-    edges, insertion = {}, []
+    edges, incoming = {}, {}
     for seq in sequences:
-        for item in levels(seq, MAX_ORDER_LEVELS):   # a saved merged order can be longer than one model's list
+        for item in levels(seq, MAX_ORDER_LEVELS):
             if item not in edges:
-                edges[item] = set()
-                insertion.append(item)
-        # Providers list levels in ascending effort order; each edge relies on it.
+                if len(edges) >= MAX_EFFORT_VOCABULARY:
+                    raise EngineFailure('effort_vocabulary')
+                edges[item], incoming[item] = {}, 0
         for before, after in zip(seq, seq[1:]):
-            edges[after].add(before)
+            if after not in edges[before]:
+                edges[before][after] = None
+                incoming[after] += 1
+    ready = deque(v for v in edges if not incoming[v])
     ordered = []
-    while len(ordered) < len(edges):
-        ready = [v for v in insertion if v not in ordered and edges[v].issubset(ordered)]
-        if not ready:
-            raise EngineFailure('effort_unchecked')
-        ordered.extend(ready)
+    while ready:
+        value = ready.popleft()
+        ordered.append(value)
+        for child in edges[value]:
+            incoming[child] -= 1
+            if not incoming[child]:
+                ready.append(child)
+    if len(ordered) != len(edges):
+        raise EngineFailure('effort_unchecked')
     return ordered
 
 
@@ -293,14 +309,31 @@ def environment(source, folder):
     return env
 
 
+def bounded_json(raw):
+    if len(raw) > MAX_STREAM:
+        raise ValueError('oversized JSON')
+    value = json.loads(raw)
+    pending = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, (dict, list)):
+            if depth >= 64:
+                raise ValueError('JSON nesting limit')
+            children = item.values() if isinstance(item, dict) else item
+            pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return value
+
+
 def spawn_process(argv, env, cwd, *, stdin, stderr):
     if os.name == 'nt':
         from claude_managed_windows import start_in_job
         proc, job = start_in_job(argv, cwd, env=env, stdin=stdin, stderr=stderr, bufsize=-1)
         proc._engine_job = job
         return proc
-    return subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin,
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin,
                             stdout=subprocess.PIPE, stderr=stderr, start_new_session=True)
+    proc._engine_pgid = proc.pid
+    return proc
 
 
 def kill_process(proc):
@@ -311,10 +344,13 @@ def kill_process(proc):
                 job.terminate()
             finally:
                 job.close()
-        elif os.name != 'nt':
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
+        elif proc.poll() is None:
+            if os.name != 'nt':
+                pgid = getattr(proc, '_engine_pgid', None)
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
     except (OSError, ProcessLookupError):
         pass
     try:
@@ -353,11 +389,11 @@ class Process:
                 if not line:
                     break
                 try:
-                    event = json.loads(line)
+                    event = bounded_json(line)
                     if not isinstance(event, dict):
                         raise ValueError()
                     self._put(event)
-                except (ValueError, UnicodeError):
+                except (ValueError, UnicodeError, RecursionError):
                     self._put(EngineFailure('provider_unavailable')); break
         finally:
             self._put(None)
@@ -422,7 +458,7 @@ class Process:
             self.proc.stdin.close()
 
 
-def short_command(argv, env, cwd):
+def short_command(argv, env, cwd, timeout=10):
     """Read both streams with one combined bound, preserving clean JSON stdout."""
     proc = spawn_process(argv, env, cwd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
     chunks, stopped = queue.Queue(maxsize=32), threading.Event()
@@ -441,7 +477,7 @@ def short_command(argv, env, cwd):
                for i, stream in enumerate((proc.stdout, proc.stderr))]
     for thread in threads:
         thread.start()
-    end, data, finished = time.monotonic() + 10, [bytearray(), bytearray()], set()
+    end, data, finished = time.monotonic() + timeout, [bytearray(), bytearray()], set()
     try:
         while len(finished) < 2:
             remaining = end - time.monotonic()
@@ -471,24 +507,136 @@ def short_command(argv, env, cwd):
                 stream.close()
 
 
+@contextmanager
+def private_run_folder(data_folder):
+    """Exclusive, disposable directories beneath Motet's checked private data folder."""
+    import private_storage
+    cwd, created = None, False
+    try:
+        if not data_folder or not os.path.isabs(data_folder):
+            raise EngineFailure('run_folder_unavailable')
+        private_storage.check_private(data_folder, directory=True)
+        root = os.path.join(data_folder, 'engine-runs')
+        try:
+            private_storage.make_private_folder(root)
+        except FileExistsError:
+            pass
+        private_storage.check_private(root, directory=True)
+        cwd = os.path.join(root, 'run-' + secrets.token_hex(16))
+        private_storage.make_private_folder(cwd)
+        created = True
+        private_storage.check_private(cwd, directory=True)
+    except OSError:
+        if created:
+            shutil.rmtree(cwd)
+        raise EngineFailure('run_folder_unavailable') from None
+    try:
+        yield cwd
+    finally:
+        shutil.rmtree(cwd)
+
+
+CODEX_TOP_TOOLS = frozenset({
+    'functions.exec', 'functions.wait', 'functions.request_user_input',
+    'functions.request_user_input_async', 'functions.send_message_to_user_async',
+    'collaboration.followup_task', 'collaboration.interrupt_agent', 'collaboration.list_agents',
+    'collaboration.send_message', 'collaboration.spawn_agent', 'collaboration.wait_agent',
+})
+CODEX_NESTED_TOOLS = frozenset({
+    'apply_patch', 'list_mcp_resource_templates', 'list_mcp_resources',
+    'read_mcp_resource', 'clock__curr_time',
+})
+
+
+def check_codex_roster(raw):
+    payload = bounded_json(raw)
+    if not isinstance(payload, list):
+        raise ValueError('invalid tool roster')
+    names = set()
+    pending = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise ValueError('invalid prompt item')
+        if item.get('type') == 'additional_tools':
+            if not isinstance(item.get('tools'), list):
+                raise ValueError('invalid tool list')
+            pending.extend(('', tool) for tool in item['tools'])
+    while pending:
+        prefix, tool = pending.pop()
+        if not isinstance(tool, dict) or not isinstance(tool.get('name'), str) or not tool['name']:
+            raise ValueError('invalid tool')
+        name = prefix + tool['name']
+        if tool.get('type') == 'namespace':
+            if not isinstance(tool.get('tools'), list):
+                raise ValueError('invalid namespace')
+            pending.extend((name + '.', child) for child in tool['tools'])
+            continue
+        if tool.get('type') not in ('function', 'custom'):
+            raise ValueError('unknown tool shape')
+        if name not in CODEX_TOP_TOOLS and not name.startswith('mcp__motet__'):
+            raise ValueError('unexpected tool')
+        names.add(name)
+        if name == 'functions.exec':
+            description = tool.get('description')
+            if not isinstance(description, str):
+                raise ValueError('missing nested roster')
+            nested = re.findall(r'^###\s+`([^`]+)`', description, re.MULTILINE)
+            if not nested or any(n not in CODEX_NESTED_TOOLS and not n.startswith('mcp__motet__') for n in nested):
+                raise ValueError('unexpected nested tool')
+    if not names:
+        raise ValueError('empty tool roster')
+    return names
+
+
 class Provider:
-    def __init__(self, source, binary, folder):
+    def __init__(self, source, binary, folder, *, data_folder=None):
         self.source, self.binary, self.folder = source, binary, folder
+        self.data_folder = data_folder
+        self.tool_checks = set()
+        self.tool_check_lock = threading.Lock()
         self.unsupported_flags = []
+
+    def command(self):
+        binary = shutil.which(self.binary)
+        if not binary:
+            raise EngineFailure('binary_missing')
+        return os.path.abspath(binary)
+
+    def check_codex_tools(self, model, settings):
+        binary = self.command()
+        try:
+            info = os.stat(binary)
+            cache_key = (binary, info.st_size, info.st_mtime_ns, model, tuple(settings))
+            with self.tool_check_lock:
+                if cache_key in self.tool_checks:
+                    return binary
+                with private_run_folder(self.data_folder) as cwd:
+                    code, out, _ = short_command(
+                        [binary, 'debug', 'prompt-input', '-c', 'model=' + toml_string(model),
+                         *[arg for setting in settings for arg in ('-c', setting)], 'hi'],
+                        environment('codex', self.folder), cwd, timeout=20)
+                if code:
+                    raise ValueError('tool check failed')
+                check_codex_roster(out)
+                self.tool_checks.add(cache_key)
+                return binary
+        except (OSError, ValueError, TypeError, RecursionError, EngineFailure, subprocess.TimeoutExpired):
+            raise EngineFailure('codex_tools_unchecked') from None
 
     def check(self, launch=False):
         if self.source == 'codex' and os.name == 'nt':
             raise EngineFailure('windows')
         env = environment(self.source, self.folder)
-        with tempfile.TemporaryDirectory(prefix='motet-check-') as cwd:
+        binary = self.command()
+        with private_run_folder(self.data_folder) as cwd:
             try:
-                code, out, _ = short_command([self.binary, '--version'], env, cwd)
+                code, out, _ = short_command([binary, '--version'], env, cwd)
             except FileNotFoundError:
                 raise EngineFailure('binary_missing') from None
             if code or not re.search(r'(?<![\d.])' + re.escape(VERSIONS[self.source]) + r'(?![\d.])', out):
                 raise EngineFailure('binary_version')
             args = ['auth', 'status'] if self.source == 'claude' else ['login', 'status']
-            code, out, err = short_command([self.binary] + args, env, cwd)
+            code, out, err = short_command([binary] + args, env, cwd)
             if self.source == 'claude':
                 try:
                     auth = json.loads(out)
@@ -509,7 +657,7 @@ class Provider:
             if code:
                 raise EngineFailure('signed_out')
             if self.source == 'claude' and launch:
-                code, help_text, _ = short_command([self.binary, '--help'], env, cwd)
+                code, help_text, _ = short_command([binary, '--help'], env, cwd)
                 # Help also documents the file variant as --system-prompt[-file].
                 help_text = help_text.replace('--system-prompt[-file]', '--system-prompt --system-prompt-file')
                 self.unsupported_flags = [f for f in CLAUDE_FLAGS if f not in help_text]
@@ -518,8 +666,8 @@ class Provider:
                     # --permission-prompts none if this binary lacks it.
                     raise EngineFailure('tools_refused')
             elif self.source == 'codex' and launch:
-                code, root_help, _ = short_command([self.binary, '--help'], env, cwd)
-                exec_code, exec_help, _ = short_command([self.binary, 'exec', '--help'] + CODEX_CONFIG_ARGS, env, cwd)
+                code, root_help, _ = short_command([binary, '--help'], env, cwd)
+                exec_code, exec_help, _ = short_command([binary, 'exec', '--help'] + CODEX_CONFIG_ARGS, env, cwd)
                 self.unsupported_flags = [f for f in CODEX_FLAGS if f not in exec_help]
                 if '--ask-for-approval' not in root_help:
                     self.unsupported_flags.append('--ask-for-approval')
@@ -528,13 +676,14 @@ class Provider:
 
     def catalog(self):
         env = environment(self.source, self.folder)
-        with tempfile.TemporaryDirectory(prefix='motet-catalog-') as cwd:
+        binary = self.command()
+        with private_run_folder(self.data_folder) as cwd:
             if self.source == 'claude':
-                argv = [self.binary, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+                argv = [binary, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
                         '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                         '--tools', '', '--no-session-persistence', '--disable-slash-commands']
             else:
-                argv = [self.binary, 'app-server'] + CODEX_CONFIG_ARGS
+                argv = [binary, 'app-server'] + CODEX_CONFIG_ARGS
             proc = Process(argv, env, cwd, time.monotonic() + 15, input_open=True)
             try:
                 if self.source == 'claude':
@@ -594,10 +743,37 @@ class Catalog:
         self.phase = 'running'
         self.choice = None
         self.pending_question = None
+        self.pending_claim = None
         self.resuming_generation = None
         self.allowance_notices = {}
         self.completed_answer = None
         self.usage = []
+
+    def claim_question(self, pending, generation):
+        with self.lock:
+            if self.generation != generation or self.pending_question is not pending or self.pending_claim is not None:
+                return None
+            pending.setdefault('request_id', str(uuid.uuid4()))
+            self.pending_claim = (pending['request_id'], generation, secrets.token_hex(16))
+            return self.pending_claim
+
+    def owns_question(self, claim):
+        with self.lock:
+            return self.pending_claim == claim and (claim is None or claim[1] == self.generation)
+
+    def set_question(self, pending, generation, claim=None, request_id=None):
+        with self.lock:
+            if generation != self.generation or not self.owns_question(claim):
+                return False
+            if pending is None and self.pending_question and self.pending_question.get('request_id') != request_id:
+                return False
+            self.pending_question = pending
+            return True
+
+    def release_question(self, claim):
+        with self.lock:
+            if self.pending_claim == claim:
+                self.pending_claim = None
 
     def stop(self, source, failure, generation=None):
         with self.lock:
@@ -622,7 +798,10 @@ class Catalog:
                 row.update(model_row(row['id'], row['display_name'], row['efforts'], row.get('default_effort'), row.get('effort_labels')))
             if len({r['id'] for r in models}) != len(models):
                 raise ValueError('duplicate models')
-            return copy.deepcopy(models)
+            effort_order([r['efforts'] for r in models])
+            return models
+        except EngineFailure:
+            raise
         except (OSError, ValueError, KeyError, TypeError, EngineFailure):
             raise EngineFailure('catalog_unreadable') from None
 
@@ -687,10 +866,15 @@ class Catalog:
                     self.auto_attempted[source] = reset
                 generation, revision = self.generation, self.revisions[source]
                 selected = self.choice is not None and self.choice['source'] == source
+                choice = copy.deepcopy(self.choice) if selected else None
             try:
                 if source != 'api':
                     self._check_provider(source, launch=selected)
                 models, failure = self._models(source), None
+                if automatic and choice:
+                    row = next((r for r in models if r['id'] == choice['model']), None)
+                    if row is not None and checked_effort(row, choice['effort'], choice.get('effort_order', []), models) != choice['effort']:
+                        raise EngineFailure('effort_unchecked')
             except EngineFailure as error:
                 models, failure = None, error
             except (OSError, ValueError, KeyError, TypeError):
@@ -714,13 +898,6 @@ class Catalog:
                     if row is None:
                         self.stop(source, EngineFailure('model_removed'))
                         return False
-                    if automatic:
-                        try:
-                            if checked_effort(row, self.choice['effort'], self.choice.get('effort_order', []), models) != self.choice['effort']:
-                                raise EngineFailure('effort_unchecked')
-                        except EngineFailure as error:
-                            self.stop(source, error)
-                            return False
                 self.stops.pop(source, None)
                 self.revisions[source] += 1
                 if automatic:
@@ -748,39 +925,44 @@ class Catalog:
         self._acquire_probe(source, wait=True)
         try:
             with self.lock:
-                reading = self.rows[source]
-                row = next((r for r in reading['models'] if r['id'] == model), None)
-                if reading['error'] or row is None:
-                    raise ValueError('Choose an available model.')
-                previous = self.choice or {}
-                if intent == 'effort':
-                    if effort not in row['efforts']:
-                        raise ValueError('Choose an available effort.')
-                    selected, notice = effort, ''
-                else:
-                    old = effort if effort is not None else previous.get('effort')
-                    selected = checked_effort(row, old, previous.get('effort_order', []), reading['models'])
-                    previous_label = previous.get('effort_label') if old == previous.get('effort') else None
-                    if old is not None and previous_label is None and previous:
-                        previous_rows = self.rows[previous['source']]['models']
-                        previous_row = next((r for r in previous_rows if r['id'] == previous['model']), None)
-                        if previous_row is not None:
-                            previous_label = previous_row['effort_labels'].get(old)
-                    notice = effort_notice(row, selected, old, previous_label)
-                if (source, model, selected) == (previous.get('source'), previous.get('model'), previous.get('effort')):
-                    notice = previous.get('notice', '')
-                choice = dict(source=source, model=model, display_name=row['display_name'], effort=selected,
-                              effort_label=row['effort_labels'].get(selected),
-                              effort_order=bounded_order(effort_order([r['efforts'] for r in reading['models']]), row['efforts']),
-                              notice=notice)
+                generation, revision = self.generation, self.revisions[source]
+                reading = dict(self.rows[source])
+                previous = copy.deepcopy(self.choice) or {}
+                previous_rows = self.rows[previous['source']]['models'] if previous else []
+            row = next((r for r in reading['models'] if r['id'] == model), None)
+            if reading['error'] or row is None:
+                raise ValueError('Choose an available model.')
+            if intent == 'effort':
+                if effort not in row['efforts']:
+                    raise ValueError('Choose an available effort.')
+                selected, notice = effort, ''
+            else:
+                old = effort if effort is not None else previous.get('effort')
+                selected = checked_effort(row, old, previous.get('effort_order', []), reading['models'])
+                previous_label = previous.get('effort_label') if old == previous.get('effort') else None
+                if old is not None and previous_label is None and previous:
+                    previous_row = next((r for r in previous_rows if r['id'] == previous['model']), None)
+                    if previous_row is not None:
+                        previous_label = previous_row['effort_labels'].get(old)
+                notice = effort_notice(row, selected, old, previous_label)
+            if (source, model, selected) == (previous.get('source'), previous.get('model'), previous.get('effort')):
+                notice = previous.get('notice', '')
+            choice = dict(source=source, model=model, display_name=row['display_name'], effort=selected,
+                          effort_label=row['effort_labels'].get(selected),
+                          effort_order=bounded_order(effort_order([r['efforts'] for r in reading['models']]), row['efforts']),
+                          notice=notice)
+            with self.lock:
+                if not self._current(source, generation, revision):
+                    raise EngineFailure('superseded')
                 save(choice)
                 self.choice = choice
                 self.generation += 1
+                self.pending_claim = None
                 self.completed_answer = None
                 self.allowance_notices.clear()
                 self.phase = 'starting'
                 self.launch_checked.discard(source)
-                if self.stops.get(source, {}).get('reason_code') == 'model_removed':
+                if self.stops.get(source, {}).get('reason_code') in ('model_removed', 'codex_tools_unchecked'):
                     self.stops.pop(source, None)
                 if source in self.stops:
                     return copy.deepcopy(choice)
@@ -858,7 +1040,12 @@ class Catalog:
             row = next((r for r in reading['models'] if r['id'] == choice['model']), None)
             if row is None:
                 raise EngineFailure('model_removed')
-            effort = checked_effort(row, choice['effort'], choice.get('effort_order', []), reading['models'])
+            revision = self.revisions[source]
+            models = reading['models']
+        effort = checked_effort(row, choice['effort'], choice.get('effort_order', []), models)
+        with self.lock:
+            if not self._current(source, generation, revision):
+                raise EngineFailure('superseded')
             if effort != choice['effort'] and source in self.allowance_notices:
                 raise EngineFailure('effort_unchecked')
             if effort != choice['effort']:
@@ -935,18 +1122,20 @@ class RunKeys:
             raise EngineFailure('timeout')
         with run['lock']:
             self.valid(key, run_id, generation)
+            if run['failure']:
+                raise run['failure']
             name, arguments = params.get('name'), params.get('arguments', {})
             if name not in {t['name'] for t in run['tools']} or not isinstance(arguments, dict):
-                run['failure'] = EngineFailure('tools_refused')
+                run['failure'] = RunFailure('unsafe_run')
                 raise run['failure']
             if run['count'] >= TOOL_CAP:
-                run['failure'] = EngineFailure('tools_refused')
+                run['failure'] = RunFailure('run_limit')
                 raise run['failure']
             run['count'] += 1
             result = run['call'](name, arguments)
             self.valid(key, run_id, generation)
             if result.get('status') == 'stopped':
-                run['failure'] = EngineFailure('tools_refused')
+                run['failure'] = RunFailure('unsafe_run')
             return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=True)}]}
 
 
@@ -1021,7 +1210,7 @@ def codex_failure(event):
         if isinstance(message, str):
             try:
                 decoded = json.loads(message)
-            except ValueError:
+            except (ValueError, RecursionError):
                 decoded = None
             if isinstance(decoded, dict):
                 pending.append(decoded)
@@ -1091,7 +1280,7 @@ def toml_string(value):
 
 def codex_data(prompt, context):
     # JSON escapes every angle bracket, so data cannot close these delimiters.
-    payload = json.dumps({'context': context, 'conversation': prompt}, ensure_ascii=False)
+    payload = json.dumps({'context': context, 'conversation': prompt}, ensure_ascii=True)
     payload = payload.replace('<', r'\u003c').replace('>', r'\u003e')
     return ('Context and conversation data follow. Apply the developer rules.\n'
             '<motet_data>\n' + payload + '\n</motet_data>').encode('utf-8')
@@ -1109,12 +1298,13 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
     user_input = codex_data(prompt, context)
     if len(user_input) > MAX_INPUT:
         raise EngineFailure('input_too_long')
+    binary = provider.command()
     started = time.monotonic()
     end = started + timeout
     key, run = keys.open(generation, end, tools, call)
     proc, usage, succeeded = None, {}, False
     try:
-        with tempfile.TemporaryDirectory(prefix='motet-engine-') as cwd:
+        with private_run_folder(provider.data_folder) as cwd:
             import private_storage
             config_path = os.path.join(cwd, 'mcp.json')
             config = {'MOTET_RUN_KEY': key, 'MOTET_RUN_ID': run['id'], 'MOTET_ENGINE_GENERATION': str(generation),
@@ -1124,7 +1314,11 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                 fd = private_storage.create_private_file(path)
                 with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                     json.dump(value, stream)
-            argv = [provider.binary, '-a', 'never', 'exec', '--json', '--ephemeral', '--skip-git-repo-check',
+            settings = ['approval_policy="never"', developer_arg, *CODEX_CONFIG]
+            if choice['effort'] is not None:
+                settings.append('model_reasoning_effort=' + json.dumps(choice['effort']))
+            binary = provider.check_codex_tools(choice['model'], settings)
+            argv = [binary, '-a', 'never', 'exec', '--json', '--ephemeral', '--skip-git-repo-check',
                     '--ignore-user-config', '-s', 'read-only', '-m', choice['model'], '--output-schema', schema_path,
                     '-c', 'approval_policy="never"',
                     '-c', developer_arg,
@@ -1137,10 +1331,8 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
             argv.append('-')
             try:
                 keys.valid(key, run['id'], generation)
-                # Codex emits no startup roster. Set ready before launch so its
-                # first Motet call cannot deadlock waiting for a nonexistent
-                # event. Disabled native tools plus the endpoint allow-list
-                # prevent known paths; stream inspection is defence in depth.
+                # The preflight checked the offered tools. exec emits no roster
+                # event; keep the stream guard as a second line of defence.
                 run['ready'].set()
                 proc = Process(argv, environment('codex', provider.folder), cwd, end, input_open=True)
                 proc.write_input(user_input, close=True)
@@ -1164,7 +1356,7 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                     if kind in ('item.started', 'item.updated', 'item.completed'):
                         item = event.get('item')
                         if not isinstance(item, dict):
-                            raise EngineFailure('tools_refused')
+                            raise RunFailure('unsafe_run')
                         item_type = item.get('type')
                         if item_type == 'error':
                             warning_failure = codex_failure(dict(item, type='error'))
@@ -1174,11 +1366,11 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                             if (completed or item.get('server') != 'motet' or not isinstance(item.get('tool'), str)
                                     or item['tool'] not in expected
                                     or item.get('error') is not None or item.get('status') == 'failed'):
-                                raise EngineFailure('tools_refused')
+                                raise RunFailure('unsafe_run')
                         elif item_type not in ('agent_message', 'reasoning'):
                             # Includes command_execution, file_change, web_search,
                             # and future tool types we cannot establish as Motet's.
-                            raise EngineFailure('tools_refused')
+                            raise RunFailure('unsafe_run')
                         if completed:
                             raise EngineFailure('provider_unavailable')
                         if kind == 'item.completed' and item_type == 'agent_message':
@@ -1189,7 +1381,7 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                         usage = usage_numbers(event.get('usage', {}))
                         completed = True
                     elif kind not in ('thread.started', 'turn.started') or completed:
-                        raise EngineFailure('tools_refused')
+                        raise RunFailure('unsafe_run')
                 if not completed or not isinstance(final_text, str):
                     raise warning_failure or EngineFailure('provider_unavailable')
                 try:
@@ -1201,11 +1393,14 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
                     raise warning_failure or EngineFailure('provider_unavailable')
                 final = {'result': final_text, 'usage': usage}
                 try:
-                    structured = json.loads(final_text)
+                    structured = bounded_json(final_text)
+                    if isinstance(structured, dict):
+                        final['structured_output'] = restore_answer(structured, schema)
+                except RecursionError:
+                    raise RunFailure('broken_answer') from None
                 except ValueError:
-                    structured = None
-                if isinstance(structured, dict):
-                    final['structured_output'] = restore_answer(structured, schema)
+                    if final_text.lstrip().startswith(('{', '[')):
+                        raise RunFailure('broken_answer') from None
                 succeeded = True
                 return final
             finally:
@@ -1229,18 +1424,22 @@ def run_claude(provider, keys, generation, choice, system, prompt, schema, tools
     user_input = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': prompt}}, ensure_ascii=True) + '\n').encode()
     if len(user_input) > MAX_INPUT or len(system.encode('utf-8')) > MAX_INPUT:
         raise EngineFailure('input_too_long')
+    binary = provider.command()
     started = time.monotonic()
     end = started + timeout
     key, run = keys.open(generation, end, tools, call)
-    proc, final = None, None
+    proc, final, succeeded = None, None, False
     try:
-        with tempfile.TemporaryDirectory(prefix='motet-engine-') as cwd:
+        with private_run_folder(provider.data_folder) as cwd:
             path = os.path.join(cwd, 'mcp.json')
-            config = {'mcpServers': {'motet': {'command': sys.executable,
-                      'args': [os.path.join(os.path.dirname(__file__), 'engine_mcp.py')],
-                      'env': {'MOTET_RUN_KEY': key, 'MOTET_RUN_ID': run['id'], 'MOTET_ENGINE_GENERATION': str(generation),
-                              'MOTET_ENGINE_PORT': str(port)}}}}
             import private_storage
+            key_path = os.path.join(cwd, 'run-key.json')
+            fd = private_storage.create_private_file(key_path)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump({'MOTET_RUN_KEY': key, 'MOTET_RUN_ID': run['id'],
+                           'MOTET_ENGINE_GENERATION': str(generation), 'MOTET_ENGINE_PORT': str(port)}, stream)
+            config = {'mcpServers': {'motet': {'command': sys.executable,
+                      'args': [os.path.join(os.path.dirname(__file__), 'engine_mcp.py'), key_path]}}}
             fd = private_storage.create_private_file(path)
             with os.fdopen(fd, 'w') as stream:
                 json.dump(config, stream)
@@ -1248,7 +1447,7 @@ def run_claude(provider, keys, generation, choice, system, prompt, schema, tools
             fd = private_storage.create_private_file(system_path)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 stream.write(system)
-            argv = [provider.binary, '-p', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', path,
+            argv = [binary, '-p', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', path,
                     '--tools', '', '--allowedTools', ','.join('mcp__motet__' + t['name'] for t in tools),
                     '--permission-prompts', 'none', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'stream-json', '--verbose',
                     '--json-schema', json.dumps(schema), '--system-prompt-file', system_path,
@@ -1301,6 +1500,7 @@ def run_claude(provider, keys, generation, choice, system, prompt, schema, tools
                 if final is None:
                     raise EngineFailure('provider_unavailable')
                 keys.valid(key, run['id'], generation)
+                succeeded = True
                 return final
             finally:
                 retired = keys.revoke(key)
@@ -1309,6 +1509,8 @@ def run_claude(provider, keys, generation, choice, system, prompt, schema, tools
                 # Kill first, then wait for any in-flight handler before the
                 # caller may validate/publish its final evidence session.
                 keys.reconcile(retired)
+                if succeeded and run['failure']:
+                    raise run['failure']
     finally:
         keys.close(key)
         if usage_sink:

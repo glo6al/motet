@@ -26,7 +26,7 @@ SCHEMA = dict(type='object', properties={'text': {'type': 'string'}})
 
 def fake_codex(directory):
     path = Path(directory) / 'fictional-codex'
-    path.write_text('#!' + sys.executable + '\n' + (FIXTURES / 'fake_codex.py').read_text())
+    path.write_text('#!' + sys.executable + '\n' + 'ROSTER = ' + repr(json.loads((FIXTURES / 'codex-roster-pass.json').read_text())) + '\n' + (FIXTURES / 'fake_codex.py').read_text())
     path.chmod(0o700)
     return str(path)
 
@@ -42,7 +42,7 @@ class CodexProcessTests(unittest.TestCase):
         self.home = Path(self.tmp.name) / 'engine-home'
         self.home.mkdir()
         self.binary = fake_codex(self.tmp.name)
-        self.provider = engines.Provider('codex', self.binary, str(self.home))
+        self.provider = engines.Provider('codex', self.binary, str(self.home), data_folder=self.tmp.name)
         self.generation = 1
         self.keys = engines.RunKeys(lambda: self.generation)
         self.choice = dict(model='fictional-orbit', display_name='Orbit', effort='steady', effort_label='Steady pace')
@@ -224,7 +224,7 @@ class CodexProcessTests(unittest.TestCase):
             return temporary_directory(dir=self.tmp.name, prefix='motet-🛰-')
 
         command = '/fictional/🛰/python'
-        with patch.object(engines.tempfile, 'TemporaryDirectory', side_effect=unicode_directory), \
+        with patch.object(engines, 'private_run_folder', side_effect=lambda *a: unicode_directory()), \
              patch.object(engines.sys, 'executable', command):
             self.run_fake()
         probe = self.probe()
@@ -269,7 +269,7 @@ class CodexProcessTests(unittest.TestCase):
         with patch.object(engines, 'Process', side_effect=launch):
             with self.assertRaises(engines.EngineFailure) as raised:
                 self.run_fake('failed_mcp')
-        self.assertEqual(raised.exception.code, 'tools_refused')
+        self.assertEqual(raised.exception.code, 'unsafe_run')
         self.assertEqual(len(calls), 1)
         self.assertIs(self.keys.valid(other_key, other_run['id'], 1), other_run)
         self.keys.close(other_key)
@@ -292,7 +292,7 @@ class CodexProcessTests(unittest.TestCase):
         for mode in ('command', 'file_change', 'web_search', 'unknown_tool', 'todo_list', 'other_mcp', 'bad_mcp', 'failed_mcp', 'late_command'):
             with self.subTest(mode=mode), self.assertRaises(engines.EngineFailure) as raised:
                 self.run_fake(mode)
-            self.assertEqual(raised.exception.code, 'tools_refused')
+            self.assertEqual(raised.exception.code, 'unsafe_run')
             self.assertEqual(self.keys.runs, {})
             self.assertFalse(Path(self.probe()['cwd']).exists())
 
@@ -409,11 +409,11 @@ class CodexProcessTests(unittest.TestCase):
             with self.assertRaises(engines.EngineFailure) as raised:
                 self.keys.dispatch(config['MOTET_RUN_KEY'], config['MOTET_RUN_ID'], 1,
                                    'tools/call', {'name': 'command_execution'})
-            self.assertEqual(raised.exception.code, 'tools_refused')
+            self.assertEqual(raised.exception.code, 'unsafe_run')
             return original(argv, env, cwd, *args, **kwargs)
         with patch.object(engines, 'Process', side_effect=launch), self.assertRaises(engines.EngineFailure) as raised:
             self.run_fake()
-        self.assertEqual(raised.exception.code, 'tools_refused')
+        self.assertEqual(raised.exception.code, 'unsafe_run')
         self.assertEqual(self.usage[0]['tool_calls'], 0)
         self.assertEqual(self.keys.runs, {})
 
@@ -464,13 +464,13 @@ class CodexProcessTests(unittest.TestCase):
                  patch.object(self.keys, 'reconcile', side_effect=reconcile):
                 with self.assertRaises(engines.EngineFailure) as raised:
                     self.run_fake()
-            self.assertEqual(raised.exception.code, 'tools_refused')
+            self.assertEqual(raised.exception.code, 'unsafe_run')
         finally:
             release.set()
             for worker in workers:
                 worker.join(3)
                 self.assertFalse(worker.is_alive())
-        self.assertEqual(failures, ['tools_refused'])
+        self.assertEqual(failures, ['unsafe_run'])
         self.assertEqual(self.keys.runs, {})
 
     def test_malformed_mcp_tool_names_are_tools_refused(self):
@@ -493,7 +493,7 @@ class CodexProcessTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(engines, 'Process', side_effect=launch):
                 with self.assertRaises(engines.EngineFailure) as raised:
                     self.run_fake()
-                self.assertEqual(raised.exception.code, 'tools_refused')
+                self.assertEqual(raised.exception.code, 'unsafe_run')
             self.assertEqual(self.keys.runs, {})
 
     def test_captured_invalid_effort_error_envelope_is_not_allowance(self):
@@ -544,7 +544,8 @@ class CodexAdapterTests(unittest.TestCase):
                 sent = connection.return_value.request.call_args.args
                 self.assertEqual(json.loads(sent[2]), dict(run_id='fictional-run', generation=4, method='tools/call', params=request['params']))
                 self.assertEqual(sent[3]['X-Motet-Run-Key'], 'fictional-run-key')
-                self.assertEqual(os.environ['MOTET_RUN_KEY'], 'fictional-run-key')
+                self.assertNotIn('MOTET_RUN_KEY', os.environ)
+                self.assertFalse(path.exists())
                 connection.return_value.close.assert_called_once()
         self.assertEqual(json.loads(output.getvalue())['result']['content'][0]['text'], 'Fictional result.')
 
@@ -582,6 +583,18 @@ class CodexOfficerTests(unittest.TestCase):
              patch.object(engines, 'run_claude', side_effect=AssertionError('No Claude fallback')), \
              patch.object(server, 'anthropic_call', side_effect=AssertionError('No API fallback')):
             return server.officer_ask(self.turns, call=lambda *a, **kw: self.fail('API called'), context={'scope': 'room'})
+
+    def test_tool_preflight_failure_keeps_its_reason_and_another_model_can_run(self):
+        self.provider.check.reset_mock()
+        out = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('codex_tools_unchecked')))
+        self.assertEqual(out['engine_state']['reason_code'], 'codex_tools_unchecked')
+        self.assertEqual(out['engine_state']['reason'], 'Codex tools not checked')
+        self.provider.check.assert_not_called()
+        self.provider.catalog.return_value = rows() + [engines.model_row('fictional-new', 'New', ['steady'])]
+        self.manager.refresh('codex', force=True)
+        self.manager.select('codex', 'fictional-new', 'steady', lambda c: None)
+        self.assertNotIn('codex', self.manager.stops)
+        self.assertEqual(self.ask(lambda *a, **kw: {'result': 'New model answer'})['text'], 'New model answer')
 
     def test_structured_evidence_answer_is_checked_signed_and_published(self):
         def run(*args, **kwargs):

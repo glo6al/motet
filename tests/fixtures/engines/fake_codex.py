@@ -15,6 +15,8 @@ if '--version' in args:
     print('codex-cli 0.167.0')
 elif args[:2] == ['login', 'status']:
     print('Logged in using ChatGPT', file=sys.stderr)
+elif args[:2] == ['debug', 'prompt-input']:
+    emit(ROSTER)
 elif '--help' in args:
     # Required option names mirror the supplied 0.167.0 help. This fixture
     # cannot establish that a real binary honors its advertised options.

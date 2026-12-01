@@ -60,7 +60,7 @@ else:
     if mode == 'mcp':
         import subprocess
         config = json.loads(Path(args[args.index('--mcp-config') + 1]).read_text())['mcpServers']['motet']
-        child = subprocess.Popen([config['command']] + config['args'], env=dict(os.environ, **config['env']),
+        child = subprocess.Popen([config['command']] + config['args'], env=dict(os.environ, **config.get('env', {})),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'room_snapshot', 'arguments': {}}}
         response, _ = child.communicate(json.dumps(request) + '\n', timeout=5)
@@ -70,7 +70,7 @@ else:
     path = Path(args[args.index('--mcp-config') + 1])
     result['result'] = 'Fictional answer.'
     result['launch_probe'] = {'cwd': str(Path.cwd()), 'config': str(path), 'mode': stat.S_IMODE(path.stat().st_mode),
-                              'env': dict(os.environ), 'stdin': stdin_tail, 'args': args,
+                              'env': dict(os.environ), 'mcp': json.loads(path.read_text()), 'stdin': stdin_tail, 'args': args,
                               'system_file': str(system_path), 'system_mode': stat.S_IMODE(system_path.stat().st_mode),
                               'system_text': system_text, 'system_bytes': len(system_text.encode('utf-8')), 'prompt_chars': len(mode),
                               'prompt_bytes': len(mode.encode('utf-8'))}

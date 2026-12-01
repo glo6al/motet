@@ -73,7 +73,7 @@ class RoomToolMatrixTests(unittest.TestCase):
 
     def run_reads(self, batches, kinds=('say',)):
         results = []
-        shared = any(name in SHARED_READS for batch in batches for name in batch)
+        shared = any(name in (*SHARED_READS, *server.LEGACY_EVIDENCE_READS) for batch in batches for name in batch)
         def model(body):
             if body['tools'] == server.DISPATCH_TOOLS:
                 return message([], 'end_turn')

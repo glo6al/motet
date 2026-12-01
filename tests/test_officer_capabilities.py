@@ -743,12 +743,14 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.assertNotEqual(fresh['answer']['text'], result['text'])
         self.assertEqual(fresh['answer']['cites'], [])
 
-    def test_legacy_plain_answer_has_signed_lineage_and_deleted_arrival_is_filtered(self):
+    def test_legacy_checked_answer_has_signed_lineage_and_deleted_arrival_is_filtered(self):
         self.seed()
         def model(body):
             if len(self.calls) == 1:
                 return message([tool('search_history', {'query': 'pricing'})])
-            return message([{'type': 'text', 'text': 'Legacy source-backed response.'}], 'end_turn')
+            supplied = self.supplied(body)[0]
+            refs = ['deck:' + row['id'] for row in supplied.get('events', [])]
+            return message([tool('finish_answer', dict(text='Legacy source-backed response.', references=refs, assertions=[]))])
         result = self.execute(model)
         self.assertIn('receipt', result)
         self.assertTrue(server.officer_receipt_valid(result['receipt'], result['text']))

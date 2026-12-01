@@ -2,8 +2,8 @@
 """Private stdio MCP adapter. Its capability reaches only one Motet run.
 
 No files, shell tools, account credentials, resources or prompt discovery. The
-parent puts these variables in the private per-run MCP configuration. Codex
-passes that file's path rather than exposing the run key on its command line.
+parent passes a private one-use configuration file. The adapter keeps its
+contents in memory, never in its environment or command line.
 """
 import http.client
 import json
@@ -11,15 +11,16 @@ import os
 import sys
 
 LIMIT = 1024 * 1024
+RUN_CONFIG = {}
 
 
 def forward(method, params):
-    connection = http.client.HTTPConnection('127.0.0.1', int(os.environ['MOTET_ENGINE_PORT']), timeout=120)
+    connection = http.client.HTTPConnection('127.0.0.1', int(RUN_CONFIG['MOTET_ENGINE_PORT']), timeout=120)
     try:
-        body = dict(run_id=os.environ['MOTET_RUN_ID'], generation=int(os.environ['MOTET_ENGINE_GENERATION']),
+        body = dict(run_id=RUN_CONFIG['MOTET_RUN_ID'], generation=int(RUN_CONFIG['MOTET_ENGINE_GENERATION']),
                     method=method, params=params)
         connection.request('POST', '/officer/engine-tool', json.dumps(body),
-                           {'Content-Type': 'application/json', 'X-Motet-Run-Key': os.environ['MOTET_RUN_KEY']})
+                           {'Content-Type': 'application/json', 'X-Motet-Run-Key': RUN_CONFIG['MOTET_RUN_KEY']})
         response = connection.getresponse()
         raw = response.read(LIMIT + 1)
         if response.status != 200 or len(raw) > LIMIT:
@@ -54,7 +55,7 @@ def serve(input_stream=sys.stdin.buffer, output_stream=sys.stdout):
             else:
                 raise ValueError()
             reply = dict(jsonrpc='2.0', id=request['id'], result=result)
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        except (OSError, ValueError, RecursionError, KeyError, TypeError, http.client.HTTPException):
             reply = dict(jsonrpc='2.0', id=request.get('id') if isinstance(request, dict) else None,
                          error={'code': -32000, 'message': 'stopped'})
         output_stream.write(json.dumps(reply) + '\n')
@@ -68,7 +69,8 @@ if __name__ == '__main__':
         names = {'MOTET_ENGINE_PORT', 'MOTET_RUN_KEY', 'MOTET_RUN_ID', 'MOTET_ENGINE_GENERATION'}
         if not isinstance(config, dict) or set(config) != names or any(not isinstance(v, str) for v in config.values()):
             raise ValueError('invalid run configuration')
-        os.environ.update(config)
+        os.unlink(sys.argv[1])
+        RUN_CONFIG.update(config)
     elif len(sys.argv) != 1:
         raise ValueError('invalid run configuration')
     serve()

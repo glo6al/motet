@@ -20,7 +20,7 @@ class EngineTransportTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.provider = engines.Provider('claude', fake_program(self.tmp.name), self.tmp.name)
+        self.provider = engines.Provider('claude', fake_program(self.tmp.name), self.tmp.name, data_folder=self.tmp.name)
         self.keys = engines.RunKeys(lambda: 1)
 
     def run_fake(self, prompt='normal', system='Fictional instructions.', schema=None):
@@ -92,7 +92,7 @@ class EngineTransportTests(unittest.TestCase):
                         'else:\n print("Warning: fictional diagnostic", file=sys.stderr)\n'
                         ' print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))\n')
         path.chmod(0o700)
-        engines.Provider('claude', str(path), self.tmp.name).check()
+        engines.Provider('claude', str(path), self.tmp.name, data_folder=self.tmp.name).check()
         code, out, err = engines.short_command([str(path), 'auth', 'status'], {}, self.tmp.name)
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)['loggedIn'])

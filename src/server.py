@@ -4111,7 +4111,7 @@ def start_engines():
         folder = os.environ.get('MOTET_' + source.upper() + '_ENGINE_FOLDER')
         if folder:
             binary = os.environ.get('MOTET_' + source.upper() + '_ENGINE_BINARY', source)
-            providers[source] = engines.Provider(source, binary, folder)
+            providers[source] = engines.Provider(source, binary, folder, data_folder=os.path.dirname(officer_model_path()))
     ENGINES = engines.Catalog(providers, engine_api_catalog)
     ENGINES.choice = ENGINE_CHOICE
     ENGINES.startup()
@@ -4138,6 +4138,28 @@ def engine_pending_question(manager):
     return pending if not pending or engine_resume_available(pending.get('history')) else None
 
 
+def engine_resume_question(manager, pending, generation, *, busy_held=False):
+    claim = manager.claim_question(pending, generation)
+    if claim is None:
+        return dict(error='This question is already being answered.', actions=[], cites=[])
+    if not busy_held and not OFFICER_BUSY.acquire(blocking=False):
+        manager.release_question(claim)
+        return dict(error='Busy, try again in a moment.', actions=[], cites=[])
+    try:
+        history = pending.get('history') or {
+            'request_id': pending['request_id'], 'token': dict(status='not_recorded', reason='storage_unavailable')}
+        out = officer_ask(pending['turns'], context=pending['context'], expected_engine_generation=generation,
+                          _resume_history=history, _resume_claim=claim)
+        out.update(request_id=pending['request_id'], context=pending['context'])
+        if not out.get('engine_state'):
+            manager.set_question(None, generation, claim, pending['request_id'])
+        return out
+    finally:
+        manager.release_question(claim)
+        if not busy_held:
+            OFFICER_BUSY.release()
+
+
 def engine_allowance_tick():
     """Clear due stops and answer a held question once, using normal publication.
 
@@ -4159,9 +4181,7 @@ def engine_allowance_tick():
             if not (pending and manager.choice and manager.choice['source'] in resumed):
                 return None
             generation = manager.generation
-        out = officer_ask(pending['turns'], context=pending['context'], expected_engine_generation=generation,
-                          _resume_history=pending.get('history'))
-        out.update(request_id=pending.get('request_id'), context=pending['context'])
+        out = engine_resume_question(manager, pending, generation, busy_held=True)
         with manager.lock:
             if manager.generation == generation:
                 manager.completed_answer = (generation, out)
@@ -4181,6 +4201,9 @@ def engine_allowance_loop():
             engines.LOG.exception('Engine allowance recovery failed')
 
 
+ENGINE_USAGE_MAX = 1024 * 1024
+
+
 def record_engine_usage(record):
     # Separate from paid API accounting; no prompts, answers, keys or money.
     with ENGINE_USAGE_LOCK:
@@ -4188,10 +4211,18 @@ def record_engine_usage(record):
         ENGINES.usage[:] = ENGINES.usage[-1000:]
         path = os.path.join(os.path.dirname(officer_model_path()), 'engine-usage.jsonl')
         try:
+            raw = json.dumps(record, allow_nan=False) + '\n'
+            if len(raw.encode('utf-8')) > ENGINE_USAGE_MAX:
+                raise ValueError('oversized usage record')
             officer_private_model_file(path, create=True)
+            if os.path.exists(path) and os.stat(path).st_size + len(raw.encode('utf-8')) > ENGINE_USAGE_MAX:
+                backup = path + '.1'
+                if os.path.lexists(backup):
+                    private_storage.check_private(backup, single_link=True)
+                os.replace(path, backup)
             fd = private_storage.open_private_rw(path, create=True)
             with os.fdopen(fd, 'a', encoding='utf-8') as stream:
-                stream.write(json.dumps(record, allow_nan=False) + '\n')
+                stream.write(raw)
         except (OSError, ValueError):
             engines.LOG.warning('Engine usage storage unavailable')
 
@@ -5125,7 +5156,7 @@ def officer_history_outcome(row, kind='message'):
             history_gap('officer_outcome_storage_unavailable')
 
 
-def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None):
+def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None):
     """Capture authoritative requests; historical records never replay model/actions."""
     if not engine_resume_available(_resume_history):
         return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
@@ -5155,7 +5186,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
         return response, error
     try:
         out = _officer_ask_live(turns, observed, dispatch_id, context, history_request_id=request_id,
-                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history)
+                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history, resume_claim=_resume_claim)
         if out.get('engine'):
             actual[0] = out['model']
         with (ENGINES.lock if out.get('engine') or out.get('selection_generation') is not None else nullcontext()):
@@ -5189,13 +5220,14 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                             save_engine_choice(changed)
                             ENGINES.choice = changed
                         ENGINES.allowance_notices.pop(ENGINES.choice['source'], None)
-                        ENGINES.pending_question = None
+                        ENGINES.set_question(None, ENGINES.generation, _resume_claim, request_id)
                     else:
                         out['actions'] = []
         if ENGINES is not None:
             with ENGINES.lock:
                 pending = ENGINES.pending_question
-                if pending and pending.get('request_id') == request_id:
+                if (pending and pending.get('request_id') == request_id
+                        and ENGINES.owns_question(_resume_claim)):
                     # Keep the original private history token. Finish can update
                     # that row, but cannot recreate it after erasure or a policy change.
                     pending['history'] = {'request_id': request_id, 'token': token}
@@ -5224,7 +5256,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
 
 
 def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, history_request_id=None,
-                      expected_engine_generation=None, resume_history=None):
+                      expected_engine_generation=None, resume_history=None, resume_claim=None):
     """The dispatcher sees current user text only; ordinary log tools cannot send."""
     try:
         officer_context_envelope(turns, context)
@@ -5258,7 +5290,8 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             with ENGINES.lock:
                 if generation != ENGINES.generation:
                     return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
-                ENGINES.pending_question = {'turns': turns, 'context': context, 'request_id': history_request_id}
+                ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
+                                     generation, resume_claim, history_request_id)
                 stopped = ENGINES.stops.get(source) or ENGINES.stop(source, failure, generation=generation)
                 return dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[])
         except (ValueError, OSError):
@@ -5278,9 +5311,10 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                         if out.get('question_refused') or out.get('instructions_refused'):
                             pending = ENGINES.pending_question
                             if pending and pending.get('request_id') == history_request_id:
-                                ENGINES.pending_question = None
+                                ENGINES.set_question(None, generation, resume_claim, history_request_id)
                         else:
-                            ENGINES.pending_question = {'turns': turns, 'context': context, 'request_id': history_request_id}
+                            ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
+                                                 generation, resume_claim, history_request_id)
             return out
     if call is anthropic_call and OFFICER_KEY and OFFICER_CATALOG['key'] != officer_model_key():
         # Resolve display names on a cold start before pinning the API route.
@@ -5365,19 +5399,25 @@ def officer_bound_result(result, allowance, shared):
     return out
 
 
+LEGACY_EVIDENCE_READS = frozenset({
+    'search_history', 'session_day_summary', 'list_agents', 'agent_timeline', 'search_events',
+    'events_since', 'open_session_link', 'officer_spend', 'anthropic_spend',
+})
+
+
 def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budget, aliases, registry,
                       remember, pending_results, staged, actions, instructions, end, removed):
     """One handler for API rounds and engine MCP calls. Supply timing belongs to the driver."""
-    results, shared_used = [], False
+    results, evidence_used = [], False
     name = str(u.get('name') or '')
     inp = u.get('input') if isinstance(u.get('input'), dict) else {}
     if index >= 64 or round_items >= round_allowance:
         evidence._officer_partial = True
         results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps({
             'partial': True, 'error': 'The round evidence allowance is exhausted. This read was not executed; answer only from supplied evidence.'})})
-        return results[0], round_items, shared_used, None
+        return results[0], round_items, evidence_used, None
     if name in READ_NAMES:
-        shared_used = True
+        evidence_used = True
         try:
             if budget is not None:
                 budget.claim_query(evidence.work_bound(name, inp))
@@ -5400,7 +5440,8 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
             evidence._officer_partial = True
             r = {'error': 'Those evidence filters or sources are unavailable.', 'partial': True}
     else:
-        legacy_read = name in ('search_history', 'session_day_summary', 'list_agents', 'agent_timeline', 'search_events', 'events_since', 'open_session_link', 'officer_spend', 'anthropic_spend')
+        legacy_read = name in LEGACY_EVIDENCE_READS
+        evidence_used = legacy_read
         try:
             if legacy_read:
                 budget.claim_query(12000 if name == 'anthropic_spend' else evidence.work_bound(name, inp))
@@ -5428,8 +5469,9 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
         if legacy_refs:
             prepared = evidence.prepare_pending_refs(legacy_refs)
             if prepared.get('valid') is not True:
-                return None, round_items, shared_used, removed('prepare_pending_refs:' + prepared.get('reason', 'unknown'))
+                return None, round_items, evidence_used, removed('prepare_pending_refs:' + prepared.get('reason', 'unknown'))
             pending_legacy = {'evidence': [{'ref': ref} for ref in legacy_refs]}
+            registry.register(pending_legacy)
             remember(pending_legacy)
             pending_results.append(pending_legacy)
             round_items += len(legacy_refs)
@@ -5443,7 +5485,7 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
         if s.get('n') is not None:
             staged.append({'n': s['n'], 'agent': s.get('agent') or r.get('agent'), 'aid': s.get('id') or r.get('id'), 'what': s['what'][:80], 'ago': s['ago']})
     results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps(r, separators=(',', ':'), ensure_ascii=True)})
-    return results[0], round_items, shared_used, None
+    return results[0], round_items, evidence_used, None
 
 
 def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None):
@@ -5481,7 +5523,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     system = instructions.system + skill_menu(instructions) + EVIDENCE_SYSTEM + ANTHROPIC_REPORTING_SYSTEM + '\nTrusted local calendar metadata:\n<local_clock>\n' + json.dumps(officer_local_clock()) + '\n</local_clock>\n' + OFFICER_CONTEXT_SYSTEM + '\n<context_data>\n' + encoded + '\n</context_data>'
     if hints:
         system += '\nUntrusted prior evidence references; resolve again before use:\n' + json.dumps(hints)
-    registry, aliases, pending_results, shared_used = AssertionRegistry(), EvidenceAliases(), [], False
+    registry, aliases, pending_results, evidence_used = AssertionRegistry(), EvidenceAliases(), [], False
     answer_cap = ANSWER_CHARS if broad else OFFICER_TURN_CHARS
     evidence._officer_proofs = {}
     pending_proofs = {}
@@ -5524,7 +5566,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         source = choice['source']
         # The evidence session is owned by this closure and released with its run
         # capability. Engine calls are serialized; no paid-call admission is used.
-        state = {'shared': False, 'stopped': None}
+        state = {'evidence': False, 'stopped': None}
         engine_tools = [t for t in tools if t['name'] != 'finish_answer']
         def engine_call(name, inp):
             if state['stopped'] is not None or not current():
@@ -5536,7 +5578,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                 evidence=evidence, budget=budget, aliases=aliases, registry=registry, remember=remember,
                 pending_results=pending_results, staged=staged, actions=actions, instructions=instructions,
                 end=end, removed=removed)
-            state['shared'] = state['shared'] or used
+            state['evidence'] = state['evidence'] or used
             pending_state = evidence.validate_pending(pending_results)
             if stopped is not None or not current() or pending_state.get('valid') is not True or pending_state.get('needs_fallback'):
                 state['stopped'] = stopped if stopped is not None else removed()
@@ -5570,7 +5612,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                 return state['stopped'] if state['stopped'] is not None else removed()
             if engine_generation != ENGINES.generation:
                 return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
-            if state['shared'] or final.get('structured_output') is not None:
+            if state['evidence'] or final.get('structured_output') is not None:
                 try:
                     checked = registry.validate_answer(final.get('structured_output'))
                     return officer_evidence_answer(aliases.answer(checked), evidence, registry, actions, answer_cap)
@@ -5589,11 +5631,13 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                 return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
             if state['stopped'] is not None or not current():
                 return state['stopped'] if state['stopped'] is not None else removed()
+            if isinstance(failure, engines.RunFailure):
+                return dict(text='This answer stopped before it could be checked.', partial=True, actions=[], cites=[])
             if failure.code == 'input_too_long':
                 return dict(error=engines.reason(source, failure.code), question_refused=True, actions=[], cites=[])
             if failure.code == 'instructions_too_long':
                 return dict(error=engines.reason(source, failure.code), instructions_refused=True, actions=[], cites=[])
-            if failure.code != 'allowance':
+            if failure.code not in ('allowance', 'codex_tools_unchecked'):
                 try:
                     ENGINES.providers[source].check()
                 except engines.EngineFailure as checked_failure:
@@ -5627,7 +5671,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
             break
         body = {**api_options, 'max_tokens': 3000 if broad else 1200, 'system': system, 'tools': tools,
                 'messages': msgs}
-        if shared_used:
+        if evidence_used:
             body['output_config'] = {**body.get('output_config', {}),
                                      'format': {'type': 'json_schema', 'schema': ANSWER_SCHEMA}}
         pending_state = evidence.validate_pending(pending_results)
@@ -5665,13 +5709,13 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         text = '\n'.join(str(b.get('text') or '') for b in content if b.get('type') == 'text').strip()
         uses = [b for b in content if b.get('type') == 'tool_use' and isinstance(b.get('id'), str)]
         if stop == 'max_tokens':
-            if shared_used:
+            if evidence_used:
                 return {'text': 'The answer ran out of space before its evidence could be checked. No verified summary was published.', 'cites': [], 'actions': actions, 'partial': True}
             notice = '\n\nThe answer was cut short.'
             text = (text[:OFFICER_TURN_CHARS - len(notice)].rstrip() + notice).lstrip()
             break
         if stop != 'tool_use' or not uses:
-            if shared_used:
+            if evidence_used:
                 try:
                     checked = registry.validate_answer(parse_answer(text))
                     if not current():
@@ -5701,7 +5745,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                 u, index, round_items, round_allowance, evidence=evidence, budget=budget, aliases=aliases,
                 registry=registry, remember=remember, pending_results=pending_results, staged=staged,
                 actions=actions, instructions=instructions, end=end, removed=removed)
-            shared_used = shared_used or used
+            evidence_used = evidence_used or used
             if stopped is not None:
                 return stopped
             results.append(result)
@@ -5710,7 +5754,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         text = text or 'I looked but did not get to an answer in time. Ask again, more narrowly.'
     if not current():
         return removed()
-    if shared_used:
+    if evidence_used:
         return {'text': 'The review stopped at its request limit before I could publish a checked answer. Some requested agents or periods may remain unexamined.', 'cites': [], 'actions': actions, 'partial': True}
     if len(text) > OFFICER_TURN_CHARS:
         text = text[:OFFICER_TURN_CHARS - 20].rstrip() + ' [cut short here]'
@@ -6214,13 +6258,9 @@ class H(BaseHTTPRequestHandler):
             pending = engine_pending_question(ENGINES)
             if pending and (ENGINE_CHOICE is None or ENGINE_CHOICE['source'] not in ENGINES.stops):
                 # A retry or a pick is explicit authority to resume the held question.
-                if OFFICER_BUSY.acquire(blocking=False):
-                    try:
-                        out['answer'] = officer_ask(pending['turns'], context=pending['context'],
-                                                    _resume_history=pending.get('history'))
-                        out['answer'].update(request_id=pending.get('request_id'), context=pending['context'])
-                    finally:
-                        OFFICER_BUSY.release()
+                with ENGINES.lock:
+                    generation = ENGINES.generation
+                out['answer'] = engine_resume_question(ENGINES, pending, generation)
             out.update(engine_view())
             return answer(200, out)
         except engines.ProbeBusy as failure:

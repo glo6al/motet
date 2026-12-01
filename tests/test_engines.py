@@ -565,7 +565,7 @@ class RunTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / 'engine-home'
         self.home.mkdir()
-        self.provider = engines.Provider('claude', fake_program(self.tmp.name), str(self.home))
+        self.provider = engines.Provider('claude', fake_program(self.tmp.name), str(self.home), data_folder=self.tmp.name)
         self.generation = 1
         self.keys = engines.RunKeys(lambda: self.generation)
         self.choice = dict(model='fictional-orbit', effort='steady')
@@ -579,7 +579,7 @@ class RunTests(unittest.TestCase):
     def test_fake_initialize_control_and_appserver_roundtrip(self):
         self.provider.check(launch=True)
         self.assertEqual(self.provider.catalog(), engines.parse_claude(fixture('claude-init.json')))
-        codex = engines.Provider('codex', fake_program(self.tmp.name, 'codex'), str(self.home))
+        codex = engines.Provider('codex', fake_program(self.tmp.name, 'codex'), str(self.home), data_folder=self.tmp.name)
         codex.check()
         self.assertEqual(codex.catalog(), engines.parse_codex(fixture('appserver-models.json')))
         self.assertEqual(list(self.home.iterdir()), [])
@@ -591,7 +591,7 @@ class RunTests(unittest.TestCase):
                         {'id': 3, 'result': {'data': [second], 'nextCursor': None}}])
         proc = Mock()
         proc.receive.side_effect = lambda: next(replies)
-        provider = engines.Provider('codex', fake_program(self.tmp.name, 'codex'), str(self.home))
+        provider = engines.Provider('codex', fake_program(self.tmp.name, 'codex'), str(self.home), data_folder=self.tmp.name)
         with patch.object(engines, 'Process', return_value=proc) as launch:
             parsed = provider.catalog()
         self.assertEqual(parsed[-1]['id'], 'fictional-next')
@@ -674,7 +674,7 @@ class RunTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 'tools_refused')
 
     def test_codex_status_matches_stderr_only(self):
-        provider = engines.Provider('codex', 'fictional-codex', str(self.home))
+        provider = engines.Provider('codex', fake_program(self.tmp.name, 'codex'), str(self.home), data_folder=self.tmp.name)
         status = 'Logged in using ChatGPT'
         for code, out, err, expected in (
                 (0, '', status + '\n', None),
@@ -740,7 +740,7 @@ class RunTests(unittest.TestCase):
         with self.assertRaises(engines.EngineFailure): self.keys.dispatch(*args)
 
     def test_missing_unsupported_binary_and_signin_fail_closed(self):
-        provider = engines.Provider('claude', str(Path(self.tmp.name) / 'missing'), str(self.home))
+        provider = engines.Provider('claude', str(Path(self.tmp.name) / 'missing'), str(self.home), data_folder=self.tmp.name)
         with self.assertRaises(engines.EngineFailure) as raised: provider.check()
         self.assertEqual(raised.exception.code, 'binary_missing')
         variants = [([(0, '1.0.0', '')], 'binary_version'),
@@ -884,6 +884,151 @@ class OfficerEngineTests(unittest.TestCase):
     def ask(self, run):
         with patch.object(engines, 'run_claude', side_effect=run), patch.object(server, 'anthropic_call', side_effect=AssertionError('no API fallback')):
             return server.officer_ask(self.turns, call=lambda *a, **kw: self.fail('API called'), context={'scope': 'room'})
+
+    def assert_legacy_free_text_refused(self, name):
+        def run(*args, **kwargs):
+            args[8](name, {})
+            return {'result': 'UNCHECKED recorded narrative'}
+        with patch.object(server, 'officer_tool', return_value={'recorded': 'fictional'}):
+            out = self.ask(run)
+        self.assertTrue(out['partial'])
+        self.assertNotIn('UNCHECKED', str(out))
+        self.assertNotIn('receipt', out)
+        self.assertEqual(out['actions'], [])
+
+    def test_search_history_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('search_history')
+
+    def test_session_day_summary_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('session_day_summary')
+
+    def test_list_agents_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('list_agents')
+
+    def test_agent_timeline_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('agent_timeline')
+
+    def test_search_events_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('search_events')
+
+    def test_events_since_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('events_since')
+
+    def test_open_session_link_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('open_session_link')
+
+    def test_officer_spend_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('officer_spend')
+
+    def test_anthropic_spend_free_text_is_not_published(self):
+        self.assert_legacy_free_text_refused('anthropic_spend')
+
+    def test_legacy_structured_references_validate_and_erasure_filters_answer(self):
+        self.f.seed()
+        def run(*args, **kwargs):
+            result = args[8]('search_history', {'query': 'pricing'})
+            refs = ['deck:' + row['id'] for row in result['events']]
+            self.assertTrue(refs)
+            return {'structured_output': dict(text='Checked legacy answer.', references=refs, assertions=[])}
+        out = self.ask(run)
+        self.assertTrue(out['evidence_checked'])
+        self.assertIn('receipt', out)
+        self.f.history.delete(all=True)
+        publication = server.officer_publication(out['receipt'], out['text'])
+        self.assertFalse(publication['valid'])
+        self.assertNotIn('Checked legacy answer.', publication['answer']['text'])
+
+    def test_two_http_retries_claim_one_held_question(self):
+        pending = dict(turns=self.turns, context={'scope': 'room'}, request_id='fictional-held')
+        self.manager.pending_question = pending
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        def run(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {'result': 'One answer'}
+        handlers = [self.engine_handler('/officer/engines/retry', {'source': 'claude'}) for _ in range(2)]
+        with patch.object(engines, 'run_claude', side_effect=run) as runner:
+            first = threading.Thread(target=lambda: results.append(handlers[0].engines_http('POST')))
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                second = handlers[1].engines_http('POST')
+                self.assertEqual(second[0], 200)
+                self.assertIn('already being answered', second[1]['answer']['error'])
+            finally:
+                release.set(); first.join(3)
+            runner.assert_called_once()
+        self.assertEqual(results[0][1]['answer']['text'], 'One answer')
+        self.assertIsNone(self.manager.pending_question)
+        # A caller which read the old object before the first finished still cannot claim it.
+        self.assertIsNone(self.manager.claim_question(pending, self.manager.generation))
+
+    def test_automatic_and_manual_recovery_share_claim(self):
+        self.manager.pending_question = dict(turns=self.turns, context={'scope': 'room'}, request_id='held')
+        self.manager.stop('claude', engines.EngineFailure('allowance', self.now))
+        entered, release = threading.Event(), threading.Event()
+        def run(*a, **kw):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {'result': 'Recovered once'}
+        with patch.object(engines, 'run_claude', side_effect=run) as runner:
+            automatic = threading.Thread(target=server.engine_allowance_tick)
+            automatic.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                _, out = self.engine_handler('/officer/engines/retry', {'source': 'claude'}).engines_http('POST')
+                self.assertIn('already being answered', out['answer']['error'])
+            finally:
+                release.set(); automatic.join(3)
+            runner.assert_called_once()
+
+    def test_claimant_alone_can_finish_or_restore_same_generation(self):
+        pending = dict(turns=self.turns, context={'scope': 'room'}, request_id='held')
+        self.manager.pending_question = pending
+        generation = self.manager.generation
+        claim = self.manager.claim_question(pending, generation)
+        self.assertIsNotNone(claim)
+        self.assertFalse(self.manager.set_question(None, generation, request_id='held'))
+        self.assertFalse(self.manager.set_question(dict(pending), generation))
+        self.assertTrue(self.manager.set_question(dict(pending), generation, claim, 'held'))
+        self.manager.generation += 1
+        self.assertFalse(self.manager.set_question(None, generation, claim, 'held'))
+        self.assertFalse(self.manager.set_question(None, self.manager.generation, claim, 'held'))
+        self.manager.release_question(claim)
+        self.assertIsNotNone(self.manager.pending_question)
+
+    def test_call_limit_fails_only_answer_and_next_question_runs(self):
+        def run(*args, **kwargs):
+            keys = engines.RunKeys(lambda: 1)
+            key, active = keys.open(1, time.monotonic() + 5, [TOOL], lambda *a: {})
+            active['ready'].set()
+            try:
+                for _ in range(25):
+                    keys.dispatch(key, active['id'], 1, 'tools/call', {'name': TOOL['name']})
+            finally:
+                keys.close(key)
+        out = self.ask(run)
+        self.assertTrue(out['partial'])
+        self.assertNotIn('engine_state', out)
+        self.assertFalse(self.manager.stops)
+        self.assertIsNone(self.manager.pending_question)
+        self.provider.check.assert_not_called()
+        self.assertEqual(self.ask(lambda *a, **kw: {'result': 'Next answer'})['text'], 'Next answer')
+
+    def test_unknown_codex_item_fails_only_answer(self):
+        import test_engines_codex
+        with tempfile.TemporaryDirectory() as directory:
+            provider = engines.Provider('codex', test_engines_codex.fake_codex(directory), directory, data_folder=directory)
+            def run(*args, **kwargs):
+                return engines.run_codex(provider, engines.RunKeys(lambda: 1), 1, self.manager.choice,
+                                         'Rules', 'MODE:todo_list', {}, [TOOL], lambda *a: {}, port=0)
+            out = self.ask(run)
+        self.assertTrue(out['partial'])
+        self.assertNotIn('engine_state', out)
+        self.assertFalse(self.manager.stops)
+        self.provider.check.assert_not_called()
+        self.assertEqual(self.ask(lambda *a, **kw: {'result': 'Next answer'})['text'], 'Next answer')
 
     def test_structured_evidence_checked_signed_and_published(self):
         def run(*args, **kwargs):
@@ -1586,7 +1731,7 @@ class EngineSocketTests(unittest.TestCase):
                 keys = engines.RunKeys(lambda: 1)
                 thread = threading.Thread(target=srv.serve_forever, daemon=True)
                 thread.start()
-                provider = engines.Provider('claude', fake_program(directory), directory)
+                provider = engines.Provider('claude', fake_program(directory), directory, data_folder=directory)
                 with patch.object(server, 'PORT', port), patch.object(server, 'ENGINE_KEYS', keys):
                     out = engines.run_claude(provider, keys, 1, dict(model='fictional-orbit', effort=None), 'Fictional instructions.',
                                             'mcp', {}, [TOOL], lambda *a: {'ok': True}, port=port, timeout=5)
