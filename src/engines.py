@@ -152,6 +152,20 @@ def model_row(model, name, effort, default=None, labels=None):
     return dict(id=word(model), display_name=name, efforts=effort, effort_labels=display, default_effort=default)
 
 
+def run_identity(model, name, effort, label=None):
+    def quoted(value, fallback, limit):
+        clean = ''.join(c if c.isprintable() else ' ' for c in value or fallback)
+        return json.dumps(' '.join(clean.split())[:limit].rstrip() or fallback[:limit], ensure_ascii=False)
+
+    name = quoted(name, model, 60)
+    label = quoted(effort_label(effort, label), 'Automatic', 40)
+    return f'\nYou are running on {name} at {label} effort.\n'
+
+
+def choice_identity(choice):
+    return run_identity(choice['model'], choice.get('display_name'), choice['effort'], choice.get('effort_label'))
+
+
 def catalog_items(payload, field):
     if not isinstance(payload, dict) or not isinstance(payload.get(field), list):
         raise ValueError('invalid catalog')
@@ -162,14 +176,16 @@ def catalog_items(payload, field):
 
 
 def parse_claude(payload):
-    rows, seen = [], set()
+    rows = {}
     for item in catalog_items(payload, 'models'):
         effort = item.get('supportedEffortLevels', []) if item.get('supportsEffort') is not False else []
         row = model_row(item['resolvedModel'], item['displayName'], effort)
-        if row['id'] not in seen:
-            rows.append(row)
-            seen.add(row['id'])
-    return rows
+        model = row['id']
+        is_default = item.get('value') == 'default'
+        if model not in rows or (rows[model][1] and not is_default):
+            # Replacing a dict value preserves the provider's first position.
+            rows[model] = row, is_default
+    return [row for row, _ in rows.values()]
 
 
 def parse_codex(payload):
@@ -852,7 +868,8 @@ class Catalog:
                 save(changed)
                 self.choice = choice = changed
             self.phase = 'running'
-            return copy.deepcopy(choice), generation
+            return copy.deepcopy(dict(choice, display_name=row['display_name'],
+                                      effort_label=row['effort_labels'].get(effort))), generation
 
     def view(self):
         with self.lock:
@@ -1083,7 +1100,7 @@ def codex_data(prompt, context):
 def run_codex(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None, context=None):
     if os.name == 'nt':
         raise EngineFailure('windows')
-    developer_arg = 'developer_instructions=' + toml_string(system)
+    developer_arg = 'developer_instructions=' + toml_string(system + choice_identity(choice))
     developer_arg_bytes = len(os.fsencode(developer_arg)) + 1  # Include the terminating NUL.
     if developer_arg_bytes > MAX_DEVELOPER_ARG_BYTES:
         LOG.warning("Motet's instructions are too long for this engine (Codex argument: %d bytes, limit: %d)",
@@ -1208,6 +1225,7 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
 
 
 def run_claude(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None):
+    system += choice_identity(choice)
     user_input = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': prompt}}, ensure_ascii=True) + '\n').encode()
     if len(user_input) > MAX_INPUT or len(system.encode('utf-8')) > MAX_INPUT:
         raise EngineFailure('input_too_long')

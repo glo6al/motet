@@ -2991,6 +2991,7 @@ html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-
 html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row::before{display:none}
 html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row[aria-pressed=true]{background:transparent;font-weight:400;color:var(--model-ink)}
 html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row:not(:disabled):hover,html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row[aria-expanded=true]{background:var(--model-hover)}
+html :is(#officer,#workspaceControlsBody) #ofModelPicker #ofModelMenu .of-model-row:focus-visible{background:var(--model-hover);outline:none}
 #ofModelMenu .of-model-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 #ofModelMenu .of-model-value{font:400 13px/20px system-ui;color:var(--model-mute);max-width:60%;overflow:hidden;text-overflow:ellipsis}
 #ofModelMenu .of-model-key{width:16px;height:16px;flex:none;display:flex;color:inherit}
@@ -4893,7 +4894,7 @@ addEventListener('wheel',e=>{
 
 /* ---------- stepped up: the desk around one monitor ---------- */
 const storyEl=$('#deskL .story'); let stick=true, deskView='doing', bayPg=0;
-const nearEnd=el=>el.scrollHeight-el.scrollTop-el.clientHeight<40;
+const nearEnd=(el,distance=40)=>el.scrollHeight-el.scrollTop-el.clientHeight<distance;
 storyEl.addEventListener('scroll',()=>{stick=nearEnd(storyEl)});
 $('#bayH').onclick=ev=>{const b=ev.target.closest('[data-pg]'); if(b){bayPg+=+b.dataset.pg; desk()} else if(ev.target.closest('#bayN')){bayPg=0; desk()}};
 const capAdd=(set,k)=>{set.add(k); while(set.size>60) set.delete(set.values().next().value)};      /* expanded groups and messages: one bound, every path */
@@ -5481,10 +5482,30 @@ function cuDraftRestore(){if(typeof workspaceDictationRefresh==='function')works
   CU.draftKey=key
 }
 function cuTurnMeta(){return {id:'turn:'+(globalThis.crypto?.randomUUID?.()||Date.now()+':'+ ++CU.serial),ts:Date.now()/1000}}
+const OF_SCROLL_TOLERANCE=8;
+function ofWatchScroll(log,isMotet){
+  if(typeof ResizeObserver==='undefined'||typeof MutationObserver==='undefined')return;
+  let pinned=nearEnd(log,OF_SCROLL_TOLERANCE);
+  const active=()=>isMotet()&&log.clientHeight>0;
+  log.addEventListener('scroll',()=>{if(active())pinned=nearEnd(log,OF_SCROLL_TOLERANCE)},{passive:true});
+
+  // The scrollport can stay the same size while its rows grow.
+  const resize=new ResizeObserver(()=>{if(active()&&pinned)log.scrollTop=log.scrollHeight});
+  resize.observe(log);
+  const rows=new Set();
+  function observeRows(){
+    for(const row of rows)if(row.parentElement!==log){resize.unobserve(row);rows.delete(row)}
+    for(const row of log.children)if(!rows.has(row)){resize.observe(row,{box:'border-box'});rows.add(row)}
+  }
+  observeRows();
+  new MutationObserver(observeRows).observe(log,{childList:true});
+}
+ofWatchScroll(ofLog,()=>OFUI.recipient==='watch');
 function cuScrollSnapshot(){
-  const near=nearEnd(ofLog),top=ofLog.scrollTop,anchor=[...ofLog.children].find(n=>!n.hidden&&!n.dataset.workspaceNewMarker&&!n.dataset.workspaceRunHeader&&!n.dataset.wodDayMarker&&!n.classList?.contains('workspace-step-fold-hidden')&&n.getBoundingClientRect().bottom>ofLog.getBoundingClientRect().top);
+  const near=nearEnd(ofLog,OFUI.recipient==='watch'?8:40),top=ofLog.scrollTop,anchor=[...ofLog.children].find(n=>!n.hidden&&!n.dataset.workspaceNewMarker&&!n.dataset.workspaceRunHeader&&!n.dataset.wodDayMarker&&!n.classList?.contains('workspace-step-fold-hidden')&&n.getBoundingClientRect().bottom>ofLog.getBoundingClientRect().top);
   return {near,top,anchor,offset:anchor?.getBoundingClientRect().top};
 }
+function ofScrollToLatest(){ofLog.scrollTop=ofLog.scrollHeight}
 function cuPaint(follow=false,scrollSnapshot){
   const finishAttachments=typeof workspaceAttachmentsBeforeLogPaint==='function'?workspaceAttachmentsBeforeLogPaint():null,finishDocuments=typeof workspaceLiveDocumentsBeforePaint==='function'?workspaceLiveDocumentsBeforePaint():null;
   try{
@@ -5593,11 +5614,49 @@ function officerModelApply(value,selectionConfirmed=true,publish=selectionConfir
 function officerModelPaint(){const displayName=officerModelDisplayName(),host=$('#ofModelPicker'),menu=$('#ofModelMenu'),button=$('#ofModelButton');host.hidden=OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned());if(typeof WSO!=='undefined'&&WSO.active)button.setAttribute('aria-disabled',String(OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())));txt(button,displayName||'Choose model');button.title='Motet model: '+(displayName||'Choose model');button.setAttribute('aria-label',button.title);button.setAttribute('aria-expanded',String(!menu.hidden));if(typeof officerEnginePaint==='function')officerEnginePaint()}
 
 async function officerModelEnsure(afterSave=false){if(!afterSave&&$('#ofModelMenu').hidden)return;officerModelContext();if(!officerModelVisible()||DEMO||!KEY||claiming||locked||OMODEL.loading||OMODEL.saving)return;OMODEL.loading=true;OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;officerModelPaint();try{const response=await fetch('/officer/models',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;if(!response.ok){officerModelApply(value,false);OMODEL.available=false;OMODEL.error=value.error||'Models could not be loaded. Retry.'}else{const engine=typeof OENGINE!=='undefined'?OENGINE.view?.choice:null;const known=engine?.model===value.selected_model;officerModelApply(value,true,!known&&(!afterSave||OMODEL.selected!==value.selected_model))}}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature){OMODEL.available=false;OMODEL.error='Models could not be loaded. Retry.'}}finally{if(token===OMODEL.token){OMODEL.loading=false;officerModelPaint()}}}
-async function officerModelSave(id){if(DEMO||!KEY||locked||claiming||OMODEL.saving||OMODEL.loading||!OMODEL.available||!OMODEL.models.some(r=>r.id===id)||!officerModelVisible())return;OMODEL.saving=true;if(typeof OENGINE!=='undefined'){OENGINE.token++;OENGINE.loading=false;}if(typeof workspaceLiveDocumentsInvalidate==='function')workspaceLiveDocumentsInvalidate('model');OMODEL.error='';const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;let saved=false;officerModelPaint();try{const response=await fetch('/officer/model',{method:'POST',headers:{'Content-Type':'application/json','X-Live-Room-Key':key},body:JSON.stringify({model:id}),signal:AbortSignal.timeout(10000)});const value=officerModelValue(await response.json());saved=response.ok&&value.selected_model===id;if(token!==OMODEL.token||key!==KEY||epoch!==OFUI.epoch||signature!==OMODEL.signature||!officerModelVisible())return;officerModelApply(value,response.ok);if(!response.ok)OMODEL.error=value.error||'Model could not be saved. The saved choice is unchanged.';else{OMODEL.error=value.selected_model===id?'':'The server kept the previous model choice.';if(!OMODEL.error&&typeof OENGINE!=='undefined'){if(OENGINE.view)OENGINE.view={...OENGINE.view,choice:null};OENGINE.submenu='';OENGINE.attempted=false;}if(!OMODEL.error&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned()))officerModelClose(true,false)}}catch(e){if(token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature)OMODEL.error='Saving could not be confirmed. Retry to read the saved choice.'}finally{OMODEL.saving=false;if(typeof workspaceLiveDocumentsModel==='function')workspaceLiveDocumentsModel();if(token===OMODEL.token)officerModelPaint();if(saved&&key===KEY&&officerModelVisible()){if(typeof officerEngineRead==='function')officerEngineRead(true);officerModelEnsure(true)}}}
-function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof OENGINE!=='undefined'){OENGINE.submenu='';OENGINE.error='';}if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate){OMODEL.token++;OMODEL.loading=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus();if(typeof officerEngineSchedule==='function')officerEngineSchedule()}
-function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu);else officerModelClose();return true}
+async function officerModelSave(id,restore=true){
+  if(DEMO||!KEY||locked||claiming||OMODEL.saving||OMODEL.loading||!OMODEL.available||!OMODEL.models.some(r=>r.id===id)||!officerModelVisible())return;
+  OMODEL.saving=true;OMODEL.error='';
+  if(typeof OENGINE!=='undefined'){officerEngineCancelHover();OENGINE.token++;OENGINE.loading=false;OENGINE.error=''}
+  if(typeof workspaceLiveDocumentsInvalidate==='function')workspaceLiveDocumentsInvalidate('model');
+  const token=++OMODEL.token,key=KEY,epoch=OFUI.epoch,signature=OMODEL.signature;
+  const current=()=>token===OMODEL.token&&key===KEY&&epoch===OFUI.epoch&&signature===OMODEL.signature;
+  let saved=false;
+  officerModelPaint();
+  try{
+    const response=await fetch('/officer/model',{method:'POST',headers:{'Content-Type':'application/json','X-Live-Room-Key':key},body:JSON.stringify({model:id}),signal:AbortSignal.timeout(10000)});
+    const value=officerModelValue(await response.json());
+    if(!current()||!officerModelVisible())return;
+    officerModelApply(value,response.ok);
+    saved=response.ok&&value.selected_model===id;
+    if(saved){
+      if(typeof OENGINE!=='undefined'){
+        if(OENGINE.view)OENGINE.view={...OENGINE.view,choice:null};
+        OENGINE.attempted=false;
+      }
+      officerModelClose(restore,false);
+    }else{
+      OMODEL.error=response.ok?'The server kept the previous model choice.':value.error||'Model could not be saved. The saved choice is unchanged.';
+    }
+  }catch(e){
+    if(current())OMODEL.error='Saving could not be confirmed. Retry to read the saved choice.';
+  }finally{
+    OMODEL.saving=false;
+    if(typeof workspaceLiveDocumentsModel==='function')workspaceLiveDocumentsModel();
+    if(current()){
+      if(typeof OENGINE!=='undefined'&&!$('#ofModelMenu').hidden)OENGINE.error=OMODEL.error;
+      officerModelPaint();
+    }
+    if(saved&&key===KEY&&officerModelVisible()){
+      if(typeof officerEngineRead==='function')officerEngineRead(true);
+      officerModelEnsure(true);
+    }
+  }
+}
+function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof OENGINE!=='undefined'){officerEngineCancelHover();OENGINE.submenu='';OENGINE.error='';$('#ofModelFlyout').hidden=true;}if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate&&!OMODEL.saving){OMODEL.token++;OMODEL.loading=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus();if(typeof officerEngineSchedule==='function')officerEngineSchedule()}
+function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu,true);else officerModelClose();return true}
 /* Engine picker state is owner-scoped; the API picker retains its existing save path. */
-const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',timer:null,pending:null,optimistic:null};
+const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
 function officerEngineDemoCatalog(){
   const source=(models,effort_labels,state='running',reason='')=>{
     const efforts=Object.keys(effort_labels);
@@ -5610,7 +5669,7 @@ function officerEngineDemoCatalog(){
   }};
 }
 function officerEngineContext(){
-  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',timer:null,pending:null,optimistic:null});}
+  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
   if(DEMO&&!OENGINE.view)OENGINE.view=officerEngineDemoCatalog();
 }
 function officerEngineValue(v){
@@ -5651,7 +5710,7 @@ function officerEngineRow(name,key,action,{value='',selected=false,arrow=false,d
 function officerEngineModelRow(source,model,selected){
   const state=OENGINE.view.sources[source],chosen=selected.source===source&&selected.model===model.id,spin=chosen&&selected.state==='starting',reason=state.reason,bad=state.state==='cant_run'&&!!reason&&!spin;
   const item=document.createElement('div');item.className='of-model-item';
-  item.append(officerEngineRow(model.display_name,source+':'+model.id,()=>officerEngineSave(source,model.id),{selected:chosen,mark:bad?officerEngineMark(false,reason):spin?officerEngineMark(true):null}));
+  item.append(officerEngineRow(model.display_name,source+':'+model.id,event=>officerEngineSave(source,model.id,undefined,event.detail===0),{selected:chosen,mark:bad?officerEngineMark(false,reason):spin?officerEngineMark(true):null}));
   if(chosen&&bad){const line=document.createElement('div'),why=document.createElement('span'),retry=document.createElement('button');line.className='of-model-reason';why.textContent=reason;retry.type='button';retry.className='of-model-retry';retry.dataset.pickerKey='retry:'+source;retry.textContent='Try again';retry.disabled=OMODEL.saving||OENGINE.saving;retry.onclick=()=>officerEngineRetry(source);line.append(why,retry);item.append(line);}
   return item;
 }
@@ -5660,31 +5719,55 @@ function officerEngineGroups(){
   for(const [source,state]of Object.entries(OENGINE.view?.sources||{})){if(source==='api')continue;const models=state.models.filter(m=>source!==selected.source||m.id!==selected.model||selected.state!=='no_longer_offered');const first=models.slice(0,2),chosen=models.find(m=>source===selected.source&&m.id===selected.model);if(chosen&&!first.includes(chosen))first.push(chosen);main.push(...first.map(model=>({source,model})));const rest=models.filter(m=>!first.includes(m));if(rest.length)more.push({source,models:rest});}
   return {main,more};
 }
-function officerEngineSubmenu(name){
-  const closing=OENGINE.submenu===name;
-  OENGINE.submenu=closing?'':name;officerModelPaint();
-  const menu=$('#ofModelMenu');
-  const next=closing?menu.querySelector('[data-picker-key="'+name+'"]'):
-    (innerWidth<600?$('#ofModelOptions'):$('#ofModelFlyout')).querySelector('button');
-  (next&&!next.disabled?next:$('#ofModelButton')).focus();
+function officerEngineCancelHover(){
+  clearTimeout(OENGINE.hoverTimer);OENGINE.hoverTimer=null;
+}
+function officerEngineHover(event,name){
+  if(OMODEL.saving||event.pointerType!=='mouse'||innerWidth<600||!matchMedia('(pointer: fine) and (hover: hover)').matches)return;
+  officerEngineCancelHover();
+  if(name!==null&&name!==OENGINE.submenu)OENGINE.hoverTimer=setTimeout(()=>{
+    OENGINE.hoverTimer=null;
+    if($('#ofModelMenu').hidden)return;
+    OENGINE.submenu=name;officerEngineMenuPaint();
+  },150);
+}
+function officerEngineSubmenu(name,keyboard=false,open=OENGINE.submenu!==name){
+  officerEngineCancelHover();
+  OENGINE.submenu=open?name:'';officerModelPaint();
+  if(!keyboard)return;
+  const next=open
+    ?(innerWidth<600?$('#ofModelOptions'):$('#ofModelFlyout')).querySelector('button:not(:disabled)')
+    :$('#ofModelMenu').querySelector('[data-picker-key="'+name+'"]');
+  (next&&!next.disabled?next:$('#ofModelButton')).focus({preventScroll:true});
 }
 function officerEngineMenuPaint(){
   const menu=$('#ofModelMenu'),list=$('#ofModelOptions'),fly=$('#ofModelFlyout'),selected=officerEngineSelected(),phone=innerWidth<600,sub=OENGINE.submenu;
   const signature=JSON.stringify([OENGINE.view?.sources,OENGINE.view?.choice,OMODEL.models,selected.model,selected.name,selected.effortLabel,selected.state,OMODEL.available,OMODEL.saving,OENGINE.saving,OENGINE.error,OENGINE.optimistic,sub,phone]);
   if(list.dataset.signature!==signature){
-    const focused=menu.contains(document.activeElement),key=document.activeElement?.dataset?.pickerKey,scroll=fly.scrollTop;list.dataset.signature=signature;list.replaceChildren();fly.replaceChildren();fly.hidden=!sub||phone;list.hidden=!!sub&&phone;
-    const {main,more}=officerEngineGroups(),branch=name=>event=>{event.stopPropagation();officerEngineSubmenu(name)};
+    const active=document.activeElement,focused=menu.contains(active)&&active.matches?.(':focus-visible'),key=active?.dataset?.pickerKey,scroll=fly.scrollTop;list.dataset.signature=signature;list.replaceChildren();fly.replaceChildren();fly.hidden=!sub||phone;list.hidden=!!sub&&phone;
+    const {main,more}=officerEngineGroups(),branch=name=>event=>{
+      event.stopPropagation();
+      const keyboard=event.detail===0,open=OENGINE.submenu===name;
+      if(open&&!keyboard&&(!event.pointerType||event.pointerType==='mouse')){
+        officerEngineCancelHover();return;
+      }
+      officerEngineSubmenu(name,keyboard,keyboard||!open);
+    };
     for(const {source,model}of main)list.append(officerEngineModelRow(source,model,selected));
     list.append(officerEngineRule(),officerEngineRow('Effort','effort',branch('effort'),{value:selected.effortLabel,arrow:true,disabled:!selected.row?.efforts.length||selected.state==='no_longer_offered'}),officerEngineRule(),officerEngineRow('More models','more',branch('more'),{arrow:true,disabled:!more.length}),officerEngineRow('API','api',branch('api'),{value:selected.source==='api'&&selected.model!=='@automatic'?selected.name:'',arrow:true}));
     if(sub){
-      const target=phone?list:fly;if(phone){list.hidden=false;list.replaceChildren();const back=officerEngineRow(({effort:'Effort',more:'More models',api:'API'})[sub],'back',()=>officerEngineSubmenu(sub));back.classList.add('of-model-back');back.prepend(officerEngineIcon('back'));target.append(back,officerEngineRule());}
-      if(sub==='effort')for(const level of selected.row?.efforts||[])target.append(officerEngineRow(officerEngineLabel(selected.row,level),'effort:'+level,()=>officerEngineSave(selected.source,selected.model,level),{selected:level===selected.effort}));
+      const target=phone?list:fly;if(phone){list.hidden=false;list.replaceChildren();const back=officerEngineRow(({effort:'Effort',more:'More models',api:'API'})[sub],'back',event=>officerEngineSubmenu(sub,event.detail===0));back.classList.add('of-model-back');back.prepend(officerEngineIcon('back'));target.append(back,officerEngineRule());}
+      if(sub==='effort')for(const level of selected.row?.efforts||[])target.append(officerEngineRow(officerEngineLabel(selected.row,level),'effort:'+level,event=>officerEngineSave(selected.source,selected.model,level,event.detail===0),{selected:level===selected.effort}));
       if(sub==='more')more.forEach((group,i)=>{if(i)target.append(officerEngineRule());for(const model of group.models)target.append(officerEngineModelRow(group.source,model,selected));});
       if(sub==='api'){
         const models=DEMO?OENGINE.view.sources.api.models:OMODEL.models,disabled=!DEMO&&!OMODEL.available;
         const row=model=>{
           const chosen=selected.source==='api'&&selected.model===model.id;
-          return officerEngineRow(model.display_name,'api:'+model.id,()=>{if(!chosen)return DEMO?officerEngineSave('api',model.id):officerModelSave(model.id)},{selected:chosen,disabled});
+          return officerEngineRow(model.display_name,'api:'+model.id,event=>{
+            const restore=event.detail===0;
+            if(chosen)return officerModelClose(restore,false);
+            return DEMO?officerEngineSave('api',model.id,undefined,restore):officerModelSave(model.id,restore);
+          },{selected:chosen,disabled});
         };
         const automatic=models.find(m=>m.id==='@automatic');
         if(automatic)target.append(row({...automatic,display_name:'Automatic by job'}),officerEngineRule());
@@ -5758,17 +5841,19 @@ function officerEngineApply(v,key=KEY){
   }
   officerModelPaint();if(typeof ofContextPaint==='function')ofContextPaint();
 }
-async function officerEngineSave(source,model,effort){
+async function officerEngineSave(source,model,effort,restore=false){
   const row=OENGINE.view?.sources[source]?.models.find(m=>m.id===model),selected=officerEngineSelected();
   const sameModel=selected.source===source&&selected.model===model;
-  if(!row||sameModel&&(selected.state==='no_longer_offered'||effort===undefined||effort===selected.effort))return;
+  if(!row||sameModel&&selected.state==='no_longer_offered')return;
+  if(sameModel&&(effort===undefined||effort===selected.effort))return officerModelClose(restore,false);
   if(effort!==undefined&&!row.efforts.includes(effort))return;
   const body={source,model,effort:effort??(selected.legacy?null:selected.effort),intent:effort===undefined?'model':'effort'};
   if(DEMO){
     const choice={source,model,effort:row.efforts.includes(body.effort)?body.effort:row.default_effort};
+    officerModelClose(restore,false);
     return officerEngineApply({...OENGINE.view,choice});
   }
-  return officerEnginePost('/officer/engines/choice',body);
+  return officerEnginePost('/officer/engines/choice',body,restore);
 }
 async function officerEngineRetry(source){
   if(DEMO){
@@ -5777,9 +5862,9 @@ async function officerEngineRetry(source){
   }
   return officerEnginePost('/officer/engines/retry',{source});
 }
-async function officerEnginePost(path,body){
+async function officerEnginePost(path,body,restore=false){
   if(DEMO||!KEY||locked||claiming||OMODEL.saving||OENGINE.saving||!officerModelVisible())return;
-  OENGINE.saving=true;OENGINE.error='';OMODEL.saving=true;OMODEL.token++;OMODEL.loading=false;const token=++OENGINE.token,key=KEY;let accepted=false;
+  officerEngineCancelHover();OENGINE.saving=true;OENGINE.error='';OMODEL.saving=true;OMODEL.token++;OMODEL.loading=false;const token=++OENGINE.token,key=KEY;let accepted=false;
   if(path.endsWith('/choice')){const row=OENGINE.view.sources[body.source].models.find(m=>m.id===body.model);OENGINE.optimistic={...body,row,name:row.display_name,state:'starting',reason:''};}
   OENGINE.loading=false;clearTimeout(OENGINE.timer);OENGINE.timer=null;officerModelPaint();if(typeof ofContextPaint==='function')ofContextPaint();
   if(typeof workspaceLiveDocumentsSync==='function')workspaceLiveDocumentsSync();
@@ -5791,7 +5876,9 @@ async function officerEnginePost(path,body){
     }
     const v=await officerEngineResponse(r,token,key);
     if(!v)return;
-    accepted=true;OENGINE.failures=0;OENGINE.optimistic=null;officerEngineApply(v,key);
+    accepted=true;OENGINE.failures=0;OENGINE.optimistic=null;
+    if(path.endsWith('/choice'))officerModelClose(restore,false);
+    officerEngineApply(v,key);
   }
   catch(e){/* Read back an uncertain choice; never repeat a POST automatically. */if(token===OENGINE.token)OENGINE.attempted=false;}
   finally{
@@ -5857,7 +5944,23 @@ addEventListener('scroll',e=>{
   officerEngineScrollFrame=requestAnimationFrame(()=>{officerEngineScrollFrame=null;officerEnginePlace()});
 },true);
 document.addEventListener('visibilitychange',()=>{officerEngineSchedule();if(!document.hidden&&officerEngineNeedsPoll())officerEngineRead(true)});
-$('#ofModelPicker').onkeydown=e=>{e.stopPropagation();if(e.key==='Escape')officerModelEscape(e)};
+$('#ofModelMenu').onpointerover=e=>{
+  const row=e.target.closest('#ofModelOptions button');
+  if(row&&row.contains(e.relatedTarget))return;
+  officerEngineHover(e,row?.hasAttribute('aria-expanded')&&!row.disabled?row.dataset.pickerKey:null);
+};
+$('#ofModelMenu').onpointerleave=e=>officerEngineHover(e,'');
+$('#ofModelPicker').onkeydown=e=>{
+  e.stopPropagation();
+  if(e.key==='Escape'){officerModelEscape(e);return}
+  if($('#ofModelMenu').hidden)return;
+  const row=e.target.closest('button[aria-expanded]');
+  if(e.key==='ArrowRight'&&row&&$('#ofModelOptions').contains(row)&&!row.disabled){
+    e.preventDefault();officerEngineSubmenu(row.dataset.pickerKey,true,true);
+  }else if(e.key==='ArrowLeft'&&OENGINE.submenu){
+    e.preventDefault();officerEngineSubmenu(OENGINE.submenu,true,false);
+  }
+};
 addEventListener('pointerdown',e=>{if(typeof workspaceForeground==='function'&&workspaceForeground())return;if(typeof agDialogForeground==='function'&&agDialogForeground())return;if(typeof deckForeground==='function'&&deckForeground())return;if(!$('#ofModelPicker').contains(e.target))officerModelClose(false)});
 $('#recipient').onkeydown=e=>e.stopPropagation();
 ofIn.addEventListener('input',cuDraftSave);
@@ -5866,7 +5969,7 @@ $('#compactDesk').addEventListener('scroll',()=>{if(focus&&A[focus]){A[focus].di
 function ofProgressPaint(){const p=$('#ofProgress'),c=OF.pending?.history,show=OF.busy&&OFUI.recipient==='watch'&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null);p.hidden=!show;if(show)txt(p,'Motet · '+ofLabel(c)+' · thinking…')}
 function ofStatus(t){txt(ofSt,t);if(typeof WORKSPACE!=='undefined'&&WORKSPACE){const lamp=$('#ofB .lamp');lamp.setAttribute('aria-label',t);lamp.title=t}ofProgressPaint();if(typeof workspaceSettingsStatus==='function')workspaceSettingsStatus()}
 function ofStand(n,who,maybe){const sure=n===0?(order.length?'no confirmed request':''):n===1&&who?(who.name||'an agent')+' is waiting on you':n+' agents are waiting on you'; txt(ofLine,sure+(maybe&&sure?' · '+maybe+' possible':'')); ofEl.classList.toggle('need',n>0); ofEl.classList.toggle('maybe',!n&&maybe>0)}      /* the plate's one line is the room's own count, not the model's: a request the log only suggests is "possible", never absent */
-function ofAdd(cls,html,meta={}){const d=document.createElement('div'); d.className=cls; d.innerHTML=html; const id=meta.id||'ui:'+ ++CU.serial;CU.nodes.set(id,{el:d,context:meta.context||null,ts:meta.ts||0,kind:meta.kind||'watch',global:!!meta.global});cuPaint();return d}
+function ofAdd(cls,html,meta={},follow=false){const d=document.createElement('div'); d.className=cls; d.innerHTML=html; const id=meta.id||'ui:'+ ++CU.serial;CU.nodes.set(id,{el:d,context:meta.context||null,ts:meta.ts||0,kind:meta.kind||'watch',global:!!meta.global});cuPaint(follow);return d}
 /* answer markup (tests/test_page.js evaluates this block on its own; keep it self-contained, up to the end marker)
    Motet's answers render a safe slice of Markdown, the parts a README uses: the text is escaped first, and
    only renderer-chosen tags are added afterwards (bold, italics, strikethrough, inline and fenced code, bullet,
@@ -5922,7 +6025,22 @@ function ofParas(t,agent=false){
 /* end answer markup */
 function ofDay(){const day=new Date().toDateString(); if(OF.day&&OF.day!==day){OF.turns=[]; OF.day=day; ofAdd('k','<span class="k">A new day: Motet starts a fresh conversation.</span>'); ofSave()} else if(!OF.day) OF.day=day}      /* a window left open overnight does not carry yesterday into today */
 function ofSave(){if(DEMO) return; try{const turns=OF.turns.filter(t=>ofHistory([t]).length).slice(-40);store.setItem('liveRoomShift',JSON.stringify({day:OF.day,turns:ofHistory(turns),ui:turns.map(t=>cuMeta(t.ui))}))}catch(err){}}
-function ofLoad(){const day=new Date().toDateString();OF.day=day;if(DEMO)return;try{const v=JSON.parse(store.getItem('liveRoomShift')||'null');if(v&&v.day===day){const rows=(Array.isArray(v.turns)?v.turns:[]).map((turn,i)=>({turn,ui:v.ui?.[i]})).filter(row=>ofHistory([row.turn]).length).slice(-40);OF.turns=ofHistory(rows.map(row=>row.turn));for(const [i,t] of OF.turns.entries()){t.ui=cuMeta(rows[i].ui);const d=ofAdd(t.role==='user'?'you':'of',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup(t.role,t.context,t.ui?.ts,t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)):ofAttributed(t.context,(t.role==='user'?'<b>You → Motet</b>':'<b>Motet</b>')+'<small class="turn-context">'+(t.ui?clock(t.ui.ts):'Earlier history · time not recorded')+'</small>'+(t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)))),{...t.ui,context:t.context});ofSavedSources(t,d)}}}catch(err){}}
+function ofLoad(){
+  const day=new Date().toDateString();OF.day=day;if(DEMO)return;
+  try{
+    const v=JSON.parse(store.getItem('liveRoomShift')||'null');
+    if(!v||v.day!==day)return;
+    const followRestored=OFUI.recipient==='watch'&&nearEnd(ofLog,OF_SCROLL_TOLERANCE);
+    const rows=(Array.isArray(v.turns)?v.turns:[]).map((turn,i)=>({turn,ui:v.ui?.[i]})).filter(row=>ofHistory([row.turn]).length).slice(-40);
+    OF.turns=ofHistory(rows.map(row=>row.turn));
+    for(const [i,t] of OF.turns.entries()){
+      t.ui=cuMeta(rows[i].ui);
+      const d=ofAdd(t.role==='user'?'you':'of',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup(t.role,t.context,t.ui?.ts,t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)):ofAttributed(t.context,(t.role==='user'?'<b>You → Motet</b>':'<b>Motet</b>')+'<small class="turn-context">'+(t.ui?clock(t.ui.ts):'Earlier history · time not recorded')+'</small>'+(t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)))),{...t.ui,context:t.context});
+      ofSavedSources(t,d);
+    }
+    if(followRestored&&OF.turns.length)ofScrollToLatest();
+  }catch(err){}
+}
 function ofSavedSources(t,d){const refs=t.receipt?.payload?.evidence?.refs;if(t.role!=='assistant'||['unavailable','invalid'].includes(t.verification)||!Array.isArray(refs)||!refs.length)return;d.insertAdjacentHTML('beforeend',`<details><summary>Recorded evidence · ${Math.min(refs.length,100)}</summary><div class="cites">${refs.slice(0,100).filter(ref=>typeof ref==='string').map(ref=>ofCite({ref,agent:'Saved source'})).join('')}</div></details>`);d.querySelectorAll('button[data-evidence]').forEach(b=>b.onclick=()=>ofEvidenceSource({text:t.content,receipt:t.receipt,verification:t.verification},b.dataset.evidence,b));if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())WOD.signature=null}
 function ofCite(c){const sourceName=typeof c.agent==='string'&&c.agent.trim()?c.agent:null,sourceMeta=typeof c.ref==='string'||deckCitation(c)?'Source':typeof c.ago==='string'&&c.ago.trim()?c.ago+' ago':null,attrs=typeof WORKSPACE!=='undefined'&&WORKSPACE&&sourceName&&sourceMeta&&!/[\r\n\u0000]/.test(sourceName+sourceMeta)?' data-wod-source-name="'+esc(sourceName)+'" data-wod-source-meta="'+esc(sourceMeta)+'"':'';if(typeof c.ref==='string')return `<button type="button" data-evidence="${esc(c.ref)}" title="${esc(c.what||'')}"${attrs}>${esc(c.agent||'Stage observation')} · Source</button>`;if(deckCitation(c))return `<button type="button" data-deck="${esc(c.event_id)}" title="${esc(c.what||'')}"${attrs}>${esc(c.agent||'Archived chat')} · Source</button>`;const aid=c.aid||(Object.keys(A).find(k=>A[k].name===c.agent)||''); return `<button data-n="${esc(String(c.n))}" data-a="${esc(aid)}" title="${esc(c.what||'')}"${attrs}>${esc(c.agent||'?')} · ${esc(c.ago||'')} ago</button>`}
 function ofJump(aid,n){const a=A[aid]; if(!a){cuNotice('<span class="k">That agent is no longer on the stage.</span>'); return}
@@ -6017,7 +6135,7 @@ function workspaceQuietRelayRows(rows){
   const projected=[];for(const row of rows){if(row.kind==='quiet-relay')continue;projected.push(row);const answer=groups.get(row);if(answer&&rows.includes(answer))projected.push(answer)}return projected;
 }
 if(typeof WORKSPACE!=='undefined'&&WORKSPACE)ofLog.addEventListener('scroll',workspaceQuietRelaySeen,{passive:true});
-const OFM={records:new Map(),controls:new Map(),polling:false,available:null,reason:'',notice:null};
+const OFM={records:new Map(),controls:new Map(),polling:false,snapshotLoaded:false,available:null,reason:'',notice:null};
 function ofMessageFulfillment(v){
   if(!v||v.state!=='fulfilled'||v.intent!=='pause'||v.via!=='interrupt'||typeof v.control_request_id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.control_request_id)) return null;
   return {state:'fulfilled',intent:'pause',via:'interrupt',control_request_id:v.control_request_id};
@@ -6025,7 +6143,7 @@ function ofMessageFulfillment(v){
 function ofMessageSave(){if(DEMO) return; try{store.setItem('liveRoomMessages',JSON.stringify([...OFM.records.values()].filter(r=>r.request_id).slice(-100).map(r=>({request_id:r.request_id,agent:r.agent,name:r.name,question:r.question,created:r.created||0,state:r.state,reply:r.reply,error:r.error,notice_dismissed:r.noticeDismissed===true,delivery_warning:typeof r.delivery_warning==='string'?r.delivery_warning:'',fulfillment:ofMessageFulfillment(r.fulfillment)}))))}catch(err){}}
 function ofMessageNotice(t){if(!OFM.notice){OFM.notice=ofAdd('k','',{id:'status:transport'});CU.nodes.get('status:transport').global=true}OFM.notice.textContent=t;cuPaint()}
 function ofMessagePaint(r,reconcile=false){
-  const follow=nearEnd(ofLog);
+  const follow=nearEnd(ofLog,OFUI.recipient==='watch'?8:40);
   if(!r.el) r.el=cuCard(r,'message');
   const labels={sending:'Sending · delivery not yet confirmed',queued:'Queued · waiting for a reply',awaiting_reply:'Awaiting reply',answered:'Answered',expired:'Expired · delivery may have occurred; no automatic resend',failed:'Failed · no automatic resend',not_sent:'Not sent',unknown:'Delivery unknown · check status; do not resend'};
   const state=labels[r.state]||labels.unknown;
@@ -6042,7 +6160,7 @@ function ofMessagePaint(r,reconcile=false){
 }
 function ofMessageMerge(rows,{restored=false}={}){
   if(DEMO) return;
-  const follow=nearEnd(ofLog);let projected=false;
+  const follow=nearEnd(ofLog,OFUI.recipient==='watch'?8:40);let projected=false;
   for(const v of rows){if(!v||typeof v.request_id!=='string'||typeof v.agent!=='string'||typeof v.question!=='string') continue;
     let r=OFM.records.get(v.request_id);
     if(!r){r={request_id:v.request_id,agent:v.agent,name:String(v.name||v.agent),question:v.question,created:typeof v.created==='number'&&Number.isFinite(v.created)&&v.created>0?v.created:0}; OFM.records.set(v.request_id,r)}
@@ -6062,7 +6180,7 @@ function ofControlPublic(v){
 }
 function ofControlSave(){if(DEMO) return; try{store.setItem('liveRoomControls',JSON.stringify([...OFM.controls.values()].slice(-100).map(ofControlPublic).filter(Boolean)))}catch(err){}}
 function ofControlPaint(r){
-  const follow=nearEnd(ofLog);
+  const follow=nearEnd(ofLog,OFUI.recipient==='watch'?8:40);
   if(!r.el) r.el=cuCard(r,'control');
   if(typeof WORKSPACE!=='undefined'&&WORKSPACE){
     const steer=r.action==='steer',action=steer?'Steer':'Interrupt',uncertain=r.unavailable||r.restoredPending||r.state==='unknown',time=typeof r.created==='number'&&Number.isFinite(r.created)&&r.created>0?clock(r.created):'time not recorded';
@@ -6099,6 +6217,7 @@ async function ofMessagePoll(){
     if(quietOwner&&workspaceQuietRelayOwned(quietOwner))workspaceQuietRelaySnapshot(v.requests);
     OFM.available=v.available; OFM.reason=String(v.reason||''); ofMessageMerge(v.requests); if(Array.isArray(v.controls)) ofControlMerge(v.controls,{snapshot:true});
     ofMessageNotice(v.available===false?'Agent messaging unavailable: '+(OFM.reason||'transport is not ready'):'');
+    OFM.snapshotLoaded=true;
   }catch(err){ofMessageNotice((err.message||'Could not reach message status.')+' Message/control status is uncertain; do not repeat the request. Nothing was resent.')}
   finally{OFM.polling=false}
 }
@@ -6174,7 +6293,7 @@ async function ofSendOrdinary(suggestion=null){
   if(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable())return;const q=(suggestion??ofIn.value).trim();if(!q||OF.busy)return;if([...q].length>4000){ofAdd('k','Question is too long; nothing was sent.',{context:ofCurrent().history});if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();return;}
   const ownerTicket=typeof WORKSPACE!=='undefined'&&WORKSPACE&&typeof workspaceQuietRelayTicket==='function'?workspaceQuietRelayTicket():null;
   ofDay();const request=suggestion===null?ofCurrent():ofSnapshot('room',null,A,OFUI.epoch),requestKey=typeof KEY==='undefined'?null:KEY,turn={role:'user',content:q,context:request.history,ui:cuTurnMeta()};
-  OF.turns.push(turn);ofAdd('you',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup('user',request.history,turn.ui.ts,esc(q)):ofAttributed(request.history,'<b>You → Motet</b><p>'+esc(q)+'</p>')),{...turn.ui,context:request.history});if(suggestion===null){ofIn.value='';cuDraftSave();}OF.busy=true;OF.pending=request;request.ownerTicket=ownerTicket;request.userUI=turn.ui;request.userRow=typeof CU!=='undefined'?CU.nodes?.get(turn.ui.id):null;request.userEl=request.userRow?.el;ofContextPaint();ofStatus('thinking…');if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();
+  OF.turns.push(turn);ofAdd('you',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup('user',request.history,turn.ui.ts,esc(q)):ofAttributed(request.history,'<b>You → Motet</b><p>'+esc(q)+'</p>')),{...turn.ui,context:request.history},true);if(suggestion===null){ofIn.value='';cuDraftSave();}OF.busy=true;OF.pending=request;request.ownerTicket=ownerTicket;request.userUI=turn.ui;request.userRow=typeof CU!=='undefined'?CU.nodes?.get(turn.ui.id):null;request.userEl=request.userRow?.el;ofContextPaint();ofStatus('thinking…');if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();
   const remove=()=>{const i=OF.turns.indexOf(turn);if(i>=0)OF.turns.splice(i,1)};
   try{
     if(DEMO){await new Promise(r=>setTimeout(r,700));ofShow(ofDemoAnswer(q,request),request);ofAdd('k','Scripted demo answer · no live agents contacted.',{context:request.history,ts:Date.now()/1000});remove();return}
@@ -6251,7 +6370,7 @@ function ofDemoAnswer(q,request){      /* the demo's Officer: four scripted answ
     return {text:`## Shift report · ${clock(nowS)}\n| Agent | Project | Last recorded | When |\n|---|---|---|---|\n${rows}\n\n## Waiting on you\n${list}${quote}`,cites,actions}}
   return {text:'In this demo I answer four questions from a script: **What did I miss?**, **Anything stuck?**, **Who is waiting on me?**, and a request to **draft a Watch rule**. Outside the demo, ask anything about what the logs record.',cites,actions}
 }
-function ofToggle(on){const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(on):null;if(typeof workspaceOfficerHistoryIntent==='function')workspaceOfficerHistoryIntent(on);if(!on&&typeof officerModelClose==='function')officerModelClose(false);if(OFUI.docked){if(on){ofTab('officer');ofInit();ofIn.focus()}return}ofEl.classList.toggle('fold',!on);$('#ofB').setAttribute('aria-expanded',String(on));if(on){ofInit();ofContextPaint();if(!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable()))ofStatus(DEMO?'demo · scripted answers':'listening');ofIn.focus()}else{$('#ofSuggestions').open=false;$('#ofB').focus();OFUI.epoch++}if(typeof workspaceOfficerHistoryPaint==='function')workspaceOfficerHistoryPaint();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,on);if(on&&!(typeof WSO!=='undefined'&&WSO.activating)&&typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen()}
+function ofToggle(on){const opening=on&&(ofEl.classList.contains('fold')||typeof WSO!=='undefined'&&WSO.active&&!WSO.historyOpen&&!WSO.activating);const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(on):null;if(typeof workspaceOfficerHistoryIntent==='function')workspaceOfficerHistoryIntent(on);if(!on&&typeof officerModelClose==='function')officerModelClose(false);if(OFUI.docked){if(on){ofTab('officer');ofInit();ofIn.focus()}return}ofEl.classList.toggle('fold',!on);$('#ofB').setAttribute('aria-expanded',String(on));if(on){ofInit();ofContextPaint();if(!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable()))ofStatus(DEMO?'demo · scripted answers':'listening');ofIn.focus()}else{$('#ofSuggestions').open=false;$('#ofB').focus();OFUI.epoch++}if(typeof workspaceOfficerHistoryPaint==='function')workspaceOfficerHistoryPaint();if(opening)ofScrollToLatest();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,on);if(on&&!(typeof WSO!=='undefined'&&WSO.activating)&&typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen()}
 setInterval(()=>{ofMessagePoll();if(OFUI.recipient==='agent'&&String(cuTarget()).startsWith('c:'))ofContextPaint()},3000);
 $('#ofB').onclick=()=>{if(typeof workspaceOfficerToggleHistory==='function'&&workspaceOfficerToggleHistory())return;ofToggle(ofEl.classList.contains('fold'))}; $('#ofSend').onclick=cuSend;
 $('#ofQuick').onclick=ev=>{const b=ev.target.closest('[data-q]');if(b&&typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend(); if(b&&typeof workspaceLiveDocumentsSuggest==='function'&&workspaceLiveDocumentsSuggest(b.dataset.q))return;if(b&&typeof workspaceAttachmentsInterceptSuggestion==='function'&&workspaceAttachmentsInterceptSuggestion(b.dataset.q))return;if(b&&!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable())){$('#ofSuggestions').open=false;if(OFUI.recipient!=='watch'){cuDraftSave();OFUI.recipient='watch';OFUI.epoch++;cuDraftRestore();ofContextPaint()}ofIn.value=b.dataset.q; ofSend()}};      /* the three questions you ask most, one tap each */
@@ -9085,7 +9204,7 @@ function workspaceSeenOnlyPaint(row,a){if(!row)return;let view=row.workspaceSeen
 function workspacePanelTabAlign(nav,custom){if(!custom)return;const chosen=[...nav.children].find(b=>b.getAttribute('aria-pressed')==='true'),width=nav.clientWidth;if(!chosen||!width)return;const key=chosen.dataset.panel+':'+width;if(nav.dataset.workspaceAligned===key)return;nav.dataset.workspaceAligned=key;const left=chosen.offsetLeft,right=left+chosen.offsetWidth;if(left<nav.scrollLeft)nav.scrollLeft=left;else if(right>nav.scrollLeft+width)nav.scrollLeft=right-width}
 /* End workspace review helpers. */
 
-function workspaceOfficerShowHistory(){if(!WSO.active)return;if(ofEl.classList.contains('fold'))ofToggle(true);else{const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(true):null;WSO.historyOpen=true;workspaceOfficerHistoryPaint();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,true)}if(typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen()}
+function workspaceOfficerShowHistory(){if(!WSO.active)return;if(ofEl.classList.contains('fold'))ofToggle(true);else{const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(true):null;const opening=!WSO.historyOpen;WSO.historyOpen=true;workspaceOfficerHistoryPaint();if(opening)ofScrollToLatest();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,true)}if(typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen()}
 function workspaceOfficerMarkNotices(rows){if(!WSO.active)return;for(const r of rows)r.el.dataset.workspaceGlobalNotice=String(!!r.global&&!!r.el.textContent?.trim());}
 function workspaceStationUserMarkup(by,content,legacy){return '<p>'+esc(content)+'</p><small>'+esc(by)+' · Recorded log'+esc(legacy)+'</small>'}
 function workspaceOfficerSayMarkup(row,content,legacy){const source=row.sourceCertainty==='inferred'?'Inferred from log':row.sourceCertainty==='probably'?'Probably from log':'Recorded log',label=row.context.name+' · '+source+legacy;return '<details open><summary class="workspace-source-summary" title="'+esc(label)+'"><span>'+esc(label)+'</span><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m4 6 4 4 4-4"/></svg></summary><div class="workspace-source-text rich-source">'+ofParas(content,true)+'</div><button type="button" class="workspace-more" hidden aria-expanded="false">Show more</button></details>'}
@@ -9303,7 +9422,7 @@ function workspaceOfficerDeskClosePhonePanel(restore=true){if(!workspaceOfficerD
 function workspaceOfficerDeskResize(){if(!workspaceOfficerDeskActive())return;const mobile=innerWidth<=600;if(mobile===WOD.mobile)return;workspaceWodMemoryDetach();const active=document.activeElement,held=WOD.shell.querySelector('.workspace-wod-panel').contains(active),close=WOD.header.querySelector('[data-wod-panel-close]');WOD.mobile=mobile;WOD.panelOpen=false;workspaceOfficerDeskPanelSync();if((mobile&&held||!mobile&&active===close)&&!workspaceForeground())WOD.header.querySelector('[data-wod-panel="'+WOD.panel+'"]')?.focus({preventScroll:true})}
 function workspaceWodDayPaint(rows){if(!workspaceOfficerDeskActive()){WOD.dayMarker?.remove();WOD.dayMarker=null;return}const day=new Date().toDateString(),first=rows.find(r=>!r.el.hidden&&r.el.getClientRects().length>0&&Number.isFinite(r.ts)&&r.ts>0&&Number.isFinite(new Date(r.ts*1000).getTime())&&new Date(r.ts*1000).toDateString()===day);if(!first){WOD.dayMarker?.remove();WOD.dayMarker=null;return}let marker=WOD.dayMarker;if(!marker){marker=document.createElement('div');marker.className='workspace-wod-day';marker.dataset.wodDayMarker='true';const label=document.createElement('span');txt(label,'Today');marker.append(label);WOD.dayMarker=marker}if(marker.nextElementSibling!==first.el)first.el.before(marker)}
 function workspaceOfficerDeskClose(restore=true){if(!workspaceOfficerDeskActive())return;if(typeof workspaceAttachmentsBeforeRestore==='function')workspaceAttachmentsBeforeRestore();if(typeof workspaceOfficerHistoryActive==='function'&&workspaceOfficerHistoryActive())workspaceOfficerHistoryClose(false);WOD.memoryResume=null;WOD.memoryFacts=null;workspaceWodMemoryDetach();workspaceClose(true);WOD.dayMarker?.remove();WOD.dayMarker=null;WOD.footer?.remove();WOD.footer=null;workspaceOfficerDeskClosePhonePanel(false);workspaceOfficerDeskRecipientClose(false);for(const [el,anchor] of [...WOD.anchors].reverse()){anchor.after(el);anchor.remove()}WOD.anchors.clear();WOD.recipientButton?.remove();WOD.recipient?.remove();WOD.recipientButton=WOD.recipient=null;if(WOD.watchHTML!==undefined){$('#recipient [data-recipient=watch]').innerHTML=WOD.watchHTML;delete WOD.watchHTML}$('#ofSuggestions').open=WOD.suggestionsOpen;if(WOD.filters){WOD.filters.hidden=WOD.filtersHidden;WOD.filters.inert=WOD.filtersInert;WOD.filters=null}WOD.active=false;OFUI.epoch++;document.body.classList.remove('workspace-officer-desk');if(WOD.anchor?.isConnected){WOD.anchor.after(ofEl);WOD.anchor.remove()}WOD.anchor=null;WOD.header?.remove();WOD.header=null;WOD.shell?.remove();WOD.shell=null;WOD.signature=null;ofEl.classList.toggle('fold',WOD.roomFold);ofPlace();if(WSO.active){WSO.historyOpen=WOD.roomHistory;workspaceOfficerHistoryPaint();if(OFUI.recipient==='agent'&&A[cuTarget()]){cuSources(A[cuTarget()]);cuPaint()}}responseInvalidate();if(restore)WS.side.querySelector('[data-officer]')?.focus({preventScroll:true})}
-function workspaceOfficerDeskOpen(){if(!WORKSPACE||locked||claiming)return;if(WOD.active){ofIn.focus({preventScroll:true});return}WOD.opening=true;document.body.classList.add('workspace-officer-desk-opening');try{if(focus)setFocus(null);WOD.roomFold=ofEl.classList.contains('fold');WOD.roomHistory=!!WSO.historyOpen;workspaceOfficerRestore();workspaceStationRestore();if(OFUI.recipient!=='watch')cuSelectRecipient('watch')}finally{WOD.opening=false;document.body.classList.remove('workspace-officer-desk-opening')}const shell=document.createElement('main');shell.id='workspaceOfficerDesk';shell.setAttribute('aria-label','Motet desk');shell.innerHTML='<header class="workspace-wod-header"><button type="button" data-wod-back aria-label="Back to the stage">←</button><h1>Motet</h1><span class="workspace-wod-status" role="status"></span><button type="button" data-wod-history title="Read retained recorded UTC days">Recorded days · UTC</button><button type="button" data-wod-panel-close aria-label="Close Motet panel" hidden>Close</button><nav aria-label="Motet desk panels"><button type="button" data-wod-panel="watch" aria-label="Watch" title="Watch">Watch</button><button type="button" data-wod-panel="actions" aria-label="Actions" title="Actions">Actions</button><button type="button" data-wod-panel="evidence" aria-label="Evidence" title="Evidence">Evidence</button><button type="button" data-wod-panel="memory" aria-label="Memory" title="Memory">Memory</button><button type="button" data-wod-panel="overview" aria-label="Overview" title="Overview">Overview</button></nav></header><div class="workspace-wod-body"><div class="workspace-wod-conversation"></div><aside id="workspaceWodPanel" class="workspace-wod-panel" aria-label="Motet desk details"></aside></div>';document.body.append(shell);WOD.header=shell.querySelector('header');WS.top.insertBefore(WOD.header,$('#workspaceBell'));workspaceOfficerDeskMove($('#workspaceCounts'),WOD.header,WOD.header.querySelector('nav'));WOD.anchor=document.createComment('Motet desk restoration');ofEl.before(WOD.anchor);shell.querySelector('.workspace-wod-conversation').append(ofEl);WOD.shell=shell;WOD.mobile=innerWidth<=600;WOD.panelOpen=false;WOD.inertSaved=null;WOD.suggestionsOpen=$('#ofSuggestions').open;$('#ofSuggestions').open=true;WOD.active=true;OFUI.epoch++;document.body.classList.add('workspace-officer-desk');WOD.filters=$('#workspaceFilters');if(WOD.filters){WOD.filtersHidden=WOD.filters.hidden;WOD.filtersInert=WOD.filters.inert;WOD.filters.hidden=true;WOD.filters.inert=true}const address=$('#ofAddress'),recipient=$('#recipient'),scope=$('#ofScope'),row=$('#ofRow'),trigger=document.createElement('button'),popup=document.createElement('div');trigger.type='button';trigger.className='workspace-wod-recipient';trigger.setAttribute('aria-expanded','false');trigger.setAttribute('aria-controls','workspaceWodRecipient');popup.id='workspaceWodRecipient';popup.className='workspace-wod-recipient-popup';popup.setAttribute('role','group');popup.setAttribute('aria-label','Recipient and scope');popup.hidden=true;const watch=$('#recipient [data-recipient=watch]');WOD.watchHTML=watch.innerHTML;watch.innerHTML='<span class="workspace-menu-name">Motet</span>';address.prepend(trigger,popup);workspaceOfficerDeskMove(address,row,$('#ofSend'));workspaceOfficerDeskMove(recipient,popup);workspaceOfficerDeskMove(scope,popup);const menuNote=document.createElement('p');menuNote.className='workspace-menu-note';menuNote.textContent='A message to an agent goes to its own session. Motet never passes notes.';popup.append(menuNote);workspaceOfficerDeskMove($('#ofProgress'),$('#ofLog'));WOD.footer=document.createElement('p');WOD.footer.className='workspace-wod-footer';WOD.footer.textContent='Motet answers from logs and can act on explicit requests.';$('#ofBody').append(WOD.footer);WOD.recipientButton=trigger;WOD.recipient=popup;trigger.onclick=()=>{if(!popup.hidden){workspaceOfficerDeskRecipientClose();return}const list=$('#cuAgentChoices'),agent=$('#recipient [data-recipient=agent]');WOD.chooserHidden=list.hidden;WOD.chooserExpanded=agent.getAttribute('aria-expanded');popup.hidden=false;trigger.setAttribute('aria-expanded','true');list.hidden=false;agent.setAttribute('aria-expanded','true');responseInvalidate();cuChooserPaint();popup.querySelector('button:not(:disabled)')?.focus({preventScroll:true})};popup.addEventListener('click',e=>{if(e.target.closest('[data-target]'))workspaceOfficerDeskRecipientClose(false);else if(e.target.closest('[data-recipient=watch]'))workspaceOfficerDeskRecipientClose()});ofEl.classList.remove('fold');$('#ofB').setAttribute('aria-expanded','true');ofInit();ofContextPaint();WOD.header.querySelector('[data-wod-history]').onclick=e=>workspaceOfficerHistoryOpen(e.currentTarget);WOD.header.querySelector('[data-wod-back]').onclick=()=>workspaceOfficerDeskClose();WOD.header.querySelector('[data-wod-panel-close]').onclick=()=>workspaceOfficerDeskClosePhonePanel();WOD.header.querySelector('nav').onclick=e=>{const b=e.target.closest('[data-wod-panel]');if(!b)return;if(WOD.mobile&&WOD.panelOpen&&WOD.panel===b.dataset.wodPanel){workspaceOfficerDeskClosePhonePanel();return}if(WOD.panel!==b.dataset.wodPanel)workspaceWodMemoryDetach(b.dataset.wodPanel==='overview');WOD.panel=b.dataset.wodPanel;if(WOD.mobile)WOD.panelOpen=true;workspaceOfficerDeskPaint();workspaceOfficerDeskPanelSync();if(WOD.mobile){const nav=b.parentElement,r=b.getBoundingClientRect(),v=nav.getBoundingClientRect();if(r.left<v.left)nav.scrollLeft+=r.left-v.left;else if(r.right>v.right)nav.scrollLeft+=r.right-v.right;WOD.header.querySelector('[data-wod-panel-close]').focus({preventScroll:true})}};for(const type of ['wheel','pointerdown'])shell.addEventListener(type,e=>e.stopPropagation());shell.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode===229)return;if(e.key==='Escape'&&!workspaceForeground()){e.preventDefault();workspaceOfficerDeskClose();return}e.stopPropagation()});responseInvalidate();workspaceOfficerDeskPaint();workspaceOfficerDeskPanelSync();ofIn.focus({preventScroll:true});if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync()}
+function workspaceOfficerDeskOpen(){if(!WORKSPACE||locked||claiming)return;if(WOD.active){ofIn.focus({preventScroll:true});return}WOD.opening=true;document.body.classList.add('workspace-officer-desk-opening');try{if(focus)setFocus(null);WOD.roomFold=ofEl.classList.contains('fold');WOD.roomHistory=!!WSO.historyOpen;workspaceOfficerRestore();workspaceStationRestore();if(OFUI.recipient!=='watch')cuSelectRecipient('watch')}finally{WOD.opening=false;document.body.classList.remove('workspace-officer-desk-opening')}const shell=document.createElement('main');shell.id='workspaceOfficerDesk';shell.setAttribute('aria-label','Motet desk');shell.innerHTML='<header class="workspace-wod-header"><button type="button" data-wod-back aria-label="Back to the stage">←</button><h1>Motet</h1><span class="workspace-wod-status" role="status"></span><button type="button" data-wod-history title="Read retained recorded UTC days">Recorded days · UTC</button><button type="button" data-wod-panel-close aria-label="Close Motet panel" hidden>Close</button><nav aria-label="Motet desk panels"><button type="button" data-wod-panel="watch" aria-label="Watch" title="Watch">Watch</button><button type="button" data-wod-panel="actions" aria-label="Actions" title="Actions">Actions</button><button type="button" data-wod-panel="evidence" aria-label="Evidence" title="Evidence">Evidence</button><button type="button" data-wod-panel="memory" aria-label="Memory" title="Memory">Memory</button><button type="button" data-wod-panel="overview" aria-label="Overview" title="Overview">Overview</button></nav></header><div class="workspace-wod-body"><div class="workspace-wod-conversation"></div><aside id="workspaceWodPanel" class="workspace-wod-panel" aria-label="Motet desk details"></aside></div>';document.body.append(shell);WOD.header=shell.querySelector('header');WS.top.insertBefore(WOD.header,$('#workspaceBell'));workspaceOfficerDeskMove($('#workspaceCounts'),WOD.header,WOD.header.querySelector('nav'));WOD.anchor=document.createComment('Motet desk restoration');ofEl.before(WOD.anchor);shell.querySelector('.workspace-wod-conversation').append(ofEl);WOD.shell=shell;WOD.mobile=innerWidth<=600;WOD.panelOpen=false;WOD.inertSaved=null;WOD.suggestionsOpen=$('#ofSuggestions').open;$('#ofSuggestions').open=true;WOD.active=true;OFUI.epoch++;document.body.classList.add('workspace-officer-desk');WOD.filters=$('#workspaceFilters');if(WOD.filters){WOD.filtersHidden=WOD.filters.hidden;WOD.filtersInert=WOD.filters.inert;WOD.filters.hidden=true;WOD.filters.inert=true}const address=$('#ofAddress'),recipient=$('#recipient'),scope=$('#ofScope'),row=$('#ofRow'),trigger=document.createElement('button'),popup=document.createElement('div');trigger.type='button';trigger.className='workspace-wod-recipient';trigger.setAttribute('aria-expanded','false');trigger.setAttribute('aria-controls','workspaceWodRecipient');popup.id='workspaceWodRecipient';popup.className='workspace-wod-recipient-popup';popup.setAttribute('role','group');popup.setAttribute('aria-label','Recipient and scope');popup.hidden=true;const watch=$('#recipient [data-recipient=watch]');WOD.watchHTML=watch.innerHTML;watch.innerHTML='<span class="workspace-menu-name">Motet</span>';address.prepend(trigger,popup);workspaceOfficerDeskMove(address,row,$('#ofSend'));workspaceOfficerDeskMove(recipient,popup);workspaceOfficerDeskMove(scope,popup);const menuNote=document.createElement('p');menuNote.className='workspace-menu-note';menuNote.textContent='A message to an agent goes to its own session. Motet never passes notes.';popup.append(menuNote);workspaceOfficerDeskMove($('#ofProgress'),$('#ofLog'));WOD.footer=document.createElement('p');WOD.footer.className='workspace-wod-footer';WOD.footer.textContent='Motet answers from logs and can act on explicit requests.';$('#ofBody').append(WOD.footer);WOD.recipientButton=trigger;WOD.recipient=popup;trigger.onclick=()=>{if(!popup.hidden){workspaceOfficerDeskRecipientClose();return}const list=$('#cuAgentChoices'),agent=$('#recipient [data-recipient=agent]');WOD.chooserHidden=list.hidden;WOD.chooserExpanded=agent.getAttribute('aria-expanded');popup.hidden=false;trigger.setAttribute('aria-expanded','true');list.hidden=false;agent.setAttribute('aria-expanded','true');responseInvalidate();cuChooserPaint();popup.querySelector('button:not(:disabled)')?.focus({preventScroll:true})};popup.addEventListener('click',e=>{if(e.target.closest('[data-target]'))workspaceOfficerDeskRecipientClose(false);else if(e.target.closest('[data-recipient=watch]'))workspaceOfficerDeskRecipientClose()});ofEl.classList.remove('fold');$('#ofB').setAttribute('aria-expanded','true');ofInit();ofContextPaint();WOD.header.querySelector('[data-wod-history]').onclick=e=>workspaceOfficerHistoryOpen(e.currentTarget);WOD.header.querySelector('[data-wod-back]').onclick=()=>workspaceOfficerDeskClose();WOD.header.querySelector('[data-wod-panel-close]').onclick=()=>workspaceOfficerDeskClosePhonePanel();WOD.header.querySelector('nav').onclick=e=>{const b=e.target.closest('[data-wod-panel]');if(!b)return;if(WOD.mobile&&WOD.panelOpen&&WOD.panel===b.dataset.wodPanel){workspaceOfficerDeskClosePhonePanel();return}if(WOD.panel!==b.dataset.wodPanel)workspaceWodMemoryDetach(b.dataset.wodPanel==='overview');WOD.panel=b.dataset.wodPanel;if(WOD.mobile)WOD.panelOpen=true;workspaceOfficerDeskPaint();workspaceOfficerDeskPanelSync();if(WOD.mobile){const nav=b.parentElement,r=b.getBoundingClientRect(),v=nav.getBoundingClientRect();if(r.left<v.left)nav.scrollLeft+=r.left-v.left;else if(r.right>v.right)nav.scrollLeft+=r.right-v.right;WOD.header.querySelector('[data-wod-panel-close]').focus({preventScroll:true})}};for(const type of ['wheel','pointerdown'])shell.addEventListener(type,e=>e.stopPropagation());shell.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode===229)return;if(e.key==='Escape'&&!workspaceForeground()){e.preventDefault();workspaceOfficerDeskClose();return}e.stopPropagation()});responseInvalidate();workspaceOfficerDeskPaint();workspaceOfficerDeskPanelSync();ofScrollToLatest();ofIn.focus({preventScroll:true});if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync()}
 function workspaceOfficerDeskKey(value){if(!WOD.ids.has(value))WOD.ids.set(value,++WOD.serial);return String(WOD.ids.get(value))}
 function workspaceWodMemoryRevision(){return typeof OFE==='undefined'?null:JSON.stringify([OFE.identity,OFE.generation,OFE.revision,OFE.eraseEpoch])}
 function workspaceWodMemoryFacts(){const f=WOD.memoryFacts;if(!f)return null;if(!workspaceOfficerDeskActive()||STEADY||locked||claiming||f.key!==KEY||f.revision!==workspaceWodMemoryRevision()||f.epoch!==DECK.readEpoch||f.load!==DECK.loadToken||f.mutations!==DECK.mutations||DECK.pending||DECK.deleting){WOD.memoryFacts=null;return null}return f}

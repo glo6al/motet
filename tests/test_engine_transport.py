@@ -47,7 +47,8 @@ class EngineTransportTests(unittest.TestCase):
         probe = out['launch_probe']
         self.assertGreater(len(prompt.encode()), 128 * 1024)
         self.assertEqual(probe['prompt_bytes'], len(prompt.encode()))
-        self.assertEqual(probe['system_bytes'], len(system.encode()))
+        identity = '\nYou are running on "fictional-orbit" at "Automatic" effort.\n'
+        self.assertEqual(probe['system_bytes'], len((system + identity).encode()))
         self.assertEqual(probe['system_mode'], 0o600)
         self.assertEqual(probe['stdin'], '')
         self.assertNotIn(prompt, probe['args'])

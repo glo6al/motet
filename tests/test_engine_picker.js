@@ -11,12 +11,12 @@ class Node{
  set textContent(s){this._text=String(s);this.children=[]}get textContent(){return this._text+this.children.map(c=>c.textContent).join('')}
  set innerHTML(s){this._html=s;this.children=[]}get innerHTML(){return this._html||''}
  append(...nodes){for(const n of nodes){n.parentNode=this;this.children.push(n)}}appendChild(n){this.append(n);return n}prepend(n){n.parentNode=this;this.children.unshift(n)}replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes)}
- setAttribute(k,v){this.attrs[k]=String(v)}getAttribute(k){return this.attrs[k]??null}removeAttribute(k){delete this.attrs[k]}
+ setAttribute(k,v){this.attrs[k]=String(v)}getAttribute(k){return this.attrs[k]??null}hasAttribute(k){return k in this.attrs}removeAttribute(k){delete this.attrs[k]}
  contains(n){return n===this||this.children.some(c=>c.contains(n))}all(){return this.children.flatMap(n=>[n,...n.all()])}
- querySelectorAll(q){return this.all().filter(n=>q==='button'?n.tagName==='BUTTON':q.startsWith('[data-picker-key=')?n.dataset.pickerKey===q.match(/"(.*?)"/)[1]:q.startsWith('.')?n.classList.contains(q.slice(1)):q.startsWith('#')?n.id===q.slice(1):false)}
+ querySelectorAll(q){return this.all().filter(n=>(q==='button'||q==='button:not(:disabled)'&&!n.disabled)?n.tagName==='BUTTON':q.startsWith('[data-picker-key=')?n.dataset.pickerKey===q.match(/"(.*?)"/)[1]:q.startsWith('.')?n.classList.contains(q.slice(1)):q.startsWith('#')?n.id===q.slice(1):false)}
  querySelector(q){if(q==='#ofModelFlyout button')return this.querySelector('#ofModelFlyout')?.querySelector('button');return this.querySelectorAll(q)[0]||null}
  dispatchEvent(event){return this['on'+event.type]?.(event)}
- focus(){this.doc.activeElement=this}getBoundingClientRect(){return this.rect}addEventListener(){}closest(){return null}
+ focus(){this.doc.activeElement=this}matches(q){return q===':focus-visible'&&this.doc.activeElement===this}getBoundingClientRect(){return this.rect}addEventListener(){}closest(){return null}
 }
 function catalog(){
  const labels={gentle:'Gentle',steady:'Steady',deep:'Deep'};
@@ -34,7 +34,7 @@ function harness({mutate=x=>x,search=''}={}){
  node('#ofModelPicker').append(node('#ofModelButton'),node('#ofModelMenu'));node('#ofModelMenu').append(node('#ofModelOptions'),node('#ofModelFlyout'));node('#ofModelMenu').hidden=true;node('#ofModelFlyout').hidden=true;
  const requests=[],timers=new Map(),events=[],frames=[],shown=[],added=[];let serial=0;
  const ctx={console,document:doc,innerWidth:1440,innerHeight:900,WORKSPACE:true,KEY:'fictional-owner',DEMO:false,locked:false,claiming:false,OFUI:{recipient:'watch',epoch:1,docked:true,scope:'room'},ofEl:node('#officer'),ofIn:node('#ofIn'),focus:null,A:{},OF:{turns:[],busy:false},OFE:{eraseEpoch:0},WSO:{active:false},$:node,txt:(n,v)=>n.textContent=v,AbortSignal,cuChooserClose(){},cuTarget:()=>null,ofContextPaint(){},ofSnapshot:(scope,agent,agents,epoch)=>({history:{scope,agent},context:{scope,agent},epoch}),ofAcceptEvidence:async r=>r,cuTurnMeta:()=>({id:'fictional-turn',ts:42}),ofReceipt:v=>v,ofVerification:v=>v,ofWarnings:v=>v||[],ofShow:(v,r)=>shown.push({v,r}),ofSave(){},ofAdd:(...args)=>added.push(args),ofAttributed:(_,s)=>s,esc:s=>s,
-  requestAnimationFrame:f=>frames.push(f),setTimeout:(f,ms)=>{const id=++serial;timers.set(id,{f:()=>{timers.delete(id);f()},ms});return id},clearTimeout:id=>timers.delete(id),addEventListener:(name,fn,capture)=>events.push({name,fn,capture}),fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve,reject}))};
+  matchMedia:()=>({matches:true}),requestAnimationFrame:f=>frames.push(f),setTimeout:(f,ms)=>{const id=++serial;timers.set(id,{f:()=>{timers.delete(id);f()},ms});return id},clearTimeout:id=>timers.delete(id),addEventListener:(name,fn,capture)=>events.push({name,fn,capture}),fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve,reject}))};
  ctx.location={search};vm.createContext(ctx);
  vm.runInContext(html.match(/^const DEMO=.*$/m)[0]+"\nif(DEMO)KEY='';\n"+mutate(block)+'\n'+bindings+';this.api={OMODEL,OENGINE,officerModelPaint,officerModelApply,officerModelSave,officerModelEnsure,officerModelContext,officerModelEscape,officerModelClose,officerEngineApply,officerEngineRead,officerEngineSave,officerEngineRetry,officerEngineSelected,officerEngineStopped,officerEngineSubmenu,officerEngineSchedule,officerEnginePlace,officerEngineValue,officerEngineHeld,officerEngineAnswer};',ctx);
  const api=ctx.api,answer=(r,value,ok=true,status=ok?200:503)=>r.resolve({ok,status,json:async()=>copy(value)});
@@ -44,7 +44,8 @@ function harness({mutate=x=>x,search=''}={}){
   for(const type of ['pointerdown','pointerup'])b.dispatchEvent({type,pointerType:'mouse'});
   return b.dispatchEvent({type:'click',detail:1,stopPropagation(){}});
  };
- const h={ctx,api,doc,node,requests,timers,events,frames,shown,added,answer,ready,buttons,find,activate};return h;
+ const reopen=()=>{node('#ofModelMenu').hidden=false;api.officerModelPaint()};
+ const h={ctx,api,doc,node,requests,timers,events,frames,shown,added,answer,ready,buttons,find,activate,reopen};return h;
 }
 async function run(){let count=0;async function test(name,fn){await fn();count++;console.log('ok picker '+count+' - '+name)}
  await test('demo picker loads fictional models, selects and retries locally, and issues no requests',async()=>{
@@ -53,11 +54,12 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   assert.equal(h.node('#ofModelButton').textContent,'Pip Simmer');
   h.activate('effort');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Glance','Simmer','Ponder']);
   await h.activate('effort:ponder');assert.equal(h.node('#ofModelButton').textContent,'Pip Ponder');
+  assert(h.node('#ofModelMenu').hidden);h.reopen();
   h.activate('more');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Bosc','Narrows']);
   await h.activate('tidewater:skiff');assert.equal(h.node('#ofModelButton').textContent,"Skiff can’t run");
-  h.activate('more');await h.activate('retry:tidewater');assert.equal(h.node('#ofModelButton').textContent,'Skiff Glance');
+  h.reopen();h.activate('more');await h.activate('retry:tidewater');assert.equal(h.node('#ofModelButton').textContent,'Skiff Glance');
   h.activate('api');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Automatic by job','Wick','Glow','Beacon']);
-  await h.activate('api:wick');assert.equal(h.node('#ofModelButton').textContent,'Wick');assert(h.find('effort').disabled);
+  await h.activate('api:wick');assert.equal(h.node('#ofModelButton').textContent,'Wick');h.reopen();assert(h.find('effort').disabled);
   h.node('#ofModelButton').onclick();h.node('#ofModelButton').onclick();assert.equal(h.node('#ofModelButton').textContent,'Wick');
   await h.api.officerEngineRead(true);await h.api.officerModelEnsure(true);
   assert.deepEqual(h.requests,[]);assert.equal(h.timers.size,0);
@@ -69,9 +71,9 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
  await test('stopped provider marks every row, only selected reason and Try again',async()=>{const h=harness(),v=catalog();Object.assign(v.sources.north,{state:'cant_run',reason:'Out of allowance until 3:00 PM'});await h.ready(v);assert.equal(h.node('#ofModelButton').textContent,"Orbit can’t run");assert.equal(h.node('#ofModelOptions').querySelectorAll('.of-model-dot').length,2);assert.equal(h.buttons().filter(b=>b.textContent==='Try again').length,1);h.activate('more');assert.equal(h.node('#ofModelFlyout').querySelectorAll('.of-model-dot').length,2);const dot=h.find('north:n2').querySelector('.of-model-dot');assert.equal(dot.title,"Can’t run: Out of allowance until 3:00 PM");assert.equal(dot.getAttribute('aria-label'),dot.title);});
  await test('unreadable source keeps last good server rows marked',async()=>{const h=harness(),v=catalog();Object.assign(v.sources.north,{state:'cant_run',error:'catalog_unreadable',reason:'Cannot read list'});await h.ready(v);assert(h.find('north:n1'));assert(h.find('north:n2').querySelector('.of-model-dot'));assert.equal(h.api.officerEngineSelected().state,'cant_run');});
  await test('retry uses exact source, preserves stopped state on Busy and may be clicked again',async()=>{const h=harness(),v=catalog();Object.assign(v.sources.north,{state:'cant_run',reason:'Signed out'});await h.ready(v);let save=h.activate('retry:north');assert.equal(h.requests[0].url,'/officer/engines/retry');assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'north'});h.answer(h.requests[0],{error:'Busy, try again in a moment.'},false);await save;assert.equal(h.node('#ofModelButton').textContent,"Orbit can’t run");assert(!h.find('retry:north').disabled);save=h.activate('retry:north');v.sources.north.state='starting';v.sources.north.reason='';h.answer(h.requests[1],v);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit starting…');});
- await test('switch is optimistic, tick and labelled blue spinner move; Busy rolls back',async()=>{const h=await harness().ready();let resets=0;h.ctx.workspaceLiveDocumentsModel=()=>resets++;const save=h.activate('south:s1');assert.equal(h.node('#ofModelButton').textContent,'Kestrel starting…');assert.equal(h.find('south:s1').getAttribute('aria-pressed'),'true');const mark=h.find('south:s1').querySelector('.of-model-spinner');assert.equal(mark.title,'Starting');assert.equal(mark.getAttribute('aria-label'),'Starting');assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'south',model:'s1',effort:'deep',intent:'model'});h.answer(h.requests[0],{error:'Busy, try again in a moment.'},false);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');assert.equal(h.find('north:n1').getAttribute('aria-pressed'),'true');assert(!h.node('#ofModelMenu').textContent.includes('Busy'));assert.equal(resets,0,'busy does not reset document state');});
+ await test('switch is optimistic, tick and labelled blue spinner move; Busy rolls back',async()=>{const h=await harness().ready();let resets=0;h.ctx.workspaceLiveDocumentsModel=()=>resets++;const save=h.activate('south:s1');assert.equal(h.node('#ofModelButton').textContent,'Kestrel starting…');assert(!h.node('#ofModelMenu').hidden);assert.equal(h.find('south:s1').getAttribute('aria-pressed'),'true');const mark=h.find('south:s1').querySelector('.of-model-spinner');assert.equal(mark.title,'Starting');assert.equal(mark.getAttribute('aria-label'),'Starting');assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'south',model:'s1',effort:'deep',intent:'model'});h.answer(h.requests[0],{error:'Busy, try again in a moment.'},false,400);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');assert.equal(h.find('north:n1').getAttribute('aria-pressed'),'true');assert(!h.node('#ofModelMenu').hidden);assert.match(h.node('#ofModelMenu').querySelector('#ofModelStatus').textContent,/Busy/);assert.equal(resets,0,'busy does not reset document state');});
  await test('accepted switch uses server effort and starting state, then running',async()=>{const h=await harness().ready(),v=catalog(),save=h.activate('south:s1');v.choice={source:'south',model:'s1',effort:'steady'};v.sources.south.state='starting';h.answer(h.requests[0],v);await save;assert.equal(h.node('#ofModelButton').textContent,'Kestrel starting…');v.sources.south.state='running';await h.api.officerEngineApply(v);assert.equal(h.node('#ofModelButton').textContent,'Kestrel Steady');});
- await test('effort selection posts selected model and only the offered level',async()=>{const h=await harness().ready();h.activate('effort');const save=h.activate('effort:gentle');assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'north',model:'n1',effort:'gentle',intent:'effort'});const v=catalog();v.choice.effort='gentle';h.answer(h.requests[0],v);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Gentle');assert.equal(h.requests[1].url,'/officer/models');await h.api.officerEngineSave('north','n1','imaginary');assert.equal(h.requests.length,2);});
+ await test('effort selection posts selected model and only the offered level',async()=>{const h=await harness().ready();h.activate('effort');const save=h.activate('effort:gentle');assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'north',model:'n1',effort:'gentle',intent:'effort'});const v=catalog();v.choice.effort='gentle';h.answer(h.requests[0],v);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Gentle');assert(h.node('#ofModelMenu').hidden&&h.node('#ofModelFlyout').hidden);assert.equal(h.requests[1].url,'/officer/models');await h.api.officerEngineSave('north','n1','imaginary');assert.equal(h.requests.length,2);});
  await test('model switches send the current effort for server adjustment and leave the notice to Motet',async()=>{
   const h=await harness().ready(),v=catalog(),row=v.sources.south.models[0];
   row.efforts=['gentle','steady'];await h.api.officerEngineApply(v);
@@ -85,13 +87,46 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   row.efforts=['unrelated','other'];row.default_effort='unrelated';await h.api.officerEngineApply(v);
   let save=h.activate('south:s1');assert.equal(JSON.parse(h.requests[0].options.body).effort,'deep');
   h.answer(h.requests[0],{error:'Choose an available model and effort.'},false,400);await save;
-  assert.match(h.node('#ofModelMenu').textContent,/Choose an available model and effort/);
+  assert(!h.node('#ofModelMenu').hidden);assert.match(h.node('#ofModelMenu').querySelector('#ofModelStatus').textContent,/Choose an available model and effort/);
   assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');
   v.choice.effort=null;await h.api.officerEngineApply(v);save=h.activate('south:s1');
   assert.equal(JSON.parse(h.requests[1].options.body).effort,null);h.answer(h.requests[1],{},false);await save;
  });
- await test('Automatic and API models use existing POST path; API line shows selected name',async()=>{const h=await harness().ready(),v=catalog();v.choice=null;await h.api.officerEngineApply(v);assert.equal(h.find('effort').textContent,'EffortAutomatic');h.activate('api');assert.equal(h.node('#ofModelFlyout').querySelectorAll('button')[0].textContent,'Automatic by job');const save=h.activate('api:api2');assert.equal(h.requests[0].url,'/officer/model');assert.deepEqual(JSON.parse(h.requests[0].options.body),{model:'api2'});h.answer(h.requests[0],{...apiCatalog(),selected_model:'api2',selected_name:'Brook'});await save;assert.equal(h.node('#ofModelButton').textContent,'Brook');h.node('#ofModelMenu').hidden=false;h.api.officerModelPaint();assert.equal(h.find('api').textContent,'APIBrook');assert.equal(h.api.OENGINE.view.choice,null);});
- await test('API failures preserve selection and catalog; no explainer text',async()=>{const h=await harness().ready();h.activate('api');const save=h.activate('api:api2');h.answer(h.requests[0],{...apiCatalog(),error:'Rejected'},false);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');assert(!h.node('#ofModelMenu').textContent.includes('Rejected'));});
+ await test('Automatic and API models use existing POST path; API line shows selected name',async()=>{const h=await harness().ready(),v=catalog();v.choice=null;await h.api.officerEngineApply(v);assert.equal(h.find('effort').textContent,'EffortAutomatic');h.activate('api');assert.equal(h.node('#ofModelFlyout').querySelectorAll('button')[0].textContent,'Automatic by job');const save=h.activate('api:api2');assert(!h.node('#ofModelMenu').hidden&&!h.node('#ofModelFlyout').hidden);assert.equal(h.requests[0].url,'/officer/model');assert.deepEqual(JSON.parse(h.requests[0].options.body),{model:'api2'});h.answer(h.requests[0],{...apiCatalog(),selected_model:'api2',selected_name:'Brook'});await save;assert(h.node('#ofModelMenu').hidden&&h.node('#ofModelFlyout').hidden);assert.equal(h.node('#ofModelButton').textContent,'Brook');h.node('#ofModelMenu').hidden=false;h.api.officerModelPaint();assert.equal(h.find('api').textContent,'APIBrook');assert.equal(h.api.OENGINE.view.choice,null);});
+ await test('API refusal preserves selection and shows the error in the open side list',async()=>{const h=await harness().ready();h.activate('api');const save=h.activate('api:api2');h.answer(h.requests[0],{...apiCatalog(),error:'Rejected'},false,400);await save;assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');assert(!h.node('#ofModelMenu').hidden&&!h.node('#ofModelFlyout').hidden);assert.equal(h.node('#ofModelFlyout').querySelector('#ofModelStatus').textContent,'Rejected');});
+ await test('desktop mouse delays hover, switches lists, crosses the gap and leaves focus alone',async()=>{
+  const h=await harness().ready(),fly=h.node('#ofModelFlyout'),menu=h.node('#ofModelMenu');
+  const enter=(name,pointerType='mouse')=>menu.onpointerover({pointerType,target:{closest:()=>h.find(name)}});
+  const fire=()=>{const timer=[...h.timers.values()].find(t=>t.ms===150);assert(timer);timer.f()};
+  const pointer={pointerType:'mouse'};
+  enter('effort','touch');assert(![...h.timers.values()].some(t=>t.ms===150));
+  enter('effort');assert.equal(h.api.OENGINE.submenu,'');fire();assert.equal(h.api.OENGINE.submenu,'effort');
+  assert.equal(h.doc.activeElement,null);
+  h.activate('effort');assert.equal(h.api.OENGINE.submenu,'effort');
+  h.find('effort').focus();
+  enter('more');fire();assert.equal(h.api.OENGINE.submenu,'more');
+  assert.equal(h.doc.activeElement,h.find('effort'),'repaint restores the keyboard-focused row');
+  enter('api');fire();assert.equal(h.api.OENGINE.submenu,'api');
+  menu.onpointerleave(pointer);enter('flyout');
+  assert(![...h.timers.values()].some(t=>t.ms===150));assert.equal(h.api.OENGINE.submenu,'api');
+  enter('more');enter('north:n1');enter('south:s2');
+  assert(![...h.timers.values()].some(t=>t.ms===150),'plain rows cancel pending switches without closing the list');
+  assert.equal(h.api.OENGINE.submenu,'api');
+  menu.onpointerleave(pointer);fire();assert.equal(h.api.OENGINE.submenu,'');
+  h.ctx.innerWidth=390;enter('effort');assert(![...h.timers.values()].some(t=>t.ms===150));
+  h.activate('effort');assert(h.find('back'));assert(fly.hidden);
+ });
+ await test('keyboard arrows open and close a side list and Enter moves focus inside',async()=>{
+  const h=await harness().ready(),picker=h.node('#ofModelPicker');
+  const key=(key,branch)=>{let handled=false;picker.onkeydown({
+    key,target:{closest:()=>branch},stopPropagation(){},preventDefault(){handled=true}
+  });assert(handled)};
+  key('ArrowRight',h.find('effort'));
+  assert.equal(h.doc.activeElement,h.find('effort:gentle'));
+  key('ArrowLeft',null);assert.equal(h.doc.activeElement,h.find('effort'));
+  h.find('effort').dispatchEvent({type:'click',detail:0,stopPropagation(){}});
+  assert.equal(h.doc.activeElement,h.find('effort:gentle'));
+ });
  await test('phone replaces main list with back row, Escape goes back then closes',async()=>{const h=await harness().ready();h.ctx.innerWidth=390;h.activate('effort');assert.deepEqual(h.node('#ofModelOptions').querySelectorAll('button').map(b=>b.textContent),['Effort','Gentle','Steady','Deep']);assert(h.node('#ofModelFlyout').hidden);const event={preventDefault(){},stopImmediatePropagation(){}};h.api.officerModelEscape(event);assert(h.find('north:n1'));assert(!h.node('#ofModelMenu').hidden);h.api.officerModelEscape(event);assert(h.node('#ofModelMenu').hidden);});
  await test('phone popup clamps both edges and desktop flyout can flip left',async()=>{const h=await harness().ready();h.ctx.innerWidth=390;h.node('#ofModelPicker').rect={top:700,bottom:734,left:80,right:170};h.api.officerEnginePlace();assert.equal(h.node('#ofModelMenu').style.right,'-130px');h.node('#ofModelPicker').rect.right=380;h.api.officerEnginePlace();assert.equal(h.node('#ofModelMenu').style.right,'10px');h.ctx.innerWidth=1000;h.node('#ofModelMenu').rect={right:960,bottom:600};h.activate('effort');assert.equal(h.node('#ofModelFlyout').style.right,'calc(100% + 5px)');});
  await test('gently polls only while open or starting/stopped, paint does not postpone timer',async()=>{const h=await harness().ready();assert.equal(h.timers.size,1);const id=[...h.timers.keys()][0];h.api.officerModelPaint();assert(h.timers.has(id));assert.equal(h.timers.get(id).ms,5000);h.api.officerModelClose();assert.equal(h.timers.size,0);const v=catalog();v.sources.north.state='starting';await h.api.officerEngineApply(v);assert.equal(h.timers.size,1);h.ctx.document.hidden=true;h.api.officerEngineSchedule();assert.equal(h.timers.size,0);});
@@ -143,8 +178,8 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
  });
  await test('reselecting the current model or effort leaves the pending notice untouched',async()=>{
   const v=catalog();v.choice.notice='Fictional pending notice.';const h=await harness().ready(v);
-  await h.activate('north:n1');assert(!h.node('#ofModelMenu').hidden);
-  h.activate('effort');await h.activate('effort:deep');
+  await h.activate('north:n1');assert(h.node('#ofModelMenu').hidden);
+  h.reopen();h.activate('effort');await h.activate('effort:deep');
   assert.equal(h.api.OENGINE.view.choice.notice,v.choice.notice);assert.equal(h.requests.length,0);
  });
  await test('a running source with a catalog error shows neither a dot nor a retry',async()=>{
@@ -166,14 +201,14 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   assert.deepEqual(JSON.parse(h.requests[0].options.body),{source:'north',model:'n1',effort:null,intent:'model'});
   h.answer(h.requests[0],{},false);await save;
   v.choice={...v.choice,effort:null,effort_label:null};
-  await h.api.officerEngineApply(v);assert.equal(h.node('#ofModelButton').textContent,'Meadow');assert.equal(h.find('effort').textContent,'Effort');
+  await h.api.officerEngineApply(v);assert.equal(h.node('#ofModelButton').textContent,'Meadow');h.reopen();assert.equal(h.find('effort').textContent,'Effort');
  });
- await test('fly-out toggle, Escape and phone Back restore focus to their opening rows',async()=>{
+ await test('mouse opens a closed side list and leaves an open one alone, while Escape restores focus',async()=>{
   const h=await harness().ready();
   const escape={preventDefault(){},stopImmediatePropagation(){}};
-  h.activate('more');h.activate('more');assert.equal(h.doc.activeElement,h.find('more'));
+  h.activate('more');assert.equal(h.api.OENGINE.submenu,'more');h.activate('more');assert.equal(h.api.OENGINE.submenu,'more');assert.equal(h.doc.activeElement,null);
   h.activate('api');h.api.officerModelEscape(escape);assert.equal(h.doc.activeElement,h.find('api'));
-  h.ctx.innerWidth=390;h.activate('effort');h.activate('back');assert.equal(h.doc.activeElement,h.find('effort'));
+  h.doc.activeElement=null;h.ctx.innerWidth=390;h.activate('effort');h.activate('back');assert.equal(h.doc.activeElement,null);assert.equal(h.api.OENGINE.submenu,'');
  });
  await test('engine polls back off after a failed read, then stop when a closed picker is running',async()=>{
   const h=await harness().ready(),v=catalog();v.sources.north.state='starting';

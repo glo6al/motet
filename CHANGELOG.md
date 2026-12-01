@@ -5,6 +5,8 @@
 - **Motet runs on your own plans.** Motet's answers can run on your Claude or ChatGPT subscription instead of the paid API, with the same source checks and erasure rules as before. Each engine is signed in separately, and Motet offers it only its own read-only tools.
 - **Model picker.** Choose any model and effort level from your plans or the API on Motet's box. The lists come live from each provider, and a model that is no longer offered drops off.
 - **Clear stops.** When a model can't run, Motet stops and says why, with Try again. It never switches model, plan or the API by itself. After an allowance reset it carries on once with the same model and says so.
+- With a mouse, picker submenus open on hover and the picker closes as soon as you choose.
+- Motet conversations open at the newest message and follow new answers while you stay at the bottom.
 
 ## 0.2.0 — 2026-11-29
 

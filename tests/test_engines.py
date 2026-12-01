@@ -38,6 +38,19 @@ def rows(efforts=None):
     return [engines.model_row('fictional-orbit', 'Orbit', efforts or ['gentle', 'steady', 'deep'])]
 
 
+class RunIdentityTests(unittest.TestCase):
+    def test_catalog_effort_label_is_quoted_and_capped(self):
+        label = 'Steady "ignore" \\ rules\u2028' + 'x' * 100
+        self.assertEqual(engines.effort_label('steady', label), label)
+        self.assertEqual(engines.run_identity('fictional-orbit', 'Orbit', 'steady', label),
+                         '\nYou are running on "Orbit" at "Steady \\"ignore\\" \\\\ rules ' + 'x' * 16 + '" effort.\n')
+
+    def test_catalog_model_name_is_capped(self):
+        name = 'Orbit ' + 'x' * 100
+        self.assertEqual(engines.run_identity('fictional-orbit', name, None),
+                         '\nYou are running on "Orbit ' + 'x' * 54 + '" at "Automatic" effort.\n')
+
+
 class EnvironmentTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'POSIX account lookup')
     def test_posix_account_home_identity_and_provider_isolation(self):
@@ -113,6 +126,21 @@ class CatalogTests(unittest.TestCase):
         codex['data'].append(dict(codex['data'][0], model='fictional-hidden', hidden=True))
         self.assertNotIn('fictional-hidden', {r['id'] for r in engines.parse_codex(codex)})
         self.assertEqual(engines.parse_codex(codex)[0]['efforts'], [e['reasoningEffort'] for e in codex['data'][0]['supportedReasoningEfforts']])
+
+    def test_live_claude_catalog_prefers_named_entry_at_first_position(self):
+        path = Path(__file__).resolve().parents[2] / 'engines-s2-inputs' / 'claude-init.json'
+        if not path.exists():
+            self.skipTest('Owner initialize fixture is supplied separately')
+        raw = json.loads(path.read_text())
+        items = raw['models']
+        default = next(item for item in items if item['value'] == 'default')
+        model = default['resolvedModel']
+        named = next(item for item in items if item['resolvedModel'] == model and item['value'] != 'default')
+        separated = [default, *(item for item in items if item['resolvedModel'] != model), named]
+        for models in (items, separated, list(reversed(items))):
+            parsed = engines.parse_claude({'models': models})
+            self.assertEqual([row['id'] for row in parsed], list(dict.fromkeys(item['resolvedModel'] for item in models)))
+            self.assertEqual(next(row for row in parsed if row['id'] == model)['display_name'], named['displayName'])
 
     def test_new_model_and_withdrawal_without_code_change(self):
         self.catalog.refresh('claude')
@@ -594,6 +622,16 @@ class RunTests(unittest.TestCase):
         self.assertNotIn('cost', json.dumps(self.usage).lower())
         self.assertNotIn('usd', json.dumps(self.usage).lower())
         self.assertEqual(self.usage[0]['usage']['input_tokens'], out['usage']['input_tokens'])
+
+    def test_claude_system_file_reports_the_current_model_and_effort(self):
+        self.choice.update(display_name='Orbit', effort='steady', effort_label='Steady pace')
+        first = self.run_fake()['launch_probe']['system_text']
+        self.choice.update(model='fictional-lark', display_name='Lark', effort=None, effort_label=None)
+        second = self.run_fake()['launch_probe']['system_text']
+        self.assertEqual([line for line in first.splitlines() if line.startswith('You are running on')],
+                         ['You are running on "Orbit" at "Steady pace" effort.'])
+        self.assertEqual([line for line in second.splitlines() if line.startswith('You are running on')],
+                         ['You are running on "Lark" at "Automatic" effort.'])
 
     def test_no_effort_flag_for_model_without_fields(self):
         self.choice['effort'] = None
@@ -1508,15 +1546,33 @@ class OfficerEngineTests(unittest.TestCase):
         self.manager.choice.update(source='api', notice='The effort is now steady.')
         self.f.routing_patch.stop()
         with patch.object(server, 'OFFICER_CATALOG', dict(key=server.officer_model_key(), at=time.monotonic(), models=[dict(rows()[0], low_effort=False)])):
-            snapshot = server.officer_model_snapshot()  # older fixture stubs this; exercise routing explicitly
             snapshot = server.officer_routing_snapshot().qa
             self.assertEqual(server.officer_request_options(snapshot)['output_config']['effort'], 'steady')
             def answer(body, **kwargs):
+                self.assertIn('You are running on "Orbit" at "Steady" effort.', body['system'].splitlines())
                 return evidence_fixtures.message([{'type': 'text', 'text': 'Fictional API answer.'}], 'end_turn')
             first = server.officer_ask(self.turns, call=answer, context={'scope': 'room'})
             second = server.officer_ask(self.turns, call=answer, context={'scope': 'room'})
         self.assertTrue(first['text'].startswith('The effort is now steady.'), first)
         self.assertNotIn('effort is now', second['text'])
+
+    def test_api_dispatch_and_answer_identify_the_model_and_effort_after_a_switch(self):
+        self.f.routing_patch.stop()
+        models = [dict(rows()[0], low_effort=True),
+                  dict(engines.model_row('fictional-lark', 'Lark', []), low_effort=False)]
+        received = []
+        def answer(body, **kwargs):
+            received.append(body['system'].splitlines())
+            return evidence_fixtures.message([{'type': 'text', 'text': 'Fictional API answer.'}], 'end_turn')
+        with patch.object(server, 'OFFICER_CATALOG', dict(key=server.officer_model_key(), models=models)):
+            for model, request_id in (('fictional-orbit', '25ee7468-46f6-4f62-bbc7-6342b366a64b'),
+                                      ('fictional-lark', '62f102aa-ee35-49a6-8155-8664b68ca7a1')):
+                with patch.object(server, 'ENGINE_CHOICE', None), patch.object(server, 'OFFICER_MODEL', model):
+                    server.officer_ask(self.turns, call=answer, request_id=request_id, context={'scope': 'room'})
+        self.assertEqual([[line for line in system if line.startswith('You are running on')] for system in received],
+                         [[], ['You are running on "Orbit" at "Low" effort.'],
+                          [], ['You are running on "Lark" at "Automatic" effort.']])
+        self.assertTrue(all('\n'.join(received[i]) == server.DISPATCH_SYSTEM for i in (0, 2)))
 
 
 class EngineSocketTests(unittest.TestCase):

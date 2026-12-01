@@ -45,7 +45,7 @@ class CodexProcessTests(unittest.TestCase):
         self.provider = engines.Provider('codex', self.binary, str(self.home))
         self.generation = 1
         self.keys = engines.RunKeys(lambda: self.generation)
-        self.choice = dict(model='fictional-orbit', effort='steady')
+        self.choice = dict(model='fictional-orbit', display_name='Orbit', effort='steady', effort_label='Steady pace')
         self.usage = []
 
     def run_fake(self, mode='normal', **kwargs):
@@ -70,7 +70,8 @@ class CodexProcessTests(unittest.TestCase):
                                '--ignore-user-config', '-s', 'read-only', '-m', 'fictional-orbit',
                                '--output-schema', probe['schema_path'],
                                '-c', 'approval_policy="never"',
-                               '-c', 'developer_instructions="Fictional Motet instructions."',
+                               '-c', 'developer_instructions=' + engines.toml_string(
+                                   'Fictional Motet instructions.\nYou are running on "Orbit" at "Steady pace" effort.\n'),
                                *engines.CODEX_CONFIG_ARGS,
                                '-c', 'mcp_servers.motet.command=' + engines.toml_string(sys.executable),
                                '-c', 'mcp_servers.motet.args=' + engines.toml_string([str(Path(engines.__file__).with_name('engine_mcp.py')), probe['config_path']]),
@@ -164,7 +165,7 @@ class CodexProcessTests(unittest.TestCase):
                          SCHEMA, [TOOL], lambda *a: {}, port=0, context={'name': question})
         probe = self.probe()
         setting = next(a for a in probe['args'] if a.startswith('developer_instructions='))
-        self.assertEqual(tomllib.loads(setting)['developer_instructions'], rules)
+        self.assertEqual(tomllib.loads(setting)['developer_instructions'], rules + engines.choice_identity(self.choice))
         self.assertNotIn(r'\ud83d', setting)
         self.assertEqual(probe['stdin'].count('</motet_data>'), 1)
         self.assertEqual(probe['stdin'].count('<motet_data>'), 1)
@@ -173,10 +174,21 @@ class CodexProcessTests(unittest.TestCase):
         self.assertEqual(payload['context']['name'], question)
         self.assertNotIn('base_instructions', str(probe['args']))
 
+    def test_developer_instructions_identify_the_new_selection(self):
+        self.run_fake()
+        first = self.probe()['settings']['developer_instructions'].splitlines()
+        self.choice.update(model='fictional-lark', display_name='Lark', effort='deep', effort_label='Deep')
+        self.run_fake()
+        second = self.probe()['settings']['developer_instructions'].splitlines()
+        self.assertIn('You are running on "Orbit" at "Steady pace" effort.', first)
+        self.assertIn('You are running on "Lark" at "Deep" effort.', second)
+        self.assertNotIn('You are running on "Orbit" at "Steady pace" effort.', second)
+
     def test_developer_argument_accepts_100_kib_and_refuses_one_byte_more(self):
         import tomllib
         limit = 100 * 1024
-        available = limit - len(b'developer_instructions=""\0')
+        identity = engines.toml_string(engines.choice_identity(self.choice))
+        available = limit - len(os.fsencode('developer_instructions=' + identity)) - 1
         pairs, remainder = divmod(available, len('😀'.encode('utf-8')) + len(br'\n'))
         rules = '😀\n' * pairs + 'x' * remainder
         result = engines.run_codex(self.provider, self.keys, 1, self.choice, rules, 'Q',
@@ -184,7 +196,7 @@ class CodexProcessTests(unittest.TestCase):
         self.assertEqual(result['result'], 'Fictional answer.')
         setting = next(a for a in self.probe()['args'] if a.startswith('developer_instructions='))
         self.assertEqual(len(os.fsencode(setting)) + 1, limit)
-        self.assertEqual(tomllib.loads(setting)['developer_instructions'], rules)
+        self.assertEqual(tomllib.loads(setting)['developer_instructions'], rules + engines.choice_identity(self.choice))
         with patch.object(engines, 'Process') as launch, patch.object(self.keys, 'open') as open_key, \
              self.assertLogs(engines.LOG, 'WARNING') as log, self.assertRaises(engines.EngineFailure) as raised:
             engines.run_codex(self.provider, self.keys, 1, self.choice, rules + 'x', 'Q',

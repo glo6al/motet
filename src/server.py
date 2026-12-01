@@ -3207,7 +3207,7 @@ OFFICER_CATALOG_LOCK = threading.Lock()
 OFFICER_CATALOG_TTL, OFFICER_CATALOG_PAGES, OFFICER_CATALOG_MAX = 300, 20, 2000
 OFFICER_MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z')
 OFFICER_KEY, OFFICER_WHY = '', 'not started'
-OFFICER_LOCK = threading.Lock()
+OFFICER_LOCK = threading.RLock()
 OFFICER_ASKS = []                            # times of recent asks: at most OFFICER_RATE a minute, whatever the page sends
 OFFICER_BUSY = threading.BoundedSemaphore(2)  # at most two asks in flight: Motet never crowds the room's own traffic
 OFFICER_RATE, OFFICER_TURNS, OFFICER_TURN_CHARS, OFFICER_TOOL_CHARS, OFFICER_ROUNDS, OFFICER_DEADLINE = 20, 20, 4000, 8000, 6, 120
@@ -4436,6 +4436,21 @@ def officer_request_options(snapshot):
     return {'model': snapshot[0], **({'output_config': {'effort': 'low'}} if snapshot[1] else {})}
 
 
+def officer_api_identity(options):
+    model = options['model']
+    effort = options.get('output_config', {}).get('effort')
+    with OFFICER_LOCK:
+        rows = OFFICER_CATALOG['models'] if OFFICER_CATALOG['key'] == officer_model_key() else None
+        saved = ENGINE_CHOICE
+    row = next((item for item in rows or () if item['id'] == model), {})
+    if saved and saved['source'] == 'api' and (saved['model'], saved['effort']) == (model, effort):
+        name, label = saved.get('display_name'), saved.get('effort_label')
+    else:
+        name, label = None, None
+    return engines.run_identity(model, row.get('display_name') or name, effort,
+                                row.get('effort_labels', {}).get(effort) or label)
+
+
 DISPATCH_SYSTEM = """Interpret only the current owner's message. You cannot read logs or previous conversation.
 Choose the action by the owner's intended effect and timing, not the introductory verb ask, tell, or message.
 Use interrupt_agent for an explicit request to stop, pause, halt, or interrupt a named agent's current work.
@@ -5227,6 +5242,9 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                         else:
                             ENGINES.pending_question = {'turns': turns, 'context': context, 'request_id': history_request_id}
             return out
+    if call is anthropic_call and OFFICER_KEY and OFFICER_CATALOG['key'] != officer_model_key():
+        # Resolve display names on a cold start before pinning the API route.
+        officer_catalog()
     try:
         routing = officer_routing_snapshot()
         model_snapshot = routing.qa
@@ -5559,13 +5577,15 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
         finally:
             # Nothing retains the evidence session after the run key is revoked.
             pending_results.clear(); pending_proofs.clear()
+    api_options = officer_request_options(model_snapshot)
+    system += officer_api_identity(api_options)
     for _ in range(OFFICER_ROUNDS):
         if not current():
             return removed()
         if end - time.monotonic() < 5:
             text = text or 'I ran out of time on that one. Ask again, more narrowly.'
             break
-        body = {**officer_request_options(model_snapshot), 'max_tokens': 3000 if broad else 1200, 'system': system, 'tools': tools,
+        body = {**api_options, 'max_tokens': 3000 if broad else 1200, 'system': system, 'tools': tools,
                 'messages': msgs}
         if shared_used:
             body['output_config'] = {**body.get('output_config', {}),

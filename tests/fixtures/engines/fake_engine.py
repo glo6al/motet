@@ -72,6 +72,6 @@ else:
     result['launch_probe'] = {'cwd': str(Path.cwd()), 'config': str(path), 'mode': stat.S_IMODE(path.stat().st_mode),
                               'env': dict(os.environ), 'stdin': stdin_tail, 'args': args,
                               'system_file': str(system_path), 'system_mode': stat.S_IMODE(system_path.stat().st_mode),
-                              'system_bytes': len(system_text.encode('utf-8')), 'prompt_chars': len(mode),
+                              'system_text': system_text, 'system_bytes': len(system_text.encode('utf-8')), 'prompt_chars': len(mode),
                               'prompt_bytes': len(mode.encode('utf-8'))}
     emit(result)
