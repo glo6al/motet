@@ -694,11 +694,23 @@ SEEN_SAVED = {}              # child -> the `seen` time last written to disk for
 SEEN_SAVE_EVERY = 300        # a child's refreshed `seen` reaches the file at most this often, and at every prune
 
 
+REPORTED_LINK_VIA = 'launched by it in Claude Desktop'
+
+
+def reported_link(row):
+    return bool(row) and (row.get('how') == 'reported' or row.get('via') == REPORTED_LINK_VIA)
+
+
+def decision_parent(row):
+    """A chat's own claim is display lineage, never launch or ownership proof."""
+    return row.get('parent') if row and not reported_link(row) else None
+
+
 def link_entry(parent, via, soft, sub):
     """One stored link, with its provenance: recorded (the runtime wrote it down), inferred (a launch matched) or
-    related (work in common). An entry cannot be both soft and a sub-agent; soft wins."""
+    related (work in common), or reported (the chat's own log). An entry cannot be both soft and a sub-agent; soft wins."""
     soft, sub = bool(soft), bool(sub) and not soft
-    how = 'recorded' if not soft else ('related' if str(via or '').startswith('related') else 'inferred')
+    how = 'reported' if via == REPORTED_LINK_VIA else 'recorded' if not soft else ('related' if str(via or '').startswith('related') else 'inferred')
     return {'parent': parent, 'via': str(via or ''), 'soft': soft, 'sub': sub, 'how': how, 'at': time.time(), 'seen': time.time()}
 
 
@@ -720,7 +732,7 @@ def load_links():
         e = link_entry(v['parent'], v.get('via') if isinstance(v.get('via'), str) else '', v.get('soft'), v.get('sub'))
         for f in ('at', 'seen'):             # when it was made and when its child was last seen; 0 when the file does not say
             e[f] = v[f] if isinstance(v.get(f), (int, float)) and not isinstance(v.get(f), bool) else 0
-        if v.get('how') in ('recorded', 'inferred', 'related') and (v['how'] == 'recorded') == (not e['soft']):
+        if not reported_link(e) and v.get('how') in ('recorded', 'inferred', 'related') and (v['how'] == 'recorded') == (not e['soft']):
             e['how'] = v['how']
         ok[k] = e
     for k in list(ok):                                  # a chain that comes back to its start is dropped from the start
@@ -821,20 +833,22 @@ def describe(aid, old=False, **kw):
             LINKS[aid]['seen'] = time.time()          # the child is still about: its link is worth keeping (see prune_links)
         if kw.get('parent') and kw['parent'] != aid and AID_RX.match(str(kw['parent'])) and not would_cycle(aid, kw['parent']):
             # A link, once made, is kept on disk and never dropped by a restart or by a launch falling out of a log's
-            # search window. A recorded link (the runtime's own metadata) always wins, even over an older recorded one;
-            # an inferred link never replaces anything. A link that would close a loop is refused outright, whatever
+            # search window. Recorded metadata always wins; a chat's report cannot replace it.
+            # An inferred link never replaces an existing association. A link that would close a loop is refused outright, whatever
             # its provenance (so a recorded link arriving after an inferred one in the other direction is refused too).
             if kw.get('soft'):
                 kw = dict(kw, sub=None)
             have = LINKS.get(aid)
-            if not have or not kw.get('soft'):
-                new = link_entry(kw['parent'], kw.get('via'), kw.get('soft'), kw.get('sub'))
-                if not have or any(have.get(f) != new[f] for f in ('parent', 'soft', 'sub')):
+            new = link_entry(kw['parent'], kw.get('via'), kw.get('soft'), kw.get('sub'))
+            # Recorded metadata outranks reports; reports outrank inferred associations.
+            rank = lambda row: 1 if reported_link(row) else 0 if row.get('soft') else 2
+            if not have or rank(new) > rank(have) or (rank(new) == rank(have) and not kw.get('soft')):
+                if not have or any(have.get(f) != new[f] for f in ('parent', 'via', 'soft', 'sub', 'how')):
                     LINKS[aid] = new
                     SEEN_SAVED[aid] = new['seen']
                     save_links()
-            elif have.get('parent') != kw['parent'] or (kw.get('soft') and not have.get('soft')):
-                kw = dict(kw, parent=have['parent'], via=have.get('via') or kw.get('via'), soft=have.get('soft'), sub=have.get('sub'))
+            else:
+                kw = dict(kw, parent=have['parent'], via=have.get('via'), soft=have.get('soft'), sub=have.get('sub'))
         elif kw.get('parent'):
             kw = dict(kw, parent=None, via=None, soft=None, sub=None)
         elif aid in LINKS and not a.get('parent') and not would_cycle(aid, LINKS[aid]['parent']):
@@ -1425,7 +1439,7 @@ def match_guess(aid=None):
     for child in ([aid] if aid else list(FIRST_PROMPT)):
         text, t0 = FIRST_PROMPT.get(child, ('', 0))
         a = AGENTS.get(child, {})
-        if a.get('parent') or not t0:
+        if decision_parent(a) or not t0:
             continue
         held = a.get('maybe') or {}                     # an earlier guess: only a stronger one (the prompt text itself) may replace it
         start = a.get('started') or t0
@@ -1458,7 +1472,7 @@ def is_ancestor(maybe_ancestor, node):
         if node == maybe_ancestor:
             return True
         seen.add(node)
-        node = AGENTS.get(node, {}).get('parent')
+        node = decision_parent(AGENTS.get(node, {}))
     return False
 
 
@@ -1479,7 +1493,7 @@ def match_launch(aid=None):
     for child in ([aid] if aid else list(FIRST_PROMPT)):
         text, t0 = FIRST_PROMPT.get(child, ('', 0))
         a = AGENTS.get(child, {})
-        if a.get('parent') or not t0:
+        if decision_parent(a) or not t0:
             continue
         start = a.get('started') or t0
         key = re.split(r"['\"`\n]", text.strip())[0][:80]
@@ -1561,7 +1575,7 @@ def match_work(child, text, ts):
     it was handed sit in a folder that exactly one agent was already working in BEFORE it began, it is shown with that
     agent, as related work. This is association, not proof of who started it, and the page says so. Two agents in the
     same folder means no answer."""
-    if AGENTS.get(child, {}).get('parent'):
+    if decision_parent(AGENTS.get(child, {})):
         return
     best = None                                  # (depth rank, agents)
     for path in set(PATH_RX.findall(text or '')[:60]):
@@ -2701,7 +2715,7 @@ class CodexTail(Tail):
                 if txt:
                     first = aid not in FIRST_PROMPT
                     remember_prompt(aid, txt, ts, self.backfilling) if getattr(self, 'exec', False) or self.parent else (FIRST_PROMPT.setdefault(aid, (txt, ts)), set_goal(aid, txt, ts, self.backfilling))
-                    if first and getattr(self, 'exec', False) and not AGENTS.get(aid, {}).get('parent'):
+                    if first and getattr(self, 'exec', False) and not decision_parent(AGENTS.get(aid, {})):
                         EXEC_KIDS[aid] = None          # matched now if possible, and retried as other logs are read
                         match_work(aid, txt, ts)
                     # Who wrote it, by fixed rules (attribution.py); the event kind stays 'user'.
@@ -3236,9 +3250,8 @@ class CloudExec:
 # The room actions the log-reading model can propose (filter,
 # go to a desk, dismiss, a draft to the clipboard) are carried back to the page as instructions and happen there, on
 # your screen, and are all reversible from the screen; those tools cannot reach an agent.
-# Log text is untrusted input to the model: the prompt tells it to act only when you asked, but a prompt is guidance,
-# not a wall, so a poisoned transcript could make it propose one of those screen actions, and the page says what it
-# did. The feature is off, with the reason shown in the drawer, unless the key file passes every check. On Windows the
+# Log text is untrusted input to the model. Screen actions need a deterministic match against the current owner's
+# message; all other proposals require a click. Background answers never carry screen-action authority. The feature is off, with the reason shown in the drawer, unless the key file passes every check. On Windows the
 # key file's access list stands in for its owner and mode (see private_storage).
 OFFICER_MODEL = AUTOMATIC
 OFFICER_MODEL_ERROR = ''
@@ -3687,7 +3700,7 @@ def officer_relation(a):
     par = a.get('parent')
     if par:
         name = str(AGENTS.get(par, {}).get('name') or 'an agent no longer on the stage')[:120]
-        how = 'recorded' if not a.get('soft') else 'related work, not launched by it' if str(a.get('via') or '').startswith('related') else 'inferred'
+        how = "reported by the chat's own log" if reported_link(a) else 'recorded' if not a.get('soft') else 'related work, not launched by it' if str(a.get('via') or '').startswith('related') else 'inferred'
         return {'agent': name, 'how': how, 'from': str(a.get('via') or '')[:160]}
     m = a.get('maybe')
     if isinstance(m, dict) and m.get('parent'):
@@ -5156,7 +5169,43 @@ def officer_history_outcome(row, kind='message'):
             history_gap('officer_outcome_storage_unavailable')
 
 
-def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None):
+SCREEN_ACTION_WORDS = {
+    'go_to': ('go to', 'take me to', 'open', 'show me', 'step up to', 'jump to', 'focus on'),
+    'dismiss': ('dismiss', 'hide', 'remove', 'clear', 'close'),
+    'filter': ('filter', 'only', 'just show', 'show only'),
+    'all_projects': ('all projects', 'every project', 'show all', 'clear the filter'),
+}
+
+
+def officer_screen_actions(result, owner_text=None):
+    """Finalize every backend's actions using only this live owner's message.
+
+    No message means background delivery. Always overwrite any proposed mark.
+    """
+    def contains(words):
+        return bool(words) and re.search(r'(?<!\w)' + re.escape(words) + r'(?!\w)', owner_text or '', re.I) is not None
+
+    actions = []
+    for action in result.get('actions', []):
+        action = dict(action)
+        kind = action.get('do')
+        if kind in ('go_to', 'dismiss', 'filter'):
+            verbs = any(contains(word) for word in SCREEN_ACTION_WORDS[kind])
+            if kind == 'filter':
+                target = str(action.get('project') or '').strip()
+                asked = verbs and contains(target) if target else any(contains(word) for word in SCREEN_ACTION_WORDS['all_projects'])
+            else:
+                aid = str(action.get('agent') or '')
+                name = AGENTS.get(aid, {}).get('name')
+                asked = verbs and (contains(aid) or contains(name))
+            action['asked_for'] = bool(owner_text and asked)
+            action['suggestion'] = not action['asked_for']
+        actions.append(action)
+    result['actions'] = actions
+    return result
+
+
+def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None):
     """Capture authoritative requests; historical records never replay model/actions."""
     if not engine_resume_available(_resume_history):
         return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
@@ -5245,7 +5294,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                 history_gap('officer_history_storage_unavailable')
                 out['history_status'] = 'unavailable'
         out.pop('_check_failure', None)
-        return out
+        return officer_screen_actions(out, _screen_owner_text if not _resume_history and _resume_claim is None and expected_engine_generation is None else None)
     except BaseException:
         if HISTORY is not None:
             try:
@@ -5847,7 +5896,7 @@ def watch():
         # matching writes found earlier whose results were still to come are carried into that search (HUNT_OPEN).
         try:
             for kid, (text, t0) in list(FIRST_PROMPT.items()):
-                if kid in HUNTED or AGENTS.get(kid, {}).get('parent') or kid not in AGENTS:
+                if kid in HUNTED or decision_parent(AGENTS.get(kid, {})) or kid not in AGENTS:
                     continue
                 key = re.split(r"['\"`\n]", text.strip())[0][:80]
                 if len(key) < 30:
@@ -5886,7 +5935,7 @@ def watch():
                     match_guess(kid)
                 elif r == 'wrote':
                     WROTE.setdefault(kid, set()).add(t.aid)
-                if (state['done'] and len(left) == 1 and not AGENTS.get(kid, {}).get('parent') and len(WROTE.get(kid, ())) == 1
+                if (state['done'] and len(left) == 1 and not decision_parent(AGENTS.get(kid, {})) and len(WROTE.get(kid, ())) == 1
                         and not any(k[0] == kid for k in HUNT_FAIL)):     # every log read: an unread one could hold another writer
                     w = next(iter(WROTE[kid]))        # exactly one agent wrote this run's prompt: shown as related, never as its launcher
                     if w in AGENTS and not is_ancestor(kid, w):
@@ -5896,7 +5945,7 @@ def watch():
             failed += 1
             print('search failed', type(e).__name__, e)
         for kid in list(EXEC_KIDS):                 # the folder an agent works in may only become known after the run is seen
-            if AGENTS.get(kid, {}).get('parent') or kid not in AGENTS:
+            if decision_parent(AGENTS.get(kid, {})) or kid not in AGENTS:
                 EXEC_KIDS.pop(kid, None)
             elif kid in FIRST_PROMPT:
                 match_work(kid, *FIRST_PROMPT[kid])
@@ -6842,7 +6891,8 @@ class H(BaseHTTPRequestHandler):
             if not OFFICER_BUSY.acquire(blocking=False):
                 return self.send(429, b'Motet is already on two questions; ask again in a moment')
             try:
-                out = officer_ask(turns, request_id=d.get('request_id'), context=context)
+                out = officer_ask(turns, request_id=d.get('request_id'), context=context,
+                                  _screen_owner_text=turns[-1]['content'])
             finally:
                 OFFICER_BUSY.release()
             if out.get('receipt'):
@@ -6934,7 +6984,7 @@ class H(BaseHTTPRequestHandler):
     def open_session(self, aid):
         seen = set()
         a = AGENTS.get(aid)
-        while not aid.startswith('a:') and a and a.get('sub') and not a.get('soft') and a.get('parent') in AGENTS and aid not in seen:     # only a recorded Claude sub-agent lives inside its parent; inferred relations are never followed
+        while not aid.startswith('a:') and a and a.get('sub') and not a.get('soft') and not reported_link(a) and a.get('parent') in AGENTS and aid not in seen:     # only a recorded Claude sub-agent lives inside its parent; inferred relations are never followed
             seen.add(aid)
             aid = a['parent']
             a = AGENTS[aid]
@@ -7159,11 +7209,11 @@ def shared_directory_snapshot(store):
     result = {'__codex_transport__': {'capability': 'unavailable', 'reason': 'Codex desktop and verified queue transport are required.'}
               if not ready or not desktop else {'capability': 'unverified', 'reason': codex_outside_room_reason()}}
     for aid, agent in active.items():
-        if (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not agent.get('parent')
+        if (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not decision_parent(agent)
                 and not agent.get('observed') and not agent.get('stale')):
             result[aid] = {'capability': 'reachable' if ready and desktop else 'unavailable',
                            'reason': '' if ready and desktop else 'Codex desktop or queue transport is unavailable.'}
-        elif (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not agent.get('parent')
+        elif (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not decision_parent(agent)
                 and not agent.get('observed') and ready and desktop):
             # In the room but marked stale: the process list could not be read, not idle.
             result[aid] = {'capability': 'unverified', 'reason': CODEX_PROCESS_UNREADABLE}
@@ -7270,7 +7320,7 @@ def claude_permission_ownership(agent, session_id=None):
             while current not in seen:
                 seen.add(current)
                 row = AGENTS.get(current, {})
-                parent = row.get('parent') if row.get('sub') and not row.get('soft') else None
+                parent = decision_parent(row) if row.get('sub') and not row.get('soft') else None
                 if not isinstance(parent, str) or not parent.startswith('c:'):
                     break
                 candidates.append(parent)
@@ -7400,7 +7450,7 @@ def new_chat_inventory():
     kinds = ('x:', 'c:') if sys.platform == 'darwin' else ('c:',)
     with LOCK:
         candidates = [aid for aid, row in tuple(AGENTS.items())
-                      if aid.startswith(kinds) and not row.get('sub') and not row.get('parent')]
+                      if aid.startswith(kinds) and not row.get('sub') and not decision_parent(row)]
     if len(candidates) > 256:
         return []
     result = []
@@ -7476,12 +7526,12 @@ def admit_new_chat(identity, folder, tails, permit):
         return None
     with LINKS_LOCK:
         row = AGENTS.get(aid)
-        if LINKS.get(aid, {}).get('parent'):
+        if decision_parent(LINKS.get(aid, {})):
             # describe() would restore this persisted association even when its
             # live row has retired. New chat must not reinterpret or remove it.
             return None
         if row is not None and (row.get('cwd') != folder.path or row.get('runtime') != 'Codex'
-                                or row.get('parent')):
+                                or decision_parent(row)):
             return None
         reader = tails.get(identity.source_path)
         provisional = reader is None
@@ -7595,11 +7645,11 @@ def admit_managed_claude(identity, folder, tails, permit):
             return None
         with LINKS_LOCK:
             row = AGENTS.get(aid)
-            # A chat with any known parent (a sub-agent, a chat Claude Desktop launched from another chat, or an inferred
-            # parent) was not started by Motet, so it is never adopted as a Motet-run chat.
-            if (LINKS.get(aid, {}).get('parent') or row is not None and
+            # Established lineage blocks adoption; a claim in the chat's own log does not.
+            # The Motet launch proof checked above remains required.
+            if (decision_parent(LINKS.get(aid, {})) or row is not None and
                     (row.get('cwd') != folder.path or row.get('runtime') != 'Claude'
-                     or row.get('parent') or row.get('sub'))):
+                     or decision_parent(row) or row.get('sub'))):
                 return None
             reader = tails.get(identity.source_path)
             if reader is not None and (not isinstance(reader, ClaudeTail) or reader.aid != aid

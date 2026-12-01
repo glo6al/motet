@@ -172,6 +172,22 @@ class ManagedIntegrationTests(unittest.TestCase):
             server.describe('c:' + uid(), True, name='Another chat')
             self.assertEqual([aid for aid, row in server.AGENTS.items() if 'managed_stop' in row], [self.aid])
 
+    def test_reported_lineage_does_not_refuse_proven_admission(self):
+        parent = 'c:' + uid()
+        with patch.object(server, 'LINKS_PATH', str(self.native.root / 'links.json')):
+            server.describe(self.aid, parent=parent, via=server.REPORTED_LINK_VIA,
+                            cwd=self.native.folder.path, runtime='Claude')
+            self.assertEqual(self.admit(), self.aid)
+            self.assertEqual(server.AGENTS[self.aid]['parent'], parent)
+            self.assertTrue(self.manager.ownership(self.ident)['admitted'])
+
+    def test_recorded_lineage_still_refuses_proven_admission(self):
+        with patch.object(server, 'LINKS_PATH', str(self.native.root / 'links.json')):
+            server.describe(self.aid, parent='c:' + uid(), via='runtime metadata',
+                            cwd=self.native.folder.path, runtime='Claude')
+            self.assertIsNone(self.admit())
+            self.assertFalse(self.manager.ownership(self.ident)['admitted'])
+
     def test_reserved_managed_identity_and_children_not_observed_before_admission(self):
         self.assertFalse(server.managed_source_allowed(str(self.source), server.ClaudeTail))
         child = self.native.root / self.ident / 'subagents' / 'agent-fictional.jsonl'

@@ -1814,7 +1814,7 @@ function watchNavigationChecks(mutate=false){
   const show=html.slice(html.indexOf('function ofSuggestion('),html.indexOf('function ofDemoAnswer('));
   vm.runInContext(drafts+nav+act+replies+show,ctx);
   ctx.ofIn.value='room Motet draft';const request={epoch:1,history:{scope:'room'}};
-  vm.runInContext('ofShow({text:"Room answer",actions:[{do:"go_to",agent:"x:A"}]},'+JSON.stringify(request)+')',ctx);
+  vm.runInContext('ofShow({text:"Room answer",actions:[{do:"go_to",agent:"x:A",asked_for:true}]},'+JSON.stringify(request)+')',ctx);
   assert.equal(ctx.focus,'x:A');assert.equal(ctx.OFUI.recipient,'watch');assert.equal(ctx.OFUI.scope,'room');assert.equal(ctx.ofIn.value,'room Motet draft');
   assert.equal([...ctx.CU.nodes.values()].filter(r=>!r.el.hidden).length,2,'answer and Done receipt remain visible');
   vm.runInContext('ofSuggestion({do:"go_to",agent:"x:B"},'+JSON.stringify(request)+')',ctx);[...ctx.CU.nodes.values()].at(-1).el.button.onclick();
@@ -1825,7 +1825,7 @@ function watchNavigationChecks(mutate=false){
   const notice=[...ctx.CU.nodes.values()].find(r=>r.global);assert.ok(notice&&!notice.el.hidden);assert.match(notice.el.markup,/View Motet update/);notice.el.button.onclick();
   assert.equal(ctx.OFUI.recipient,'watch');assert.equal(ctx.OFUI.scope,'room');assert.equal(ctx.ofIn.value,'room Motet draft');assert.equal(ctx.CU.drafts.get(ctx.cuDraftKey('x:A','agent','station')),'new agent A draft');assert.ok([...ctx.CU.nodes.values()].some(r=>r.el.markup.includes('Late room reply')&&!r.el.hidden));
   const station={epoch:ctx.OFUI.epoch,history:{scope:'station',agent:'x:A'}};ctx.OFUI.scope='station';ctx.ofIn.value='Motet A draft';
-  vm.runInContext('ofShow({text:"A station answer",actions:[{do:"go_to",agent:"x:B"}]},'+JSON.stringify(station)+')',ctx);
+  vm.runInContext('ofShow({text:"A station answer",actions:[{do:"go_to",agent:"x:B",asked_for:true}]},'+JSON.stringify(station)+')',ctx);
   const returnA=[...ctx.CU.nodes.values()].find(r=>r.global);assert.ok(returnA&&!returnA.el.hidden,'cross-station navigation offers exact origin return');returnA.el.button.onclick();assert.equal(ctx.focus,'x:A');assert.equal(ctx.OFUI.recipient,'watch');assert.equal(ctx.ofIn.value,'Motet A draft');
 }
 watchNavigationChecks();for(const mutation of [true,'late']){let caught=false;try{watchNavigationChecks(mutation)}catch(e){caught=true}assert.ok(caught,'Motet navigation/reply notice mutation detected')}

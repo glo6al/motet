@@ -6335,7 +6335,7 @@ function ofShow(r,request){
   d.querySelectorAll('.cites button[data-evidence]').forEach(b=>b.onclick=()=>ofEvidenceSource(r,b.dataset.evidence,b));
   if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())WOD.signature=null;
   const active=ofMayAct(request,OFUI.epoch,(OFUI.recipient==='watch')&&!ofEl.classList.contains('fold'))&&(!request||ofOwnsFocus(request));let toWatch=false;
-  for(const x of (r.actions||[])){if(!active&&x.do!=='draft'){ofSuggestion(x,request);continue}const [ok,words]=ofAct(x,request);if(words)ofAdd('done',(ok?'Done · ':'Not done · ')+esc(words),{context:request?.history,ts:Date.now()/1000});if(ok&&x.do==='watch_draft')toWatch=true}
+  for(const x of (r.actions||[])){if((['go_to','dismiss','filter'].includes(x.do)&&x.asked_for!==true)||(!active&&x.do!=='draft')){ofSuggestion(x,request);continue}const [ok,words]=ofAct(x,request);if(words)ofAdd('done',(ok?'Done · ':'Not done · ')+esc(words),{context:request?.history,ts:Date.now()/1000});if(ok&&x.do==='watch_draft')toWatch=true}
   if(toWatch){if(!focus&&!(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive()))ofToggle(false);$('#watchTry').focus()}
   ofReplyNotice(request);
 }

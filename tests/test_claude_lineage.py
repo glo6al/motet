@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recorded Claude Desktop launches from fictional transcripts."""
+"""Reported Claude Desktop launches from fictional transcripts."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -49,20 +49,20 @@ class ClaudeLineageTests(unittest.TestCase):
         tail.poll()
         return tail
 
-    def assert_recorded(self):
+    def assert_reported(self):
         child = server.AGENTS[CHILD_AID]
         self.assertEqual((child['parent'], child['via']), (PARENT_AID, VIA))
         self.assertFalse(child.get('soft'))
         self.assertFalse(child.get('sub'))
         link = server.LINKS[CHILD_AID]
         self.assertEqual((link['parent'], link['how'], link['soft'], link['sub']),
-                         (PARENT_AID, 'recorded', False, False))
-        self.assertEqual(json.loads(self.links_path.read_text())[CHILD_AID]['how'], 'recorded')
+                         (PARENT_AID, 'reported', False, False))
+        self.assertEqual(json.loads(self.links_path.read_text())[CHILD_AID]['how'], 'reported')
 
     def test_parent_already_seen(self):
         self.read(PARENT, {'type': 'custom-title', 'customTitle': 'Fictional Orchard'})
         self.read(CHILD, derived())
-        self.assert_recorded()
+        self.assert_reported()
         event = next(e for e in reversed(server.LOG) if e['agent'] == CHILD_AID and e['kind'] == 'agent')
         self.assertEqual(event['parent'], PARENT_AID)
         self.assertFalse(event.get('soft'))
@@ -72,12 +72,12 @@ class ClaudeLineageTests(unittest.TestCase):
         self.assertNotIn(PARENT_AID, server.AGENTS)
         self.read(PARENT, {'type': 'custom-title', 'customTitle': 'Fictional Orchard'})
         self.assertIn(PARENT_AID, server.AGENTS)
-        self.assert_recorded()
+        self.assert_reported()
 
     def test_parent_never_seen(self):
         self.read(CHILD, derived())
         self.assertEqual(set(server.AGENTS), {CHILD_AID})
-        self.assert_recorded()
+        self.assert_reported()
 
     def test_other_via_is_ignored(self):
         self.read(CHILD, derived(via='resume'))
@@ -108,7 +108,7 @@ class ClaudeLineageTests(unittest.TestCase):
         record = derived()
         session = record['sessions'][0]
         self.read(CHILD, dict(record, sessions=['malformed entry', dict(session, type='another_session', via='launch'), session]))
-        self.assert_recorded()
+        self.assert_reported()
 
     def test_long_first_record_that_is_not_derived_from_is_not_parsed(self):
         path = self.transcript(CHILD, {'type': 'user', 'text': 'x' * (server.ClaudeTail.HEAD_RECORD_MAX * 4)},
@@ -124,7 +124,7 @@ class ClaudeLineageTests(unittest.TestCase):
         self.read(CHILD, dict(record, sessions=['filler'] * 16 + [session]))
         self.assertNotIn('parent', server.AGENTS[CHILD_AID])
         self.read(CHILD, dict(record, sessions=['filler'] * 15 + [session]))
-        self.assert_recorded()
+        self.assert_reported()
 
     def test_only_the_first_record_counts(self):
         self.read(CHILD, {'type': 'custom-title', 'customTitle': 'Fictional Seedling'}, derived())
@@ -145,9 +145,33 @@ class ClaudeLineageTests(unittest.TestCase):
                 server.describe(CHILD_AID, parent=OTHER_AID, via=via, soft=True)
                 self.assertEqual(server.AGENTS[CHILD_AID]['parent'], OTHER_AID)
                 self.read(CHILD, derived())
-                self.assert_recorded()
+                self.assert_reported()
                 server.describe(CHILD_AID, parent=OTHER_AID, via='matched a later launch', soft=True)
-                self.assert_recorded()
+                self.assert_reported()
+
+    def test_report_cannot_replace_recorded_link(self):
+        server.describe(CHILD_AID, parent=OTHER_AID, via='runtime metadata')
+        self.read(CHILD, derived())
+        self.assertEqual(server.AGENTS[CHILD_AID]['parent'], OTHER_AID)
+        self.assertEqual(server.LINKS[CHILD_AID]['how'], 'recorded')
+
+    def test_recorded_link_replaces_report_even_for_same_parent(self):
+        for parent in (PARENT_AID, OTHER_AID):
+            server.unlink(CHILD_AID)
+            self.read(CHILD, derived())
+            server.describe(CHILD_AID, parent=parent, via='runtime metadata')
+            self.assertEqual(server.AGENTS[CHILD_AID]['parent'], parent)
+            self.assertEqual(server.LINKS[CHILD_AID]['how'], 'recorded')
+            self.assertEqual(server.officer_relation(server.AGENTS[CHILD_AID])['how'], 'recorded')
+
+    def test_legacy_saved_link_loads_as_reported(self):
+        self.links_path.write_text(json.dumps({CHILD_AID: dict(parent=PARENT_AID, via=VIA, how='recorded')}))
+        server.load_links()
+        server.describe(CHILD_AID, name='Carl')
+        self.assertEqual(server.LINKS[CHILD_AID]['how'], 'reported')
+        self.assertEqual(server.AGENTS[CHILD_AID]['parent'], PARENT_AID)
+        self.assertEqual(server.officer_relation(server.AGENTS[CHILD_AID])['how'], "reported by the chat's own log")
+        self.assertIsNone(server.decision_parent(server.AGENTS[CHILD_AID]))
 
     def test_tail_replay_reads_the_head_once(self):
         path = self.transcript(CHILD, derived(), {'type': 'ignored', 'padding': 'x' * server.BACKLOG},
@@ -160,7 +184,7 @@ class ClaudeLineageTests(unittest.TestCase):
             tail.poll()
             head.assert_called_once()
         self.assertEqual(server.AGENTS[CHILD_AID]['name'], 'Fictional Seedling')
-        self.assert_recorded()
+        self.assert_reported()
 
     def test_first_record_can_arrive_in_pieces(self):
         raw = (json.dumps(derived()) + '\n').encode()
@@ -171,7 +195,7 @@ class ClaudeLineageTests(unittest.TestCase):
         with path.open('ab') as stream:
             stream.write(raw[30:])
         tail.poll()
-        self.assert_recorded()
+        self.assert_reported()
 
 
 if __name__ == '__main__':
