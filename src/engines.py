@@ -609,7 +609,7 @@ def codex_declared_tools(description):
         raise ValueError('unrecognised declaration')
     names = []
     for match in re.finditer(r'declare\s+const\s+tools\s*:\s*\{', description):
-        depth, members, current, end = 0, [], '', None
+        depth, members, current, end, calls = 0, [], '', None, 0
         text = description[match.end():]
         index = 0
         while index < len(text):
@@ -627,6 +627,8 @@ def codex_declared_tools(description):
             if char in '"\'`':
                 raise ValueError('unrecognised declaration')
             if char in '{([<':
+                if char == '(' and depth == 0:
+                    calls += 1          # one parameter list per block: a second method on a new line is refused
                 depth += 1
             elif char in '})]>':
                 if depth == 0:
@@ -647,7 +649,7 @@ def codex_declared_tools(description):
         if end is None or not re.match(r'\s*;', text[end + 1:]):
             raise ValueError('unrecognised declaration')
         members = [member.strip() for member in members + [current] if member.strip()]
-        member = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)\s*\(.*', members[0], re.S) if len(members) == 1 else None
+        member = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)\(.*', members[0], re.S) if len(members) == 1 and calls == 1 else None
         if not member:
             raise ValueError('unrecognised declaration')
         names.append(member.group(1))

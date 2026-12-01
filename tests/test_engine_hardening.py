@@ -196,7 +196,9 @@ class HardeningTests(unittest.TestCase):
                       'declare const tools: { exec_command: (args: {}) => Promise<unknown>; };',
                       'declare const tools: { /* x */ exec_command(args: {}): Promise<unknown>; };',
                       'declare const tools: { // c\n exec_command(args: {}): Promise<unknown>; };',
-                      'declare const tools = { exec_command() {} };'):
+                      'declare const tools = { exec_command() {} };',
+                      'declare const tools: {\n  apply_patch(args: {}): Promise<unknown>\n  exec_command /* hidden */ (args: {}): Promise<unknown>;\n};',
+                      'declare const tools: { exec_command /* x */ (args: {}): Promise<unknown>; };'):
             payload = copy.deepcopy(self.roster)
             payload[0]['tools'][0]['tools'][0]['description'] += '\n```ts\n' + block + '\n```\n'
             with self.subTest(block=block), self.assertRaises(ValueError):
