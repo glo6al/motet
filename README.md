@@ -202,7 +202,7 @@ The detail lives in guides, one subject each.
 
 Early, and in daily use by its author. It runs on macOS. On Windows it has been run on one real PC, where watching works. Its answers, Allow and Deny, messaging and New chat for Claude chats, and sending files to them are new there and checked so far only by the automated tests; Codex messaging, New chat and file sending stay Mac-only. [docs/WINDOWS.md](docs/WINDOWS.md) explains how to try it and what to report. The earlier interface is still available at `?ui=classic`.
 
-Current version is [v0.2.0](CHANGELOG.md).
+Current version is [v0.3.0](CHANGELOG.md).
 
 ## Contributing
 

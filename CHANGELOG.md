@@ -1,13 +1,16 @@
 # Changelog
 
-## 0.3.0 — Unreleased
+## 0.3.0 — 2026-12-01
 
 - **Motet runs on your own plans.** Motet's answers can run on your Claude or ChatGPT subscription instead of the paid API, with the same source checks and erasure rules as before. Each engine is signed in separately, and Motet offers it only its own read-only tools.
 - **Model picker.** Choose any model and effort level from your plans or the API on Motet's box. The lists come live from each provider, and a model that is no longer offered drops off.
 - **Clear stops.** When a model can't run, Motet stops and says why, with Try again. It never switches model, plan or the API by itself. After an allowance reset it carries on once with the same model and says so.
 - With a mouse, picker submenus open on hover and the picker closes as soon as you choose.
 - Motet conversations open at the newest message and follow new answers while you stay at the bottom.
-- Claude chats started by another chat in Claude Desktop appear under the chat that launched them.
+- Claude chats started by another chat in Claude Desktop appear under the chat that launched them. Because that link comes from the chat's own log, Motet shows it as reported and never lets it override its own records.
+- **Screen changes need your words.** Motet moves to, hides or filters monitors by itself only when your whole message is a plain command such as "dismiss Carl" or "show all projects". Anything else is offered as a suggestion you click.
+- Engines run in Motet's own private folders. Motet checks Codex's tool list before a model's first run and stops an engine that tries to run commands, change files or use the web.
+- Every answer built from your agents' records goes through Motet's source checks, a held question runs only once, and a busy Motet says so instead of dropping your question.
 
 ## 0.2.0 — 2026-11-29
 
