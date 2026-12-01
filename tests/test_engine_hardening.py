@@ -190,6 +190,17 @@ class HardeningTests(unittest.TestCase):
                 engines.check_codex_roster(json.dumps(payload))
         with self.assertRaises(ValueError):
             engines.check_codex_roster(json.dumps(self.roster + [{'type': 'other', 'tools': []}]))
+        # Declarations are read in full: other shapes or extra members are refused.
+        for block in ('declare const tools: {\n  apply_patch(args: {}): Promise<unknown>;\n  exec_command(args: {}): Promise<unknown>;\n};',
+                      'declare const tools: { "exec_command"(args: {}): Promise<unknown>; };',
+                      'declare const tools: { exec_command: (args: {}) => Promise<unknown>; };',
+                      'declare const tools: { /* x */ exec_command(args: {}): Promise<unknown>; };',
+                      'declare const tools: { // c\n exec_command(args: {}): Promise<unknown>; };',
+                      'declare const tools = { exec_command() {} };'):
+            payload = copy.deepcopy(self.roster)
+            payload[0]['tools'][0]['tools'][0]['description'] += '\n```ts\n' + block + '\n```\n'
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                engines.check_codex_roster(json.dumps(payload))
         # A second method hidden inside a real declaration block is caught.
         payload = copy.deepcopy(self.roster)
         runner = payload[0]['tools'][0]['tools'][0]

@@ -602,6 +602,58 @@ CODEX_NESTED_TOOLS = frozenset({
 CODEX_NESTED_SECTIONS = frozenset({'clock', 'motet'})
 
 
+def codex_declared_tools(description):
+    """The tool named by each `declare const tools: { ... };` block, read in full. Each block must hold exactly one
+    member of the form `name(...)...`; any other shape, a second member or text after the block is refused."""
+    if len(re.findall(r'declare\s+const\s+tools', description)) != len(re.findall(r'declare\s+const\s+tools\s*:\s*\{', description)):
+        raise ValueError('unrecognised declaration')
+    names = []
+    for match in re.finditer(r'declare\s+const\s+tools\s*:\s*\{', description):
+        depth, members, current, end = 0, [], '', None
+        text = description[match.end():]
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if text.startswith('//', index):
+                newline = text.find('\n', index)
+                index = len(text) if newline < 0 else newline
+                continue
+            if text.startswith('/*', index):
+                close = text.find('*/', index + 2)
+                if close < 0:
+                    raise ValueError('unrecognised declaration')
+                index = close + 2
+                continue
+            if char in '"\'`':
+                raise ValueError('unrecognised declaration')
+            if char in '{([<':
+                depth += 1
+            elif char in '})]>':
+                if depth == 0:
+                    if char != '}':
+                        raise ValueError('unrecognised declaration')
+                    end = index
+                    break
+                depth -= 1
+            elif char == ';' and depth == 0:
+                members.append(current)
+                current = ''
+                index += 1
+                continue
+            if char == '=' and text.startswith('=>', index):
+                raise ValueError('unrecognised declaration')
+            current += char
+            index += 1
+        if end is None or not re.match(r'\s*;', text[end + 1:]):
+            raise ValueError('unrecognised declaration')
+        members = [member.strip() for member in members + [current] if member.strip()]
+        member = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)\s*\(.*', members[0], re.S) if len(members) == 1 else None
+        if not member:
+            raise ValueError('unrecognised declaration')
+        names.append(member.group(1))
+    return names
+
+
 def check_codex_roster(raw):
     payload = bounded_json(raw)
     if not isinstance(payload, list):
@@ -651,7 +703,7 @@ def check_codex_roster(raw):
                     raise ValueError('unrecognised nested heading')
             declarations = len(re.findall(r'^[ \t]*exec tool declaration:[ \t]*$', description, re.MULTILINE))
             # Every declared method must be one of the headed tools, whatever the headings look like.
-            declared = re.findall(r'declare\s+const\s+tools\s*:\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(', description)
+            declared = codex_declared_tools(description)
             # Every call-shaped name in any code block must be a headed tool too (one method per block in 0.167.0),
             # so a second method hidden in a declaration is caught.
             called = re.findall(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*\(', ''.join(re.findall(r'```[A-Za-z]*\n(.*?)```', description, re.S)))

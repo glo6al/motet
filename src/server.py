@@ -5203,8 +5203,8 @@ SCREEN_ACTION_WORDS = {
 SCREEN_TARGET_STOP = frozenset(('it', 'me', 'all', 'this', 'that', 'them', 'here', 'there', 'everyone'))
 
 
-def officer_screen_actions(result, owner_text=None):
-    """Only an exact whole-message owner command authorizes a screen action."""
+def officer_screen_command(owner_text):
+    """The one (kind, target) an exact whole-message owner command names, or None."""
     command = owner_text.strip().casefold() if isinstance(owner_text, str) else ''
     if command.endswith(('.', '!')):
         command = command[:-1]
@@ -5212,34 +5212,56 @@ def officer_screen_actions(result, owner_text=None):
         command = command[7:]
     if command.endswith(' please'):
         command = command[:-7]
+    if command in ('show all projects', 'show every project', 'clear the filter'):
+        return 'filter', ''
+    for kind, verbs in SCREEN_ACTION_WORDS.items():
+        for verb in verbs:
+            if command.startswith(verb + ' '):
+                target = command[len(verb) + 1:].strip()
+                if len(target) >= 2 and target not in SCREEN_TARGET_STOP:
+                    return kind, target
+    return None
 
-    def matches(kind, target):
-        if not isinstance(target, str):
-            return False
-        target = target.casefold()
-        if len(target) < 2 or target in SCREEN_TARGET_STOP:
-            return False
-        targets = (target, target + "'s desk") if kind == 'go_to' else (target,)
-        return any(command == verb + ' ' + name for verb in SCREEN_ACTION_WORDS[kind] for name in targets)
 
+def officer_screen_target(kind, target):
+    """Resolve a command's words to exactly one agent id, or None. An exact id wins; otherwise every
+    accepted name form (the name, and for go_to "<name>'s desk") must point at one agent only."""
+    rows = list(AGENTS.items())
+    ids = [aid for aid, _ in rows if aid.casefold() == target]
+    if len(ids) == 1:
+        return ids[0]
+    found = set()
+    for aid, row in rows:
+        name = str(row.get('name') or '').casefold()
+        if len(name) < 2 or name in SCREEN_TARGET_STOP:
+            continue
+        if name == target or (kind == 'go_to' and name + "'s desk" == target):
+            found.add(aid)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def officer_screen_actions(result, owner_text=None):
+    """Only an exact whole-message owner command authorizes a screen action, and it authorizes one action
+    on one resolved target; everything else is a suggestion."""
+    parsed = officer_screen_command(owner_text) if owner_text else None
+    allowed = None
+    if parsed:
+        kind, target = parsed
+        allowed = (kind, target) if kind == 'filter' else (kind, officer_screen_target(kind, target))
+    used = False
     actions = []
     for action in result.get('actions', []):
         action = dict(action)
         kind = action.get('do')
         if kind in SCREEN_ACTION_WORDS:
             if kind == 'filter':
-                target = action.get('project') or ''
-                asked = matches(kind, target) if target else command in (
-                    'show all projects', 'show every project', 'clear the filter')
+                key = (kind, str(action.get('project') or '').strip().casefold())
             else:
-                aid = action.get('agent') or ''
-                name = AGENTS.get(aid, {}).get('name')
-                # A name shared by two agents on the stage authorizes nothing; the id still does.
-                shared = isinstance(name, str) and sum(
-                    1 for row in list(AGENTS.values()) if str(row.get('name') or '').casefold() == name.casefold()) > 1
-                asked = matches(kind, aid) or (not shared and matches(kind, name))
-            action['asked_for'] = bool(owner_text and asked)
-            action['suggestion'] = not action['asked_for']
+                key = (kind, action.get('agent'))
+            asked = not used and allowed is not None and allowed[1] is not None and key == allowed
+            used = used or asked
+            action['asked_for'] = bool(asked)
+            action['suggestion'] = not asked
         actions.append(action)
     result['actions'] = actions
     return result

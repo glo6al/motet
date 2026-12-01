@@ -107,5 +107,25 @@ class ScreenActionsTests(unittest.TestCase):
                     self.assertEqual(out['actions'][0]['asked_for'], ok)
 
 
+    def test_name_that_equals_another_agents_id_authorizes_only_that_id(self):
+        with patch.dict(server.AGENTS, {'c:other': {'name': 'c:carl'}}):
+            out = server.officer_screen_actions({'actions': [{'do': 'dismiss', 'agent': 'c:carl'}, {'do': 'dismiss', 'agent': 'c:other'}]}, 'dismiss c:carl')
+        self.assertEqual([a['asked_for'] for a in out['actions']], [True, False])
+
+    def test_desk_alias_colliding_with_a_name_authorizes_nothing(self):
+        with patch.dict(server.AGENTS, {'c:desk': {'name': "Carl's desk"}}):
+            out = server.officer_screen_actions({'actions': [{'do': 'go_to', 'agent': 'c:carl'}, {'do': 'go_to', 'agent': 'c:desk'}]}, "go to Carl's desk")
+        self.assertEqual([a['asked_for'] for a in out['actions']], [False, False])
+
+    def test_one_command_authorizes_one_action(self):
+        out = server.officer_screen_actions({'actions': [{'do': 'dismiss', 'agent': 'c:carl'}, {'do': 'dismiss', 'agent': 'c:carl'}]}, 'dismiss Carl')
+        self.assertEqual([a['asked_for'] for a in out['actions']], [True, False])
+        out = server.officer_screen_actions({'actions': [{'do': 'go_to', 'agent': 'c:carl'}]}, 'dismiss Carl')
+        self.assertFalse(out['actions'][0]['asked_for'])
+
+    def test_filter_command_matches_only_its_project(self):
+        out = server.officer_screen_actions({'actions': [{'do': 'filter', 'project': 'Other'}, {'do': 'filter', 'project': 'Orchard'}]}, 'show only Orchard')
+        self.assertEqual([a['asked_for'] for a in out['actions']], [False, True])
+
 if __name__ == '__main__':
     unittest.main()
