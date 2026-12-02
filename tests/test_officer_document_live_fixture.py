@@ -63,6 +63,20 @@ class StartupTraceTests(unittest.TestCase):
                 self.assertTrue(json.loads(done.stdout)['offline'])
 
 
+class FictionalClockBoundTests(unittest.TestCase):
+    """The fixture's creation clock follows real time (FixtureBoundaryTests checks that), so its bound must too."""
+
+    def test_bound_allows_a_slow_real_seed_and_catches_a_jumping_clock(self):
+        check = FixtureProcess('stop')
+        # Run 18 on Windows 3.9: creation times spanned 65.766 s of a seed that really took about 68 s.
+        check.assertClockBounded([0.0, 65.766], 68.0)
+        # A clock that jumped a second on every read would span far more than the real seed time.
+        with self.assertRaises(AssertionError):
+            check.assertClockBounded([0.0, 600.0], 30.0)
+        with self.assertRaises(AssertionError):
+            check.assertClockBounded([0.0, 30.0 + FixtureProcess.CLOCK_STEP_ALLOWANCE], 30.0)
+
+
 @unittest.skipUnless(STORE, STORE_WHY)
 class FixtureProcess(unittest.TestCase):
     expected_fake_calls = 0
@@ -79,6 +93,7 @@ class FixtureProcess(unittest.TestCase):
         # Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a
         # flush to disk there. A start that succeeds returns as soon as it is ready.
         startup = 120 if windows else 30
+        self.launched = time.monotonic()
         self.child = subprocess.Popen([sys.executable, str(Path(__file__).with_name('officer_document_live_fixture.py')),
             '--trace-startup=%d' % self.trace_startup_after(startup), *flags, *(['--stop-on-stdin'] if windows else [])],
             stdin=subprocess.PIPE if windows else subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -129,6 +144,17 @@ class FixtureProcess(unittest.TestCase):
         self.cid = cid
         self.used = self.request('/api/attachments/storage')['usedBytes']
         self.assertGreater(self.used, 0)
+
+    # A 51-file seed reads the fictional clock about 600 times, and a read adds 1 ms when no real time has passed:
+    # well under a second of steps. Two seconds leaves room for three times as many reads.
+    CLOCK_STEP_ALLOWANCE = 2.0
+
+    def assertClockBounded(self, times, elapsed):
+        """The fixture's clock is its base time plus real elapsed time, stepping 1 ms on a read when no real time has
+        passed. Its creation times may span the real time the seed took plus those steps, and never more. A fixed
+        bound failed on a slow Windows seed that really took 68 seconds."""
+        self.assertLess(times[-1] - times[0], elapsed + self.CLOCK_STEP_ALLOWANCE,
+                        'fictional clock advancement must remain bounded by the real time the seed took')
 
     @staticmethod
     def trace_startup_after(startup):
@@ -303,7 +329,7 @@ class FixtureExtensionTests(FixtureProcess):
         rows = page['items'] + rest['items']
         times = sorted(r['createdAt'] for r in rows)
         self.assertEqual(len(set(times)), 51)
-        self.assertLess(times[-1] - times[0], 60, 'fictional clock advancement must remain bounded')
+        self.assertClockBounded(times, time.monotonic() - self.launched)
         self.assertTrue(all(r['state'] == 'retained_local' and r['notAskedReason'] == 'no_question' for r in rows))
         self.assertEqual(self.request('/fixture/metadata')['fakeProviderCalls'], 0)
 
