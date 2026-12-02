@@ -419,6 +419,61 @@ class RoutingTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(self.store._rows(), [])
 
+    def test_same_name_chat_that_cannot_receive_is_not_a_choice(self):
+        for unavailable_first in (False, True):
+            with self.subTest(unavailable_first=unavailable_first):
+                self.store.shared.directory = FixtureDirectory()
+                gone_id, live_id = 'x:' + str(uuid.uuid4()), 'x:' + str(uuid.uuid4())
+                order = [(gone_id, 'unavailable'), (live_id, 'reachable')]
+                for aid, capability in (order if unavailable_first else order[::-1]):
+                    self.directory_target(aid=aid, capability=capability,
+                                          reason='' if capability == 'reachable' else 'No compatible live chat is connected.')
+                server.AGENTS.clear()
+                self.assertEqual(server.officer_message_target('Aster'), (live_id, 'b' * 64, None))
+        rid = str(uuid.uuid4())
+        result = server.officer_dispatch('Ask Aster for progress', rid, self.relay)
+        self.assertNotIn('Which chat', result.get('text', ''))
+        self.assertEqual(result['messages'][0]['agent'], live_id)
+        with patch.object(self.store, '_queue_codex', return_value=('queued', '')) as send:
+            self.store.tick()
+        send.assert_called_once()
+        self.assertEqual([row['agent'] for row in self.store._rows()], [live_id])
+
+    def test_stage_agent_wins_over_same_name_chat_that_cannot_receive(self):
+        self.directory_target(aid='c:' + str(uuid.uuid4()), capability='unavailable',
+                              reason='No compatible live chat is connected.')
+        self.assertEqual(server.officer_message_target('Aster'), (self.aid, None, None))
+        result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertNotIn('Which chat', result.get('text', ''))
+        self.assertEqual([row['agent'] for row in self.store._rows()], [self.aid])
+
+    def test_same_name_question_lists_only_chats_that_can_receive(self):
+        server.AGENTS.clear()
+        first = self.directory_target(aid='x:' + str(uuid.uuid4()))
+        second = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unverified', reason='Native transport has not been verified for this chat.')
+        gone = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable', reason='No compatible live chat is connected.')
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('Which chat', result['text'])
+        self.assertIn(first['agent_id'], result['text'])
+        self.assertIn(second['agent_id'], result['text'])
+        self.assertNotIn(gone['agent_id'], result['text'])
+        send.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+
+    def test_same_name_chats_that_all_cannot_receive_keep_todays_reply(self):
+        server.AGENTS.clear()
+        targets = [self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable',
+                                         reason='No compatible live chat is connected.') for _ in range(2)]
+        with patch.object(self.store, 'owner_action') as send, patch.object(self.store, '_send') as deliver:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertTrue(result['text'].startswith('Which chat named "Aster" should I use: '))
+        for target in targets:
+            self.assertIn(target['agent_id'], result['text'])
+        send.assert_not_called()
+        deliver.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+
     def test_stage_name_does_not_hide_duplicate_in_directory(self):
         self.directory_target(aid='x:'+str(uuid.uuid4()))
         result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)

@@ -3535,6 +3535,12 @@ def officer_message_target(name):
                 return stage, None, None
             return None, None, 'The chat directory could not be checked; nothing was sent.'
     if len(matches) > 1:
+        # A same-name chat that can't receive is not a real choice. Stage agents stay.
+        receivable = {aid: row for aid, row in matches.items()
+                      if aid in eligible or row.get('capability') != 'unavailable'}
+        if receivable:
+            matches = receivable
+    if len(matches) > 1:
         choices = []
         for row in list(matches.values())[:5]:
             stamp = row.get('last_seen')
