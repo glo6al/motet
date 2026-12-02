@@ -32,8 +32,21 @@ See also `docs/bridge/RECOVERY.md` and `docs/PEER_BRIDGE.md`.
 - **Windows.** Tested by CI only so far. Codex recipients, offline recovery and the clear command stay off there.
 - **Repeated rules in several copies.** Wrapper matching and folder comparison live in more than one place and have drifted before. Record size now has one shared limit.
 - **Timing in tests.** Tests that guess machine speed turned the development branch red three times.
+- **Continued chats: history and timing.** A continued chat's newest transcript does not show its earlier transcripts' events on its timeline. The link is seen at the directory scan after the new file's head is complete, and only while the chat directory runs; without it nothing is hidden (BR-050).
+- **Continued chats: rare files.** A copied fork that begins with a boundary and a summary naming the original is taken for a continuation. Two files naming the same predecessor are left unresolved, so all stay listed. A predecessor resumed later stays hidden until the newest file's head changes (BR-050).
+- **Continued chats: a Motet-run predecessor.** For an earlier transcript that Motet's managed registry owns, a fresh request reaches the managed send before the continuation check (BR-050).
+- **Stage candidates by readiness.** When two same-name chats can't take a relayed message and one is on the stage, the stage one is still chosen, as before; delivery then fails plainly rather than giving the one plain sentence. Judging stage candidates by the owner queue's readiness would close it (BR-050).
+- **Archive test depth.** The test that a continued chat's final writes are still logged drives the transcript reader directly, not a whole watcher pass with the archive on (BR-050).
 
 ## Entries, newest first
+
+### BR-050 · 2 Dec 2026
+
+A long Claude chat that continues into a new transcript left its old transcript behind, titled the same, so Motet listed two chats and asked which one to use; the old one could never receive. The new file's head names the file it continues: a fresh compaction boundary, then the app's summary, whose "read the full transcript at" reference names the predecessor in the same folder. The chat directory reads only that head (complete records, bounded, within its scan budget and deadline) and publishes one snapshot of earlier transcript to newest chat, once the newest file is a verified, titled entry. Earlier transcripts are then left out of the listing and of name resolution, refused by exact ID ("This chat has continued in a newer transcript. Nothing was sent."), by pinned selection and for fresh submissions after the receipt lookup, and their stage rows are hidden while the watcher keeps following and archiving them. A name lookup uses one snapshot and sends nothing if a continuation is published while it reads. A continued chat that can't receive is never replaced by an unrelated chat of the same name. Also: when no same-name chat can take a relayed message, the owner gets one plain sentence for the most recently active chat, with no chat IDs; and a steer that resolves to a Claude chat is delivered as an ordinary message.
+
+- Commits: this change
+- Kind: root cause
+- Area: claude-delivery
 
 ### BR-049 · 28 Nov 2026
 

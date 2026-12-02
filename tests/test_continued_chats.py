@@ -374,6 +374,24 @@ class ServerTests(unittest.TestCase):
         self.assertIsNone(aid)
         self.assertEqual(text, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.')
 
+    def test_a_rollover_published_between_directory_pages_sends_nothing(self):
+        # Page two's cursor goes stale when the link is published; the stage-only fallback must not run on the old snapshot.
+        self.target('c:' + NEW, capability='unavailable')
+        server.AGENTS['x:' + OTHER] = {'runtime': 'Codex', 'name': 'Fennel'}
+        (self.sessions / ('rollout-' + OTHER + '.jsonl')).write_text(
+            json.dumps({'type': 'session_meta', 'payload': {'id': OTHER}}) + '\n')
+        directory = self.directory
+        def paged(query=None, cursor=None, **kwargs):
+            if cursor is None:
+                return {'agents': [], 'next_cursor': 'page-two',
+                        'directory': {'complete': True, 'reasons': [], 'refreshed_at': time.time()}}
+            directory._continued = {'c:' + OLD: 'c:' + NEW}
+            raise chat_directory.DirectoryError(409, 'Directory page changed; restart discovery.')
+        with patch.object(directory, 'list_agents', side_effect=paged):
+            aid, _, text = server.officer_message_target('Fennel', cue=True)
+        self.assertIsNone(aid)
+        self.assertEqual(text, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.')
+
     def test_a_fresh_submission_is_refused_after_the_receipt_lookup(self):
         aid = self.codex()
         agents = dict(server.AGENTS)

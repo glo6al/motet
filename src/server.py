@@ -3564,6 +3564,9 @@ def officer_message_target(name, cue=False):
                     if not cursor:
                         break
         except (DirectoryError, PeerError, OSError, ValueError):
+            if continuation_snapshot() != continued:
+                # A continued chat was published while the directory was read (its page cursor went stale).
+                return None, None, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.'
             stage = officer_find(name, continued)
             if stage and all(aid in agents for aid in matches):
                 return stage, None, None
