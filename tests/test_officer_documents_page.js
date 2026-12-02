@@ -662,6 +662,28 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
  }
  await test('pending receipt restores without replay and only exact digest match replaces it',()=>localQuestionProof());
  await kills('page cannot replace a pending question on another receipt’s match',s=>s.replace("match?.id!==receipt.id||",''),localQuestionProof);
+ async function inFlightQuestionProof(mutate=x=>x){
+  const s=snapshot();
+  s.draft=draft();
+  const h=await harness({state:s,mutate}).mount();
+  const failures=log=>log.querySelectorAll('.workspace-attachments-send-failure');
+  h.input.value='A fictional question in flight';h.controller.send();await tick();
+  assert.match(h.log.textContent,/A fictional question in flight.*Attached to this question.*You to Motet/s);
+  assert.equal(failures(h.log).length,0,'no failure card while this tab is still sending');
+  assert.doesNotMatch(h.log.textContent,/did not hear whether this question was recorded|Not confirmed/);
+  assert.equal(h.controller.fileSending(),true,'the Thinking line shows while the send runs');
+  const lost=h.clients[0].snapshot();lost.busy=false;lost.uncertain=true;
+  await h.resolve('send',lost);
+  assert.equal(h.controller.fileSending(),false);
+  assert.equal(failures(h.log).length,1,'a send that ends uncertain still shows the card');
+  assert.match(h.log.textContent,/Not confirmed.*did not hear whether this question was recorded/s);
+  const reload=await harness({state:lost,pendingState:h.journal.snapshot().receipt,mutate}).mount();
+  assert.equal(reload.controller.fileSending(),false);
+  assert.equal(failures(reload.log).length,1,'a reload with an unmatched receipt still shows the card');
+ }
+ await test('a file question still sending waits with the Thinking line and no failure card',()=>inFlightQuestionProof());
+ await kills('page shows the failure card while its own send is running',s=>s.replace('if(sendingOwn())add(','if(false)add('),inFlightQuestionProof);
+ await kills('a finished send cannot keep the waiting state',s=>s.replace("pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&","pendingAttempt&&"),inFlightQuestionProof);
  await test('verified no-dispatch outcome keeps a local question outside the editable draft',async()=>{
   const h=await harness().mount();selectRetained(h);
   h.input.value='A fictional question whose earlier answers changed';h.controller.send();

@@ -5978,7 +5978,7 @@ $('#recipient').onkeydown=e=>e.stopPropagation();
 ofIn.addEventListener('input',cuDraftSave);
 $('#compactDesk').addEventListener('pointerdown',()=>{moved=false;drop()});
 $('#compactDesk').addEventListener('scroll',()=>{if(focus&&A[focus]){A[focus].dirty=true;render()}},{passive:true});
-function ofProgressPaint(follow=false){const p=$('#ofProgress'),c=OF.pending?.history,show=OF.busy&&OFUI.recipient==='watch'&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null),bottom=follow||cuScrollSnapshot().near;p.hidden=!show;txt(p,'Thinking');if(p!==ofLog.lastElementChild)ofLog.append(p);if(show&&bottom)ofScrollToLatest()}
+function ofProgressPaint(follow=false){const p=$('#ofProgress'),c=OF.pending?.history,show=OFUI.recipient==='watch'&&(OF.busy&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null)||typeof workspaceLiveDocumentsSending==='function'&&workspaceLiveDocumentsSending()),bottom=follow||cuScrollSnapshot().near;p.hidden=!show;txt(p,'Thinking');if(p!==ofLog.lastElementChild)ofLog.append(p);if(show&&bottom)ofScrollToLatest()}
 function ofStatus(t){txt(ofSt,t);if(typeof WORKSPACE!=='undefined'&&WORKSPACE){const lamp=$('#ofB .lamp');lamp.setAttribute('aria-label',t);lamp.title=t}ofProgressPaint();if(typeof workspaceSettingsStatus==='function')workspaceSettingsStatus()}
 function ofStand(n,who,maybe){const sure=n===0?(order.length?'no confirmed request':''):n===1&&who?(who.name||'an agent')+' is waiting on you':n+' agents are waiting on you'; txt(ofLine,sure+(maybe&&sure?' · '+maybe+' possible':'')); ofEl.classList.toggle('need',n>0); ofEl.classList.toggle('maybe',!n&&maybe>0)}      /* the plate's one line is the room's own count, not the model's: a request the log only suggests is "possible", never absent */
 function ofAdd(cls,html,meta={},follow=false){const d=document.createElement('div'); d.className=cls; d.innerHTML=html; const id=meta.id||'ui:'+ ++CU.serial;CU.nodes.set(id,{el:d,context:meta.context||null,ts:meta.ts||0,kind:meta.kind||'watch',global:!!meta.global});cuPaint(follow);return d}
@@ -10069,7 +10069,7 @@ function createWorkspaceOfficerDocumentsController(o){
   let fileDragOverPage=false,dragExitAt=null,dragEscapeHeld=false;
   let controls=null,tray=null,content=null,dialog=null,dialogKind=null,opener=null,nestedReturn=null,modalHandle=null,scrollFrame=0,follow=false,readerIntent=null,readerTimer=0,readerGeneration=0,observer=null,paintedContent='',filesOpen=false,deletionOpen=false,removalTarget=null,pendingDialogFocus=null;
   let fileChoice=false,stagedSelection=false,keptFiles=[],trayNotice='',transferredDraft=null,transferredFiles=new Set(),composerDefaults=null,routeChoice=null,routeChoiceNote=null,eligibilityNotice=null;
-  let fileRows=[],pendingAttempt=null,pendingReady=false,pendingError=null,journal=null,journalStarted=false,journalPaused=false;
+  let fileRows=[],pendingAttempt=null,ownSend=null,pendingReady=false,pendingError=null,journal=null,journalStarted=false,journalPaused=false;
   let composerId=0;
   const resolvedTimes=new Map(),localNotAsked=new Map();
   const resumeHolds=new Map(),cancelHeld=new Set(),listeners=[],now=o.now||Date.now,later=o.setTimeout||setTimeout,cancelTimer=o.clearTimeout||clearTimeout;
@@ -10093,11 +10093,14 @@ function createWorkspaceOfficerDocumentsController(o){
     pendingAttempt=state.receipt;
     pendingReady=state.status==='ready';
     pendingError=state.error;
+    // A receipt written during this tab's send belongs to that send until it returns.
+    if(pendingAttempt&&before?.id!==pendingAttempt.id&&operation?.name==='send')ownSend={stamp:operation.stamp,id:pendingAttempt.id};
     const matched=correlatedPendingId(before,snapshot);
     if(matched)resolvedTimes.set(matched,{id:before.id,submittedAt:before.submittedAt});
     if(pendingAttempt&&before?.id!==pendingAttempt.id&&(fileChoice||stagedSelection)&&operation?.name!=='send')fileChoice=true;
     if(current())paint();
   }
+  function sendingOwn(){return !!(pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&ownSend.id===pendingAttempt.id)}
   function startJournal(){
     if(journalStarted&&!journalPaused)return;
     journalPaused=false;
@@ -10583,7 +10586,7 @@ function createWorkspaceOfficerDocumentsController(o){
       if(!o.renderConversation){content.setAttribute('aria-label','Motet document conversation');log.append(content);}
       if(o.ResizeObserver){observer=new o.ResizeObserver(followPaint);observer.observe(log);if(!o.renderConversation)observer.observe(content);}
     }
-    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
+    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,sendingOwn(),[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
     if(signature!==paintedContent){
       paintedContent=signature;
       const entries=[],previous=new Map(fileRows.map(entry=>[entry.id,entry])),history=o.historyContext?.()||{scope:'room'},scope=context.scopeId;
@@ -10613,14 +10616,18 @@ function createWorkspaceOfficerDocumentsController(o){
         if(r.question)node.append(el('span','workspace-attachments-message-bubble',r.question));
         if(r.files.length)node.append(pendingFileCards(r.files));
         node.append(el('small','workspace-attachments-message-meta','You to Motet · '+asTime(r.submittedAt)));
-        node.append(el('small','workspace-attachments-message-status','Not confirmed'));
-        const note=el('div','workspace-attachments-send-failure'),again=button('Look again',lookAgain);
-        again.disabled=!!operation||!!snapshot?.busy;note.setAttribute('role','status');
-        const copy=r.phase==='execute_may_have_started'?'It may have reached Motet, and it may be charged. ':'';
-        const links=el('div','workspace-live-document-request-actions');links.append(again);
-        note.append(el('b','','Motet did not hear whether this question was recorded'),el('small','',copy+'Nothing is asked again automatically.'),links);
-        node.append(note);
-        add('request',r.id,r.submittedAt,node,[r,again.disabled]);
+        // While this tab's own send is running, the question waits like any other.
+        if(sendingOwn())add('request',r.id,r.submittedAt,node,[r,'sending']);
+        else{
+          node.append(el('small','workspace-attachments-message-status','Not confirmed'));
+          const note=el('div','workspace-attachments-send-failure'),again=button('Look again',lookAgain);
+          again.disabled=!!operation||!!snapshot?.busy;note.setAttribute('role','status');
+          const copy=r.phase==='execute_may_have_started'?'It may have reached Motet, and it may be charged. ':'';
+          const links=el('div','workspace-live-document-request-actions');links.append(again);
+          note.append(el('b','','Motet did not hear whether this question was recorded'),el('small','',copy+'Nothing is asked again automatically.'),links);
+          node.append(note);
+          add('request',r.id,r.submittedAt,node,[r,again.disabled]);
+        }
       }
       if(visible){for(const r of snapshot.requests){
       const node=el('article','workspace-attachments-message'),outcome=workspaceLiveDocumentsOutcome(r),a=snapshot.answers.find(a=>a.requestId===r.requestId&&a.id===r.answerId);
@@ -10736,7 +10743,7 @@ function createWorkspaceOfficerDocumentsController(o){
   listen(doc,'pointermove',e=>{if(e.buttons===0)leaveFileDrag()},{passive:true});
   function modelDisplay(){if(dead||!env().workspace||env().demo||env().recipient!=='watch'||env().modelBusy)return null;if(!current()||modelGateGeneration!==identity||gatePending||needsRead||!gate?.selection_available||context?.modelId!==gate.selected_model)return {label:''};const selected=gate.selected_model,file=route()==='documents';return {selected,label:({'@automatic':file?'Haiku 5.5':'Auto','claude-haiku-5-5':'Haiku 5.5'})[selected]||selected,file};}
   function modelPublished(selected,choiceChanged=false){if(!current()||env().modelBusy)return;if(!choiceChanged&&modelGateGeneration===identity&&gate?.selection_available&&context?.modelId===selected&&!needsRead&&!gatePending)return;invalidate('model');}
-  return {sync,send,suggest,escape,dragKey,chooseFiles,fileIntent:()=>current()&&route()==='documents',conversationRows:()=>current()?fileRows:[],attachmentsActive:()=>env().key===owner&&gate?.attachments_enabled===true,invalidate,lookAgain,beforePaint,modelDisplay,modelPublished,get owned(){sync();return route()==='documents'},get foreground(){return !!dialog||!!detailsKey},get state(){return snapshot},get routing(){sync();return route()},draftRestore(){sync();return route()==='documents'},dispose(){if(dead)return;retire();clearJournal();release();dead=true;for(const remove of listeners)remove();},reset(){invalidate('model');sync();}};
+  return {sync,send,suggest,escape,dragKey,chooseFiles,fileIntent:()=>current()&&route()==='documents',conversationRows:()=>current()?fileRows:[],fileSending:()=>current()&&sendingOwn(),attachmentsActive:()=>env().key===owner&&gate?.attachments_enabled===true,invalidate,lookAgain,beforePaint,modelDisplay,modelPublished,get owned(){sync();return route()==='documents'},get foreground(){return !!dialog||!!detailsKey},get state(){return snapshot},get routing(){sync();return route()},draftRestore(){sync();return route()==='documents'},dispose(){if(dead)return;retire();clearJournal();release();dead=true;for(const remove of listeners)remove();},reset(){invalidate('model');sync();}};
 }
 function workspaceLiveDocumentsController(){
   if(!WORKSPACE||DEMO)return null;if(workspaceLiveDocumentsController.current)return workspaceLiveDocumentsController.current;
@@ -10782,6 +10789,7 @@ function workspaceLiveDocumentsInvalidate(reason){workspaceLiveDocumentsControll
 function workspaceLiveDocumentsModelDisplay(){return workspaceLiveDocumentsController.current?.modelDisplay()||null}
 function workspaceLiveDocumentsModelPublished(selected,choiceChanged=false){workspaceLiveDocumentsController.current?.modelPublished(selected,choiceChanged)}
 function workspaceLiveDocumentsModel(){workspaceLiveDocumentsController.current?.reset()}
+function workspaceLiveDocumentsSending(){return workspaceLiveDocumentsController.current?.fileSending()||false}
 function workspaceLiveDocumentsForeground(){return workspaceLiveDocumentsController.current?.foreground||false}
 function workspaceLiveDocumentsEscape(e){return workspaceLiveDocumentsController.current?.escape(e)||false}
 function workspaceLiveDocumentsDragKey(e){workspaceLiveDocumentsController.current?.dragKey(e)}
