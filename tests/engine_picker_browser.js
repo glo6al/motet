@@ -65,9 +65,12 @@ for(const [name,width,height,theme,mode]of scenarios){
  // Page load in Workspace: #officer keeps fold while the composer shows Motet, and nobody opens the menu.
  // The real startup caller, ofContextPaint(), makes the read; its unrelated page helpers are fictional stubs.
  const contextPaint=html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('\nfunction cuSelectRecipient('));
+ const init=html.split('\n').find(line=>line.startsWith('function ofInit('));
  const name='desktop-load',setup=`
  const $=s=>document.querySelector(s),txt=(n,v)=>n.textContent=v,WORKSPACE=true,DEMO=false,KEY='fictional-owner',locked=false,claiming=false,OFUI={recipient:'watch',epoch:1,docked:false,scope:'room'},WSO={active:true},ofEl=$('#officer'),requests=[],labels=[];
- function cuTarget(){return null}function cuChooserClose(){}function ofSnapshot(){return {history:{scope:'room'},context:{scope:'room'}}}function ofSave(){}function ofShow(){}function ofAdd(){}function cuTurnMeta(){return {}}const OF={turns:[],busy:false},OFE={eraseEpoch:0};
+ function cuTarget(){return null}function cuChooserClose(){}function ofSnapshot(){return {history:{scope:'room'},context:{scope:'room'}}}function ofSave(){}function ofShow(){}function ofAdd(){}function cuTurnMeta(){return {}}const OF={turns:[],busy:false,loaded:false},OFE={eraseEpoch:0},restored=[];
+ function ofLoad(){restored.push('ofLoad')}function ofMessageLoad(){restored.push('ofMessageLoad')}
+ ${init}
  function cuCapabilityRefresh(){}function cuSources(){}function cuClaudeSetupPaint(){}function cuChooserPaint(){}function ofProgressPaint(){}function cuPaint(){}function ofCurrent(){return {history:{scope:'room'}}}function cuSendReason(){return ''}function ofLabel(){return ''}const A={},CU={busy:new Set()},ofIn=$('#ofIn'),focus=null;
  ${contextPaint}
  function workspaceLiveDocumentsModelDisplay(){return {selected:'@automatic',label:'Auto',file:false}}
@@ -80,7 +83,7 @@ for(const [name,width,height,theme,mode]of scenarios){
  officerModelContext();officerModelPaint();labels.push($('#ofModelButton').textContent);
  ofContextPaint();for(let i=0;i<50&&(OENGINE.loading||!OENGINE.view);i++)await new Promise(r=>setTimeout(r,0));labels.push($('#ofModelButton').textContent);
  ofContextPaint();await new Promise(r=>setTimeout(r,0));
- report({labels,requests,menuHidden:$('#ofModelMenu').hidden,folded:ofEl.classList.contains('fold'),attempted:OENGINE.attempted,polling:OENGINE.timer!==null});
+ report({labels,requests,menuHidden:$('#ofModelMenu').hidden,folded:ofEl.classList.contains('fold'),attempted:OENGINE.attempted,polling:OENGINE.timer!==null,restored});
  }catch(e){report({error:e.stack});}})();
  `;
  const file=path.join(dir,name+'.html');fs.writeFileSync(file,fixture.replace('</body>','<script>'+setup+'</script></body>'));
@@ -90,7 +93,7 @@ for(const [name,width,height,theme,mode]of scenarios){
  assert.notEqual(data.labels[0],'Auto','the API name never stands in before the saved choice is read');
  assert.deepEqual(data.requests,['/officer/engines'],'the load path reads the saved choice once, without a click, as the docked box does');
  assert.equal(data.labels[1],'Orbit Deep','the button reads the picked plan model');
- assert.equal(data.menuHidden,true);assert.equal(data.folded,true);assert.equal(data.attempted,true);assert.equal(data.polling,false,'a running plan schedules no polling, as in the docked box');
+ assert.equal(data.menuHidden,true);assert.equal(data.folded,true);assert.equal(data.attempted,true);assert.equal(data.polling,false,'a running plan schedules no polling, as in the docked box');assert.deepEqual(data.restored,['ofLoad','ofMessageLoad'],'startup goes through ofInit once, as the docked box does');
  count++;console.log('ok browser '+name+' '+JSON.stringify(data));
 }
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));

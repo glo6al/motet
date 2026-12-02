@@ -4299,25 +4299,38 @@ async function motetScrollChecks(){
   console.log('ok Motet stage and page follow delayed saved conversation restores and owner sends, and preserve reading position');
 }
 motetScrollChecks().catch(error=>{console.error(error);process.exitCode=1});
-/* A held answer that arrives before the box has opened (the Workspace load read) must not save over the day. */
+/* Workspace starts up as an opened docked box does: the real ofContextPaint() calls the real ofInit(), whose engine read
+   may bring a held answer. The saved conversation must be restored first, so the day is never saved over. */
 async function heldAnswerOnLoadChecks(mutate=x=>x){
   const storage=new Map(),h=quietRelayHarness(x=>x,storage),{c}=h;
-  c.OF.loaded=false;c.OF.turns=[];delete c.OF.day;
+  c.OF.loaded=false;c.OF.turns=[];delete c.OF.day;c.WSO.active=true;c.OFUI.recipient='watch';c.OFUI.docked=false;c.ofEl.classList.add('fold');
   const saved=[{role:'user',content:'Fictional earlier question',context:{scope:'room'}},{role:'assistant',content:'Fictional earlier answer',context:{scope:'room'}}];
   storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:saved}));
-  c.fetch=()=>new Promise(()=>{});
-  Object.assign(c,{OENGINE:{pending:null},A:{},OFE:{eraseEpoch:0},ofAcceptEvidence:async r=>r,ofSnapshot:scope=>({history:{scope:scope||'room'},context:{scope:scope||'room'}})});
-  const piece=name=>{const a=html.indexOf('function '+name+'('),b=html.indexOf('\nfunction ',a+10);return html.slice(a,b)};
-  vm.runInContext(piece('ofEnsureLoaded')+'\n'+mutate('async '+piece('officerEngineAnswer')),c);
-  await c.officerEngineAnswer({text:'Fictional held answer',context:{scope:'room'},request_id:'fictional-held'},c.KEY);
+  const engines={generation:1,pending_question:false,choice:{source:'north',model:'n1',display_name:'Orbit',effort:null},
+    sources:{north:{state:'running',reason:'',models:[{id:'n1',display_name:'Orbit',efforts:[],default_effort:null}]}},
+    answer:{text:'Fictional held answer',context:{scope:'room'},request_id:'fictional-held'}};
+  const reads=[];
+  c.fetch=async(path,options)=>{reads.push(path);if(path==='/officer/engines')return {ok:true,json:async()=>JSON.parse(JSON.stringify(engines))};return new Promise(()=>{})};
+  Object.assign(c,{OFE:{eraseEpoch:0},document:Object.assign(c.document,{hidden:false}),
+    txt:(n,v)=>{n.textContent=v},cuCapabilityRefresh(){},cuSources(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSendReason:()=>'',officerEngineStopped:()=>false,officerEngineBlocksAsk:()=>false,cuChooserClose(){},
+    officerModelContext(){},officerModelPaint(){},officerEngineSchedule(){},officerEngineCancelHover(){},workspaceSettingsModelOwned:()=>false,OMODEL:{saving:false,selected:''}});
+  const piece=name=>{const a=html.search(new RegExp('(?:async )?function '+name+'\\(')),b=html.indexOf('\nfunction ',a+12),d=html.indexOf('\nasync function ',a+12),e=Math.min(...[b,d].filter(x=>x>a));return html.slice(a,e)};
+  const source=[html.split('\n').find(l=>l.startsWith('const OENGINE=')),...['officerModelVisible','officerEngineContext','officerEngineValue','officerEngineRead','officerEngineResponse','officerEngineApply','officerEngineAnswer','ofContextPaint'].map(piece)].join('\n');
+  vm.runInContext(mutate(source),c);
+  c.ofContextPaint();
+  for(let i=0;i<20&&vm.runInContext('!OENGINE.view',c);i++)await new Promise(r=>setImmediate(r));
+  for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));
   const contents=t=>Array.from(t,x=>x.content);
+  assert.deepEqual(reads.filter(p=>p==='/officer/engines'),['/officer/engines'],'one startup read');
+  assert.equal(c.OF.loaded,true,'startup went through ofInit');
   assert.deepEqual(contents(c.OF.turns),['Fictional earlier question','Fictional earlier answer','Fictional held answer'],'earlier turns are restored before the held answer is added');
   const stored=JSON.parse(storage.get('liveRoomShift'));
   assert.equal(stored.day,new Date().toDateString());
   assert.deepEqual(contents(stored.turns),['Fictional earlier question','Fictional earlier answer','Fictional held answer'],'the saved day keeps the earlier turns and the answer');
-  c.ofInit();assert.equal(c.OF.turns.length,3,'opening the box later does not restore the day a second time');
+  c.ofContextPaint();await new Promise(r=>setImmediate(r));
+  assert.equal(reads.filter(p=>p==='/officer/engines').length,1,'no second startup read');
 }
-heldAnswerOnLoadChecks().then(()=>assert.rejects(()=>heldAnswerOnLoadChecks(code=>code.replace("if(typeof ofEnsureLoaded==='function')ofEnsureLoaded();",'')))).then(()=>console.log('ok a held answer on the Workspace load read keeps the saved conversation; one causal mutation')).catch(error=>{console.error(error);process.exitCode=1});
+heldAnswerOnLoadChecks().then(()=>assert.rejects(()=>heldAnswerOnLoadChecks(code=>code.replace("if(typeof WSO!=='undefined'&&WSO.active&&OFUI.recipient==='watch'&&!OF.loaded)ofInit();else ","")))).then(()=>console.log('ok Workspace startup follows ofInit: a held answer on the first read keeps the saved conversation; one causal mutation')).catch(error=>{console.error(error);process.exitCode=1});
 async function quietControlChecks(mutate=x=>x){
   const h=quietRelayHarness(mutate),r={...control,instruction:'',created:1800000000};h.c.focus=r.agent;h.c.A[r.agent]={id:r.agent,name:'Atlas',story:[],q:[]};h.c.OFUI={recipient:'agent',scope:'station',epoch:1,docked:true};
   h.ofControlMerge([r]);const record=h.OFM.controls.get(r.request_id),row=h.c.CU.nodes.get('control:'+r.request_id),el=record.el;assert.equal(row.el,el);assert.equal(row.ts,r.created);assert.equal(el.hidden,false);assert.match(el.innerHTML,/You interrupted this turn · clock 1800000000/);assert.doesNotMatch(el.innerHTML,/Historical control|remains paused|<b>|class="draft"/);
