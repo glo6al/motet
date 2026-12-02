@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — 2026-12-01
+## 0.3.0 — 2026-12-02
 
 - **Motet runs on your own plans.** Motet's answers can run on your Claude or ChatGPT subscription instead of the paid API, with the same source checks and erasure rules as before. Each engine is signed in separately, and Motet offers it only its own read-only tools.
 - On a Claude or ChatGPT plan, asking Motet to message, steer or stop an agent works as before. The message check still uses your Anthropic API key.
@@ -16,6 +16,12 @@
 - When Motet turns a request down, it now reads the request first, so on Windows the sender gets the refusal instead of a dropped connection.
 - Sending a file to a Claude chat is no longer refused now and then while Motet refreshes its list of chats.
 - When Motet shuts down, Memory gets up to 30 seconds to save what it was writing, instead of 2.
+- In the Workspace layout, the model button shows your plan right after a page load, without a click.
+- A question about a file no longer flashes a "did not hear whether this question was recorded" box while it is being sent.
+- **A continued chat is one chat.** When a long Claude chat continues into a new transcript, Motet counts it as one chat. Messaging it by name no longer asks which one, and its old transcript can't be messaged.
+- When an agent can't take a message, Motet says why in one sentence, without chat IDs. Nothing is sent then.
+- Steering a Claude chat delivers your words as an ordinary message.
+- **Known limit.** A Claude chat receives Motet messages only while it is working inside its project folder, judged by where it last ran a command. A chat working in another folder, such as its own scratch folder, is refused, and Motet's reply does not yet say that the folder is the reason. A fix is planned.
 
 ## 0.2.0 — 2026-11-29
 
