@@ -738,7 +738,27 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
  await kills('the question vanishes when another tab clears its receipt mid-send',s=>s.replace(':keptAttempt();',':null;'),clearedMidSendProof);
  await kills('page claims any receipt seen during its own send',s=>s.replace("ownSend={stamp:operation.stamp,id:record.id,receipt:record};","").replace("unclaimed={stamp:operation.stamp,id:pendingAttempt.id};","ownSend={stamp:operation.stamp,id:pendingAttempt.id,receipt:pendingAttempt};"),otherTabReceiptProof);
  await kills('page shows the failure card while its own send is running',s=>s.replace('if(sendingOwn()&&r.id===ownSend.id)add(','if(false)add('),inFlightQuestionProof);
- await kills('a finished send cannot keep the waiting state',s=>s.replace("function sendingOwn(){return !!(operation?.name==='send'&&ownSend?.stamp===operation.stamp)}","function sendingOwn(){return !!ownSend}"),inFlightQuestionProof);
+ // Memory probe: with sendingOwn() reduced to "a captured receipt is still held", the page shows
+ // Thinking only while this tab still holds the receipt, so these checks see whether it is let go.
+ const holdsReceipt=s=>s.replace("function sendingOwn(){return !!(operation?.name==='send'&&ownSend?.stamp===operation.stamp)}","function sendingOwn(){return !!ownSend}");
+ async function releasedReceiptProof(mutate=x=>x){
+  const s=snapshot();s.draft=draft();
+  const h=await harness({state:s,mutate:code=>mutate(holdsReceipt(code))}).mount();
+  h.input.value='A fictional question to let go of';h.controller.send();await tick();
+  assert.equal(h.controller.fileSending(),true);
+  const done=h.clients[0].snapshot();done.busy=false;done.uncertain=true;
+  await h.resolve('send',done);
+  assert.equal(h.controller.fileSending(),false,'the captured question is let go when its send ends');
+  const again=await harness({state:snapshot(),mutate:code=>mutate(holdsReceipt(code))}).mount();
+  const s2=again.clients[0].snapshot();s2.draft=draft();await again.emit(s2);
+  again.input.value='A fictional question before a lock';again.controller.send();await tick();
+  assert.equal(again.controller.fileSending(),true);
+  again.controller.invalidate('view');
+  assert.equal(again.controller.fileSending(),false,'a lock, owner or scope change lets go of it at once');
+ }
+ await test('a captured file question is not kept after its send ends or the view is reset',()=>releasedReceiptProof());
+ await kills('the captured question is kept after the send ends',s=>s.replace("if(operation?.stamp===stamp&&operation.name==='send'){ownSend=null;unclaimed=null;}",''),releasedReceiptProof);
+ await kills('the captured question is kept after the view is reset',s=>s.replace('function invalidateView(resetRevision=true){view++;ownSend=null;unclaimed=null;','function invalidateView(resetRevision=true){view++;'),releasedReceiptProof);
  await test('verified no-dispatch outcome keeps a local question outside the editable draft',async()=>{
   const h=await harness().mount();selectRetained(h);
   h.input.value='A fictional question whose earlier answers changed';h.controller.send();

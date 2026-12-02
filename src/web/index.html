@@ -5907,6 +5907,8 @@ async function officerEnginePost(path,body,restore=false){
   }
 }
 async function officerEngineAnswer(answer,key){
+  // Any read can bring a held answer, including the Workspace load read before the box has opened.
+  if(typeof ofEnsureLoaded==='function')ofEnsureLoaded();
   const pending=OENGINE.pending,matched=!!pending&&!!answer.request_id&&pending.dispatchId===answer.request_id;
   const request=matched?pending:{...ofSnapshot(answer.context?.scope,answer.context?.agent,A,-1),dispatchId:answer.request_id,evidenceEpoch:OFE.eraseEpoch};
   if(matched&&!answer.engine_state)OENGINE.pending=null;
@@ -5938,6 +5940,8 @@ function cuChooserPaint(){
 }
 function ofTab(tab,interaction=true){if(interaction)OFUI.epoch++;OFUI.tab='officer';$('#officerSlot').hidden=false;}
 function ofInit(){if(typeof officerEngineRead==='function')officerEngineRead();if(OF.loaded)return;OF.loaded=true;ofLoad();ofMessageLoad()}
+/* The same one-time restore of the saved conversation, for a held answer that arrives before the box has opened. */
+function ofEnsureLoaded(){if(OF.loaded)return;OF.loaded=true;ofLoad();ofMessageLoad()}
 function ofPlace(){if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())return;if(focus&&typeof workspaceOfficerRestore==='function')workspaceOfficerRestore();if(!focus&&typeof workspaceStationRestore==='function')workspaceStationRestore();const docked=!!focus;if(docked!==OFUI.docked){OFUI.docked=docked;if(docked){$('#officerSlot').appendChild(ofEl);ofEl.classList.add('docked');ofEl.classList.remove('fold');ofInit()}else{$('#officerHome').after(ofEl);ofEl.classList.remove('docked');ofEl.classList.add('fold');$('#ofB').setAttribute('aria-expanded','false')}}ofTab(OFUI.tab,false);ofContextPaint();if(typeof workspaceOfficerLayout==='function')workspaceOfficerLayout();if(typeof workspaceStationLayout==='function')workspaceStationLayout();if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync()}
 function ofReveal(){cuSelectRecipient('watch');if(focus){deskReveal('conversation');ofTab('officer');if(STATION.compact)$('#deskR').scrollIntoView({block:'start'})}ofToggle(true)}
 function ofOwnsFocus(request){return request.epoch===OFUI.epoch&&(OFUI.recipient==='watch')&&!ofEl.classList.contains('fold')&&(document.activeElement===ofIn||document.activeElement===$('#ofSend'))}
@@ -10258,7 +10262,7 @@ function createWorkspaceOfficerDocumentsController(o){
   }
   function closeDialog(restore=false){if(!dialog)return;dialog.close?.();dialog.remove();dialog=null;dialogKind=null;modalHandle=null;previewContext=null;previewFailure=null;pendingDialogFocus=null;view++;if(restore&&current()){const visible=n=>n?.isConnected&&!n.disabled&&(!n.getClientRects||n.getClientRects().length);(visible(opener)?opener:visible(controls?.files)?controls.files:input).focus({preventScroll:true});}opener=null;}
   function clearDOM(){clearDrop();clearReaderIntent();closeDialog();for(const n of [controls?.plus,controls?.files,controls?.picker,tray,content,recipientNote,draftNotices,recovery,routeChoice,routeChoiceNote])n?.remove();recipientNote=null;draftNotices=null;recovery=null;routeChoice=null;routeChoiceNote=null;controls=null;tray=null;clearFileRows();content=null;observer?.disconnect();observer=null;if(scrollFrame)o.cancelFrame(scrollFrame);scrollFrame=0;doc.documentElement.classList.remove('workspace-live-documents');if(!o.fixtureActive()&&!doc.documentElement.classList.contains('workspace-native-attachments'))doc.documentElement.classList.remove('workspace-attachments');}
-  function invalidateView(resetRevision=true){view++;actionError=null;readingLine=null;pageAttempt=null;uploadObservations.clear();clearDrop();selectionProof=null;selectionRefusal=null;detailsKey=null;closeDialog();filesOpen=false;deletionOpen=false;removalTarget=null;clearFileRows();snapshot=null;if(resetRevision)lastRevision=-1;operation=null;cancelHeld.clear();cancelNotice=null;}
+  function invalidateView(resetRevision=true){view++;ownSend=null;unclaimed=null;actionError=null;readingLine=null;pageAttempt=null;uploadObservations.clear();clearDrop();selectionProof=null;selectionRefusal=null;detailsKey=null;closeDialog();filesOpen=false;deletionOpen=false;removalTarget=null;clearFileRows();snapshot=null;if(resetRevision)lastRevision=-1;operation=null;cancelHeld.clear();cancelNotice=null;}
   function holdDraft(){if(context&&snapshot?.draft?.files.length)resumeHolds.set(context.scopeId,snapshot.draft.id);}
   function retire(){readRecovery=false;holdDraft();pausedComposer=null;recipientPaused=false;identity++;gateAbort?.abort();gateAbort=null;gatePending=false;const old=client;client=null;invalidateView();old?.invalidate();old?.dispose();gate=null;needsRead=true;}
   function invalidate(reason='view'){
@@ -10343,7 +10347,7 @@ function createWorkspaceOfficerDocumentsController(o){
       if(currentReturn){actionError=snapshot.error?{...t,name,code:snapshot.error.code}:null;if(name==='managementPage'&&snapshot.management.complete)pageAttempt=null;if(name==='preview'&&!snapshot.preview){previewFailure={...t,handle:args[0]};}}
       if(['remove','removeUpload','refresh'].includes(name)&&currentReturn)applyFileEligibility(snapshot,true);return true;}
     catch(_){if(current(t)){actionError={...t,name,code:null};if(name==='preview')previewFailure={...t,handle:args[0]};if(name==='refresh')readRecovery=true;notice='The document operation could not be confirmed. Look again.';return false;}}
-    finally{if(current(t)&&operation?.stamp===stamp){operation=null;readingLine=null;if(snapshot)applyFileEligibility(snapshot);paint();}}
+    finally{if(operation?.stamp===stamp&&operation.name==='send'){ownSend=null;unclaimed=null;}if(current(t)&&operation?.stamp===stamp){operation=null;readingLine=null;if(snapshot)applyFileEligibility(snapshot);paint();}}
   }
   function uploadingCount(){let uploading=0;const selected=new Set();for(const u of snapshot?.uploads||[]){if(u.fileId)selected.add(u.fileId);if(u.state==='uploading')uploading++;}for(const f of snapshot?.draft?.files||[]){if(selected.has(f.id))continue;if(['uploading','receiving'].includes(f.state))uploading++;}return uploading;}
   function selectionReady(){return !(snapshot?.uploads||[]).some(u=>u.state!=='ready'||!u.fileId||!snapshot.draft?.files.some(f=>f.id===u.fileId&&f.state==='ready'))&&!(snapshot?.draft?.files||[]).some(f=>f.state!=='ready');}
