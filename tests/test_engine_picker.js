@@ -255,6 +255,15 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   event.fn({target:h.doc});event.fn({target:h.doc});assert.equal(h.frames.length,1);
   h.frames.shift()();event.fn({target:h.doc});assert.equal(h.frames.length,1);
  });
+ // Page load in Workspace: the composer shows Motet while #officer stays folded.
+ const workspaceLoad=async(mutate)=>{const h=harness({mutate});Object.assign(h.ctx.OFUI,{docked:false});h.ctx.WSO.active=true;h.node('#officer').classList.add('fold');h.ctx.workspaceLiveDocumentsModelDisplay=()=>({selected:'@automatic',label:'Auto',file:false});
+  h.api.officerModelPaint();assert.notEqual(h.node('#ofModelButton').textContent,'Auto','the API name never stands in before the saved choice is read');
+  const read=h.api.officerEngineRead();assert.equal(h.requests.length,1,'the load path reads the saved choice without a click');assert.equal(h.requests[0].url,'/officer/engines');
+  h.answer(h.requests[0],catalog());await read;return h;};
+ await test('a Workspace page load shows the picked plan without opening the menu',async()=>{const h=await workspaceLoad();assert(h.node('#ofModelMenu').hidden);assert.equal(h.node('#ofModelButton').textContent,'Orbit Deep');
+  await h.api.officerEngineRead();assert.equal(h.requests.length,1,'no second read and no polling while the plan runs');assert.equal(h.timers.size,0);
+  for(const edit of [s=>s.replace("OFUI.docked||typeof WSO!=='undefined'&&WSO.active||","OFUI.docked||"),s=>s.replace("if(typeof OENGINE!=='undefined'&&!DEMO&&(OENGINE.key!==KEY||!OENGINE.view&&!OENGINE.failures))return '';","")]){assert.notEqual(edit(block),block);await assert.rejects(()=>workspaceLoad(edit));}});
+ await test('a failed engine read keeps the existing API fallback',async()=>{const h=harness();h.ctx.workspaceLiveDocumentsModelDisplay=()=>({selected:'@automatic',label:'Auto',file:false});const read=h.api.officerEngineRead();h.requests[0].resolve({ok:false,status:503,json:async()=>({})});await read;assert.equal(h.node('#ofModelButton').textContent,'Auto');});
  await test('no model names or fixed effort lists are compiled into the picker',()=>{assert(!/Opus|Sonnet|Haiku|Fable|GPT-|\['low'|\['Low'|Extra high|xhigh|ultra/.test(block));assert(!/Applies to the next Motet question|Choose the model for Motet|subscription|ready badge/i.test(block));assert(html.includes('width:280px'));assert(html.includes('@media(max-width:599px)'));assert(html.includes('--model-spin:#2459d6'));assert(html.includes('--model-spin:#91b3ff'));});
  // Causal checks run altered source in a separate VM, never change the working page.
  await test('semantic mutations break selected promotion, stopped detection and phone replacement',async()=>{for(const [edit,proof]of [
