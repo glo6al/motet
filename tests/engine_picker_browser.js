@@ -71,7 +71,7 @@ for(const [name,width,height,theme,mode]of scenarios){
  function cuCapabilityRefresh(){}function cuSources(){}function cuClaudeSetupPaint(){}function cuChooserPaint(){}function ofProgressPaint(){}function cuPaint(){}function ofCurrent(){return {history:{scope:'room'}}}function cuSendReason(){return ''}function ofLabel(){return ''}const A={},CU={busy:new Set()},ofIn=$('#ofIn'),focus=null;
  ${contextPaint}
  function workspaceLiveDocumentsModelDisplay(){return {selected:'@automatic',label:'Auto',file:false}}
- window.fetch=url=>{requests.push(url);if(url!=='/officer/engines')return Promise.reject(Error('Offline fixture: no other requests'));return Promise.resolve(new Response(JSON.stringify(${JSON.stringify(catalog())})))};
+ window.fetch=url=>{requests.push(url);if(url!=='/officer/engines?catalog=1')return Promise.reject(Error('Offline fixture: no other requests'));return Promise.resolve(new Response(JSON.stringify(${JSON.stringify(catalog())})))};
  ${block}
  ${bindings}
  const report=value=>{const out=document.createElement('pre');out.id='picker-test-result';out.textContent=JSON.stringify(value);out.hidden=true;document.body.append(out)};
@@ -88,7 +88,7 @@ for(const [name,width,height,theme,mode]of scenarios){
  const result=spawnSync(chrome,args,{encoding:'utf8',timeout:25000,maxBuffer:5*1024*1024});if(result.error)throw result.error;assert.equal(result.status,0,'Chromium stopped: '+result.signal+' '+result.stderr.slice(-1000));
  const raw=result.stdout.match(/<pre id="picker-test-result"[^>]*>(.*?)<\/pre>/s)?.[1];assert(raw,'browser load result missing: '+result.stderr.slice(-1000));const data=JSON.parse(raw.replaceAll('&quot;','"').replaceAll('&amp;','&').replaceAll('&lt;','<').replaceAll('&gt;','>'));assert(!data.error,data.error);
  assert.notEqual(data.labels[0],'Auto','the API name never stands in before the saved choice is read');
- assert.deepEqual(data.requests,['/officer/engines'],'the load path reads the saved choice once, without a click');
+ assert.deepEqual(data.requests,['/officer/engines?catalog=1'],'the load path reads the saved choice once, catalog only, without a click');
  assert.equal(data.labels[1],'Orbit Deep','the button reads the picked plan model');
  assert.equal(data.menuHidden,true);assert.equal(data.folded,true);assert.equal(data.attempted,true);assert.equal(data.polling,false,'the load read schedules no polling');
  count++;console.log('ok browser '+name+' '+JSON.stringify(data));

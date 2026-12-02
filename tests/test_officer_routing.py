@@ -429,7 +429,8 @@ class RoutingTests(unittest.TestCase):
                     self.directory_target(aid=aid, capability=capability,
                                           reason='' if capability == 'reachable' else 'No compatible live chat is connected.')
                 server.AGENTS.clear()
-                self.assertEqual(server.officer_message_target('Aster'), (live_id, 'b' * 64, None))
+                self.assertEqual(server.officer_message_target('Aster', cue=True), (live_id, 'b' * 64, None))
+                self.assertIn('Which chat', server.officer_message_target('Aster')[2], 'controls keep the question')
         rid = str(uuid.uuid4())
         result = server.officer_dispatch('Ask Aster for progress', rid, self.relay)
         self.assertNotIn('Which chat', result.get('text', ''))
@@ -442,7 +443,7 @@ class RoutingTests(unittest.TestCase):
     def test_stage_agent_wins_over_same_name_chat_that_cannot_receive(self):
         self.directory_target(aid='c:' + str(uuid.uuid4()), capability='unavailable',
                               reason='No compatible live chat is connected.')
-        self.assertEqual(server.officer_message_target('Aster'), (self.aid, None, None))
+        self.assertEqual(server.officer_message_target('Aster', cue=True), (self.aid, None, None))
         result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
         self.assertNotIn('Which chat', result.get('text', ''))
         self.assertEqual([row['agent'] for row in self.store._rows()], [self.aid])
@@ -459,6 +460,23 @@ class RoutingTests(unittest.TestCase):
         self.assertIn('Which chat', result['text'])
         send.assert_not_called()
         self.assertEqual(self.store._rows(), [])
+
+    def test_same_name_steer_and_interrupt_still_ask_which_chat(self):
+        # The stage agent can receive; a same-name directory chat can't. Only a cue may skip it.
+        gone = self.directory_target(aid='c:' + str(uuid.uuid4()), capability='unavailable',
+                                     reason='No compatible live chat is connected.')
+        for tool in ('steer_agent', 'interrupt_agent'):
+            with self.subTest(tool=tool):
+                def model(body, **kw):
+                    return {'content': [{'type': 'tool_use', 'name': tool,
+                                         'input': {'agent': 'Aster', 'instruction': 'Focus on tests'}}]}, ''
+                with patch.object(self.store, 'submit_control') as control:
+                    result = server.officer_dispatch('Ask Aster to stop', str(uuid.uuid4()), model)
+                self.assertIn('Which chat', result['text'])
+                self.assertIn(self.aid, result['text'])
+                self.assertIn(gone['agent_id'], result['text'])
+                control.assert_not_called()
+        self.assertEqual(self.store._controls(), [])
 
     def test_same_name_question_lists_only_chats_that_can_receive(self):
         server.AGENTS.clear()

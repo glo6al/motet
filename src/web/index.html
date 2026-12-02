@@ -5823,13 +5823,14 @@ function officerEngineSchedule(){
   OENGINE.timer=setTimeout(()=>{OENGINE.timer=null;officerEngineRead(true)},delay);
 }
 async function officerEngineRead(force=false){
-  officerEngineContext();if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
-  // A load read for the folded Workspace composer is one-shot; it starts no state polling.
+  officerEngineContext();if(force)OENGINE.quiet=false;if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
+  // A load read for the folded Workspace composer is one-shot: it starts no state polling and
+  // reads the catalog only, leaving any held answer for the tab that is waiting for it.
   OENGINE.quiet=!force&&typeof WSO!=='undefined'&&WSO.active&&!OFUI.docked&&ofEl.classList.contains('fold');
   OENGINE.attempted=true;OENGINE.loading=true;officerEngineSchedule();
   const token=++OENGINE.token,key=KEY;
   try{
-    const r=await fetch('/officer/engines',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(20000)});
+    const r=await fetch(OENGINE.quiet?'/officer/engines?catalog=1':'/officer/engines',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(20000)});
     if(!r.ok)throw Error('Engine list unavailable.');
     const v=await officerEngineResponse(r,token,key);
     if(!v)return;
@@ -10099,13 +10100,18 @@ function createWorkspaceOfficerDocumentsController(o){
     pendingError=state.error;
     // A new receipt seen during this tab's send waits for that send to claim it or finish.
     if(pendingAttempt&&before?.id!==pendingAttempt.id&&operation?.name==='send')unclaimed={stamp:operation.stamp,id:pendingAttempt.id};
+    if(ownSend&&pendingAttempt?.id===ownSend.id)ownSend.receipt=pendingAttempt;
     const matched=correlatedPendingId(before,snapshot);
     if(matched)resolvedTimes.set(matched,{id:before.id,submittedAt:before.submittedAt});
     if(pendingAttempt&&before?.id!==pendingAttempt.id&&(fileChoice||stagedSelection)&&operation?.name!=='send')fileChoice=true;
     if(current())paint();
   }
-  function sendingOwn(){return !!(pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&ownSend.id===pendingAttempt.id)}
-  function receiptUnclaimed(){return !!(pendingAttempt&&operation?.name==='send'&&!sendingOwn()&&unclaimed?.stamp===operation.stamp&&unclaimed.id===pendingAttempt.id)}
+  // This tab's send captured a receipt and has not returned yet.
+  function sendingOwn(){return !!(operation?.name==='send'&&ownSend?.stamp===operation.stamp)}
+  function receiptUnclaimed(){return !!(pendingAttempt&&operation?.name==='send'&&ownSend?.id!==pendingAttempt.id&&unclaimed?.stamp===operation.stamp&&unclaimed.id===pendingAttempt.id)}
+  // If another tab settles and clears this tab's receipt mid-send, keep showing the question until
+  // its request is listed or the send returns.
+  function keptAttempt(){const r=ownSend?.receipt;return sendingOwn()&&pendingAttempt?.id!==ownSend.id&&!(r.requestId&&snapshot?.requests.some(q=>q.requestId===r.requestId))?r:null}
   function startJournal(){
     if(journalStarted&&!journalPaused)return;
     journalPaused=false;
@@ -10142,7 +10148,7 @@ function createWorkspaceOfficerDocumentsController(o){
   function onCaptured(record){
     // The client calls this only after durable capture returns, before any mutation.
     if(!current()||operation?.name!=='send'||record.id!==pendingAttempt?.id)return false;
-    ownSend={stamp:operation.stamp,id:record.id};
+    ownSend={stamp:operation.stamp,id:record.id,receipt:record};
     transferredDraft=record.draftId;transferredFiles=new Set(record.files.map(f=>f.id));fileChoice=false;keptFiles=[];trayNotice='';stagedSelection=false;pendingSelection=false;
     eligibilityNotice=null;input.value='';editGeneration++;composerId++;o.clearOrdinaryDraft?.();
     paint();
@@ -10592,7 +10598,7 @@ function createWorkspaceOfficerDocumentsController(o){
       if(!o.renderConversation){content.setAttribute('aria-label','Motet document conversation');log.append(content);}
       if(o.ResizeObserver){observer=new o.ResizeObserver(followPaint);observer.observe(log);if(!o.renderConversation)observer.observe(content);}
     }
-    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,sendingOwn(),receiptUnclaimed(),[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
+    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,sendingOwn(),receiptUnclaimed(),keptAttempt()?.id,[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
     if(signature!==paintedContent){
       paintedContent=signature;
       const entries=[],previous=new Map(fileRows.map(entry=>[entry.id,entry])),history=o.historyContext?.()||{scope:'room'},scope=context.scopeId;
@@ -10617,13 +10623,14 @@ function createWorkspaceOfficerDocumentsController(o){
         node.append(note);
         add('request',r.id,r.submittedAt,node,r.id);
       }
-      if(pendingAttempt&&!pendingId&&!localNotAsked.has(pendingAttempt.id)&&!receiptUnclaimed()){
-        const r=pendingAttempt,node=el('article','workspace-attachments-message');
+      const shownAttempt=pendingAttempt&&!pendingId&&!receiptUnclaimed()?pendingAttempt:keptAttempt();
+      if(shownAttempt&&!localNotAsked.has(shownAttempt.id)){
+        const r=shownAttempt,node=el('article','workspace-attachments-message');
         if(r.question)node.append(el('span','workspace-attachments-message-bubble',r.question));
         if(r.files.length)node.append(pendingFileCards(r.files));
         node.append(el('small','workspace-attachments-message-meta','You to Motet · '+asTime(r.submittedAt)));
         // While this tab's own send is running, the question waits like any other.
-        if(sendingOwn())add('request',r.id,r.submittedAt,node,[r,'sending']);
+        if(sendingOwn()&&r.id===ownSend.id)add('request',r.id,r.submittedAt,node,[r,'sending']);
         else{
           node.append(el('small','workspace-attachments-message-status','Not confirmed'));
           const note=el('div','workspace-attachments-send-failure'),again=button('Look again',lookAgain);

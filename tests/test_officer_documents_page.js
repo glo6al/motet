@@ -708,9 +708,37 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
   assert.equal(failures(h.log).length,1,'once this tab’s send ends, the unmatched receipt shows the recovery card');
  }
  await test('a receipt this tab’s send did not capture is never drawn as this tab’s waiting question',()=>otherTabReceiptProof());
- await kills('page claims any receipt seen during its own send',s=>s.replace("ownSend={stamp:operation.stamp,id:record.id};","").replace("unclaimed={stamp:operation.stamp,id:pendingAttempt.id};","ownSend={stamp:operation.stamp,id:pendingAttempt.id};"),otherTabReceiptProof);
- await kills('page shows the failure card while its own send is running',s=>s.replace('if(sendingOwn())add(','if(false)add('),inFlightQuestionProof);
- await kills('a finished send cannot keep the waiting state',s=>s.replace("pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&ownSend.id===pendingAttempt.id","pendingAttempt&&ownSend?.id===pendingAttempt.id"),inFlightQuestionProof);
+ async function clearedMidSendProof(mutate=x=>x){
+  const s=snapshot();
+  s.draft=draft();
+  const h=await harness({state:s,mutate}).mount();
+  const failures=log=>log.querySelectorAll('.workspace-attachments-send-failure');
+  h.input.value='A fictional question settled elsewhere';h.controller.send();await tick();
+  const captured=h.journal.snapshot().receipt;
+  // Another tab confirms this receipt and clears it from the shared journal before this send returns.
+  h.publishReceipt(null);await tick();
+  assert.match(h.log.textContent,/A fictional question settled elsewhere/,'the question stays while its own send runs');
+  assert.equal(h.controller.fileSending(),true,'Thinking stays too');
+  assert.equal(thinkingShown(h),true);
+  assert.equal(failures(h.log).length,0);
+  // Once its request is listed, the request row takes over and the question is shown once.
+  const preparedId='c'.repeat(32);
+  h.publishReceipt({...captured,phase:'prepare_may_have_started',requestId:preparedId});h.publishReceipt(null);await tick();
+  const listed=h.clients[0].snapshot();listed.complete=true;
+  listed.requests.push({...request(),requestId:preparedId,draftId:captured.draftId,answerId:null,state:'preparing',canAbandon:false,question:captured.question,createdAt:110,officerDelivery:{state:'not_sent',requestId:null}});
+  await h.emit(listed);
+  assert.equal(h.log.textContent.split(captured.question).length,2,'the listed request replaces the kept question');
+  assert.match(h.log.textContent,/A fictional question settled elsewhere.*Waiting for Motet/s,'the shown copy is the listed request');
+  const done=h.clients[0].snapshot();done.busy=false;
+  await h.resolve('send',done);
+  assert.equal(h.controller.fileSending(),false);
+  assert.equal(failures(h.log).length,0,'nothing unmatched is left for a recovery card');
+ }
+ await test('a receipt cleared by another tab mid-send keeps this tab’s question until its request is listed',()=>clearedMidSendProof());
+ await kills('the question vanishes when another tab clears its receipt mid-send',s=>s.replace(':keptAttempt();',':null;'),clearedMidSendProof);
+ await kills('page claims any receipt seen during its own send',s=>s.replace("ownSend={stamp:operation.stamp,id:record.id,receipt:record};","").replace("unclaimed={stamp:operation.stamp,id:pendingAttempt.id};","ownSend={stamp:operation.stamp,id:pendingAttempt.id,receipt:pendingAttempt};"),otherTabReceiptProof);
+ await kills('page shows the failure card while its own send is running',s=>s.replace('if(sendingOwn()&&r.id===ownSend.id)add(','if(false)add('),inFlightQuestionProof);
+ await kills('a finished send cannot keep the waiting state',s=>s.replace("function sendingOwn(){return !!(operation?.name==='send'&&ownSend?.stamp===operation.stamp)}","function sendingOwn(){return !!ownSend}"),inFlightQuestionProof);
  await test('verified no-dispatch outcome keeps a local question outside the editable draft',async()=>{
   const h=await harness().mount();selectRetained(h);
   h.input.value='A fictional question whose earlier answers changed';h.controller.send();

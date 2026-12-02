@@ -3490,8 +3490,12 @@ def officer_find(name):
     return hits[0] if len(hits) == 1 else None
 
 
-def officer_message_target(name):
-    """Resolve owner messaging against stage names and the bridge's directory."""
+def officer_message_target(name, cue=False):
+    """Resolve owner messaging against stage names and the bridge's directory.
+
+    Only a cue (a relayed question) skips same-name chats that can't receive;
+    steering and interrupting keep the question about which chat to use.
+    """
     from chat_directory import DirectoryError
     from peer_bridge import PeerError
     name = name.strip()
@@ -3534,7 +3538,7 @@ def officer_message_target(name):
             if stage and all(aid in agents for aid in matches):
                 return stage, None, None
             return None, None, 'The chat directory could not be checked; nothing was sent.'
-    if len(matches) > 1 and directory_complete:
+    if cue and len(matches) > 1 and directory_complete:
         # A same-name chat that can't receive is not a real choice. Stage agents stay.
         # An incomplete directory may still hide another chat, so it keeps the question.
         receivable = {aid: row for aid, row in matches.items()
@@ -4710,7 +4714,8 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                             if not isinstance(target, str) or not target.strip() or target not in user_text:
                                 decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.'}
                             else:
-                                aid, revision, clarification = officer_message_target(target)
+                                aid, revision, clarification = officer_message_target(
+                                    target, cue=tool['name'] == 'relay_question')
                                 if clarification:
                                     decision = {'kind': 'clarify', 'text': clarification}
                                 elif not aid:
@@ -6561,14 +6566,17 @@ class H(BaseHTTPRequestHandler):
         if ENGINES is None:
             return answer(503, {'error': 'Engines are not configured.'})
         try:
-            if method == 'GET' and self.path == '/officer/engines':
+            # ?catalog=1 is the Workspace load read: it never takes a held answer meant for a waiting tab.
+            if method == 'GET' and self.path in ('/officer/engines', '/officer/engines?catalog=1'):
+                catalog_only = self.path.endswith('?catalog=1')
                 for source in engines.SOURCES:
                     if source == 'api' or source in ENGINES.providers:
                         ENGINES.refresh(source)
                 with ENGINES.lock:
                     out = engine_view()
-                    completed = ENGINES.completed_answer
-                    ENGINES.completed_answer = None
+                    completed = None if catalog_only else ENGINES.completed_answer
+                    if not catalog_only:
+                        ENGINES.completed_answer = None
                     if completed and completed[0] == ENGINES.generation:
                         result = dict(completed[1])
                         if result.get('receipt'):
