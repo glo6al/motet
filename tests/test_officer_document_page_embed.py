@@ -77,11 +77,14 @@ class EmbedTests(unittest.TestCase):
         module = ast.parse(source.read_text())
         handler = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == 'H')
         method = next(n for n in handler.body if isinstance(n, ast.FunctionDef) and n.name == 'officer_models_http')
+        document_selection = next(n for n in module.body if isinstance(n, ast.FunctionDef)
+                                  and n.name == 'officer_document_selected_model')
         def forbidden_call(*args): raise AssertionError('No catalogue or selection mutation permitted')
         scope = {'json': json, 'OFFICER_LOCK': threading.RLock(), 'OFFICER_MODEL': 'claude-haiku-5-5',
+                 'ENGINE_CHOICE': None, 'AUTOMATIC': '@automatic',
                  'OFFICER_MODEL_ERROR': '', 'officer_catalog': forbidden_call, 'select_officer_model': forbidden_call,
                  'attachment_availability': lambda: (False, False, 'Sending files is turned off in this Motet.')}
-        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), scope)
+        exec(compile(ast.Module(body=[document_selection, method], type_ignores=[]), str(source), 'exec'), scope)
         class Request:
             path = '/officer/model-selection'
             headers = {'X-Live-Room-Key': 'fictional-owner'}
@@ -96,6 +99,18 @@ class EmbedTests(unittest.TestCase):
                                           'selection_available': True, 'attachments_enabled': False, 'documents_enabled': False,
                                           'attachments_reason': 'Sending files is turned off in this Motet.'})
         self.assertIn(('Cache-Control', 'no-store'), extra)
+        for provider in ('claude', 'codex'):
+            choice = {'source': provider, 'model': 'fictional-plan-model', 'effort': None}
+            scope['ENGINE_CHOICE'] = choice.copy()
+            scope['OFFICER_MODEL_ERROR'] = 'An earlier API selection is unavailable.'
+            code, body, extra = scope['officer_models_http'](req, 'GET')
+            self.assertEqual(code, 200)
+            value = json.loads(body)
+            self.assertEqual(value['selected_model'], '@automatic')
+            self.assertTrue(value['selection_available'])
+            self.assertFalse(value['documents_enabled'])
+            self.assertEqual(scope['ENGINE_CHOICE'], choice)
+            self.assertEqual(scope['OFFICER_MODEL'], 'claude-haiku-5-5')
         req.allowed = False
         self.assertEqual(scope['officer_models_http'](req, 'GET')[0], 403)
         self.assertEqual(scope['OFFICER_MODEL'], 'claude-haiku-5-5')
