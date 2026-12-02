@@ -492,18 +492,28 @@ class RoutingTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(self.store._rows(), [])
 
-    def test_same_name_chats_that_all_cannot_receive_keep_todays_reply(self):
+    def test_same_name_chats_that_all_cannot_receive_get_one_plain_sentence(self):
         server.AGENTS.clear()
         targets = [self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable',
                                          reason='No compatible live chat is connected.') for _ in range(2)]
         with patch.object(self.store, 'owner_action') as send, patch.object(self.store, '_send') as deliver:
             result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
-        self.assertTrue(result['text'].startswith('Which chat named "Aster" should I use: '))
+        self.assertEqual(result['text'], "Aster can't take messages right now. Nothing was sent.")
         for target in targets:
-            self.assertIn(target['agent_id'], result['text'])
+            self.assertNotIn(target['agent_id'], result['text'])
         send.assert_not_called()
         deliver.assert_not_called()
         self.assertEqual(self.store._rows(), [])
+
+    def test_the_plain_sentence_uses_the_most_recently_active_chat(self):
+        server.AGENTS.clear()
+        old = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable', reason='This chat is archived.')
+        new = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable', reason='This chat is idle.')
+        old['last_seen'], new['last_seen'] = 1700000000, 1800000000
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['text'], "Aster can't take messages right now because its chat isn't open and running. Nothing was sent.")
+        send.assert_not_called()
 
     def test_stage_name_does_not_hide_duplicate_in_directory(self):
         self.directory_target(aid='x:'+str(uuid.uuid4()))

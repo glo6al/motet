@@ -57,7 +57,7 @@ from officer_policy import AUTOMATIC, RoutingSnapshot, load_policy
 from officer_instructions import BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM, load_instructions, load_skill, skill_menu
 import continued_chats
 from officer_messaging import (MessageNotSubmitted, MessagingError, MessagingStorageUnavailable, MessagingStore,
-                               validate_question, validate_target, valid_uuid)
+                               directory_owner_unavailable, validate_question, validate_target, valid_uuid)
 from officer_capabilities import (ANSWER_CHARS, ANSWER_SCHEMA, EVIDENCE_SYSTEM, EVIDENCE_TOOLS, READ_NAMES, EvidenceAliases, parse_answer,
                                   live_view as officer_live_projection, sign_receipt, verify_receipt, authenticate_receipt, receipt_refs, record_fingerprint)
 from officer_evidence import EvidenceService
@@ -3577,8 +3577,11 @@ def officer_message_target(name, cue=False):
             # A continued chat that can't receive now is still the chat the owner may mean: never pick another.
             return None, None, (name[:120] + " can't take messages right now, and another chat has the same name. "
                                 'Nothing was sent.')
-        if receivable:
-            matches = receivable
+        if not receivable:
+            # Not one of them can receive: say so plainly, for the most recently active, with no chat IDs.
+            latest = max(matches.values(), key=lambda row: row.get('last_seen') if type(row.get('last_seen')) in (int, float) else 0)
+            return None, None, directory_owner_unavailable(dict(latest, name=name[:120]))
+        matches = receivable
     if len(matches) > 1:
         choices = []
         for row in list(matches.values())[:5]:
