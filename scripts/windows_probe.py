@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -250,7 +251,7 @@ def run(cmd, timeout=10):
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             creationflags=flags)
+                             creationflags=flags, start_new_session=os.name != 'nt')
     except Exception as e:
         return None, 'error: %s' % type(e).__name__
     box = []
@@ -276,7 +277,7 @@ def run(cmd, timeout=10):
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=5, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             else:
-                p.kill()
+                os.killpg(p.pid, signal.SIGKILL)
         except Exception:
             pass
         t.join(2)

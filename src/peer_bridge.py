@@ -550,6 +550,8 @@ def handle_http(handler, bridge):
     """Dedicated peer routes; no owner key accepted, and proof binds this socket."""
     handler.connection.settimeout(10)
     route = handler.path
+    body_limit = 1024 if route == '/peer/challenge' else 16384
+    handler.request_body_limit = body_limit
     headers = handler.headers
     port = handler.server.server_address[1]
     if (route not in ('/peer/challenge', '/peer/rpc') or headers.get_all('Host') != ['127.0.0.1:' + str(port)]
@@ -560,7 +562,8 @@ def handle_http(handler, bridge):
     peer, nonce = None, None
     try:
         n = int(headers['Content-Length'])
-        if n < 1 or n > (1024 if route == '/peer/challenge' else 16384):
+        if not 1 <= n <= body_limit:
+            handler.request_body_rejected = True
             raise PeerError(413, 'Peer request is too large.')
         raw = handler.rfile.read(n)
         if len(raw) != n:
@@ -1251,6 +1254,8 @@ def handle_shared_http(handler, bridge):
 
     handler.connection.settimeout(10)
     route, headers, port = handler.path, handler.headers, handler.server.server_address[1]
+    body_limit = 1024 if route.endswith('/challenge') else MAX_SHARED_RPC
+    handler.request_body_limit = body_limit
     if (route not in ('/bridge/v2/challenge', '/bridge/v2/rpc') or headers.get_all('Host') != ['127.0.0.1:' + str(port)]
             or headers.get('Origin') is not None or headers.get('Transfer-Encoding') is not None
             or len(headers.get_all('Content-Length') or []) != 1):
@@ -1259,7 +1264,8 @@ def handle_shared_http(handler, bridge):
     credential, nonce, inbox_target = None, None, None
     try:
         n = int(headers['Content-Length'])
-        if n < 1 or n > (1024 if route.endswith('/challenge') else MAX_SHARED_RPC):
+        if not 1 <= n <= body_limit:
+            handler.request_body_rejected = True
             raise PeerError(413, 'Shared Motet request is too large.')
         raw = handler.rfile.read(n)
         if len(raw) != n:

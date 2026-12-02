@@ -142,9 +142,8 @@ class WithinProjectTests(unittest.TestCase):
             self.assertTrue(resolver.settle())                            # A has passed its deadline
             self.assertFalse(mod.within_project(hung, self.project))      # and counts as outside
             gate.set()
-            for _ in range(200):
-                if mod.within_project(hung, self.project):
-                    break
+            deadline = time.monotonic() + 30
+            while not mod.within_project(hung, self.project) and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(mod.within_project(hung, self.project))       # its own late answer is used
 

@@ -931,7 +931,7 @@ class ClaudePeerBackendTests(unittest.TestCase):
         # Windows) or a parent folder is refused, both when pairing and when registering, even though that folder
         # holds the chat's working folder.
         inside = Path(self.project, 'archive'); inside.mkdir()
-        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside))
+        self.move_room_to_subfolder(inside)
         self.target()
         status, pair = self.http('/claude-mod-pair', {'agent': self.aid}, owner=True)
         self.assertEqual(status, 200, pair)
@@ -966,9 +966,15 @@ class ClaudePeerBackendTests(unittest.TestCase):
         self.setup_global()
         inside = Path(self.project, 'archive'); inside.mkdir(exist_ok=True)
         self.move_enrollment(inside)
-        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside))
+        self.move_room_to_subfolder(inside)
         self.target()
         return inside
+
+    def move_room_to_subfolder(self, inside):
+        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside))
+        mod.within_project(str(inside), self.project)
+        self.assertTrue(mod.RESOLVER.settle())
+        self.assertTrue(mod.within_project(str(inside), self.project))
 
     def move_enrollment(self, folder):
         # As registration stores it: the service token is derived from the grant, the chat and its project.
@@ -1276,7 +1282,8 @@ class ClaudePeerBackendTests(unittest.TestCase):
         # offers the project root on the same manual credential; it moves only to the proven launch folder and
         # stays manual (owner-only).
         inside = Path(self.project, 'archive'); inside.mkdir()
-        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside)); self.target()
+        self.move_room_to_subfolder(inside)
+        self.target()
         status, pair = self.http('/claude-mod-pair', {'agent': self.aid}, owner=True)
         self.assertEqual(status, 200, pair)
         status, enrollment = self.http('/claude-mod/enroll', {'code': pair['pair_code'], 'native_id': self.sid,
@@ -1386,7 +1393,7 @@ class ClaudePeerBackendTests(unittest.TestCase):
     def test_an_older_plugin_in_a_subfolder_gets_no_claim(self):
         self.setup_global()
         inside = Path(self.project, 'inside'); inside.mkdir()
-        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside))
+        self.move_room_to_subfolder(inside)
         sent = self.send()
         self.assertIsNone(self.global_poll(self.body['client_id'])[1]['claim'])     # no folder report: project only
         self.assertFalse(self.peer_row(sent['request_id'])['launched'])
@@ -1408,7 +1415,8 @@ class ClaudePeerBackendTests(unittest.TestCase):
 
     def manual_child(self):
         inside = Path(self.project, 'archive'); inside.mkdir(exist_ok=True)
-        server.AGENTS[self.aid] = dict(self.agents[self.aid], cwd=str(inside)); self.target()
+        self.move_room_to_subfolder(inside)
+        self.target()
         status, pair = self.http('/claude-mod-pair', {'agent': self.aid}, owner=True)
         self.assertEqual(status, 200, pair)
         status, enrollment = self.http('/claude-mod/enroll', {'code': pair['pair_code'], 'native_id': self.sid,

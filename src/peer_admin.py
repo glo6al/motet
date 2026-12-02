@@ -349,6 +349,7 @@ def retire(store, data):
 
 def handle_http(handler, store, owner_key, port):
     handler.close_connection = True
+    handler.request_body_limit = MAX_BODY
 
     def reply(status, value):
         handler.connection.settimeout(2)
@@ -379,8 +380,10 @@ def handle_http(handler, store, owner_key, port):
         if (headers('Transfer-Encoding') or headers('Content-Encoding') or len(lengths) != 1
                 or not re.fullmatch(r'[0-9]+', lengths[0]) or len(lengths[0]) > 6
                 or int(lengths[0]) < 1):
+            handler.request_body_rejected = True
             raise peer_bridge.PeerError(400, 'A bounded JSON body is required.')
         if int(lengths[0]) > MAX_BODY:
+            handler.request_body_rejected = True
             raise peer_bridge.PeerError(413, 'Owner bridge request is too large.')
         types = headers('Content-Type')
         if len(types) != 1 or types[0].lower().replace(' ', '') not in ('application/json', 'application/json;charset=utf-8'):

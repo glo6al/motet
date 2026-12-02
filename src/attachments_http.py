@@ -20,6 +20,7 @@ SENSITIVE = ('X-Attachment-Draft-Capability', 'X-Attachment-Writer-Nonce',
              'X-Attachment-Writer-Generation', 'X-Attachment-Draft-Revision',
              'X-Attachment-Upload-Fingerprint', 'Idempotency-Key', 'X-Attachment-Source-Capability',
              'X-Attachment-Request-Capability', 'X-Attachment-Deletion-Capability')
+UPLOAD_ROUTE = r'/drafts/' + ID + r'/uploads/' + ID
 ROUTES = ((r'/capabilities', ('GET',)), (r'/conversations', ('POST',)),
           (r'/native/selection', ('GET',)), (NATIVE_RECEIPT, ('GET',)),
           (NATIVE_PREPARE, ('POST',)), (NATIVE_SEND, ('POST',)),
@@ -43,7 +44,7 @@ ROUTES = ((r'/capabilities', ('GET',)), (r'/conversations', ('POST',)),
           (r'/conversations/' + ID + r'/requests', ('GET',)),
           (r'/drafts/' + ID, ('GET', 'PATCH', 'DELETE')),
           (r'/drafts/' + ID + r'/(recover|resume|upload-intents|send-intent)', ('POST',)),
-          (r'/drafts/' + ID + r'/uploads/' + ID, ('GET', 'PUT')),
+          (UPLOAD_ROUTE, ('GET', 'PUT')),
           (r'/drafts/' + ID + r'/files/' + ID + r'/retry', ('POST',)),
           (r'/drafts/' + ID + r'/files/' + ID, ('DELETE',)))
 
@@ -82,6 +83,9 @@ def handle_http(handler, service, owner_key, port, *, native=None,
     it answers only a selection with nothing to show (no current or retained context), so receipts, status, history
     and recovery of earlier sends stay readable, as where delivery runs."""
     handler.close_connection = True
+    json_limit, upload_limit = 65536, 10 * 1024 * 1024
+    upload_path = re.fullmatch(PREFIX + UPLOAD_ROUTE, handler.path.partition('?')[0])
+    handler.request_body_limit = upload_limit if handler.command == 'PUT' and upload_path else json_limit
     def headers(name):
         return handler.headers.get_all(name, [])
     def one(name, required=True):
@@ -108,12 +112,15 @@ def handle_http(handler, service, owner_key, port, *, native=None,
     def length(maximum):
         value = one('Content-Length')
         if headers('Transfer-Encoding') or not re.fullmatch(r'[0-9]{1,8}', value):
+            handler.request_body_rejected = True
             fail('invalid_request', 'Use a bounded Content-Length.', 400)
-        if int(value) > maximum:
+        value = int(value)
+        if value > maximum:
+            handler.request_body_rejected = True
             fail('body_too_large', 'The attachment request is too large.', 413)
-        return int(value)
+        return value
     def json_body():
-        count = length(65536)
+        count = length(json_limit)
         if one('Content-Type').lower().replace(' ', '') not in ('application/json', 'application/json;charset=utf-8'):
             fail('unsupported_media', 'Use an application/json request body.', 415)
         reader, raw = LimitedReader(handler, count, 2), bytearray()
@@ -377,7 +384,7 @@ def handle_http(handler, service, owner_key, port, *, native=None,
                 return reply(200, service.get_upload(did, capability, uid))
             if headers('Range') or headers('Content-Range'):
                 fail('invalid_request', 'Partial attachment uploads are not supported.', 400)
-            count = length(10 * 1024 * 1024)
+            count = length(upload_limit)
             if one('Content-Type') != 'application/octet-stream':
                 fail('unsupported_media', 'Use an application/octet-stream upload.', 415)
             nonce, generation, revision, fingerprint = [one(n) for n in SENSITIVE[1:5]]
@@ -387,6 +394,7 @@ def handle_http(handler, service, owner_key, port, *, native=None,
                 fail('invalid_request', 'Invalid attachment writer fence.', 400)
             info = service.upload_transport_info(did, capability, uid)
             if count != info['bytes'] or fingerprint != info['fingerprint']:
+                handler.request_body_rejected = count != info['bytes']
                 fail('request_conflict', 'The upload does not match its reservation.')
             fence = {'revision': int(revision), 'writerGeneration': int(generation), 'writerNonce': nonce}
             return reply(200, service.receive_upload(did, capability, fence, uid, fingerprint, LimitedReader(handler, count, 30)))

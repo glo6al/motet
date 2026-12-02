@@ -1,5 +1,7 @@
 import importlib.util
 import os
+from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -141,6 +143,11 @@ class RedactionTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == 'nt', 'uses a POSIX shell script as the fake tool')
 class ToolTests(unittest.TestCase):
+    def setUp(self):
+        budget = patch.object(probe, 'remaining', return_value=30)
+        budget.start()
+        self.addCleanup(budget.stop)
+
     def fake(self, body):
         d = tempfile.mkdtemp()
         self.addCleanup(__import__('shutil').rmtree, d, True)
@@ -152,21 +159,53 @@ class ToolTests(unittest.TestCase):
 
     def test_help_ok_only_when_usage_names_the_subcommand(self):
         top = self.fake('case "$1" in --version) echo codex 1;; *) echo "Usage: codex [OPTIONS] [PROMPT]";; esac\n')
-        text = '\n'.join(probe.probe_codex_cli(top, 'x'))
-        self.assertIn('queue --help: exit 0 but the help is not for this subcommand', text)
-        self.assertIn('app-server --help: exit 0 but', text)
         real = self.fake('case "$1" in --version) echo codex 1;; *) echo "Usage: codex $1 [OPTIONS]";; esac\n')
-        text = '\n'.join(probe.probe_codex_cli(real, 'x'))
-        self.assertIn('queue --help: ok', text)
-        self.assertIn('app-server --help: ok', text)
+        run = probe.run
+        with patch.object(probe, 'run', side_effect=lambda cmd: run(cmd, timeout=30)):
+            top_help = '\n'.join(probe.probe_codex_cli(top, 'x'))
+            subcommand_help = '\n'.join(probe.probe_codex_cli(real, 'x'))
+        self.assertIn('queue --help: exit 0 but the help is not for this subcommand', top_help)
+        self.assertIn('app-server --help: exit 0 but', top_help)
+        self.assertIn('queue --help: ok', subcommand_help)
+        self.assertIn('app-server --help: ok', subcommand_help)
 
     def test_stuck_tool_and_its_child_are_stopped(self):
-        stuck = self.fake('sleep 30 &\nsleep 30\n')
-        start = time.time()
-        rc, out = probe.run([stuck], timeout=1)
+        stuck = self.fake('sleep 300 &\nprintf "%s\\n" "$!" > "$1"\nwait\n')
+        ready = Path(stuck).with_name('child-ready')
+        popen = subprocess.Popen
+        processes = []
+
+        def start(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+
+            def cleanup():
+                if process.returncode is not None and process.stdout.closed:
+                    return
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=30)
+
+            self.addCleanup(cleanup)
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(ready.exists(), 'The fake tool did not launch its child.')
+            return process
+
+        with patch.object(probe.subprocess, 'Popen', side_effect=start):
+            rc, out = probe.run([stuck, str(ready)], timeout=1)
         self.assertIsNone(rc)
         self.assertIn('timed out', out)
-        self.assertLess(time.time() - start, 8)
+        self.assertEqual(len(processes), 1)
+        process, = processes
+        self.assertEqual(process.wait(timeout=30), -signal.SIGKILL)
+        deadline = time.monotonic() + 30
+        while not process.stdout.closed and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(process.stdout.closed, 'The child still holds the inherited output pipe.')
 
 
 class PathTests(unittest.TestCase):

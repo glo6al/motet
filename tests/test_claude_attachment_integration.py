@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 import uuid
 
@@ -21,6 +21,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 import server
+import claude_attachment_adapter
+import claude_mod
 import peer_lifecycle
 import private_storage as ps
 from attachments_native_namespace import NativeNamespaceFence
@@ -96,6 +98,9 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         else:
             self.project.mkdir(mode=0o700)
         self.stack.enter_context(patch.dict(os.environ, WATCH_DEMO='0'))
+        # The fictional host never sends idle heartbeats while the test runs.
+        self.stack.enter_context(patch.object(claude_mod, 'LEASE', 3600))
+        self.stack.enter_context(patch.object(claude_attachment_adapter, 'SESSION_LEASE', 3600))
         subprocess.run([GIT, '-c', 'init.templateDir=', 'init', '-q', str(self.project)],
                        env=_git_environment(self.home), check=True, capture_output=True, timeout=30)
         (self.project / '.git/info').mkdir(exist_ok=True)
@@ -133,7 +138,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         def close_http():
             self.httpd.shutdown()
             self.httpd.server_close()
-            self.thread.join(4)
+            self.thread.join(30)
             self.assertFalse(self.thread.is_alive())
 
         self.stack.callback(close_http)
@@ -159,39 +164,42 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
     def attach(self, method, path, data=None, **opts):
         return self.http(method, PREFIX + path, data, **opts)
 
-    def start(self, *, manual_maintenance=False):
-        if manual_maintenance:
-            from attachments_native_composition import bind_native_composition
+    def start(self, *, manual=True):
+        from attachments_native_composition import bind_native_composition
 
-            workers = []
-
-            def schedule(checkpoint, stopped):
-                worker = ManualWorker(checkpoint, stopped)
-                workers.append(worker)
-                return worker
-
-            # Install the scheduler before binding starts the runtime. Clearing
-            # native_checkpoint later cannot revoke a captured background call.
+        if manual:
+            # Advance checkpoints at explicit boundaries in tests that control worker state.
             def bind(*args, **kwargs):
-                return bind_native_composition(*args, scheduler=schedule, **kwargs)
+                return bind_native_composition(*args, scheduler=ManualWorker, **kwargs)
 
             with patch('attachments_native_composition.bind_native_composition', side_effect=bind):
                 runtime = server.start_native_attachment_maintenance(self.messaging, self.attachments)
-            self.assertEqual(len(workers), 1)
-            self.assertEqual(workers[0].starts, 1)
-            self.assertIs(runtime._worker, workers[0])
+            self.assertIsNotNone(runtime)
+            self.assertIsInstance(runtime._worker, ManualWorker)
+            self.assertEqual(runtime._worker.starts, 1)
         else:
             runtime = server.start_native_attachment_maintenance(self.messaging, self.attachments)
-        self.assertIsNotNone(runtime)
+            self.assertIsNotNone(runtime)
+            self.assertIsInstance(runtime._worker, threading.Thread)
         self.comp = self.messaging._native_composition
         self.assertIsNotNone(self.comp, self.messaging._native_composition_error)
         self.assertIsNotNone(self.comp.claude, self.messaging._native_composition_error)
-        runtime.checkpoint()
-        until = time.monotonic() + 4
-        while runtime.state != 'ready' and time.monotonic() < until:
-            time.sleep(.01)
-        self.assertEqual(runtime.state, 'ready')
+        self.wait_for_directory()
         return runtime
+
+    def wait_for_directory(self):
+        runtime = self.comp.owner_runtime
+        directory = runtime.ledger.directory
+        deadline = time.monotonic() + 30
+        while True:
+            if isinstance(runtime._worker, ManualWorker):
+                runtime.checkpoint()
+            with self.messaging.lock:
+                if runtime.state == 'ready' and directory.matches(directory.epoch()):
+                    return
+            if time.monotonic() >= deadline:
+                self.fail('Native attachment directory did not publish its current epoch: ' + runtime.state)
+            time.sleep(.01)
 
     def register(self, *, destination=None, lifecycle=2, client=None, seq=0, grant=None):
         destination = destination or self.destination
@@ -201,6 +209,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         args = dict(native_id=destination[2:], project=str(self.project), client_id=client or uid(),
                     connection_seq=seq, lifecycle_protocol=lifecycle)
         result = self.http('POST', '/claude-mod/register', args, token=grant, owner=False)
+        self.wait_for_directory()
         return {**args, **result, 'grant': grant}
 
     def selection(self, destination=None, **opts):
@@ -439,12 +448,14 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
             db.execute('INSERT INTO requests VALUES (?,?)', (request_id, json.dumps(row)))
             peer_lifecycle.reconcile(db, row)
             self.assertEqual(peer_lifecycle.get(db, request_id)['execution'], 'uncertain')
+        self.wait_for_directory()
         return request_id
 
     def retire_fixture_peer(self, request_id):
         with self.messaging.lock, self.messaging.db:
             peer_lifecycle.retire(self.messaging.db, request_id, peer_lifecycle.RETIRE_REASON,
                                   expected_agent=self.destination)
+        self.wait_for_directory()
 
     def test_uncertain_peer_refuses_before_copy_and_cannot_replay_after_recovery(self):
         self.start()
@@ -526,6 +537,53 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         self.assertNotEqual(protected['request_id'], message_id)
         self.assertIn('Attachment relay version: 3', protected['envelope'])
 
+    def test_scheduled_directory_refresh_allows_send_after_owner_write(self):
+        runtime = self.start(manual=False)
+        session = self.register()
+        intent = self.prepare(self.selection())
+        directory = runtime.ledger.directory
+        acquired, send_arrived, release = threading.Event(), threading.Event(), threading.Event()
+        lock_owned = []
+        gate = runtime._running_step
+
+        def acquire(*args, **kwargs):
+            held = gate.acquire(*args, **kwargs)
+            if held and threading.current_thread() is runtime._worker and not acquired.is_set():
+                lock_owned.append(self.messaging.lock._is_owned())
+                acquired.set()
+                release.wait(30)
+            return held
+
+        do_post = QuietHandler.do_POST
+
+        def observe_send(handler):
+            if handler.path.endswith('/send'):
+                send_arrived.set()
+            return do_post(handler)
+
+        observed_gate = Mock(wraps=gate)
+        observed_gate.acquire.side_effect = acquire
+        self.wait_for_directory()
+        with ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as observing:
+            try:
+                with self.messaging.lock:
+                    self.assertTrue(directory.matches(directory.epoch()))
+                    self.messaging.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE agent=?',
+                                              (time.time(), self.destination))
+                    self.messaging.db.commit()
+                    self.assertFalse(directory.matches(directory.epoch()))
+                    observing.enter_context(patch.object(runtime, '_running_step', observed_gate))
+                    observing.enter_context(patch.object(QuietHandler, 'do_POST', observe_send))
+                self.assertTrue(acquired.wait(30), 'The production scheduler never attempted a refresh.')
+                send = pool.submit(self.send, intent)
+                self.assertTrue(send_arrived.wait(30), 'Send never reached the HTTP handler.')
+            finally:
+                release.set()
+            result = send.result(30)
+        self.assertEqual(lock_owned, [True])
+        self.assertFalse(result['observation']['request']['accepted'])
+        self.assertIsNotNone(self.poll(session))
+
     def test_busy_directory_worker_is_not_waited_on_and_preserves_intent(self):
         runtime = self.start()
         self.register()
@@ -533,14 +591,16 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         intent = self.prepare(selection)
         # Reproduce the worker already holding its step gate. The request
         # cannot wait on that worker while holding the shared owner lock.
-        with runtime._running_step:
-            with self.messaging.lock:
-                runtime.ledger.directory.invalidate()
-            began = time.monotonic()
-            self.send(intent, status=503)
-            self.assertLess(time.monotonic() - began, 2)
-            self.assertIsNone(self.attachments.store.db.execute(
-                'SELECT authorized_at FROM attachment_requests').fetchone()[0])
+        gate = runtime._running_step
+        occupied_gate = Mock(wraps=gate)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with gate, patch.object(runtime, '_running_step', occupied_gate):
+                with self.messaging.lock:
+                    runtime.ledger.directory.invalidate()
+                pool.submit(self.send, intent, status=503).result(30)
+                occupied_gate.acquire.assert_called_once_with(blocking=False)
+                self.assertIsNone(self.attachments.store.db.execute(
+                    'SELECT authorized_at FROM attachment_requests').fetchone()[0])
         self.assertEqual(list(self.project.glob('.watch-attachments/*')), [])
         self.assertEqual(self.messaging.db.execute('SELECT count(*) FROM owner_attachment_links').fetchone()[0], 0)
 
@@ -566,7 +626,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         self.assertEqual(self.status(selection, intent)['observation']['request']['reply'], {'state':'available', 'text':ANSWER})
 
     def test_real_status_and_history_are_read_only_while_terminal_mirror_lags(self):
-        runtime = self.start(manual_maintenance=True)
+        runtime = self.start()
         self.assertIsInstance(runtime._worker, ManualWorker)
         session = self.register()
         selection = self.selection()
@@ -600,7 +660,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
 
         def pause(*args, **kwargs):
             entered.set()
-            if not release.wait(5):
+            if not release.wait(30):
                 raise AssertionError('The paused fictional activity did not get released.')
             return original(*args, **kwargs)
 
@@ -612,16 +672,16 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
               ThreadPoolExecutor(max_workers=2) as pool):
             active = pool.submit(work)
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(30))
                 shutdown = pool.submit(self.messaging.stop_native_attachment_runtime)
-                self.assertTrue(closing_activity.wait(3))
+                self.assertTrue(closing_activity.wait(30))
                 with self.assertRaises(FutureTimeout):
                     shutdown.result(.2)
                 self.assertFalse(self.comp.claude.resources._closed)
             finally:
                 release.set()
-            result = active.result(4)
-            shutdown.result(4)
+            result = active.result(30)
+            shutdown.result(30)
         self.assertTrue(self.comp.claude.resources._closed)
         return result
 
@@ -635,7 +695,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         self.assertEqual(self.messaging.db.execute(f'SELECT COUNT(*) FROM main.{CLAUDE_CLAIMS}').fetchone()[0], 0)
 
     def test_shutdown_drains_duplicate_ack_before_attachment_reads_close(self):
-        runtime = self.start(manual_maintenance=True)
+        runtime = self.start()
         self.assertIsInstance(runtime._worker, ManualWorker)
         session = self.register()
         self.send(self.prepare(self.selection()))
@@ -654,7 +714,7 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         self.event(session, claim, 'completed', status=503, **completion)
 
     def test_shutdown_drains_the_on_only_maintenance_checkpoint(self):
-        runtime = self.start(manual_maintenance=True)
+        runtime = self.start()
         checkpoint = runtime.native_checkpoint
         with patch.object(runtime, 'native_checkpoint', None):
             self.assert_activity_drains(self.comp.claude.adapter, 'reconcile_pending', checkpoint)

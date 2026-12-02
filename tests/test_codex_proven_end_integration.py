@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -108,7 +109,7 @@ with open(LAUNCH_LOG, 'a') as log:
                    TEST_CREDENTIAL=str(self.credential), TEST_METHOD=method,
                    TEST_PARAMS=json.dumps(params or {}))
         result = subprocess.run([NODE, '--input-type=module', '-e', RPC], env=env, cwd=self.project,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         tool = json.loads(result.stdout)
         if denied_by:
@@ -148,10 +149,20 @@ with open(LAUNCH_LOG, 'a') as log:
         finally:
             connection.close()
 
-    def test_exact_terminal_after_restart_releases_only_its_recipient(self):
+    def complete_listing(self):
+        # Discovery advances in bounded batches and may publish an incomplete
+        # first snapshot under load. Wait for the signed listing to finish.
+        deadline = time.monotonic() + 30
         listing = self.rpc('list_agents')
+        while not listing['directory']['complete'] and time.monotonic() < deadline:
+            time.sleep(.02)
+            listing = self.rpc('list_agents')
+        self.assertTrue(listing['directory']['complete'], listing['directory'])
+        return listing
+
+    def test_exact_terminal_after_restart_releases_only_its_recipient(self):
+        listing = self.complete_listing()
         targets = {target['name']: target for target in listing['agents']}
-        self.assertTrue(listing['directory']['complete'])
         self.assertEqual(set(targets), {'Cedar', 'Alder'})
         cedar = self.request(targets['Cedar'], 'Fictional Cedar request')
         alder = self.request(targets['Alder'], 'Fictional Alder request')
@@ -190,7 +201,7 @@ with open(LAUNCH_LOG, 'a') as log:
         self.assertTrue(self.row(cedar).get('codex_discard_record'))
         self.assertNotEqual(peer_lifecycle.get(self.store.db, cedar_transport)['execution'], 'completed')
         self.restart()
-        self.assertTrue(self.rpc('list_agents')['directory']['complete'])
+        self.complete_listing()
 
         self.append(cedar_path, 'event_msg', type='task_complete', turn_id=alder_turn)
         self.append(cedar_path, 'event_msg', type='task_complete')

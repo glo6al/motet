@@ -411,7 +411,7 @@ def main():
             if self.path.startswith('/api/dictation/'):
                 count(self.path)
                 return super().do_POST()
-            # Count only; never read or retain an attempted product-send body.
+            # Count only. H discards bounded request bodies before responding.
             if self.path in ('/ask', '/agent-message', '/agent-control', '/fixture-refused-send'):
                 with count_lock:
                     counters['blockedSends'] += 1

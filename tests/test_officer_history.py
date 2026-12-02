@@ -270,7 +270,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_schema_three_existing_events_survive_migration(self):
         self.store.offer_record({'key':'a'*64,'stream':'b'*64,'provider':'codex','chat_id':'x:fictional','project_id':'','source_ts':self.now,'time_basis':'source'}, [{'kind':'message','role':'assistant','text':'Fictional pre-migration evidence','source':{'slot':'0'}}], capture_epoch=self.store.epoch)
-        self.assertTrue(self.store.flush())
+        self.assertTrue(self.store.flush(timeout=30))
         self.record()
         self.store._save_setting('schema_version', 3)
         for table in ('officer_entries', 'officer_seen', 'officer_gaps'):

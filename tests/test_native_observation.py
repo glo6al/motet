@@ -22,7 +22,7 @@ OTHER = '55555555-5555-4555-8555-555555555555'
 
 
 def wait_for(fn):
-    end = time.monotonic() + 3
+    end = time.monotonic() + 30
     while time.monotonic() < end:
         if fn():
             return

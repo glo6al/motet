@@ -1425,9 +1425,11 @@ class ClaudeMod:
 def handle_http(handler, store, agents):
     """Dedicated purpose-scoped service routes; owner key is never accepted."""
     handler.connection.settimeout(10)
+    method = handler.path.removeprefix('/claude-mod/')
+    body_limit = 100000 if method == 'event' else 16384
+    handler.request_body_limit = body_limit
     try:
         port = handler.server.server_address[1]
-        method = handler.path.removeprefix('/claude-mod/')
         if (method not in ('setup', 'register', 'enroll', 'connect', 'poll', 'event', 'disconnect', 'decision')
                 or handler.headers.get_all('Host') != [f'127.0.0.1:{port}']
                 or handler.headers.get('Origin') is not None or handler.headers.get('Transfer-Encoding') is not None
@@ -1438,7 +1440,8 @@ def handle_http(handler, store, agents):
         except ValueError:
             raise ModError(400, 'Invalid Claude mod request size.') from None
         # JSON escaping can take up to six bytes per allowed reply codepoint.
-        if size < 2 or size > (100000 if method == 'event' else 16384):
+        if size < 2 or size > body_limit:
+            handler.request_body_rejected = True
             raise ModError(400, 'Invalid Claude mod request size.')
         raw = handler.rfile.read(size)
         if len(raw) != size:

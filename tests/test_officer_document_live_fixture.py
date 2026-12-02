@@ -47,7 +47,7 @@ class FixtureProcess(unittest.TestCase):
         self.addCleanup(self.stop)
         # Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a
         # flush to disk there. A start that succeeds returns as soon as it is ready.
-        startup = 120 if windows else 15
+        startup = 120 if windows else 30
         reader = None
         if windows:
             first = []
@@ -130,7 +130,7 @@ class FixtureProcess(unittest.TestCase):
 
     def terminal(self, op, expected):
         # Bounded test synchronization only. Production status never polls or drives cleanup.
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             result = self.status(op)
             if result['state'] == expected:

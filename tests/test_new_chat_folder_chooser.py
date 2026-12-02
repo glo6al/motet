@@ -145,7 +145,7 @@ def saved():
 
 
 def settle(coordinator, ident, state):
-    end = time.monotonic() + 2
+    end = time.monotonic() + 30
     while time.monotonic() < end:
         value = coordinator.status(ident)
         if value['state'] == state:

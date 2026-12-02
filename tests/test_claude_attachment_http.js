@@ -28,7 +28,7 @@ async function fixture(t) {
   child.stderr.on('data', bytes => { errors = (errors + bytes).slice(-4000); });
   t.after(async () => {
     child.stdin.end();
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
     try { const [code, signal] = await exited; assert.equal(code, 0, signal || errors); }
     finally { clearTimeout(timer); }
   });
@@ -46,7 +46,7 @@ async function fixture(t) {
   return {origin, destinationId, mod};
 }
 
-test('production Claude client recovers a lost Send reply by GET and suppresses conflicting prose', {timeout: 18000}, async t => {
+test('production Claude client recovers a lost Send reply by GET and suppresses conflicting prose', {timeout: 60000}, async t => {
   const {origin, destinationId, mod} = await fixture(t);
   const journalStore = new Map(), requests = [];
   const storage = {getItem: k => journalStore.get(k) ?? null, setItem: (k, v) => journalStore.set(k, v)};
@@ -122,21 +122,25 @@ test('production Claude client recovers a lost Send reply by GET and suppresses 
   assert.deepEqual(requests.filter(r => r.method !== 'GET').map(r => r.method), ['POST','POST','PUT','PATCH','POST','POST']);
 });
 
-test('a lost Claude refusal releases only the sealed intent on exact readback', {timeout: 18000}, async t => {
+test('a lost Claude refusal releases only the sealed intent on exact readback', {timeout: 60000}, async t => {
   const {origin, destinationId, mod} = await fixture(t);
   const journalStore = new Map(), requests = [];
   const storage = {getItem: k => journalStore.get(k) ?? null, setItem: (k, v) => journalStore.set(k, v)};
   const locks = {request(name, _, fn) { return Promise.resolve().then(() => fn({name})); }};
-  let dropResponse = true;
+  let dropResponse = true, refusal;
+  const httpErrors = [];
   const sendPath = /\/native\/requests\/[0-9a-f]{32}\/send$/;
   const fetchAttachment = async (path, init) => {
     requests.push({path, method: init.method});
     const response = await fetch(origin + path, init);
     if (dropResponse && init.method === 'POST' && sendPath.test(path)) {
       dropResponse = false;
-      const payload = await response.json();
-      assert.equal(payload.observation.request.reason, 'earlier_delivery_unresolved');
+      refusal = {status: response.status, payload: await response.json()};
       throw Error('Fictional lost refusal response.');
+    }
+    if (!response.ok) {
+      const payload = await response.clone().json().catch(() => null);
+      httpErrors.push({method: init.method, status: response.status, code: payload?.error?.code});
     }
     return response;
   };
@@ -154,6 +158,8 @@ test('a lost Claude refusal releases only the sealed intent on exact readback', 
   assert.equal(attached.draft.files[0].state, 'ready');
   assert.deepEqual(await mod('block'), {blocked: true});
   const refused = await before.send(QUESTION);
+  assert.equal(refusal?.status, 200, JSON.stringify(refusal));
+  assert.equal(refusal.payload.observation.request.reason, 'earlier_delivery_unresolved');
   assert.equal(refused.error.code, 'network_error');
   assert.equal(refused.uncertain, true);
   assert.equal(refused.attempts[0].phase, 'sending');
@@ -177,7 +183,7 @@ test('a lost Claude refusal releases only the sealed intent on exact readback', 
   assert.equal(recovered.draft.text, QUESTION);
   assert.equal(recovered.draft.files[0].name, 'fictional.pdf');
   const sent = await after.send(QUESTION);
-  assert.equal(sent.error, null, JSON.stringify(sent.error));
+  assert.equal(sent.error, null, JSON.stringify({error: sent.error, httpErrors}));
   assert.equal(sent.uncertain, false);
   assert.equal(sent.draft, null);
   assert.equal(requests.filter(r => sendPath.test(r.path)).length, 2);

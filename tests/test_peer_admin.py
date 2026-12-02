@@ -467,9 +467,9 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.raw_http('X-Live-Room-Key: fictional-owner-key\r\n'), 403)
         self.assertEqual(self.raw_http('Host: 127.0.0.1:%d\r\n' % self.port), 403)
         self.assertEqual(self.raw_http('Origin: http://localhost:%d\r\nOrigin: http://localhost:%d\r\n' % (self.port, self.port)), 403)
-        # Authentication must return without waiting for the advertised body.
+        # Authentication must return without waiting for an oversized body.
         with socket.create_connection(('127.0.0.1', self.port), timeout=1) as sock:
-            sock.sendall(('POST /bridge-admin/v1/retire HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 4000\r\n\r\n' % self.port).encode())
+            sock.sendall(('POST /bridge-admin/v1/retire HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 262145\r\n\r\n' % self.port).encode())
             response = http.client.HTTPResponse(sock); response.begin(); self.assertEqual(response.status, 403); response.read()
 
     def test_route_framing_and_json_rejections(self):

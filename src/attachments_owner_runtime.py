@@ -41,37 +41,39 @@ class OwnerAttachmentRuntime:
             self.state = 'stopped'
 
     def checkpoint(self):
-        self.refresh_directory()
+        # Coalesce a wakeup during an active step without waiting on its owner lock.
+        if not self._running_step.locked():
+            self.refresh_directory()
         checkpoint = self.native_checkpoint
         if checkpoint is not None and not self.stopped.is_set():
             checkpoint()
 
     def refresh_directory(self):
-        if self.stopped.is_set() or not self._running_step.acquire(blocking=False):
+        if self.stopped.is_set():
             return
-        try:
-            if self.stopped.is_set():
+        ledger, directory = self.ledger, self.ledger.directory
+        # Admission can refresh while holding the owner lock.
+        with ledger.lock:
+            if self.stopped.is_set() or not self._running_step.acquire(blocking=False):
                 return
-            ledger, directory = self.ledger, self.ledger.directory
-            with ledger.lock:
-                try:
-                    if not directory.building:
-                        with ledger._transaction():
-                            current = directory.matches(directory.epoch())
-                        if current and directory.ready:
-                            self.state = 'ready'
-                            return
-                        directory.begin_rebuild()
-                    complete = directory.rebuild_step()
-                    if complete and directory.ready:
+            try:
+                if not directory.building:
+                    with ledger._transaction():
+                        current = directory.matches(directory.epoch())
+                    if current and directory.ready:
                         self.state = 'ready'
-                    else:
-                        self.state = 'checking' if directory.building else 'recovery_required'
-                except (LedgerError, OwnerGuardError, sqlite3.Error):
-                    directory.abandon()
-                    self.state = 'recovery_required'
-        finally:
-            self._running_step.release()
+                        return
+                    directory.begin_rebuild()
+                complete = directory.rebuild_step()
+                if complete and directory.ready:
+                    self.state = 'ready'
+                else:
+                    self.state = 'checking' if directory.building else 'recovery_required'
+            except (LedgerError, OwnerGuardError, sqlite3.Error):
+                directory.abandon()
+                self.state = 'recovery_required'
+            finally:
+                self._running_step.release()
 
 
 def bind_owner_runtime(store, *, allow_install, scheduler=_schedule, _native_permission=None):

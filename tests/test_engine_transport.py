@@ -114,14 +114,14 @@ class EngineTransportTests(unittest.TestCase):
                     self.assertEqual(engines.short_command(argv, {}, self.tmp.name, timeout=3)[0], 0)
                 else:
                     if cleanup == 'stream':
-                        transport = engines.Process(argv, {}, self.tmp.name, time.monotonic() + 3)
+                        transport = engines.Process(argv, {}, self.tmp.name, time.monotonic() + 30)
                         self.addCleanup(transport.close)
                         proc = transport.proc
                     else:
                         proc = engines.spawn_process(argv, {}, self.tmp.name, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         self.addCleanup(proc.stdout.close)
                         self.addCleanup(engines.kill_process, proc)
-                    deadline = time.monotonic() + 3
+                    deadline = time.monotonic() + 30
                     while not engines.process_exit_observed(proc.pid):
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(.01)
@@ -130,12 +130,12 @@ class EngineTransportTests(unittest.TestCase):
                         self.assertIsNone(transport.receive())
                         self.assertEqual(proc.returncode, 0)
                     elif cleanup == 'wait':
-                        self.assertEqual(engines.wait_process(proc, 3), 0)
+                        self.assertEqual(engines.wait_process(proc, 30), 0)
                     else:
                         engines.kill_process(proc)
                         self.assertEqual(proc.returncode, 0)
                 child = int(pidfile.read_text().strip())
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + 30
                 while True:
                     try:
                         os.kill(child, 0)

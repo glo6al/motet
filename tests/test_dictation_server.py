@@ -10,6 +10,7 @@ import gzip
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import socket
 from socketserver import TCPServer
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -43,10 +45,10 @@ def actual_scope(mutate=lambda source: source):
             selected.append(node)
     scope = {'BaseHTTPRequestHandler': BaseHTTPRequestHandler, 'ThreadingHTTPServer': ThreadingHTTPServer,
              'TCPServer': TCPServer, 'WIN': os.name == 'nt', 'LOCK': threading.RLock(),
-             'socket': socket, 'threading': threading, 'os': os, 'json': json, 'hmac': hmac,
+             'socket': socket, 'threading': threading, 'time': time, 'os': os, 'json': json, 'hmac': hmac,
              're': re, 'secrets': secrets, 'gzip': gzip, 'urllib': urllib,
              'HERE': str(ROOT / 'src'), 'KEY': OWNER, 'PORT': 0,
-             'ATTACHMENTS_ENABLED': False, 'NATIVE_AGENT_ATTACHMENTS_ENABLED': False,
+             'ATTACHMENTS_ENABLED': False, 'NATIVE_AGENT_ATTACHMENTS_ENABLED': False, 'MAX_BODY': 200_000,
              'DICTATION_PROXY': None}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / 'src/server.py'), 'exec'), scope)
     return scope
@@ -94,6 +96,98 @@ class RoutingSpy:
     def request(self, action, payload=None, session=None, sequence=None, demo=False):
         self.calls.append((action, payload, session, sequence, demo))
         return 200, {'schemaVersion': 1, 'state': 'ready'}
+
+
+class RefusedRequestTests(unittest.TestCase):
+    def exchange(self, request, *, reader_class=io.BytesIO, messaging=None):
+        reader = reader_class(request)
+        connection = mock.Mock()
+        connection.makefile.return_value = reader
+        connection.gettimeout.return_value = 15
+        writes = []
+        connection.sendall.side_effect = lambda data: writes.append((reader.tell(), data))
+        scope = actual_scope()
+        scope['MESSAGING'] = messaging
+
+        class Handler(scope['H']):
+            def do_POST(self):
+                if self.path == '/accepted':
+                    self.rfile.read(int(self.headers['Content-Length']))
+                    return self.send(200, b'accepted')
+                if self.path == '/partially-read':
+                    self.rfile.read(3)
+                    return self.send(409, b'refused')
+                return super().do_POST()
+
+            def do_GET(self):
+                self.send(200, b'next request')
+
+        Handler(connection, ('127.0.0.1', 0), None)
+        return writes
+
+    def test_early_refusals_consume_the_body_before_sending_headers(self):
+        cases = (
+            (b'POST /claude-mod/register', b'503', True),
+            (b'POST /officer/evidence', b'403', False),
+            (b'POST /partially-read', b'409', False),
+            (b'PUT /unknown', b'501', True),
+        )
+        for line, status, closes in cases:
+            with self.subTest(line=line):
+                request = line + b' HTTP/1.1\r\nHost: localhost:0\r\nContent-Length: 7\r\n\r\nignored'
+                writes = self.exchange(request + b'GET /next HTTP/1.1\r\nHost: localhost:0\r\nConnection: close\r\n\r\n')
+                self.assertEqual(writes[0][0], len(request))
+                self.assertIn(b'HTTP/1.1 ' + status + b' ', writes[0][1])
+                self.assertEqual(any(b'next request' in data for _, data in writes), not closes)
+
+    def test_ambiguous_or_over_limit_refusals_close_without_reading(self):
+        for framing in (b'Content-Length: 7\r\nContent-Length: 7', b'Content-Length: 262145',
+                        b'Transfer-Encoding: chunked'):
+            with self.subTest(framing=framing):
+                head = b'POST /officer/evidence HTTP/1.1\r\nHost: localhost:0\r\n' + framing + b'\r\n\r\n'
+                writes = self.exchange(head + b'ignored')
+                self.assertEqual(writes[0][0], len(head))
+                self.assertIn(b'HTTP/1.1 403 ', writes[0][1])
+                self.assertIn(b'Connection: close\r\n', writes[0][1])
+
+    def test_route_size_refusal_closes_without_reading(self):
+        for path, length, owner, status in ((b'/ask', b'200001', OWNER, b'400'),
+                                             (b'/bridge-admin/v1/inspect', b'4097', OWNER, b'413'),
+                                             (b'/bridge-admin/v1/inspect', b'4097', 'wrong-key', b'403')):
+            with self.subTest(path=path, status=status):
+                head = (b'POST ' + path + b' HTTP/1.1\r\nHost: localhost:0\r\nX-Live-Room-Key: '
+                        + owner.encode() + b'\r\nContent-Length: ' + length + b'\r\n\r\n')
+                writes = self.exchange(head + b'unread', messaging=object())
+                self.assertEqual(writes[0][0], len(head))
+                self.assertIn(b'HTTP/1.1 ' + status + b' ', writes[0][1])
+                self.assertIn(b'Connection: close\r\n', writes[0][1])
+
+    def test_success_closes_with_unconsumed_or_ambiguous_framing(self):
+        for request, framing in ((b'GET /next', b'Content-Length: 7'),
+                                 (b'POST /accepted', b'Content-Length: 0\r\nContent-Length: 0'),
+                                 (b'POST /accepted', b'Transfer-Encoding: chunked\r\nContent-Length: 0')):
+            with self.subTest(framing=framing):
+                head = request + b' HTTP/1.1\r\nHost: localhost:0\r\n' + framing + b'\r\n\r\n'
+                writes = self.exchange(head + b'GET /next HTTP/1.1\r\nHost: localhost:0\r\n\r\n')
+                self.assertEqual([offset for offset, _ in writes], [len(head), len(head)])
+                self.assertIn(b'HTTP/1.1 200 ', writes[0][1])
+                self.assertIn(b'Connection: close\r\n', writes[0][1])
+
+    def test_drain_read_timeout_replies_and_closes(self):
+        reads = []
+
+        class StalledReader(io.BytesIO):
+            def read1(self, count):
+                reads.append(count)
+                raise TimeoutError('Fictional body did not arrive before deadline.')
+
+        head = b'POST /officer/evidence HTTP/1.1\r\nHost: localhost:0\r\nContent-Length: 7\r\n\r\n'
+        writes = self.exchange(head + b'GET /next HTTP/1.1\r\nHost: localhost:0\r\n\r\n',
+                               reader_class=StalledReader)
+        self.assertEqual(reads, [7])
+        self.assertEqual([offset for offset, _ in writes], [len(head), len(head)])
+        self.assertIn(b'HTTP/1.1 403 ', writes[0][1])
+        self.assertIn(b'Connection: close\r\n', writes[0][1])
 
 
 class DictationServerTests(unittest.TestCase):
@@ -176,10 +270,15 @@ class DictationServerTests(unittest.TestCase):
                     self.assertEqual(status, 403, (method, len(headers)))
                 if method not in ('GET', 'POST'):
                     self.assertEqual(request(port, '/api/dictation/status', method, [('X-Live-Room-Key', OWNER)])[0], 404)
-            # A declared body that is never supplied proves authentication happened first.
+            # Even an oversized body that is never supplied must get the auth refusal.
             status, _, _ = request(port, '/api/dictation/start', 'POST',
-                                   [('X-Live-Room-Key', 'wrong'), ('Content-Length', '64000'),
+                                   [('X-Live-Room-Key', 'wrong'), ('Content-Length', '262145'),
                                     ('Content-Type', 'application/octet-stream')])
+            self.assertEqual(status, 403)
+            body = b'not JSON'
+            status, _, _ = request(port, '/api/dictation/start', 'POST',
+                                   [('X-Live-Room-Key', 'wrong'), ('Content-Length', str(len(body))),
+                                    ('Content-Type', 'application/json')], body)
             self.assertEqual(status, 403)
 
     def test_proxy_owner_authentication_covers_every_routed_method(self):
@@ -215,7 +314,7 @@ class DictationServerTests(unittest.TestCase):
                         self.assertEqual(json.loads(body)['state'], 'disabled' if built_demo or server_demo else 'not_installed')
                         for action in ('start', 'audio', 'events', 'stop', 'cancel', 'reset'):
                             status, _, _ = request(port, '/api/dictation/' + action, 'POST',
-                                                   headers + [('Content-Length', '64000'), ('Content-Type', 'application/octet-stream')])
+                                                   headers + [('Content-Length', '262145'), ('Content-Type', 'application/octet-stream')])
                             self.assertEqual(status, 503, action)
 
     def test_router_and_exact_asset_guards_have_causal_checks(self):

@@ -31,6 +31,7 @@ MAX_BODY = 65536
 
 def handle_http(handler, service, owner_key, port, owner_store=None):
     handler.close_connection = True
+    handler.request_body_limit = MAX_BODY
 
     def reply(status, value):
         handler.connection.settimeout(2)
@@ -73,8 +74,10 @@ def handle_http(handler, service, owner_key, port, owner_store=None):
         if (headers('Transfer-Encoding') or len(lengths) != 1
                 or not re.fullmatch(r'[0-9]+', lengths[0]) or len(lengths[0]) > 6
                 or int(lengths[0]) < 1):
+            handler.request_body_rejected = True
             raise NewChatError('invalid_request', 'A bounded JSON body is required.', 400)
         if int(lengths[0]) > MAX_BODY:
+            handler.request_body_rejected = True
             raise NewChatError('body_too_large', 'The Managed Claude request is too large.', 413)
         content_types = headers('Content-Type')
         if (len(content_types) != 1 or content_types[0].lower().replace(' ', '')

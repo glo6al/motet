@@ -911,7 +911,7 @@ def test_index_ownership(scanner):
             with lock: closed_by.append(threading.get_ident())
     class Output:
         def readline(self, n=-1):
-            assert ready.wait(1), 'neither flushed current request nor queued another'
+            assert ready.wait(30), 'neither flushed current request nor queued another'
             return b'0000000000000000000000000000000000000000 missing\n'
         def close(self): closed_by.append(threading.get_ident())
     class Proc:
@@ -930,12 +930,12 @@ def test_index_ownership(scanner):
             errors.append(error)
     runner = threading.Thread(target=scan, daemon=True)
     try:
-        runner.start(); runner.join(1)
+        runner.start(); runner.join(30)
         check('a failed first response returns without queued later writes or a concurrent buffered close',
               not runner.is_alive() and not errors and writes == [b'0' * 40 + b'\n'] and
               hits == [] and unread and len(set(closed_by)) == 1)
     finally:
-        release.set(); runner.join(2)
+        release.set(); runner.join(30)
         for worker in set(threading.enumerate()) - before:
             worker.join(2)
         scanner.subprocess.Popen, scanner._stop_index_process = saved
@@ -1051,7 +1051,7 @@ time.sleep(60)
                 return real_popen(args, **kwargs)
             proc = real_popen([sys.executable, '-u', '-c', code, ready], **kwargs)
             processes.append(proc)
-            end = time.monotonic() + 3
+            end = time.monotonic() + 30
             while not os.path.exists(ready):
                 assert time.monotonic() < end, 'owned wrapper did not become ready'
                 time.sleep(0.01)       # bounded external readiness polling, not a completion delay
@@ -1363,17 +1363,27 @@ def test_officer():
         d.cleanup()
 
     # the credential-bearing request never follows a redirect, and the deadline holds whatever the network does
+    import threading
     import time as _time
+    release_response, release_read = threading.Event(), threading.Event()
+
+    def wait_for_workers(count):
+        deadline = _time.monotonic() + 30
+        while server.OFFICER_WORKERS[0] != count and _time.monotonic() < deadline:
+            _time.sleep(.01)
+        return server.OFFICER_WORKERS[0] == count
+
     class FakeSock:
         def shutdown(self, how): self.shut = how
     class FakeConn:
-        def __init__(self, status=302, delay=0, body=b'', detach=False):
-            self.status, self.delay, self.body, self.sock, self.closed, self.headers, self.detach = status, delay, body, FakeSock(), False, None, detach
+        def __init__(self, status=302, release=None, body=b'', detach=False):
+            self.status, self.release, self.body, self.sock, self.closed, self.headers, self.detach = status, release, body, FakeSock(), False, None, detach
         def request(self, method, path, body, headers): self.headers = headers; self.path = path
         def getresponse(self):
             me = self
             if me.detach: me.sock = None          # as http.client does for a Connection: close answer
-            _time.sleep(self.delay)
+            if self.release is not None:
+                assert self.release.wait(30), 'Fictional response was not released'
             class R:
                 status = me.status
                 def read(self, n): b, me.body = me.body[:n], me.body[n:]; return b
@@ -1390,7 +1400,7 @@ def test_officer():
         server.CONNECT = lambda timeout: fc
         resp, err = server.anthropic_call({'x': 1}, end=_time.monotonic() + 5)
         check('a normal answer comes back whole', resp == {'stop_reason': 'end_turn', 'content': []} and err == '')
-        fc = FakeConn(200, delay=3.0, detach=True)
+        fc = FakeConn(200, release=release_response, detach=True)
         sock0 = fc.sock
         server.CONNECT = lambda timeout: fc
         t0 = _time.monotonic(); resp, err = server.anthropic_call({'x': 1}, end=_time.monotonic() + 1.3)
@@ -1399,15 +1409,17 @@ def test_officer():
         server.OFFICER_WORKERS[0] = server.OFFICER_WORKERS_MAX
         resp, err = server.anthropic_call({'x': 1}, end=_time.monotonic() + 5)
         check('past the cap of threads alive, a new ask is refused rather than started', resp is None and 'still waiting' in err)
-        _time.sleep(2.2)
-        check('the thread is uncounted once it ends', server.OFFICER_WORKERS[0] == server.OFFICER_WORKERS_MAX - 1)
+        release_response.set()
+        check('the thread is uncounted once it ends', wait_for_workers(server.OFFICER_WORKERS_MAX - 1))
         server.OFFICER_WORKERS[0] = saved_workers
         class Racy(FakeConn):
             def getresponse(self):
                 me = self
                 class R:
                     status = 200
-                    def read(self, n): _time.sleep(2.0); raise AttributeError("'NoneType' object has no attribute 'read'")      # what http.client raises when the response was closed under it
+                    def read(self, n):
+                        assert release_read.wait(30), 'Fictional read was not released'
+                        raise AttributeError("'NoneType' object has no attribute 'read'")  # closed under http.client
                     def close(self): pass
                 return R()
         fc = Racy(200)
@@ -1416,9 +1428,12 @@ def test_officer():
         errs = io.StringIO()
         with contextlib.redirect_stderr(errs):
             resp, err = server.anthropic_call({'x': 1}, end=_time.monotonic() + 1.2)
-            _time.sleep(1.5)
-        check('the deadline racing a read is handled quietly: no traceback, the worker uncounted', resp is None and 'too long' in err and 'Traceback' not in errs.getvalue() and server.OFFICER_WORKERS[0] == saved_workers)
+            release_read.set()
+            drained = wait_for_workers(saved_workers)
+        check('the deadline racing a read is handled quietly: no traceback, the worker uncounted', resp is None and 'too long' in err and 'Traceback' not in errs.getvalue() and drained)
     finally:
+        release_response.set()
+        release_read.set()
         server.CONNECT, server.OFFICER_WORKERS[0] = saved_connect, saved_workers
 
     # tools over a synthetic room

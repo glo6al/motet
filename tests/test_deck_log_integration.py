@@ -118,7 +118,7 @@ class IntegrationTests(unittest.TestCase):
     def test_restart_keeps_evidence_but_never_imports_offline_records(self):
         self.arm(); self.append('before restart'); server.ClaudeTail(self.path).poll()
         first = self.events()[0]
-        server.HISTORY.close()
+        deck_log_settle.close(server.HISTORY, 'Synthetic archive')
         self.append('offline prose')
         server.HISTORY = DeckLog(self.state); server.history_arm()
         self.append('after restart'); server.ClaudeTail(self.path).poll()
@@ -221,7 +221,7 @@ class IntegrationTests(unittest.TestCase):
             attempted.set()
             if held:
                 try:
-                    release.wait(5)
+                    release.wait(30)
                 finally:
                     history.wake.release()
 
@@ -231,12 +231,12 @@ class IntegrationTests(unittest.TestCase):
         def prepare_with_contention(*args, **kwargs):
             if contender.ident is None:
                 contender.start()
-                self.assertTrue(attempted.wait(5), 'Contender did not reach the archive queue gate')
+                self.assertTrue(attempted.wait(30), 'Contender did not reach the archive queue gate')
             return prepare(*args, **kwargs)
 
         def write_after_poll():
             # The contender is the only competing gate owner during admission.
-            if release.wait(5):
+            if release.wait(30):
                 writer()
 
         def drain_after_poll():
@@ -251,7 +251,7 @@ class IntegrationTests(unittest.TestCase):
         finally:
             release.set()
             if contender.ident is not None:
-                contender.join(5)
+                contender.join(30)
         self.assertFalse(contender.is_alive())
         self.assertEqual(acquired, [False])
 

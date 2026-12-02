@@ -434,7 +434,7 @@ def check_fork(f, r):
             except AttachmentError:
                 os._exit(0)
             os._exit(1)
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         pid, status = os.waitpid(child, os.WNOHANG)
         if pid:

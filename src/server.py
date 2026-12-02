@@ -6214,6 +6214,106 @@ PREVIEW_CSP = "sandbox allow-scripts; default-src 'self' data: blob: 'unsafe-inl
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     timeout = 15              # applies from the moment a connection is accepted, so stalled headers cannot hold a thread
+    refusal_drain_limit = 256 * 1024
+
+    class _RequestBody:
+        def __init__(self, reader, headers, connection):
+            self.reader = reader
+            self.connection = connection
+            self.deadline = None
+            self.interrupted = False
+            lengths = headers.get_all('Content-Length', [])
+            if headers.get_all('Transfer-Encoding') or len(lengths) > 1:
+                self.remaining = None
+            elif not lengths:
+                self.remaining = 0
+            elif re.fullmatch(r'[0-9]{1,10}', lengths[0]):
+                self.remaining = int(lengths[0])
+            else:
+                self.remaining = None
+
+        def _read(self, read, count):
+            try:
+                chunk = read(count)
+            except OSError:
+                self.interrupted = True
+                raise
+            if count and not chunk:
+                self.interrupted = True
+            if self.remaining is not None:
+                self.remaining -= len(chunk)
+            return chunk
+
+        def read(self, count):
+            return self._read(self.reader.read, count)
+
+        def read1(self, count):
+            # Streaming routes set the socket timeout from their remaining
+            # read budget. A refusal must not renew a spent read deadline.
+            if self.deadline is None:
+                timeout = self.connection.gettimeout()
+                if timeout is not None:
+                    self.deadline = time.monotonic() + timeout
+            return self._read(self.reader.read1, count)
+
+    def handle_one_request(self):
+        reader = self.rfile
+        self.request_body_rejected = False
+        self.request_body_limit = MAX_BODY
+        try:
+            super().handle_one_request()
+        finally:
+            body = getattr(self, '_request_body', None)
+            if body is not None and body.remaining != 0:
+                self.close_connection = True
+            self.rfile = reader
+            self._request_body = None
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        self._request_body = self.rfile = self._RequestBody(self.rfile, self.headers, self.connection)
+        return True
+
+    def _drain_refused_body(self, body):
+        remaining = body.remaining
+        if remaining == 0:
+            return
+        limit = min(self.request_body_limit, self.refusal_drain_limit)
+        if body.interrupted or remaining is None or not 0 < remaining <= limit:
+            self.close_connection = True
+            return
+        # Closing with unread request bytes can reset the connection before
+        # the client sees the refusal. Discard only safely framed bytes.
+        previous_timeout = self.connection.gettimeout()
+        budget = self.timeout if previous_timeout is None else min(self.timeout, previous_timeout)
+        deadline = time.monotonic() + budget
+        if body.deadline is not None:
+            deadline = min(deadline, body.deadline)
+        try:
+            while body.remaining:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(left)
+                if not body.read1(min(body.remaining, 65536)):
+                    self.close_connection = True
+                    break
+        except OSError:
+            self.close_connection = True
+        finally:
+            self.connection.settimeout(previous_timeout)
+
+    def send_response(self, code, message=None):
+        body = getattr(self, '_request_body', None)
+        if body is not None:
+            # Size refusals must be sent even when the client withholds the body.
+            if (code >= 400 and not self.request_body_rejected
+                    and self.command in ('POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS')):
+                self._drain_refused_body(body)
+            if body.remaining != 0 or self.request_body_rejected:
+                self.close_connection = True
+        super().send_response(code, message)
 
     def log_message(self, *a):
         pass
@@ -6657,9 +6757,10 @@ class H(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get('Content-Length', ''))
         except ValueError:
+            self.request_body_rejected = True
             return None
         if n < 0 or n > MAX_BODY:
-            self.close_connection = True
+            self.request_body_rejected = True
             return None
         try:
             d = json.loads(self.rfile.read(n) or b'{}')
@@ -7980,6 +8081,6 @@ if __name__ == '__main__':
         NATIVE_OBSERVATIONS.close()
         ANTIGRAVITY_OPEN.close()
         if HISTORY is not None:
-            HISTORY.close(timeout=2)
+            HISTORY.close()
         if OFFICER_USAGE is not None:
             OFFICER_USAGE.close()

@@ -291,9 +291,10 @@ class ServerSide(unittest.TestCase):
             ident = str(uuid.uuid4())
             coordinator.begin({'requestId': ident, 'epoch': coordinator.epoch, 'gesture': {'trusted': True},
                                'initialPath': 'C:\\Projects\\Old'}, Connection(), lambda: None)
-            for _ in range(100):
+            deadline = time.monotonic() + 30
+            while True:
                 view = coordinator.status(ident)
-                if view['state'] != 'pending':
+                if view['state'] != 'pending' or time.monotonic() >= deadline:
                     break
                 time.sleep(.02)
             self.assertEqual(view['state'], 'selected')
@@ -334,9 +335,10 @@ class ServerSide(unittest.TestCase):
             ident = str(uuid.uuid4())
             coordinator.begin({'requestId': ident, 'epoch': coordinator.epoch, 'gesture': {'trusted': True}},
                               Connection(), lambda: None)
-            for _ in range(100):
+            deadline = time.monotonic() + 30
+            while True:
                 view = coordinator.status(ident)
-                if view['state'] != 'pending':
+                if view['state'] != 'pending' or time.monotonic() >= deadline:
                     break
                 time.sleep(.02)
             self.assertEqual(view['state'], 'selected')

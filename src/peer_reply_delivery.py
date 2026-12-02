@@ -231,6 +231,8 @@ class ReplyDelivery:
 def handle_http(handler, delivery):
     handler.connection.settimeout(10)
     route, headers, port = handler.path, handler.headers, handler.server.server_address[1]
+    body_limit = 1024 if route.endswith('/challenge') else 4096
+    handler.request_body_limit = body_limit
     if (route not in ('/peer-reply/v1/challenge', '/peer-reply/v1/receipt')
             or headers.get_all('Host') != ['127.0.0.1:' + str(port)] or headers.get('Origin') is not None
             or headers.get('Transfer-Encoding') is not None or len(headers.get_all('Content-Length') or []) != 1):
@@ -239,7 +241,8 @@ def handle_http(handler, delivery):
     key, nonce = None, None
     try:
         size = int(headers['Content-Length'])
-        if not 1 <= size <= (1024 if route.endswith('challenge') else 4096):
+        if not 1 <= size <= body_limit:
+            handler.request_body_rejected = True
             raise p.PeerError(413, 'Reply-hook request is too large.')
         raw = handler.rfile.read(size)
         if len(raw) != size:

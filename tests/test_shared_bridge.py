@@ -613,9 +613,11 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(response.getheader('X-Watch-Signature'), p.mac(self.auth['secret'], 'watch-bridge-response-v2', port, proof['run_id'], nonce, response.status, p.digest(body)))
             conn.request('POST', '/bridge/v2/rpc', raw, headers); response = conn.getresponse(); response.read()
             self.assertEqual(response.status, 403); conn.close()
-            # Deliberately omit advertised body: refusal must happen before reading it.
+            # A bounded body is discarded and an oversized body needs no read.
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
-            conn.putrequest('POST', '/peer/rpc'); conn.putheader('Content-Length', '1000'); conn.endheaders()
+            conn.request('POST', '/peer/rpc', b'fictional discarded body')
+            response = conn.getresponse(); response.read(); self.assertEqual(response.status, 410); conn.close()
+            conn.putrequest('POST', '/peer/rpc'); conn.putheader('Content-Length', '262145'); conn.endheaders()
             response = conn.getresponse(); response.read(); self.assertEqual(response.status, 410); conn.close()
         finally:
             httpd.shutdown(); httpd.server_close(); thread.join(); server.MESSAGING = previous

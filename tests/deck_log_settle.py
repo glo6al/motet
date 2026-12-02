@@ -84,7 +84,7 @@ def settle(history, label='Fictional archive', *, stall=None, ceiling=None, slic
             history.flush(slice_seconds)
 
 
-def close(history, label='Fictional archive', *, stall=None, timeout=2.0):
+def close(history, label='Fictional archive', *, stall=None, timeout=30.0):
     """Close the archive and release its file, or fail saying why not.
 
     DeckLog.close leaves the database open when its writer does not stop in

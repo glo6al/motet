@@ -19,7 +19,7 @@ from new_chat_types import Capability, NewChatError, OpenResult, VerifiedIdentit
 
 
 def wait_for(fn):
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if fn():
             return

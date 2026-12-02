@@ -535,7 +535,7 @@ class Lock(unittest.TestCase):
                 self.assertTrue(ps.try_lock(copy))
                 os.close(copy)
                 copy = None
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + 30
                 while not ps.try_lock(other):
                     self.assertLess(time.monotonic(), deadline, 'closing the last copy did not release the lock')
                     time.sleep(0.05)

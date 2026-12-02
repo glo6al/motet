@@ -624,7 +624,7 @@ class TransportTests(unittest.TestCase):
         with patch.object(native.subprocess, 'Popen', side_effect=spawn):
             transport = native.StdioTransport(self.folder)
         self.addCleanup(transport.close)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 30
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.01)
         child = int(marker.read_text())

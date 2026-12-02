@@ -469,15 +469,16 @@ class Transport(unittest.TestCase):
 
     def test_deadline_returns_and_abandoned_workers_remain_capped(self):
         release = threading.Event()
+        slots = threading.BoundedSemaphore(2)
         class Conn:
             sock = None
             def request(self, *args, **kwargs):
-                release.wait(2)
+                release.wait(30)
             def getresponse(self):
                 raise OSError(CANARY)
             def close(self):
                 pass
-        with patch.object(ar, 'SLOTS', threading.BoundedSemaphore(2)), patch.object(ar, '_connection', side_effect=lambda _: Conn()):
+        with patch.object(ar, 'SLOTS', slots), patch.object(ar, '_connection', side_effect=lambda _: Conn()):
             try:
                 for _ in range(2):
                     start = time.monotonic()
@@ -490,7 +491,8 @@ class Transport(unittest.TestCase):
                 self.assertEqual(raised.exception.reason, 'busy')
             finally:
                 release.set()
-                time.sleep(.03)
+                self.assertTrue(slots.acquire(timeout=30))
+                self.assertTrue(slots.acquire(timeout=30))
 
     def test_header_and_body_slow_drip_deadlines_shutdown_socket(self):
         for phase in ('headers', 'body'):

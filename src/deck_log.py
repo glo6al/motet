@@ -1135,7 +1135,8 @@ class DeckLog(OfficerHistoryMixin):
                 self.wake.wait(max(0, end - time.monotonic()))
             return not self.queue and not self.inflight and not self.reason
 
-    def close(self, timeout=2.0):
+    def close(self, timeout=30.0):
+        deadline = time.monotonic() + timeout
         self.flush(timeout)
         with self.wake:
             self.active = False
@@ -1143,7 +1144,7 @@ class DeckLog(OfficerHistoryMixin):
             self.queue.clear()
             self.wake.notify_all()
         if self.thread:
-            self.thread.join(timeout)
+            self.thread.join(max(0, deadline - time.monotonic()))
         if self.thread and self.thread.is_alive():
             return
         with self.lock:

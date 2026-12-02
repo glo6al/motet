@@ -411,6 +411,8 @@ class NativeObservationService:
 def handle_http(handler, service, owner_key, port):
     """Strict new-namespace boundary; authenticate before consuming any body."""
     handler.close_connection = True
+    body_limit = 4096
+    handler.request_body_limit = body_limit
     def reply(status, value):
         # Bound both header and payload writes even if the owner stops reading.
         handler.connection.settimeout(2)
@@ -436,7 +438,8 @@ def handle_http(handler, service, owner_key, port):
             lengths = headers('Content-Length')
             if (headers('Transfer-Encoding') or len(lengths) != 1
                     or not re.fullmatch(r'[0-9]+', lengths[0]) or len(lengths[0]) > 6
-                    or not 0 < int(lengths[0]) <= 4096):
+                    or not 0 < int(lengths[0]) <= body_limit):
+                handler.request_body_rejected = True
                 raise ReadError(400, 'invalid_request')
             def pairs(items):
                 d = {}

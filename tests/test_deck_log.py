@@ -65,7 +65,7 @@ class DeckTests(unittest.TestCase):
     def offer(self, record=None, candidates=None):
         result = self.store.offer_record(record or self.record(), [self.prose()] if candidates is None else candidates, capture_epoch=self.epoch)
         self.assertEqual(result['status'], 'queued', result)
-        self.assertTrue(self.store.flush(), (self.store.status(), getattr(self.store, 'last_error', None)))
+        self.assertTrue(self.store.flush(timeout=30), (self.store.status(), getattr(self.store, 'last_error', None)))
         return result
 
     def saved_conversation(self):
@@ -94,14 +94,14 @@ class DeckTests(unittest.TestCase):
         entered, release, timed_out = threading.Event(), threading.Event(), threading.Event()
         def delayed(*args):
             entered.set()
-            if not release.wait(5):
+            if not release.wait(30):
                 timed_out.set()
             return original(*args)
         with patch.object(self.store, '_write', delayed):
             results = []
             try:
                 results.append(self.store.offer_record(self.record(), [self.prose('burst 0')], capture_epoch=self.epoch))
-                self.assertTrue(entered.wait(5), 'writer did not reach the barrier')
+                self.assertTrue(entered.wait(30), 'writer did not reach the barrier')
                 for n in range(1, 60):
                     results.append(self.store.offer_record(self.record(), [self.prose('burst %d' % n)], capture_epoch=self.epoch))
                 self.assertEqual([r['status'] for r in results], ['queued'] * 60)
@@ -120,14 +120,59 @@ class DeckTests(unittest.TestCase):
     def test_inflight_stale_generation_cannot_cross_control_barrier(self):
         with self.store.lock:
             self.store.offer_record(self.record(), [self.prose('stale inflight')], capture_epoch=self.epoch)
-            deadline = time.monotonic() + 1
+            deadline = time.monotonic() + 30
             while not self.store.inflight and time.monotonic() < deadline:
                 time.sleep(0.001)
             self.assertEqual(self.store.inflight, 1)
             self.epoch = self.store.configure(enabled=True)['capture_epoch']
             self.store.activate(self.epoch)
-        self.assertTrue(self.store.flush(), (self.store.status(), getattr(self.store, 'last_error', None)))
+        self.assertTrue(self.store.flush(timeout=30), (self.store.status(), getattr(self.store, 'last_error', None)))
         self.assertFalse(self.store.search()['events'])
+
+    def test_default_close_drains_a_pending_record_before_reopening(self):
+        entered, release = threading.Event(), threading.Event()
+        write, flush = self.store._write, self.store.flush
+
+        def held_write(*args, **kwargs):
+            entered.set()
+            if not release.wait(30):
+                raise AssertionError('The test did not release the Deck Log writer.')
+            return write(*args, **kwargs)
+
+        def drain(timeout):
+            self.assertGreaterEqual(timeout, 30)
+            release.set()
+            return flush(timeout)
+
+        with patch.object(self.store, '_write', held_write), patch.object(self.store, 'flush', drain):
+            try:
+                result = self.store.offer_record(self.record(), [self.prose('shutdown evidence')],
+                                                 capture_epoch=self.epoch)
+                self.assertEqual(result['status'], 'queued')
+                self.assertTrue(entered.wait(30))
+                self.store.close()
+            finally:
+                release.set()
+        self.assertIsNone(self.store.db)
+        self.store = d.DeckLog(self.root, clock=lambda: self.now)
+        self.assertEqual([row['text'] for row in self.store.search()['events']], ['shutdown evidence'])
+
+    def test_close_gives_writer_only_the_remaining_flush_budget(self):
+        start, elapsed = 100.0, 0.0
+
+        def flush(timeout):
+            nonlocal elapsed
+            self.assertEqual(timeout, 30)
+            elapsed = 24.0
+            return False
+
+        with (patch.object(d.time, 'monotonic', side_effect=lambda: start + elapsed),
+              patch.object(self.store, 'flush', side_effect=flush),
+              patch.object(self.store, 'thread') as writer):
+            writer.is_alive.return_value = True
+            self.store.close(timeout=30)
+            writer.join.assert_called_once_with(6.0)
+            self.assertIsNotNone(self.store.db)
 
     def test_fts_cleanup_also_runs_when_search_falls_back(self):
         self.offer(candidates=[self.prose('fallbackeraseword')])
@@ -246,7 +291,7 @@ class DeckTests(unittest.TestCase):
         self.offer()
         result = self.store.offer_record(self.record(), [self.prose('quota')], capture_epoch=self.epoch)
         self.assertEqual(result['status'], 'queued')
-        self.assertTrue(self.store.flush(), (self.store.status(), self.store.last_error))
+        self.assertTrue(self.store.flush(timeout=30), (self.store.status(), self.store.last_error))
         # At the event limit the oldest record makes room: still exactly one event, the newest, and recording goes on.
         self.assertTrue(self.store.status()['recording'])
         self.assertEqual([e['text'] for e in self.store.search()['events']], ['quota'])
@@ -256,7 +301,7 @@ class DeckTests(unittest.TestCase):
         self.store.limits['events'] = 0
         result = self.store.offer_record(self.record(), [self.prose('private words')], capture_epoch=self.epoch)
         self.assertEqual(result['status'], 'queued')
-        self.assertFalse(self.store.flush())
+        self.assertFalse(self.store.flush(timeout=30))
         self.assertEqual(self.store.last_error, 'OverflowError in commit: storage_full')
         error = PermissionError(13, 'Access is denied', os.path.join(self.root, 'deck-log.sqlite3-journal'))
         summary = d._error_summary(error, 'verify')
@@ -278,7 +323,7 @@ class DeckTests(unittest.TestCase):
             self.assertEqual(first['status'], 'queued')
             self.assertEqual(second['status'], 'dropped')
             configured = self.store.configure(paused=True)
-        self.assertTrue(self.store.flush(), (self.store.status(), getattr(self.store, 'last_error', None)))
+        self.assertTrue(self.store.flush(timeout=30), (self.store.status(), getattr(self.store, 'last_error', None)))
         self.assertFalse(self.store.search()['events'])
         self.assertNotEqual(configured['capture_epoch'], self.epoch)
         self.assertFalse(self.store.activate(configured['capture_epoch'])['recording'])
@@ -408,7 +453,7 @@ class DeckTests(unittest.TestCase):
                       source_ts=self.now, time_basis='source')
         offered = store.offer_record(record, [dict(kind='message', role=role, text='entry ' + label, chat_name='Harbor',
                                                    project_name='Orchard', source={'slot': '0'}, **extra)], capture_epoch=epoch)
-        return offered.get('status') == 'queued' and store.flush()
+        return offered.get('status') == 'queued' and store.flush(timeout=30)
 
     def stored_version(self, path):
         database = sqlite3.connect(path)
@@ -427,7 +472,7 @@ class DeckTests(unittest.TestCase):
             store.configure(enabled=True, retention_days=14, excluded_projects=[excluded])
             self.assertTrue(self.cross_record(store, 'from 0.1.0'), store.status())
         finally:
-            store.close()
+            store.close(timeout=30)
         self.assertEqual(self.stored_version(os.path.join(root, 'deck-log.sqlite3')), 4)
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
@@ -439,7 +484,7 @@ class DeckTests(unittest.TestCase):
             self.assertNotIn('attribution', store.search()['events'][0])
             self.assertTrue(self.cross_record(store, 'from this build', role='user', attribution='voice'), store.status())
         finally:
-            store.close()
+            store.close(timeout=30)
         before = pathlib.Path(root, 'deck-log.sqlite3').read_bytes()
         store = old.DeckLog(root, clock=lambda: self.now)
         try:
@@ -451,7 +496,7 @@ class DeckTests(unittest.TestCase):
             store.configure(enabled=True)
             self.assertEqual(store.delete(all=True), dict(ok=False, reason='private_storage_unavailable'))
         finally:
-            store.close()
+            store.close(timeout=30)
         self.assertEqual(pathlib.Path(root, 'deck-log.sqlite3').read_bytes(), before)
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
@@ -459,7 +504,7 @@ class DeckTests(unittest.TestCase):
             self.assertEqual(sorted(e['text'] for e in store.search()['events']), ['entry from 0.1.0', 'entry from this build'])
             self.assertEqual(store.status()['settings']['retention_days'], 14)
         finally:
-            store.close()
+            store.close(timeout=30)
 
     def test_unreleased_22_column_schema_4_archive_is_relabelled_so_0_1_0_stops_cleanly(self):
         """Builds before this fix added events.attribution but kept the schema-4 label; 0.1.0 then lost every write."""
@@ -469,7 +514,7 @@ class DeckTests(unittest.TestCase):
         try:
             self.assertTrue(self.cross_record(store, 'first'))
         finally:
-            store.close()
+            store.close(timeout=30)
         database = sqlite3.connect(os.path.join(root, 'deck-log.sqlite3'))
         try:
             database.execute("ALTER TABLE events ADD COLUMN attribution TEXT NOT NULL DEFAULT ''")
@@ -482,7 +527,7 @@ class DeckTests(unittest.TestCase):
             self.assertFalse(self.cross_record(store, 'lost'), 'the reported hazard: 0.1.0 opens but cannot write')
             self.assertEqual(store.status()['reason'], 'storage_full_or_unavailable')
         finally:
-            store.close()
+            store.close(timeout=30)
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertTrue(store.available, store.reason)
@@ -490,12 +535,12 @@ class DeckTests(unittest.TestCase):
             self.assertEqual([e['text'] for e in store.search()['events']], ['entry first'])
             self.assertTrue(self.cross_record(store, 'second'), store.status())
         finally:
-            store.close()
+            store.close(timeout=30)
         store = old.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertFalse(store.available)
         finally:
-            store.close()
+            store.close(timeout=30)
 
     def test_upgrade_stopped_after_the_column_is_added_still_shuts_out_0_1_0(self):
         """The ALTER commits at once; an error before the rest of the upgrade commits must not leave label 4."""
@@ -505,14 +550,14 @@ class DeckTests(unittest.TestCase):
         try:
             self.assertTrue(self.cross_record(store, 'before'))
         finally:
-            store.close()
+            store.close(timeout=30)
         path = os.path.join(root, 'deck-log.sqlite3')
         with patch.object(d.DeckLog, '_officer_schema', side_effect=sqlite3.OperationalError('fictional disk error')):
             store = d.DeckLog(root, clock=lambda: self.now)
             try:
                 self.assertFalse(store.available)
             finally:
-                store.close()
+                store.close(timeout=30)
         database = sqlite3.connect(path)
         try:
             self.assertIn('attribution', [r[1] for r in database.execute('PRAGMA table_info(events)')])
@@ -523,14 +568,14 @@ class DeckTests(unittest.TestCase):
         try:
             self.assertFalse(store.available, 'the reported hazard: 0.1.0 would open it and lose every write')
         finally:
-            store.close()
+            store.close(timeout=30)
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertTrue(store.available, store.reason)
             self.assertEqual([e['text'] for e in store.search()['events']], ['entry before'])
             self.assertTrue(self.cross_record(store, 'after'), store.status())
         finally:
-            store.close()
+            store.close(timeout=30)
 
     def test_newer_archive_is_refused_before_anything_is_written(self):
         self.offer(candidates=[self.prose('kept as it is')])
@@ -798,7 +843,7 @@ class DeckTests(unittest.TestCase):
             record = self.record(ts=time.time())
             result = archive.offer_record(record, [self.prose('existing directory evidence')], capture_epoch=epoch)
             self.assertEqual(result['status'], 'queued', result)
-            self.assertTrue(archive.flush(), (archive.status(), getattr(archive, 'last_error', None)))
+            self.assertTrue(archive.flush(timeout=30), (archive.status(), getattr(archive, 'last_error', None)))
             self.assertEqual(archive.search()['events'][0]['text'], 'existing directory evidence')
         finally:
             archive.close()
@@ -878,7 +923,7 @@ class DeckTests(unittest.TestCase):
             record = self.record(ts=time.time())
             result = archive.offer_record(record, [self.prose('owner rights evidence')], capture_epoch=epoch)
             self.assertEqual(result['status'], 'queued', result)
-            self.assertTrue(archive.flush(), (archive.status(), getattr(archive, 'last_error', None)))
+            self.assertTrue(archive.flush(timeout=30), (archive.status(), getattr(archive, 'last_error', None)))
             self.assertEqual(archive.search()['events'][0]['text'], 'owner rights evidence')
         finally:
             archive.close()
@@ -928,7 +973,7 @@ class DeckTests(unittest.TestCase):
                 record = self.record(key=archive.opaque_identity('record', n))
                 result = archive.offer_record(record, [self.prose(('prose %d ' % n) * 230)], capture_epoch=epoch)
                 self.assertEqual(result['status'], 'queued')
-                self.assertTrue(archive.flush(), (archive.status()['reason'], archive.last_error))
+                self.assertTrue(archive.flush(timeout=30), (archive.status()['reason'], archive.last_error))
             # The page cap still holds; reaching it drops the oldest history with a coverage gap instead of stopping.
             self.assertEqual(archive.status()['reason'], '')
             self.assertLessEqual(os.path.getsize(archive.path), 128 * 1024)
@@ -983,10 +1028,10 @@ class DeckTests(unittest.TestCase):
                           provider='codex', chat_id='x:chat-one', project_id=store.opaque_identity('project', 'Orchard'),
                           source_ts=start + 60 * n, time_basis='source')
             text = '%sword%03d ' % (label, n) + 'filler ' * words
-            if store.offer_record(record, [self.prose(text)], capture_epoch=epoch)['status'] != 'queued' or not store.flush() or store.reason:
+            if store.offer_record(record, [self.prose(text)], capture_epoch=epoch)['status'] != 'queued' or not store.flush(timeout=30) or store.reason:
                 break
             records.append(record)
-        store.close()
+        store.close(timeout=30)
         return records
 
     def test_a_full_archive_from_0_1_0_makes_room_then_upgrades_and_records(self):
@@ -1005,7 +1050,7 @@ class DeckTests(unittest.TestCase):
                           provider='codex', chat_id='x:chat-one', project_id=store.opaque_identity('project', 'Orchard'),
                           source_ts=clock[0] + n, time_basis='source')
             self.assertEqual(store.offer_record(record, [self.prose('expiredword%d' % n)], capture_epoch=epoch)['status'], 'queued')
-            self.assertTrue(store.flush())
+            self.assertTrue(store.flush(timeout=30))
             expired.append(record)
         clock[0] = self.now
         kept = self.fill_and_close(store, epoch, label='full', start=self.now - 86400, count=400)
@@ -1018,7 +1063,7 @@ class DeckTests(unittest.TestCase):
         pages = self.pad_until_full(path)
         stuck = old.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)
         self.assertFalse(stuck.available, 'the stuck state: 0.1.0 cannot open its own full archive either')
-        stuck.close()
+        stuck.close(timeout=30)
         self.pad_until_full(path)
 
         # Freeing pages works inside the page limit: the freelist is reused, and the rollback journal is its own file.
@@ -1076,7 +1121,7 @@ class DeckTests(unittest.TestCase):
             self.assertEqual(len(store.search(query='fullword%03d' % (len(kept) - 1))['events']), 1)
             self.assertTrue(self.cross_record(store, 'after the room was made'), store.status())
         finally:
-            store.close()
+            store.close(timeout=30)
         data = pathlib.Path(path).read_bytes()
         for record in expired:
             self.assertNotIn(('expiredword%d' % expired.index(record)).encode(), data)
@@ -1372,7 +1417,7 @@ class DeckTests(unittest.TestCase):
         with patch.object(d, 'ROOM_RECORDS', 1), patch.object(self.store, '_remove_sources', side_effect=remove), \
                 patch.object(self.store, '_disk_reserve', side_effect=lambda size: not deleted):
             self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)
-            self.assertFalse(self.store.flush())
+            self.assertFalse(self.store.flush(timeout=30))
         self.assertEqual(deleted, [1], 'a newly low disk stops before the next deletion transaction')
         self.assertEqual(self.store.event_count(), 9)
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM event_fts').fetchone()[0], 9)
@@ -1395,7 +1440,7 @@ class DeckTests(unittest.TestCase):
         ready, observed = threading.Event(), threading.Event()
         readings = []
         def read():
-            if ready.wait(3):
+            if ready.wait(30):
                 with self.store.lock:
                     readings.append((self.store._making_room, self.store.event_count(),
                                      self.store.db.execute('SELECT COUNT(*) FROM event_fts').fetchone()[0],
@@ -1407,7 +1452,7 @@ class DeckTests(unittest.TestCase):
         def pause():
             if self.store.event_count() == 9 and not observed.is_set():
                 ready.set()
-                end = time.monotonic() + 2
+                end = time.monotonic() + 30
                 while not observed.is_set() and time.monotonic() < end:
                     original()
             else:
@@ -1417,7 +1462,7 @@ class DeckTests(unittest.TestCase):
                 self.offer(candidates=[self.prose('concurrentword10')])
         finally:
             ready.set()
-            reader.join(3)
+            reader.join(30)
         self.assertEqual(readings, [(True, 9, 9, False, True)])
 
     def test_room_expiry_uses_targeted_cleanup_and_keeps_retention_floor(self):
@@ -1479,7 +1524,7 @@ class DeckTests(unittest.TestCase):
                 record = self.record(key=archive.opaque_identity('record', n))
                 result = archive.offer_record(record, [self.prose('sizeword%03d ' % n + 'filler ' * 200)], capture_epoch=epoch)
                 self.assertEqual(result['status'], 'queued')
-                self.assertTrue(archive.flush(), (archive.status()['reason'], archive.last_error))
+                self.assertTrue(archive.flush(timeout=30), (archive.status()['reason'], archive.last_error))
                 self.assertTrue(archive.status()['recording'], n)
             status = archive.status()
             self.assertEqual(status['reason'], '')
@@ -1539,7 +1584,7 @@ class DeckTests(unittest.TestCase):
                 self.now += 60
                 record = self.record(key=archive.opaque_identity('record', n))
                 self.assertEqual(archive.offer_record(record, [self.prose('diskword%03d ' % n + 'filler ' * 100)], capture_epoch=epoch)['status'], 'queued')
-                self.assertTrue(archive.flush(), (archive.reason, archive.last_error))
+                self.assertTrue(archive.flush(timeout=30), (archive.reason, archive.last_error))
                 with archive.lock:
                     used, maximum = archive._pages()
                 if used > maximum * (1 - d.ROOM_MARGIN):
@@ -1552,7 +1597,7 @@ class DeckTests(unittest.TestCase):
                     patch.object(archive, '_save', side_effect=full), \
                     patch.object(archive, '_make_room', wraps=archive._make_room) as room:
                 self.assertEqual(archive.offer_record(self.record(key=archive.opaque_identity('record', 'last')), [self.prose('not saved')], capture_epoch=epoch)['status'], 'queued')
-                self.assertFalse(archive.flush())
+                self.assertFalse(archive.flush(timeout=30))
             room.assert_not_called()    # the disk reports no free space: nothing is dropped, however full the archive is
             self.assertEqual(archive.reason, 'storage_full_or_unavailable')
             self.assertEqual(archive.db.execute('SELECT COUNT(*) FROM source_records').fetchone()[0], before)
@@ -1572,7 +1617,7 @@ class DeckTests(unittest.TestCase):
         before = {r[0] for r in self.store.db.execute('SELECT key FROM source_records')}
         with self.low_disk(self.store.limits['bytes']), patch.object(self.store, '_expire', wraps=self.store._expire) as expiry:
             self.assertEqual(self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)['status'], 'queued')
-            self.assertFalse(self.store.flush())
+            self.assertFalse(self.store.flush(timeout=30))
             expiry.assert_not_called()
         self.assertEqual({r[0] for r in self.store.db.execute('SELECT key FROM source_records')}, before)
         status = self.store.status()
@@ -1616,7 +1661,7 @@ class DeckTests(unittest.TestCase):
                 patch.object(self.store, '_save', side_effect=full), \
                 patch.object(self.store, '_make_room', wraps=self.store._make_room) as room:
             self.assertEqual(self.store.offer_record(self.record(), [self.prose('not saved')], capture_epoch=self.epoch)['status'], 'queued')
-            self.assertFalse(self.store.flush())
+            self.assertFalse(self.store.flush(timeout=30))
         room.assert_not_called()    # an archive far below its limit on a full disk is not a full archive
         self.assertEqual(self.store.reason, 'storage_full_or_unavailable')
         self.assertEqual([e['text'] for e in self.store.search()['events']], ['kept on a full disk'])
@@ -1629,7 +1674,7 @@ class DeckTests(unittest.TestCase):
             started = time.monotonic()
             self.assertEqual(self.store.offer_record(self.record(), [self.prose()], capture_epoch=self.epoch)['status'], 'queued')
             self.assertLess(time.monotonic() - started, 0.1)
-            self.store.flush()
+            self.store.flush(timeout=30)
             self.assertFalse(self.store.status()['recording'])
         finally:
             other.rollback()

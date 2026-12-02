@@ -389,6 +389,8 @@ def from_environment(home, server_port, env=None):
 
 def handle_http(handler, proxy, owner_key, server_port, demo=False):
     handler.close_connection = True
+    limit = MAX_PCM if handler.path == '/api/dictation/audio' else MAX_JSON
+    handler.request_body_limit = limit
 
     def reply(status, value):
         handler.connection.settimeout(2)
@@ -435,9 +437,10 @@ def handle_http(handler, proxy, owner_key, server_port, demo=False):
         lengths, types = values('Content-Length'), values('Content-Type')
         if (values('Transfer-Encoding') or len(lengths) != 1
                 or not re.fullmatch(r'[0-9]{1,6}', lengths[0]) or int(lengths[0]) < 1):
+            handler.request_body_rejected = True
             raise ProxyError(400, 'invalid_request')
-        limit = MAX_PCM if binary else MAX_JSON
         if int(lengths[0]) > limit:
+            handler.request_body_rejected = True
             raise ProxyError(413, 'body_too_large')
         acceptable = ('application/octet-stream',) if binary else ('application/json', 'application/json;charset=utf-8')
         if len(types) != 1 or types[0].lower().replace(' ', '') not in acceptable:

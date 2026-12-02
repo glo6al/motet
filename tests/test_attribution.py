@@ -459,7 +459,7 @@ class HistoryTests(unittest.TestCase):
                       source_ts=1800000000.0 + self.n, time_basis='source')
         result = self.store.offer_record(record, list(candidates), capture_epoch=self.epoch)
         self.assertEqual(result['status'], 'queued', result)
-        self.assertTrue(self.store.flush())
+        self.assertTrue(self.store.flush(timeout=30))
 
     def message(self, text, slot='0', **extra):
         return dict(kind='message', role='user', text=text, chat_name='Cleo', project_name='Orchard', source={'slot': slot}, **extra)

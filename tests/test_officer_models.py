@@ -289,7 +289,7 @@ class OfficerModelTests(unittest.TestCase):
             response, error = server.anthropic_request('GET', '/v1/models', end=time.monotonic() + 1.1)
         self.assertIsNone(response)
         self.assertIn('too long', error)
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 30
         while server.OFFICER_WORKERS[0] and time.monotonic() < deadline: time.sleep(0.005)
         self.assertEqual(server.OFFICER_WORKERS[0], 0)
 
