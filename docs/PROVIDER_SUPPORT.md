@@ -49,7 +49,7 @@ The next priorities are easier discovery and return to supported sessions, relia
 
 ## Files and New chat
 
-**Motet file reading** ships enabled and requires the host’s private spending policy and an Anthropic API key. Once set up, you can keep a PDF or PNG in a Motet conversation without asking a question, then choose **Use in next question** in **Files**. Each file question sends only the files in its tray. Auto uses Haiku 5.5 for file questions and the answer identifies the actual model; other explicitly selected models are refused. File citations open explanatory metadata, without drawing or downloading the original.
+**Motet file reading** ships enabled and requires the host’s private spending policy, the Anthropic API option and an API key. Once set up, you can keep a PDF or PNG in a Motet conversation without asking a question, then choose **Use in next question** in **Files**. Each file question sends only the files in its tray. **Automatic by job** (shown as **Auto**) uses Haiku 5.5 for file questions, and the answer identifies the actual model. Other explicitly selected models are refused, including every Claude and ChatGPT plan model. File citations open explanatory metadata, without drawing or downloading the original.
 
 File cards distinguish Motet's kept copy, files supplied for a particular answer, and that answer's cited sources. A valid answer without text is identified explicitly, with its citations still available.
 

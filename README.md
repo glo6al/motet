@@ -31,10 +31,10 @@ Motet gives you the podium, and an assistant beside it who has been listening to
 Motet is an agent of its own. It follows what each of your agents records, so you ask one assistant instead of opening six windows.
 
 - **It listens.** Motet follows each agent's log as it is written: what it was asked, what it ran, what it changed, where it stopped.
-- **It answers.** *What did I miss? Is anything stuck? Who changed this file?* It answers from the records, links the entries it used, and says what it can't confirm. In Auto mode it picks the model for you: a quick one for everyday questions, a stronger one for summaries and handovers.
+- **It answers.** *What did I miss? Is anything stuck? Who changed this file?* It answers from the records, links the entries it used, and says what it can't confirm. With **Automatic by job** (shown as **Auto**) under **API**, Motet picks a quick model for everyday questions and a stronger one for summaries and handovers.
 - **It cues a desk.** Ask Motet to put a question to an agent. It carries your words to that desk and brings the answer back. On verified versions of the Codex app it can also steer or stop a running turn.
 
-Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. Questions and cues through Motet use your own Anthropic API key.
+Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. On a Claude or ChatGPT plan, Motet treats a request to message an agent as a question and sends nothing to the agent. Pick an API model to cue an agent.
 
 <p align="center"><img src="docs/media/workspace-motet.png" width="1000" alt="Motet's desk in Workspace. Asked Who is waiting on me?, Motet answers with a short list: Ada wants permission to update the pricing snapshots, and Esme probably asked a question. Under the answer are a link to two pieces of recorded evidence and the note Scripted demo answer, no live agents contacted. A panel on the right lists Watch, Actions, Evidence and Memory."></p>
 <p align="center"><sub><b>Motet's desk.</b> Ask about the stage and read the answer with the recorded evidence behind it. In the demo the answers are scripted and say so.</sub></p>
@@ -76,7 +76,13 @@ Motet is not another model plan, and it does not sit between you and one. Your a
 | Cursor | Yes, without tool results | Not yet |
 | Antigravity | Yes, without tool outcomes | Not yet |
 
-Motet does not ask for your logins to those apps. The one separate cost is Motet's own key: questions you ask Motet, and cues you give through it, use your own Anthropic API key, and Anthropic bills for what they use. Watching, messaging an agent directly, sending files and starting chats do not need it.
+Your agents keep their own sign-ins. An engine is your Claude or ChatGPT plan answering for Motet. Motet uses a separate profile you sign in to. If you pick the Anthropic API, you supply the key and Anthropic bills that account.
+
+Answers on a plan use that plan’s allowance, and Motet adds no charge.
+
+Cues and file questions need the API option and its key.
+
+File questions also need a local spending policy. Watching, messaging an agent directly, sending files and starting chats need neither Anthropic key. See [Usage and cost](docs/MOTET.md#motet-usage-and-cost).
 
 ## Take the podium
 
@@ -91,11 +97,11 @@ python3 src/server.py
 
 **Then your own agents.** Open <http://127.0.0.1:8793/> and press **Unlock**. Sessions that were active in the last twenty minutes appear.
 
-Four things are optional, and each adds one ability:
+These setups are optional.
 
 | To do this | Set up this |
 |---|---|
-| Ask Motet questions, and cue agents through it | Your Anthropic API key saved as `~/.live-room/anthropic-key`, a plain file only you can read. See [How Motet works](docs/HOW_IT_WORKS.md). |
+| Ask Motet questions (cues and file questions need the API key) | Set up a separate signed-in profile for your Claude or ChatGPT plan, or save your Anthropic API key. Then pick a model on Motet’s box. See [Set up Motet’s engines](docs/MOTET.md#engines). |
 | See and answer Claude Code's permission prompts in Motet | With the server running, `python3 scripts/install_hooks.py`, then switch **Answer prompts here** on in a window. Read [Privacy and trust](#privacy-and-trust) first. |
 | Message a Claude Code chat, or send it files | The optional plugin for Claude Code. See [Messaging an existing Claude chat](docs/MESSAGING.md#messaging-an-existing-claude-chat). |
 | Let a Claude Code chat and a Codex chat talk to each other | The bridge. See [the bridge guide](docs/PEER_BRIDGE.md). |
@@ -121,6 +127,7 @@ We would rather name the gaps than let you find them.
 
 A chat has to qualify before Motet will send to it. When something isn't available, the button is off and says why. Steering is verified on one build of the Codex app; New chat and sending files on another. With one installed you get one group. Sending files also needs SQLite 3.45 or newer in the Python that runs Motet. The conditions are in [What works with what](docs/PROVIDER_SUPPORT.md). Use **Add project folder** on the Mac running Motet to choose a folder in the Mac's own folder window; adding one never starts a chat.
 
+- **Motet on your plan.** Ask about your agents on your Claude or ChatGPT subscription, or use the Anthropic API. The picker on Motet’s box shows models from the providers you set up and the effort levels they offer. If a selected model can’t run, Motet tells you why and keeps your choice.
 - **Chats on hold.** A bridge chat whose turn has ended frees itself, even if its reply could not be used; the request then reads *Finished; reply withheld* or *Finished; reply unavailable*. A chat whose message or turn end Motet could not confirm is listed in Settings → Connections → Chats on hold on the Mac running Motet, with how long it has been on hold, when known, and why. **Clear** lets new messages through; it does not stop the agent, and a late answer to the earlier message is not shown. If Motet saw the hold begin, the bell in Motet shows a notice after five minutes; dismissing it does not clear the chat.
 - **Remove a saved project folder.** In Settings → Connections → Project folders, remove a folder you added to Motet. Motet forgets it; the folder itself and its chats are untouched. If a connected app still knows the folder, it stays available.
 - **A roomier message box.** On the desktop stage, quick questions sit above the box and one small arrow opens the conversation. At every stage width, the recipient stays at the top, your words have a full-width row of their own, and the model choice, microphone and Send sit underneath at the right. The model choice hides while you dictate.
@@ -130,7 +137,6 @@ A chat has to qualify before Motet will send to it. When something isn't availab
 
 - **Motet has no loop.** It acts when you ask and then it waits. It does not follow up by itself.
 - **It does not plan your day.** There is no morning brief and no to-do list, the way a chief-of-staff agent would keep one.
-- **Motet thinks with one provider.** Its own answers run on Anthropic's models only.
 - **Cursor and Antigravity are watch-only.** Motet can see them but cannot message them.
 - **No live browser.** You see the pages an agent opened, not the page as it is right now.
 - **Mac and Windows, and only coding sessions on this computer.** On Windows, Motet watches and answers, and it can message a Claude chat through the plugin. Allow and Deny and Claude messaging are new there and checked only by automated tests so far, not yet on a real PC. Messaging Codex stays Mac-only for now. The bridge between agents now starts on Windows too, with Claude chats as recipients, as on Linux; it is checked by automated tests, not yet on a real PC. New chat can now start a Claude chat on Windows too, once the PC's owner has written its readiness record; it is checked by automated tests, not yet on a real PC, and New chat for Codex stays Mac-only. On Windows, Motet can also read a PDF or PNG you give it, once its key and reading policy are saved privately, and send files to a Claude chat through the plugin, which needs Git for Windows installed for all users; both are checked by automated tests, not yet on a real PC. Sending files to Codex stays Mac-only, and dictation's speech engine has not been run on Windows yet. Claude messaging, and the bridge with Claude chats as recipients, also work on Linux now, checked by automated tests. Web chats are not brought in.
@@ -144,7 +150,7 @@ A chat has to qualify before Motet will send to it. When something isn't availab
 **Further out**
 
 - **Motet takes the baton.** A loop of its own. Motet would watch for the cue you care about, follow up with an agent, plan the day with you, and keep two agents working on the same piece in step. You would stay the conductor and decide how much it may do.
-- **Motet on any provider.** Run Motet itself on the model provider you choose, not only Anthropic.
+- **More engines for Motet.** Add more ways to run Motet beyond the Claude and ChatGPT plans and the Anthropic API.
 - **New chat everywhere.** Claude Code and more apps, with files in the first instruction.
 - **More players.** Messaging for Cursor and Antigravity where a supported route exists.
 - **Older history.** Bring in sessions from before Motet was running. Today its optional memory covers only what it recorded while it ran.
@@ -169,10 +175,10 @@ Motet reads the session logs your agents already write, and it never changes the
 
 **What leaves your computer**
 
-- **A question you ask Motet** goes to Anthropic with the log excerpts and conversation it needs. A question about a file sends that file instead of the logs.
+- **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where it goes. File questions send the selected files to Anthropic under your API key.
 - **A message, a cue or a new chat** goes to that agent's own app, and from there to its provider, just as if you had typed it there.
 - **A file you send to an agent** is copied into that agent's project folder. Its provider can receive it when the agent reads it.
-- **With a key set up,** Motet also asks Anthropic for its list of models and, if you add a separate admin key, for your organization's usage figures. No logs are sent for either.
+- **The model picker** asks configured providers which models they offer. With a separate admin key, Motet can ask Anthropic for your organization’s usage figures. These requests carry no logs.
 - **With the bridge set up,** chat names, project labels, and the questions and replies agents exchange can reach the other company's model.
 
 The Motet app sends none of this to us. It runs only on your computer, and there is no Motet cloud.

@@ -162,7 +162,9 @@ py src\server.py
 
 These last only for that PowerShell window.
 
-**To ask Motet questions**, save your Anthropic API key in `%USERPROFILE%\.live-room\anthropic-key` and make that file yours alone, as [Keys and settings on Windows](MOTET.md#keys-and-settings-on-windows) shows: two PowerShell lines that ask for the key, then one `icacls` command. Restart the server afterwards. Motet never loosens or repairs the file's permissions itself; if they are wrong it stays off and says why.
+**To ask Motet questions on your Claude plan**, set up a separate signed-in profile. See [Engine setup](MOTET.md#engines). The ChatGPT engine is unavailable on Windows.
+
+**To use the Anthropic API**, save your Anthropic API key in `%USERPROFILE%\.live-room\anthropic-key` and make that file yours alone, as [Keys and settings on Windows](MOTET.md#keys-and-settings-on-windows) shows: two PowerShell lines that ask for the key, then one `icacls` command. Restart the server afterwards. If the permissions are wrong, Motet tells you why it refused the key and leaves the permissions as they are.
 
 To give a project folder a friendlier name on the stage, create `%USERPROFILE%\.live-room\projects.json` containing, for example:
 
@@ -216,7 +218,7 @@ dir "$env:USERPROFILE\.cursor\projects"
 
 ## What does not work on Windows yet
 
-Motet **watches** on Windows: the live stage, risk flags, previews (with their styles, scripts and images, Python 3.12 or later), your own app icons and Unlock all work. **Motet's own answers** and its model menu work too, once the key file is private (step 6); so far only the automated tests have checked them on Windows. Everything that **acts** on your agents is switched off for now, apart from Allow / Deny, messaging a Claude chat, sending files to a Claude chat, the bridge between agents with Claude chats as recipients, and starting a Claude chat from New chat, which are new and not yet checked on a real PC (see below). The goal is parity with the Mac, and these are still to come:
+Motet **watches** on Windows: the live stage, risk flags, previews (with their styles, scripts and images, Python 3.12 or later), your own app icons and Unlock all work. **Motet’s own answers** can use the Claude engine or the Anthropic API (step 6). The Windows API answer path and model menu have been checked by automated tests. Everything that **acts** on your agents is switched off for now, apart from Allow / Deny, messaging a Claude chat, sending files to a Claude chat, the bridge between agents with Claude chats as recipients, and starting a Claude chat from New chat, which are new and not yet checked on a real PC (see below). The goal is parity with the Mac, and these are still to come:
 
 - **Messaging Codex chats.** It needs the Codex desktop app on a Mac for now; Send stays off and says so.
 - **Parts of the bridge between agents:** Codex chats as recipients, the Antigravity plugin and inbox, and the offline recovery and clear commands (see below); and the older Claude channel launcher (`scripts/watch_claude.py`).
