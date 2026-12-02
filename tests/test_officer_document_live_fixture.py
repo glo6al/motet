@@ -49,23 +49,34 @@ class FixtureProcess(unittest.TestCase):
         # flush to disk there. A start that succeeds returns as soon as it is ready.
         startup = 120 if windows else 30
         reader = None
+        began = time.monotonic()
+        seen = {}                                 # what reading the first line found; reported only on failure
+        def read_first():
+            try:
+                seen['line'] = self.child.stdout.readline()
+            except BaseException as error:        # recorded for the failure report
+                seen['error'] = repr(error)
+            seen['after'] = time.monotonic() - began
         if windows:
-            first = []
-            reader = threading.Thread(target=lambda: first.append(self.child.stdout.readline()), daemon=True)
+            reader = threading.Thread(target=read_first, daemon=True)
             reader.start()
             reader.join(startup)
-            line = first[0] if first else ''
         else:
             ready, _, _ = select.select([self.child.stdout], [], [], startup)
-            line = self.child.stdout.readline() if ready else ''
+            if ready:
+                read_first()
+        line = seen.get('line') or ''
         match = re.search(r'http://127\.0\.0\.1:\d+', line)
         if match is None:
             self.stopped = True
+            waited = time.monotonic() - began
+            exited = self.child.poll()            # an exit code here means the child ended on its own, before the kill
             self.child.kill()
             if reader is not None:
                 reader.join(5)                    # its pipe closed with the child: it returns before communicate reads
             _, err = self.child.communicate(timeout=5)
-            self.fail('Fixture did not print its ready URL: ' + err[-4000:])
+            self.fail('Fixture did not print its ready URL: ' + err[-4000:] + '\n' + self.start_evidence(
+                seen, reader, exited, self.child.returncode, waited, startup))
         self.origin = match[0]
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if arguments is not None:
@@ -81,6 +92,27 @@ class FixtureProcess(unittest.TestCase):
         self.cid = cid
         self.used = self.request('/api/attachments/storage')['usedBytes']
         self.assertGreater(self.used, 0)
+
+    @staticmethod
+    def start_evidence(seen, reader, exited, code, waited, startup):
+        """One line on why the first stdout line held no URL: for a failure message only."""
+        def exit_text(value):
+            if value is None:
+                return 'still running'
+            # A Windows crash shows as an NTSTATUS such as 0xC0000005 (access violation).
+            return '%d (0x%08X)' % (value, value & 0xFFFFFFFF) if value < 0 or value > 255 else str(value)
+        if 'error' in seen:
+            read = 'reader raised ' + seen['error']
+        elif 'line' not in seen:
+            read = 'no line within the %d s wait' % startup + ('; reader still running' if reader is not None
+                                                               and reader.is_alive() else '')
+        elif seen['line'] == '':
+            read = 'end of file on stdout'
+        else:
+            read = 'first line held no URL: ' + repr(seen['line'][:300])
+        timing = ('read returned after %.1f s; ' % seen['after']) if 'after' in seen else ''
+        return ('[start evidence] %s; %sgave up after %.1f s; child exit code before the kill: %s; after: %s'
+                % (read, timing, waited, exit_text(exited), exit_text(code)))
 
     def stop(self):
         if self.stopped:
