@@ -792,7 +792,7 @@ class ChatDirectory:
                 budget, done = self._read_chat(provider, path, ident, budget)
                 if provider == 'claude' and budget > 0:
                     # The new file's own head says which transcript it continues; read within the same budget.
-                    budget = self.continuations.advance(path, ident, budget)
+                    budget = self.continuations.advance(path, ident, budget, lambda: time.monotonic() < deadline)
                 after = self._files.get(path)
                 self._pass_dirty |= fingerprint != self._fingerprint(after) or not done
                 if path in self._files:

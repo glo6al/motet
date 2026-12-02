@@ -3568,6 +3568,10 @@ def officer_message_target(name, cue=False):
             if stage and all(aid in agents for aid in matches):
                 return stage, None, None
             return None, None, 'The chat directory could not be checked; nothing was sent.'
+        if continuation_snapshot() != continued:
+            # The listing published a continued chat after this resolution began: it read one snapshot, so it starts
+            # again rather than mix two.
+            return None, None, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.'
     if cue and len(matches) > 1 and directory_complete:
         # A same-name chat that can't receive is not a real choice. Stage agents stay.
         # An incomplete directory may still hide another chat, so it keeps the question.

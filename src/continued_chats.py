@@ -22,7 +22,8 @@ REFERENCE = 'read the full transcript at: '
 CONTINUED = 'This chat has continued in a newer transcript. Nothing was sent.'
 CONVERSATION = ('user', 'assistant', 'system', 'attachment')   # conversation records, with or without a uuid
 _UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-_PATH = re.compile(r'(\S+?\.jsonl)(?=\s|$)')
+# Through the predecessor's file name (its session ID), so a folder name with spaces is read whole.
+_PATH = re.compile(r'([^\n]*?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl)(?=\s|$)')
 
 
 def _same_folder(path, folder):
@@ -103,8 +104,9 @@ class Continuations:
         self._heads = {}
         self._lock = threading.Lock()
 
-    def advance(self, path, ident, budget):
-        """Read more of one transcript's head within ``budget`` bytes; returns the budget left."""
+    def advance(self, path, ident, budget, more=lambda: True):
+        """Read more of one transcript's head within ``budget`` bytes while ``more()`` (the scan's deadline) allows;
+        returns the budget left."""
         with self._lock:
             head = self._heads.get(path)
         try:
@@ -118,7 +120,7 @@ class Continuations:
             if head is None or head.token != token or st.st_size < head.offset + len(head.carry):
                 head = _Head(token)
             if head.result == 'pending':
-                budget = self._read(fd, st, head, ident, os.path.dirname(path), budget)
+                budget = self._read(fd, st, head, ident, os.path.dirname(path), budget, more)
         finally:
             os.close(fd)
         with self._lock:
@@ -126,8 +128,8 @@ class Continuations:
         return budget
 
     @staticmethod
-    def _read(fd, st, head, ident, folder, budget):
-        while head.result == 'pending' and budget > 0:
+    def _read(fd, st, head, ident, folder, budget, more):
+        while head.result == 'pending' and budget > 0 and more():
             position = head.offset + len(head.carry)
             if head.records >= HEAD_RECORDS or position >= HEAD_BYTES:
                 head.result = 'none'                   # no continuation within the head allowance
@@ -188,10 +190,11 @@ class Continuations:
 
 
 def resolve_chains(links, selectable):
-    """{predecessor agent: newest agent} for continuations whose newest file is selectable.
+    """{predecessor agent: newest agent} for continuations with a selectable newer file.
 
     ``links`` maps successor IDs to predecessor IDs. A predecessor with two successors is left unresolved, and so is
-    a cycle. The newest file of a chain is the one nothing continues; it must be selectable for the chain to apply.
+    a cycle. Each earlier file maps to the furthest selectable file along its chain, so a newer file that is not
+    selectable yet (no title, say) leaves the chain as it was until it is.
     """
     successors = {}
     for successor, predecessor in links.items():
@@ -199,11 +202,15 @@ def resolve_chains(links, selectable):
     following = {p: s[0] for p, s in successors.items() if len(s) == 1}
     result = {}
     for predecessor in following:
-        newest, seen = predecessor, set()
-        while newest in following and newest not in seen:
-            seen.add(newest)
-            newest = following[newest]
-        if newest in seen or not selectable('c:' + newest):
-            continue
-        result['c:' + predecessor] = 'c:' + newest
+        current, seen, furthest = predecessor, {predecessor}, None
+        while current in following:
+            current = following[current]
+            if current in seen:
+                furthest = None                        # a cycle: unresolved
+                break
+            seen.add(current)
+            if selectable('c:' + current):
+                furthest = current
+        if furthest is not None:
+            result['c:' + predecessor] = 'c:' + furthest
     return result

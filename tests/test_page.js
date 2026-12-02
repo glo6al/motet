@@ -3170,26 +3170,31 @@ const memoryResumeLine=html.split('\n').find(l=>l.startsWith('function workspace
   console.log('ok phone sliding filters: nearest own-row visibility, project/resize transitions, manual swipe, cyclic keys and desktop/Classic guards; 9 causal mutants');
 }
 
-/* A continued chat's earlier transcript loses its row; its later events stay off the page. */
+/* A continued chat's earlier transcript loses its row; its later events stay off the page, even while its desk is open. */
 {
   const assert=require('assert'),start=html.indexOf('function handle(e){'),end=html.indexOf('/* ---------- what state an agent is in',start),handler=html.slice(start,end);
-  function exercise(h){
-    const A={},forgotten=[],made=[];
-    const c={A,forget:id=>{forgotten.push(id);delete A[id]},agent:id=>{made.push(id);return A[id]||(A[id]={id,turn:'in',last:0,ticks:[],calls:{},asks:{},perms:{},story:[]})},
-      MAT:[],TICK:{},note(){},revive(){},LABEL:{},DEMO:false,order:[],layout(){},sessionFactMerge(){},str:x=>x,focus:null,WORKSPACE:false};
-    const api=vm.runInNewContext(h+';({handle})',c);
+  const forgetFn=html.match(/^function forget\(id\).*$/m)[0];
+  function exercise(h,focused){
+    const A={},made=[],layouts=[];
+    const c={A,focus:focused?'c:old':null,order:[],GONE:{},PINS:{},save(){},layout:()=>layouts.push(1),
+      agent:id=>{made.push(id);return A[id]||(A[id]={id,turn:'in',last:0,ticks:[],calls:{},asks:{},perms:{},story:[],el:{remove(){}}})},
+      MAT:[],TICK:{},note(){},revive(){},LABEL:{},DEMO:false,sessionFactMerge(){},str:x=>x,WORKSPACE:false};
+    const api=vm.runInNewContext(h+'\n'+forgetFn+';({handle})',c);
     api.handle({agent:'c:old',kind:'agent',name:'Fennel'});assert(A['c:old'],'an ordinary agent event makes a row');
-    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:'c:new'});assert.deepEqual(forgotten,['c:old']);assert(!A['c:old']);
+    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:'c:new'});
+    if(focused){assert(A['c:old'],'an open desk stays until the owner leaves it');assert.equal(A['c:old'].forgetLater,true)}
+    else assert(!A['c:old'],'the row goes');
     const before=made.length;
     api.handle({agent:'c:old',kind:'say',ts:5,text:'Fictional final words.'});
-    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:'c:new'});
-    assert.equal(made.length,before,'no row comes back for its later events');assert(!A['c:old']);
+    if(focused)assert.equal(A['c:old'].forgetLater,true,'a final write never keeps it on the stage');
+    else assert.equal(made.length,before,'no row comes back for its later events');
     api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:null});assert(A['c:old'],'when the link clears, the row returns');
   }
-  exercise(handler);
-  for(const h of [handler.replace("if(e.kind==='agent'&&e.continued_by){forget(e.agent); return}","")]){
-    assert.notEqual(h,handler,'mutation applies');let caught=false;try{exercise(h)}catch(e){caught=true}assert.ok(caught,'continued-chat mutation must fail')}
-  console.log("ok a continued chat's earlier transcript has no row and its later events stay off the page; causal mutant");
+  for(const focused of [false,true])exercise(handler,focused);
+  const mutants=[handler.replace("if(e.continued_by){if(A[e.agent])A[e.agent].continuedBy=e.continued_by; forget(e.agent); return}",""),
+                 handler.replace("else if(A[e.agent]?.continuedBy) return;","")];
+  for(const h of mutants){assert.notEqual(h,handler,'mutation applies');let caught=false;try{exercise(h,false);exercise(h,true)}catch(e){caught=true}assert.ok(caught,'continued-chat mutation must fail')}
+  console.log("ok a continued chat's earlier transcript has no row and its later events stay off the page, open desk included; 2 causal mutants");
 }
 
 /* Focused desk turn ending remains exempt after leaving until a new turn. */

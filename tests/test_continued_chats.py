@@ -161,6 +161,23 @@ class HeadTests(unittest.TestCase):
                 heads.advance(path, NEW, 1 << 20)
                 self.assertEqual(heads.state(path)[0], 'none')
 
+    def test_a_predecessor_path_with_spaces_is_read_whole(self):
+        spaced = os.path.join(os.path.dirname(self.folder), 'fictional user', 'project key')
+        os.makedirs(spaced)
+        self.folder = spaced
+        self.write(OLD, ordinary(OLD))
+        path = self.write(NEW, continuation(NEW, self.folder, OLD))
+        self.heads.advance(path, NEW, 1 << 20)
+        self.assertEqual(self.heads.state(path)[:2], ('linked', OLD))
+
+    def test_the_scan_deadline_stops_a_head_read(self):
+        self.write(OLD, ordinary(OLD))
+        path = self.write(NEW, continuation(NEW, self.folder, OLD))
+        self.assertEqual(self.heads.advance(path, NEW, 1 << 20, lambda: False), 1 << 20, 'nothing read past the deadline')
+        self.assertEqual(self.heads.state(path)[0], 'pending')
+        self.heads.advance(path, NEW, 1 << 20)
+        self.assertEqual(self.heads.state(path)[:2], ('linked', OLD))
+
     def test_the_head_allowance_and_side_chains_rule_it_out(self):
         many = [{'type': 'queue-operation', 'operation': 'enqueue', 'sessionId': NEW}] * (cc.HEAD_RECORDS + 1)
         path = self.write(NEW, many + continuation(NEW, self.folder, OLD))
@@ -180,6 +197,9 @@ class HeadTests(unittest.TestCase):
         self.assertEqual(cc.resolve_chains({NEW: OLD, OTHER: OLD}, everything), {}, 'two successors: unresolved')
         self.assertEqual(cc.resolve_chains({NEW: OLD}, lambda aid: aid != 'c:' + NEW), {}, 'not selectable yet')
         self.assertEqual(cc.resolve_chains({NEW: OLD, OLD: NEW}, everything), {}, 'a cycle')
+        # A -> B is published; B -> C is parsed before C has its title: A stays hidden behind B.
+        self.assertEqual(cc.resolve_chains({NEW: OLD, NEWER: NEW}, lambda aid: aid != 'c:' + NEWER),
+                         {'c:' + OLD: 'c:' + NEW})
 
 
 class DirectoryTests(unittest.TestCase):
@@ -339,6 +359,20 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(text, "Fennel can't take messages right now, and another chat has the same name. Nothing was sent.")
         self.directory._continued = {}
         self.assertEqual(server.officer_message_target('Fennel', cue=True)[0], 'x:' + OTHER, 'an ordinary unavailable chat')
+
+    def test_a_rollover_published_during_the_lookup_sends_nothing(self):
+        # The listing publishes the link after the lookup began: it never mixes two snapshots.
+        self.target('c:' + NEW, capability='unavailable')
+        self.target('x:' + OTHER, provider='codex')
+        directory = self.directory
+        original = directory.list_agents
+        def publishing(**kwargs):
+            directory._continued = {'c:' + OLD: 'c:' + NEW}
+            return original(**kwargs)
+        with patch.object(directory, 'list_agents', side_effect=publishing):
+            aid, _, text = server.officer_message_target('Fennel', cue=True)
+        self.assertIsNone(aid)
+        self.assertEqual(text, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.')
 
     def test_a_fresh_submission_is_refused_after_the_receipt_lookup(self):
         aid = self.codex()
