@@ -12,6 +12,8 @@ node brand/tools/capture-demo.js \
 
 The output folder receives `workspace-room.png`, `workspace-desk.png` and `workspace-motet.png`, each at 1600 × 900. The phone capture is Ada's conversation at 390 × 844. Review every picture before copying the three desktop files into `docs/media/`. The phone image and metadata belong in a private scratch folder outside the checkout.
 
+`workspace-motet.png` shows the model list open.
+
 The recipe binds its own static server to `127.0.0.1` on an automatically assigned port. An optional `--port` selects a spare port. It refuses 8793, 18879 and 18959. The browser binary can also be supplied through `MOTET_CAPTURE_BROWSER`.
 
 Each run uses a fresh browser context, scale factor 1, English labels, UTC, light theme and reduced motion. Chromium runs with software rendering and an sRGB color profile. A script injected before page startup fixes the clock at 20 November 2026, 15:00 UTC and holds the demo at its first synthetic tick. The product's source, styles, camera settings and interactions are used as written. The script waits for fonts, image decoding and settled stage transforms. It moves the pointer above the stage and hides the text caret while capturing.

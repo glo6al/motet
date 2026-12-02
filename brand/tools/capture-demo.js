@@ -199,11 +199,18 @@ async function capture(options) {
     await page.locator('#ofQuick [data-q="Who is waiting on me?"]').click();
     await page.waitForFunction(() => !OF.busy && ofLog.textContent.includes('Scripted demo answer'));
     await page.evaluate(() => { ofLog.scrollTop = 0; });
+    await page.locator('#ofModelButton').click();
+    await page.waitForFunction(() => {
+      const menu = document.querySelector('#ofModelMenu');
+      return menu && !menu.hidden && !OENGINE.loading && !OENGINE.saving &&
+        !OMODEL.loading && !OMODEL.saving &&
+        menu.querySelectorAll('#ofModelOptions button').length > 0;
+    });
     await page.mouse.move(1599, 0);
     await shot('workspace-motet.png', path.join(options.output, 'workspace-motet.png'));
     violations.push(...await page.evaluate(() => window.captureAudit));
     assert.deepEqual({violations, failures, errors}, {violations: [], failures: [], errors: []}, 'Demo capture audit');
-    const metadata = {schemaVersion: 1, recipe: 'workspace-full-stage-v1',
+    const metadata = {schemaVersion: 1, recipe: 'workspace-full-stage-v2',
       commit: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim(),
       sourceSha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(web, 'index.html'))).digest('hex'),
       platform: {name: process.platform, architecture: process.arch, release: os.release(), node: process.version},
