@@ -467,6 +467,120 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.provider.calls,0)
         self.assertEqual(self.read_row('SELECT COUNT(*) FROM officer_document_requests')[0],0)
 
+    def test_plan_files_use_automatic_binding_and_api_without_cues_or_engine(self):
+        import server
+        for source in ('claude', 'codex'):
+            with self.subTest(source=source), mock.patch.multiple(server,
+                    ENGINE_CHOICE={'source':source,'model':'fictional-plan-model','effort':None},
+                    OFFICER_MODEL='fictional-api-model',OFFICER_MODEL_ERROR='old API selection unavailable'), \
+                    mock.patch.object(server,'officer_dispatch',side_effect=AssertionError('cue dispatch called')), \
+                    mock.patch.object(server,'officer_exchange',side_effect=AssertionError('ordinary answer called')):
+                choice=copy.deepcopy(server.ENGINE_CHOICE)
+                self.c.selected_model=server.officer_document_selected_model
+                self.f.binding['modelId']='auto'
+                self.assertEqual(self.c.qualify(),'auto')
+                self.assertEqual(self.c.retention_for(self.f.binding).model_id,'auto')
+                caps=self.service.capabilities('officer',self.f.binding['scopeId'],'auto')
+                self.assertTrue(caps['available'])
+                self.assertEqual(caps['capabilityRevision'],policy.PROFILE_REVISION)
+                d,_=self.draft();r=self.prepare(d);out=self.send(d,r)
+                self.assertEqual(out['state'],'answered',out)
+                record,_=self.c.intents.authorize(r['requestId'],r['requestCapability'])
+                self.assertEqual(record['binding']['modelId'],'auto')
+                shown=self.publish(r,out)
+                self.assertEqual(shown['model']['id'],documents.MODEL)
+                self.assertTrue(shown['analysisOnly'])
+                self.assertEqual(shown['actions'],[])
+                body=json.loads(self.provider.connections[-1].requests[0][2])
+                self.assertEqual(body['model'],documents.MODEL)
+                self.assertNotIn('tools',body)
+                self.assertEqual(server.ENGINE_CHOICE,choice)
+                self.assertEqual(server.OFFICER_MODEL,'fictional-api-model')
+        self.assertEqual(self.provider.calls,2)
+
+    def test_plan_documents_keep_key_and_model_refusals_and_history_after_switch(self):
+        import server
+        self.c.selected_model=server.officer_document_selected_model
+        self.f.binding['modelId']='auto'
+        with mock.patch.multiple(server,ENGINE_CHOICE={'source':'claude'},OFFICER_MODEL=server.AUTOMATIC,
+                                 OFFICER_MODEL_ERROR=None):
+            d,_=self.draft();r=self.prepare(d);out=self.send(d,r)
+            shown=self.publish(r,out)
+            with mock.patch.object(self.c,'credential',return_value=''):
+                with self.assertRaises(AttachmentError) as caught:self.c.qualify(self.f.binding)
+                self.assertEqual((caught.exception.code,str(caught.exception)),
+                    ('document_credential_unavailable','Motet file reading is unavailable on this host.'))
+            for choice,model in (({'source':'codex'},server.AUTOMATIC),
+                                 ({'source':'api'},server.AUTOMATIC),
+                                 ({'source':'api'},documents.MODEL)):
+                with mock.patch.multiple(server,ENGINE_CHOICE=choice,OFFICER_MODEL=model):
+                    self.assertEqual(self.publish(r,out),shown)
+                    history=self.service.document_history(self.f.cid,'officer',self.f.binding['scopeId'])['items']
+                    self.assertTrue(any(row['answerId']==out['answerId'] for row in history))
+            for model in ('claude-sonnet-4-6','claude-opus-4-6'):
+                with mock.patch.multiple(server,ENGINE_CHOICE={'source':'api'},OFFICER_MODEL=model):
+                    with self.assertRaises(AttachmentError) as caught:self.c.qualify(self.f.binding)
+                    self.assertEqual((caught.exception.code,str(caught.exception)),
+                        ('document_model_unavailable','File reading requires Auto or the qualified Haiku model. Your files remain in this conversation.'))
+                    self.assertEqual(self.publish(r,out),shown)
+        self.assertEqual(self.provider.calls,1)
+
+    def test_plan_pick_change_before_send_matches_api_binding_refusal(self):
+        import server
+        self.c.selected_model=server.officer_document_selected_model
+        self.f.binding['modelId']='auto'
+        with mock.patch.multiple(server,ENGINE_CHOICE={'source':'claude'},OFFICER_MODEL=server.AUTOMATIC,
+                                 OFFICER_MODEL_ERROR=None):
+            d,_=self.draft();r=self.prepare(d)
+            # Changing the effective reader before dispatch refuses the exact prepared binding,
+            # just as Automatic -> explicit Haiku did before plans could read files.
+            for previous in ({'source':'claude'},{'source':'api'}):
+                with mock.patch.object(server,'ENGINE_CHOICE',previous):
+                    self.assertEqual(self.c.qualify(),'auto')
+                with mock.patch.multiple(server,ENGINE_CHOICE={'source':'api'},OFFICER_MODEL=documents.MODEL):
+                    with self.assertRaises(AttachmentError) as caught:self.send(d,r)
+                    self.assertEqual(caught.exception.code,'document_context_changed')
+            self.assertEqual(self.provider.calls,0)
+            # Returning to the same file identity preserves the request and its one-attempt receipt.
+            with mock.patch.object(server,'ENGINE_CHOICE',{'source':'codex'}):
+                out=self.send(d,r)
+                self.assertEqual(out['state'],'answered',out)
+                self.assertEqual(self.send(d,r),out)
+        self.assertEqual(self.provider.calls,1)
+
+    def test_pick_change_during_file_response_keeps_frozen_answer_like_api(self):
+        import server
+        self.c.selected_model=server.officer_document_selected_model
+        self.f.binding['modelId']='auto'
+        for old_source,new_source,new_model in (('api','api',documents.MODEL),
+                ('claude','api',documents.MODEL),('claude','codex','fictional-plan-model')):
+            with self.subTest(old=old_source,new=new_source), mock.patch.multiple(server,
+                    ENGINE_CHOICE={'source':old_source},OFFICER_MODEL=server.AUTOMATIC,OFFICER_MODEL_ERROR=None):
+                gate=threading.Event()
+                result=FakeResponse(wire(response('Fictional frozen answer.',citations=True)),gate=gate)
+                self.provider.next.append(result)
+                d,_=self.draft();r=self.prepare(d);finished={}
+                def send():
+                    try:finished['out']=self.send(d,r)
+                    except BaseException as error:finished['error']=error
+                thread=threading.Thread(target=send);thread.start()
+                try:
+                    self.assertTrue(result.entered.wait(5),'fake API response did not start')
+                    with mock.patch.multiple(server,ENGINE_CHOICE={'source':new_source},OFFICER_MODEL=new_model):
+                        gate.set();thread.join(5)
+                        self.assertFalse(thread.is_alive(),'document request did not finish')
+                        self.assertNotIn('error',finished)
+                        out=finished['out'];self.assertEqual(out['state'],'answered',out)
+                        shown=self.publish(r,out)
+                        self.assertEqual(shown['model']['id'],documents.MODEL)
+                        self.assertIn('Fictional frozen answer.',shown['text'])
+                        record,_=self.c.intents.authorize(r['requestId'],r['requestCapability'])
+                        self.assertEqual(record['binding']['modelId'],'auto')
+                        self.assertEqual(self.send(d,r),out,'retry returns the frozen result without dispatch')
+                finally:
+                    gate.set();thread.join(5)
+        self.assertEqual(self.provider.calls,3)
+
     def test_unknown_new_scope_refuses_existing_offline_conversation_can_ask(self):
         d,source=self.draft(text='');r=self.prepare(d);self.send(d,r);self.scopes.clear()
         with self.assertRaises(AttachmentError):self.service.create_conversation({'scopeId':'fictional-room'},self.f.key())
@@ -677,6 +791,24 @@ class CoordinatorTests(unittest.TestCase):
 
 
 class HostGateTests(unittest.TestCase):
+    def test_plan_document_selection_is_automatic_without_saving_the_picker(self):
+        import server
+        for source in ('claude','codex','api'):
+            choice={'source':source,'model':'fictional-model','effort':None}
+            for error in ('','unavailable'):
+                with self.subTest(source=source,error=error), mock.patch.multiple(server,
+                        ENGINE_CHOICE=choice,OFFICER_MODEL='fictional-api-model',OFFICER_MODEL_ERROR=error), \
+                        mock.patch.object(server,'officer_catalog',side_effect=AssertionError('catalogue contacted')), \
+                        mock.patch.object(server,'attachment_availability',return_value=(True,True,None)):
+                    handler=mock.Mock(path='/officer/model-selection',headers={})
+                    handler.host_ok.return_value=True;handler.keyed.return_value=True
+                    server.H.officer_models_http(handler,'GET')
+                    value=json.loads(handler.send.call_args.args[1])
+                    self.assertEqual(value['selected_model'],server.AUTOMATIC if source!='api' else 'fictional-api-model')
+                    self.assertEqual(value['selection_available'],source!='api' or not error)
+                    self.assertEqual(server.ENGINE_CHOICE,choice)
+                    self.assertEqual(server.OFFICER_MODEL,'fictional-api-model')
+
     def test_release_enables_attachment_routes(self):
         import server
         self.assertIs(server.ATTACHMENTS_ENABLED, True)
@@ -689,15 +821,16 @@ class HostGateTests(unittest.TestCase):
         for attachments,documents_enabled,demo in ((False,True,'0'),(True,True,'1'),(False,False,'0')):
             with mock.patch.object(server,'ATTACHMENTS_ENABLED',attachments),mock.patch.object(server,'OFFICER_DOCUMENTS_ENABLED',documents_enabled),mock.patch.dict(os.environ,{'WATCH_DEMO':demo}),mock.patch('attachments_store.AttachmentStore',side_effect=AssertionError('constructed')):
                 self.assertIsNone(server.start_attachments())
-        for documents_enabled in (False,True):
+        for documents_enabled,source in ((False,'api'),(True,'api'),(True,'claude'),(True,'codex')):
             with tempfile.TemporaryDirectory() as tmp:
                 root=Path(os.path.realpath(tmp));private_folder(root/'.live-room')
-                with mock.patch.object(server,'ATTACHMENTS_ENABLED',True),mock.patch.object(server,'OFFICER_DOCUMENTS_ENABLED',documents_enabled),mock.patch.object(server,'HOME',str(root)),mock.patch.object(server,'KEY',KEY),mock.patch.dict(os.environ,{'WATCH_DEMO':'0'}),mock.patch('officer_document_transport.DirectDocumentTransport',side_effect=AssertionError('network constructed')):
+                with mock.patch.object(server,'ATTACHMENTS_ENABLED',True),mock.patch.object(server,'OFFICER_DOCUMENTS_ENABLED',documents_enabled),mock.patch.object(server,'HOME',str(root)),mock.patch.object(server,'KEY',KEY),mock.patch.object(server,'ENGINE_CHOICE',{'source':source}),mock.patch.dict(os.environ,{'WATCH_DEMO':'0'}),mock.patch('officer_document_transport.DirectDocumentTransport',side_effect=AssertionError('network constructed')):
                     service = server.start_attachments()
                     try:
                         # The store starts on every system now, Windows included; without a policy, reading is off.
                         self.assertIsNotNone(service)
                         self.assertFalse(service.capabilities('officer', 'room', documents.MODEL)['available'])
+                        self.assertFalse(service.capabilities('officer', 'room', 'auto')['available'])
                     finally:
                         if service is not None:
                             service.close()

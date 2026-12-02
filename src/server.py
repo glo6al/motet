@@ -6577,8 +6577,9 @@ class H(BaseHTTPRequestHandler):
                 # Local saved selection only: never refresh the provider catalogue.
                 attachments_on, documents_on, reason = attachment_availability()
                 with OFFICER_LOCK:
-                    value = {'schemaVersion': 1, 'selected_model': OFFICER_MODEL,
-                             'selection_available': not bool(OFFICER_MODEL_ERROR),
+                    document_model = officer_document_selected_model()
+                    value = {'schemaVersion': 1, 'selected_model': document_model if document_model is not None else OFFICER_MODEL,
+                             'selection_available': document_model is not None,
                              'attachments_enabled': attachments_on, 'documents_enabled': documents_on}
                 if reason is not None:
                     value['attachments_reason'] = reason    # only while off, so a running store answers as before
@@ -7928,6 +7929,14 @@ def attachment_availability():
     return True, bool(OFFICER_DOCUMENTS_ENABLED and getattr(ATTACHMENTS, 'documents', None) is not None), None
 
 
+def officer_document_selected_model():
+    """File questions use the API's automatic identity on a plan, without changing the pick."""
+    with OFFICER_LOCK:
+        if ENGINE_CHOICE and ENGINE_CHOICE['source'] != 'api':
+            return AUTOMATIC
+        return OFFICER_MODEL if not OFFICER_MODEL_ERROR else None
+
+
 def start_attachments():
     """Return before constructing dependencies while rollout is disabled/demo.
 
@@ -7954,14 +7963,11 @@ def start_attachments():
             from officer_document_service import OfficerAttachmentService
             try:
                 allowance = load_allowance(store.files.parent, enabled=True, demo=False, clock=store.clock)
-                def selected_model():
-                    with OFFICER_LOCK:
-                        return OFFICER_MODEL if not OFFICER_MODEL_ERROR and not (ENGINE_CHOICE and ENGINE_CHOICE['source'] != 'api') else None
                 def known_scopes():
                     with LOCK:
                         return frozenset(['room'] + ['station:' + aid for aid in AGENTS if AID_RX.fullmatch(aid)])
                 transport = DirectDocumentTransport(enabled=True, demo=False)
-                coordinator = DocumentCoordinator(store, allowance, selected_model=selected_model,
+                coordinator = DocumentCoordinator(store, allowance, selected_model=officer_document_selected_model,
                     credential=lambda: OFFICER_KEY, transport=transport, enabled=True, demo=False)
                 service = OfficerAttachmentService(store, coordinator=coordinator, known_scopes=known_scopes)
                 ATTACHMENTS_OFF = None

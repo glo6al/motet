@@ -102,9 +102,9 @@ class DocumentCoordinator:
         configured=self.selected_model()
         if configured not in (AUTOMATIC,documents.MODEL):
             fail('document_model_unavailable','File reading requires Auto or the qualified Haiku model. Your files remain in this conversation.',503)
-        # The saved Officer picker uses its own sentinel. Only that exact value
-        # maps to this attachment-safe selected identity; literal "auto" is not
-        # an authorized provider model choice.
+        # The host supplies the automatic sentinel for a plan's file questions,
+        # without changing its saved picker. Only that exact value maps to this
+        # attachment-safe identity; literal "auto" is not a provider model choice.
         selected='auto' if configured==AUTOMATIC else configured
         if binding is not None and (binding['kind']!='officer' or binding['id']!='officer'
                 or binding['modelId']!=selected or binding['capabilityRevision']!=self.profile.qualification_revision):
@@ -117,8 +117,8 @@ class DocumentCoordinator:
 
     def retention_for(self,binding):
         self.qualify(binding)
-        # Local retention follows the exact picker selection. The independent
-        # qualified input profile, provider request and billing remain Haiku.
+        # Retention follows the exact file-question binding (automatic for plans).
+        # The qualified input profile, provider request and billing remain Haiku.
         return replace(self.retention,model_id=binding['modelId'])
 
     @contextmanager
