@@ -4758,11 +4758,15 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                                 elif not aid:
                                     decision = {'kind': 'clarify', 'text': 'I could not find one agent matching "' + target[:120] + '". Use its full name or chat ID. Nothing was sent.'}
                                 else:
-                                    if tool['name'] == 'relay_question':
-                                        validate_question(inp.get('question'))
+                                    # A Claude chat takes no live control: words meant for it as a steer go as a message.
+                                    words = (inp.get('question') if tool['name'] == 'relay_question'
+                                             else inp.get('instruction') if tool['name'] == 'steer_agent' and aid.startswith('c:')
+                                             else None)
+                                    if tool['name'] == 'relay_question' or words is not None:
+                                        validate_question(words)
                                         if revision is None:
                                             validate_target(aid, dict(AGENTS))
-                                        decision = {'kind': 'relay', 'agent': aid, 'question': inp['question']}
+                                        decision = {'kind': 'relay', 'agent': aid, 'question': words}
                                     else:
                                         action = 'steer' if tool['name'] == 'steer_agent' else 'interrupt'
                                         instruction = inp.get('instruction') if action == 'steer' else ''

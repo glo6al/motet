@@ -515,6 +515,20 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(result['text'], "Aster can't take messages right now because its chat isn't open and running. Nothing was sent.")
         send.assert_not_called()
 
+    def test_a_steer_to_a_claude_chat_goes_as_a_message(self):
+        server.AGENTS.clear()
+        claude = 'c:' + str(uuid.uuid4())
+        server.AGENTS[claude] = {'runtime': 'Claude', 'name': 'Aster', 'cwd': os.path.realpath(self.tmp.name)}
+        def steer(body, **kw):
+            return {'content': [{'type': 'tool_use', 'name': 'steer_agent',
+                                 'input': {'agent': 'Aster', 'instruction': 'Focus on the tests.'}}]}, ''
+        with patch.object(self.store, 'submit_control') as control, \
+                patch.object(self.store, 'owner_action', return_value={'request_id': 'r', 'state': 'queued'}) as action:
+            server.officer_dispatch('Tell Aster to focus on the tests', self.rid, steer)
+        control.assert_not_called()
+        action.assert_called_once()
+        self.assertEqual(action.call_args.args[:3], ('queue', claude, 'Focus on the tests.'))
+
     def test_stage_name_does_not_hide_duplicate_in_directory(self):
         self.directory_target(aid='x:'+str(uuid.uuid4()))
         result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
