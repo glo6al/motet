@@ -5665,7 +5665,7 @@ async function officerModelSave(id,restore=true){
 function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof OENGINE!=='undefined'){officerEngineCancelHover();OENGINE.submenu='';OENGINE.error='';$('#ofModelFlyout').hidden=true;}if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate&&!OMODEL.saving){OMODEL.token++;OMODEL.loading=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus();if(typeof officerEngineSchedule==='function')officerEngineSchedule()}
 function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu,true);else officerModelClose();return true}
 /* Engine picker state is owner-scoped; the API picker retains its existing save path. */
-const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,quiet:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
+const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
 function officerEngineDemoCatalog(){
   const source=(models,effort_labels,state='running',reason='')=>{
     const efforts=Object.keys(effort_labels);
@@ -5678,7 +5678,7 @@ function officerEngineDemoCatalog(){
   }};
 }
 function officerEngineContext(){
-  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,quiet:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
+  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
   if(DEMO&&!OENGINE.view)OENGINE.view=officerEngineDemoCatalog();
 }
 function officerEngineValue(v){
@@ -5814,7 +5814,7 @@ function officerEnginePlace(){
   if(!fly.hidden){const r=menu.getBoundingClientRect(),anchor=menu.querySelector('[data-picker-key="'+OENGINE.submenu+'"]')?.getBoundingClientRect();fly.style.left=r.right+181<=innerWidth-12?'calc(100% + 5px)':'auto';fly.style.right=r.right+181<=innerWidth-12?'auto':'calc(100% + 5px)';fly.style.bottom=(anchor?Math.round(r.bottom-anchor.bottom-8):0)+'px';fly.style.maxHeight=Math.min(420,Math.max(34,(anchor?.bottom||r.bottom)-20))+'px';}
 }
 function officerEngineNeedsPoll(){
-  return !$('#ofModelMenu').hidden||!OENGINE.quiet&&['starting','cant_run','no_longer_offered'].includes(officerEngineSelected().state);
+  return !$('#ofModelMenu').hidden||['starting','cant_run','no_longer_offered'].includes(officerEngineSelected().state);
 }
 function officerEngineSchedule(){
   const needed=!DEMO&&!!KEY&&!locked&&!claiming&&!document.hidden&&!OENGINE.loading&&!OENGINE.saving&&!OMODEL.saving&&officerEngineNeedsPoll();
@@ -5823,14 +5823,11 @@ function officerEngineSchedule(){
   OENGINE.timer=setTimeout(()=>{OENGINE.timer=null;officerEngineRead(true)},delay);
 }
 async function officerEngineRead(force=false){
-  officerEngineContext();if(force)OENGINE.quiet=false;if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
-  // A load read for the folded Workspace composer is one-shot: it starts no state polling and
-  // reads the catalog only, leaving any held answer for the tab that is waiting for it.
-  OENGINE.quiet=!force&&typeof WSO!=='undefined'&&WSO.active&&!OFUI.docked&&ofEl.classList.contains('fold');
+  officerEngineContext();if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
   OENGINE.attempted=true;OENGINE.loading=true;officerEngineSchedule();
   const token=++OENGINE.token,key=KEY;
   try{
-    const r=await fetch(OENGINE.quiet?'/officer/engines?catalog=1':'/officer/engines',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(20000)});
+    const r=await fetch('/officer/engines',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(20000)});
     if(!r.ok)throw Error('Engine list unavailable.');
     const v=await officerEngineResponse(r,token,key);
     if(!v)return;

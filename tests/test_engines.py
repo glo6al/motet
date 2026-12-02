@@ -1485,9 +1485,9 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertIsNone(server.engine_allowance_tick())
         self.assertNotIn('claude', self.manager.stops)
 
-    def read_engines(self, path='/officer/engines'):
+    def read_engines(self):
         handler = server.H.__new__(server.H)
-        handler.path = path
+        handler.path = '/officer/engines'
         handler.host_ok = lambda: True
         handler.keyed = lambda value: value == 'fictional-owner'
         handler.headers = {'X-Live-Room-Key': 'fictional-owner'}
@@ -1544,19 +1544,6 @@ class OfficerEngineTests(unittest.TestCase):
         out = self.read_engines()[1]
         self.assertNotIn('Unverified private evidence.', str(out))
         self.assertEqual(out['answer']['actions'], [])
-
-    def test_catalog_only_read_leaves_the_held_answer_for_the_waiting_tab(self):
-        self.manager.completed_answer = (self.manager.generation, dict(text='Unverified private evidence.', actions=[]))
-        held = self.manager.completed_answer
-        status, out = self.read_engines('/officer/engines?catalog=1')
-        self.assertEqual(status, 200)
-        self.assertIn('sources', out)
-        self.assertNotIn('answer', out)
-        self.assertIs(self.manager.completed_answer, held, 'a load read never takes the answer')
-        status, out = self.read_engines()
-        self.assertEqual(status, 200)
-        self.assertIn('answer', out, 'the existing read still hands it over')
-        self.assertIsNone(self.manager.completed_answer)
 
     def test_obsolete_background_answer_is_discarded(self):
         self.manager.completed_answer = (self.manager.generation - 1, dict(text='Obsolete answer.'))

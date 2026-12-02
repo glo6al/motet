@@ -6566,17 +6566,14 @@ class H(BaseHTTPRequestHandler):
         if ENGINES is None:
             return answer(503, {'error': 'Engines are not configured.'})
         try:
-            # ?catalog=1 is the Workspace load read: it never takes a held answer meant for a waiting tab.
-            if method == 'GET' and self.path in ('/officer/engines', '/officer/engines?catalog=1'):
-                catalog_only = self.path.endswith('?catalog=1')
+            if method == 'GET' and self.path == '/officer/engines':
                 for source in engines.SOURCES:
                     if source == 'api' or source in ENGINES.providers:
                         ENGINES.refresh(source)
                 with ENGINES.lock:
                     out = engine_view()
-                    completed = None if catalog_only else ENGINES.completed_answer
-                    if not catalog_only:
-                        ENGINES.completed_answer = None
+                    completed = ENGINES.completed_answer
+                    ENGINES.completed_answer = None
                     if completed and completed[0] == ENGINES.generation:
                         result = dict(completed[1])
                         if result.get('receipt'):
