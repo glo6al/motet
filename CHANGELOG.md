@@ -11,6 +11,9 @@
 - **Screen changes need your words.** Motet moves to, hides or filters monitors by itself only when your whole message is a plain command such as "dismiss Carl" or "show all projects". Anything else is offered as a suggestion you click.
 - Engines run in Motet's own private folders. Motet checks Codex's tool list before a model's first run and stops an engine that tries to run commands, change files or use the web.
 - Every answer built from your agents' records goes through Motet's source checks, a held question runs only once, and a busy Motet says so instead of dropping your question.
+- When Motet turns a request down, it now reads the request first, so on Windows the sender gets the refusal instead of a dropped connection.
+- Sending a file to a Claude chat is no longer refused now and then while Motet refreshes its list of chats.
+- When Motet shuts down, Memory gets up to 30 seconds to save what it was writing, instead of 2.
 
 ## 0.2.0 — 2026-11-29
 
