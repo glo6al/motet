@@ -16,12 +16,12 @@
 - When Motet turns a request down, it now reads the request first, so on Windows the sender gets the refusal instead of a dropped connection.
 - Sending a file to a Claude chat is no longer refused now and then while Motet refreshes its list of chats.
 - When Motet shuts down, Memory gets up to 30 seconds to save what it was writing, instead of 2.
-- In the Workspace layout, the model button shows your plan right after a page load, without a click.
+- In Workspace, the model button shows your chosen model and effort without a click.
 - A question about a file no longer flashes a "did not hear whether this question was recorded" box while it is being sent.
-- **A continued chat is one chat.** When a long Claude chat continues into a new transcript, Motet counts it as one chat. Messaging it by name no longer asks which one, and its old transcript can't be messaged.
-- When an agent can't take a message, Motet says why in one sentence, without chat IDs. Nothing is sent then.
-- Steering a Claude chat delivers your words as an ordinary message.
-- **Known limit.** A Claude chat receives Motet messages only while it is working inside its project folder, judged by where it last ran a command. A chat working in another folder, such as its own scratch folder, is refused, and Motet's reply does not yet say that the folder is the reason. A fix is planned.
+- **A continued chat is one chat.** When a long Claude chat continues into a new transcript, Motet lists only the newest transcript once it has confirmed the link, so messaging the chat by name no longer asks which one. Messages to the old transcript are turned down, except for chats Motet started itself, which are not covered yet.
+- When no chat with the name you used can take messages, Motet says so in one sentence, without chat IDs, gives the reason when it can, and sends nothing.
+- When you steer a Claude chat, the instruction is passed on as a regular message.
+- **Known limit.** A Claude chat receives Motet messages only while it is working in its project folder or a folder inside it. While it works anywhere else, such as its own scratch folder, a message may be refused or wait until the chat is back, and Motet's reply may not say that the folder is the reason. A fix is planned.
 
 ## 0.2.0 — 2026-11-29
 
