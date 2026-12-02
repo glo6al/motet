@@ -212,6 +212,105 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(server.officer_cue_command('stop Aster'))
         self.assertFalse(server.officer_cue_command('stop Aster’s tests'))
 
+    def test_plan_stopped_fresh_question_preserves_earlier_held_with_or_without_key(self):
+        for key in ('', 'fictional-key'):
+            for already_stopped in (False, True):
+                with self.subTest(key=bool(key), stopped=already_stopped):
+                    manager = self.plan()
+                    pending = {'turns': [{'role':'user','content':'Earlier question'}],
+                               'context': {'scope':'room'}, 'request_id': str(uuid.uuid4())}
+                    manager.pending_question = pending
+                    if already_stopped: manager.stop('claude', server.engines.EngineFailure('allowance'))
+                    call = Mock(return_value=({'content':[]}, ''))
+                    with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                                        OFFICER_KEY=key, HISTORY=None), \
+                            patch.object(manager,'prepare',side_effect=server.engines.EngineFailure('allowance')) as prepare, \
+                            patch.object(server,'officer_exchange') as exchange:
+                        out = server.officer_ask([{'role':'user','content':'What changed today?'}],
+                                                call=call,request_id=str(uuid.uuid4()))
+                    self.assertIs(manager.pending_question,pending)
+                    self.assertIn('earlier question is still held',out['error'])
+                    self.assertEqual(out['engine_state']['reason_code'],'allowance')
+                    self.assertEqual(prepare.call_count,0 if already_stopped else 1)
+                    exchange.assert_not_called()
+                    self.assertEqual(call.call_count,int(bool(key)))
+
+    def test_plan_unavailable_dispatch_records_fallback_and_replays_without_replanning(self):
+        manager = self.plan()
+        errors = [server.API_SAID.get(n, 'API error '+str(n)) for n in (400,404,429,529)] + ['Request timed out.', 'routing']
+        for error in errors:
+            for cue in (False, True):
+                with self.subTest(error=error,cue=cue):
+                    text = 'Tell Aster to check the build' if cue else 'What changed today?'
+                    rid = str(uuid.uuid4())
+                    call = Mock(return_value=(None,error))
+                    routing = (patch.object(server,'officer_routing_snapshot',side_effect=ValueError('unavailable route'))
+                               if error=='routing' else patch.object(server,'officer_routing_snapshot',wraps=server.officer_routing_snapshot))
+                    with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,OFFICER_KEY='fictional',HISTORY=None), \
+                            patch.object(manager,'prepare',return_value=(manager.choice,manager.generation)), \
+                            patch.object(server,'officer_exchange',return_value={'text':'Plan answer.'}) as exchange:
+                        with routing:
+                            out=server.officer_ask([{'role':'user','content':text}],call=call,request_id=rid)
+                        self.assertEqual(out['text'],server.OFFICER_CUE_KEY_REQUIRED if cue else 'Plan answer.')
+                        self.assertEqual(exchange.call_count,int(not cue))
+                        decision=self.store.claim_ask(rid,text)
+                        self.assertEqual(decision['kind'],'clarify' if cue else 'none')
+                        replay=server.officer_ask([{'role':'user','content':text}],call=lambda *a,**kw:self.fail('replanned'),request_id=rid)
+                        self.assertEqual(replay['text'],out['text'])
+                    self.assertEqual(call.call_count,int(error!='routing'))
+        self.assertEqual(self.store.snapshot()['requests'],[])
+
+    def test_plan_dispatch_accounting_and_budget_survive_answer_or_stop(self):
+        for stopped in (False,True):
+            with self.subTest(stopped=stopped):
+                manager=self.plan();clock=[100.0]
+                budget=server.RequestBudget(server.BudgetPolicy(max_seconds=30),clock=lambda:clock[0])
+                ledger=Mock();ledger.finish.return_value=False
+                def interpret(*args,**kwargs):
+                    clock[0]+=7
+                    return {'content':[]},''
+                text='Fictional plan answer.'
+                receipt=server.sign_receipt(text,{}, {},server.BOOT)
+                def exchange(*args,**kwargs):
+                    self.assertIs(kwargs['budget'],budget)
+                    self.assertEqual(kwargs['budget'].remaining(),23)
+                    return {'text':text,'receipt':receipt}
+                failure=server.engines.EngineFailure('allowance')
+                with patch.multiple(server,ENGINES=manager,ENGINE_CHOICE=manager.choice,OFFICER_KEY='fictional',OFFICER_USAGE=ledger), \
+                        patch.object(server,'officer_budget',return_value=budget) as budgets, \
+                        patch.object(manager,'prepare',side_effect=failure if stopped else None,
+                                     return_value=(manager.choice,manager.generation)), \
+                        patch.object(server,'officer_exchange',side_effect=exchange):
+                    out=server._officer_ask_live([{'role':'user','content':'What changed?'}],call=interpret,
+                                               request_id=str(uuid.uuid4()),history_request_id=str(uuid.uuid4()))
+                budgets.assert_called_once()
+                self.assertEqual(out['usage_tracking'],{'enabled':True,'recorded_calls':0,'tracking_incomplete':True})
+                self.assertEqual(out['budget']['calls'],1)
+                self.assertIn('Cost tracking is incomplete',out['error' if stopped else 'text'])
+                if not stopped:self.assertTrue(server.authenticate_receipt(out['receipt'],out['text'],server.BOOT))
+
+    def test_plan_routing_failure_preserves_prior_relay_and_api_error_behavior(self):
+        manager=self.plan();turns=[{'role':'user','content':'Tell Aster to check the build'}]
+        with patch.multiple(server,ENGINES=manager,ENGINE_CHOICE=manager.choice,OFFICER_KEY='fictional',HISTORY=None), \
+                patch.object(manager,'prepare',side_effect=AssertionError('cue prepared engine')):
+            first=server.officer_ask(turns,call=self.relay,request_id=self.rid)
+            with patch.object(server,'officer_routing_snapshot',side_effect=ValueError('unavailable route')):
+                replay=server.officer_ask(turns,call=lambda *a,**kw:self.fail('cue reinterpreted'),request_id=self.rid)
+        self.assertEqual(first['messages'],replay['messages'])
+        self.assertEqual(len(self.store.snapshot()['requests']),1)
+        self.assertEqual(self.store.claim_ask(self.rid,turns[0]['content'])['kind'],'relay')
+        for error in ('API is overloaded','Request timed out.'):
+            out=server.officer_dispatch('What changed?',str(uuid.uuid4()),lambda *a,**kw:(None,error))
+            self.assertEqual(out['text'],'Motet could not interpret that request. Nothing was sent.')
+
+    def test_plan_engine_view_reports_key_loaded_without_exposing_it(self):
+        manager=self.plan()
+        for key in ('','fictional-key'):
+            with patch.multiple(server,ENGINES=manager,OFFICER_KEY=key):
+                view=server.engine_view()
+            self.assertIs(view['api_key_loaded'],bool(key))
+            if key:self.assertNotIn(key,json.dumps(view))
+
     def test_plan_choice_change_after_dispatch_cannot_answer_or_send_twice(self):
         manager = self.plan()
         def change_choice(body, **kwargs):

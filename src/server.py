@@ -4129,6 +4129,7 @@ def engine_api_catalog():
 
 def engine_view():
     out = ENGINES.view()
+    out['api_key_loaded'] = bool(OFFICER_KEY)
     if out['choice'] is None:
         # Legacy selection stays legacy internally; expose its actual API effort.
         automatic = OFFICER_MODEL == AUTOMATIC
@@ -4656,7 +4657,7 @@ def officer_cue_command(owner_text):
     return len(matches[longest]) == 1 and bool(tail.strip(' :,'))
 
 
-def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_output=None, *, plan=False):
+def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_output=None, *, plan=False, check_unavailable=False):
     """Persist intent before submission. No registry text, logs or conversation enter this call.
 
     Natural-language intent is interpreted by the model, not proven by a parser. Its only
@@ -4667,15 +4668,19 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
         return {'error': 'The request identifier is invalid. Nothing was sent.'}
     decision = None
     try:
-        model_snapshot = model_snapshot or officer_model_snapshot()
+        if not (plan and check_unavailable):
+            model_snapshot = model_snapshot or officer_model_snapshot()
         decision = MESSAGING.claim_ask(request_id, user_text) if MESSAGING else None
         if decision is None:
-            response, error = call({**officer_request_options(model_snapshot), 'max_tokens': 1200, 'system': DISPATCH_SYSTEM + (AUTO_JOB_SYSTEM if route_output is not None else ''),
+            if plan and check_unavailable:
+                response, error = None, 'Intent check unavailable.'
+            else:
+                response, error = call({**officer_request_options(model_snapshot), 'max_tokens': 1200, 'system': DISPATCH_SYSTEM + (AUTO_JOB_SYSTEM if route_output is not None else ''),
                                     'tools': DISPATCH_TOOLS,
                                     'messages': [{'role': 'user', 'content': user_text}]},
                                    end=time.monotonic() + 30)
             decision = {'kind': 'none'}
-            if plan and error in (API_SAID[401], API_SAID[403]):
+            if plan and error:
                 if officer_cue_command(user_text):
                     decision = {'kind': 'clarify', 'text': OFFICER_CUE_KEY_REQUIRED}
             elif error:
@@ -5415,6 +5420,16 @@ def officer_admitted_calls(call, budget):
     return admitted, complete
 
 
+def officer_complete_response(out, complete):
+    """Accounting notices are part of the published, authenticated answer."""
+    original_text, original_receipt = out.get('text'), out.get('receipt')
+    final = complete(out)
+    if original_receipt and final.get('text') != original_text:
+        payload = original_receipt['payload']
+        final['receipt'] = sign_receipt(final['text'], payload['evidence'], payload['generation'], BOOT)
+    return final
+
+
 def officer_dispatch_request(user_text, request_id, routing, route_output, budget, admitted, complete, *, plan=False):
     model_snapshot = routing.qa
     try:
@@ -5449,6 +5464,11 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
         return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
     fresh = request_id is not None and resume_history is None and resume_claim is None and expected_engine_generation is None
     selection_generation = None
+    plan_budget = plan_complete = None
+    def finish_plan(out):
+        if plan_budget is not None:
+            out['budget'] = plan_budget.receipt()
+        return officer_complete_response(out, plan_complete) if plan_complete is not None else out
     if ENGINE_CHOICE is not None or expected_engine_generation is not None:
         if ENGINES is None:
             return {'error': 'Motet has stopped', 'actions': [], 'cites': []}
@@ -5463,47 +5483,64 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             generation = ENGINES.generation
         if source != 'api' and fresh:
             user_text = turns[-1]['content']
+            routing = None
             if OFFICER_KEY:
                 try:
                     # The API's Automatic by job policy supplies the intent model
                     # while the subscription choice is pinned for any answer.
                     routing = officer_routing_snapshot(AUTOMATIC, check_saved_error=False)
-                except ValueError as error:
-                    return {'error': str(error)}
+                except ValueError:
+                    pass  # The plan can still answer when the API route cannot be used.
+            if routing is not None:
                 try:
-                    budget = officer_budget()
+                    plan_budget = officer_budget()
                 except (ValueError, TypeError):
                     return {'error': 'The Motet request budget is invalid. No model call or action was attempted.'}
-                admitted, complete = officer_admitted_calls(call, budget)
-                routed = officer_dispatch_request(user_text, request_id, routing, {}, budget, admitted, complete, plan=True)
+                admitted, plan_complete = officer_admitted_calls(call, plan_budget)
+                routed = officer_dispatch_request(user_text, request_id, routing, {}, plan_budget, admitted, plan_complete, plan=True)
                 if routed is not None:
                     # A recorded dispatch outcome belongs to the owner request,
                     # even if the subscription choice changed during the check.
                     return routed
-            elif officer_cue_command(user_text):
-                return {'text': OFFICER_CUE_KEY_REQUIRED, 'actions': [], 'cites': []}
+            else:
+                routed = officer_dispatch(user_text, request_id, None, plan=True, check_unavailable=True)
+                if routed is not None:
+                    return routed
+            with ENGINES.lock:
+                if generation != ENGINES.generation:
+                    return finish_plan({'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []})
+                pending = ENGINES.pending_question
+                stopped = ENGINES.stops.get(source)
+                if stopped and pending and pending.get('request_id') != history_request_id:
+                    return finish_plan(dict(error='Motet has stopped. Your earlier question is still held.',
+                                            engine_state=dict(stopped), actions=[], cites=[]))
         try:
             choice, generation = ENGINES.prepare(save_engine_choice, expected_generation=generation)
             if not engine_resume_available(resume_history):
-                return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
+                return finish_plan({'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []})
         except engines.ProbeBusy as failure:
-            return {'error': str(failure), 'actions': [], 'cites': []}
+            return finish_plan({'error': str(failure), 'actions': [], 'cites': []})
         except engines.EngineFailure as failure:
             if not engine_resume_available(resume_history):
-                return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
+                return finish_plan({'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []})
             with ENGINES.lock:
                 if generation != ENGINES.generation:
-                    return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
+                    return finish_plan({'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []})
+                pending = ENGINES.pending_question
+                if fresh and pending and pending.get('request_id') != history_request_id:
+                    stopped = ENGINES.stops.get(source) or ENGINES.stop(source, failure, generation=generation)
+                    return finish_plan(dict(error='Motet has stopped. Your earlier question is still held.',
+                                            engine_state=stopped, actions=[], cites=[]))
                 if not ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
                                             generation, resume_claim, history_request_id):
-                    return officer_question_not_held()
+                    return finish_plan(officer_question_not_held())
                 stopped = ENGINES.stops.get(source) or ENGINES.stop(source, failure, generation=generation)
-                return dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[])
+                return finish_plan(dict(error='Motet has stopped', engine_state=stopped, actions=[], cites=[]))
         except (ValueError, OSError):
-            return {'error': 'The Motet model choice could not be checked.', 'actions': [], 'cites': []}
+            return finish_plan({'error': 'The Motet model choice could not be checked.', 'actions': [], 'cites': []})
         if source != 'api':
             try:
-                budget = officer_budget()
+                budget = plan_budget if plan_budget is not None else officer_budget()
             except (ValueError, TypeError):
                 return {'error': 'The Motet request budget is invalid.', 'actions': [], 'cites': []}
             out = officer_exchange(turns, None, context=context, budget=budget,
@@ -5518,10 +5555,14 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                             if pending and pending.get('request_id') == history_request_id:
                                 ENGINES.set_question(None, generation, resume_claim, history_request_id)
                         else:
+                            pending = ENGINES.pending_question
+                            if fresh and pending and pending.get('request_id') != history_request_id:
+                                out['error'] = 'Motet has stopped. Your earlier question is still held.'
+                                return finish_plan(out)
                             if not ENGINES.set_question({'turns': turns, 'context': context, 'request_id': history_request_id},
                                                         generation, resume_claim, history_request_id):
-                                return officer_question_not_held()
-            return out
+                                return finish_plan(officer_question_not_held())
+            return finish_plan(out)
         selection_generation = generation
     if call is anthropic_call and OFFICER_KEY and OFFICER_CATALOG['key'] != officer_model_key():
         # Resolve display names on a cold start before pinning the API route.
@@ -5550,12 +5591,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
     if selection_generation is not None:
         out['selection_generation'] = selection_generation
     out['budget'] = budget.receipt()
-    original_text, original_receipt = out.get('text'), out.get('receipt')
-    final = complete(out)
-    if original_receipt and final.get('text') != original_text:
-        payload = original_receipt['payload']
-        final['receipt'] = sign_receipt(final['text'], payload['evidence'], payload['generation'], BOOT)
-    return final
+    return officer_complete_response(out, complete)
 
 
 def officer_bound_result(result, allowance, shared):
@@ -5759,6 +5795,10 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     cites, staged, actions, text = [], [], [], ''      # staged: entries in results not yet sent; they become cites only once the model has seen them
     end = time.monotonic() + OFFICER_DEADLINE
     if engine is not None:
+        remaining = min(OFFICER_DEADLINE, budget.remaining())
+        if remaining <= 0:
+            return {'error': 'The request budget left no time for a plan answer. No plan call was attempted.', 'actions': [], 'cites': []}
+        end = time.monotonic() + remaining
         choice, engine_generation = engine
         source = choice['source']
         # The evidence session is owned by this closure and released with its run
@@ -5801,9 +5841,12 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
                                    + ANTHROPIC_REPORTING_SYSTEM + OFFICER_CONTEXT_SYSTEM
                                    + 'The context.local_clock field inside <motet_data> is trusted local calendar metadata from Motet.\n')
                 codex_context = dict(local_clock=officer_local_clock(), context_data=json.loads(encoded), prior_evidence_references=hints)
+            timeout = min(end - time.monotonic(), budget.remaining())
+            if timeout <= 0:
+                return {'error': 'The request budget left no time for a plan answer. No plan call was attempted.', 'actions': [], 'cites': []}
             final = runner(ENGINES.providers[source], ENGINE_KEYS, engine_generation, choice,
                                       developer_rules if source == 'codex' else system, json.dumps(msgs, ensure_ascii=True), ANSWER_SCHEMA, engine_tools,
-                                      engine_call, port=PORT, timeout=OFFICER_DEADLINE,
+                                      engine_call, port=PORT, timeout=timeout,
                                       usage_sink=record_engine_usage, **({'context': codex_context} if source == 'codex' else {}))
             if state['stopped'] is not None or not current():
                 return state['stopped'] if state['stopped'] is not None else removed()

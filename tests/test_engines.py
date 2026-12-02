@@ -885,6 +885,29 @@ class OfficerEngineTests(unittest.TestCase):
         with patch.object(engines, 'run_claude', side_effect=run), patch.object(server, 'anthropic_call', side_effect=AssertionError('no API fallback')):
             return server.officer_ask(self.turns, call=lambda *a, **kw: self.fail('API called'), context={'scope': 'room'})
 
+    def test_plan_runner_uses_dispatch_budget_remaining_time(self):
+        now=[100.0]
+        budget=server.RequestBudget(server.BudgetPolicy(max_seconds=30),clock=lambda:now[0])
+        now[0]+=24
+        def run(*args,**kwargs):
+            self.assertGreater(kwargs['timeout'],0)
+            self.assertLessEqual(kwargs['timeout'],6)
+            with patch.object(server,'officer_tool_call',wraps=server.officer_tool_call) as tool:
+                args[8]('room_snapshot',{})
+            self.assertLessEqual(tool.call_args.kwargs['end']-time.monotonic(),6)
+            return {'result':'Fictional answer.'}
+        with patch.object(engines,'run_claude',side_effect=run) as runner:
+            out=server.officer_exchange(self.turns,None,budget=budget,
+                                       engine=(self.manager.choice,self.manager.generation))
+        runner.assert_called_once()
+        self.assertNotIn('error',out)
+        now[0]+=6
+        with patch.object(engines,'run_claude') as runner:
+            out=server.officer_exchange(self.turns,None,budget=budget,
+                                       engine=(self.manager.choice,self.manager.generation))
+        runner.assert_not_called()
+        self.assertIn('No plan call was attempted',out['error'])
+
     def assert_legacy_free_text_refused(self, name):
         def run(*args, **kwargs):
             args[8](name, {})

@@ -163,7 +163,8 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
  await test('schema rejects malformed levels, duplicate ids and unknown source states',async()=>{const h=harness();for(const edit of [v=>v.sources.north.models[0].efforts=null,v=>v.sources.north.models.push(v.sources.north.models[0]),v=>v.sources.north.state='invented']){const v=catalog();edit(v);assert.throws(()=>h.api.officerEngineValue(v));}});
  await test('stopped plan composer allows typed cues and stopped API still disables Send',async()=>{
   const h=await harness().ready(),v=catalog();
-  v.sources.north.state='cant_run';
+  v.sources.north.state='cant_run';v.api_key_loaded=true;
+  assert.equal(h.api.officerEngineValue(v).api_key_loaded,true,'engine response parser preserves the safe key-loaded fact');
   await h.api.officerEngineApply(v);
   Object.assign(h.ctx,{cuCapabilityRefresh(){},ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',ofLabel:()=>'',cuPaint(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSources(){},CU:{busy:new Set()}});
   h.node('#ofScope').querySelectorAll=()=>[];
