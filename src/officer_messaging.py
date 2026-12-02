@@ -26,6 +26,7 @@ from attachments_owner_guards import (OwnerAttachmentGuard, OwnerCapacityUnavail
 from attachments_owner_marker import CLEAR, UNCERTAIN
 import claude_channel
 import claude_mod
+import continued_chats
 import peer_bridge
 import peer_inbox
 import peer_lifecycle
@@ -850,6 +851,16 @@ class MessagingStore:
             raise MessagingError(409, 'That request identifier already belongs to a live control.')
         return None
 
+    def _refuse_continued(self, agent):
+        shared = getattr(self, 'shared', None)
+        directory = getattr(shared, 'directory', None) if shared is not None else None
+        try:
+            newer = directory.continued(agent) if directory is not None and isinstance(agent, str) else None
+        except Exception:
+            newer = None
+        if newer is not None:
+            raise MessagingError(409, continued_chats.CONTINUED)
+
     def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None):
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
@@ -861,11 +872,14 @@ class MessagingStore:
                 old = self._existing_submission(agent, question, request_id, author)
                 if old is not None:
                     return old
+            self._refuse_continued(agent)
             agents, transport = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
             old = self._existing_submission(agent, question, request_id, author)
             if old is not None:
                 return old
+            # After the receipt lookup: an earlier transcript of a continued chat takes no fresh submission.
+            self._refuse_continued(agent)
             rows = self._rows()
             if directory_revision is not None:
                 self._check_directory_owner(agent, directory_revision)

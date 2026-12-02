@@ -55,6 +55,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from officer_policy import AUTOMATIC, RoutingSnapshot, load_policy
 from officer_instructions import BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM, load_instructions, load_skill, skill_menu
+import continued_chats
 from officer_messaging import (MessageNotSubmitted, MessagingError, MessagingStorageUnavailable, MessagingStore,
                                validate_question, validate_target, valid_uuid)
 from officer_capabilities import (ANSWER_CHARS, ANSWER_SCHEMA, EVIDENCE_SYSTEM, EVIDENCE_TOOLS, READ_NAMES, EvidenceAliases, parse_answer,
@@ -3478,15 +3479,37 @@ def in_words(secs):
     return '%d days' % (secs // 86400)
 
 
-def officer_find(name):
+def continuation_snapshot():
+    """The directory's one published snapshot of continued chats: {earlier transcript: newest chat}."""
+    shared = getattr(MESSAGING, 'shared', None)
+    directory = getattr(shared, 'directory', None) if shared is not None else None
+    try:
+        snapshot = directory.continuations_published() if directory is not None else {}
+    except Exception:
+        snapshot = {}
+    return snapshot if isinstance(snapshot, dict) else {}
+
+
+def apply_continuations(snapshot):
+    """Mark the stage rows of earlier transcripts. Only the row is hidden: the watcher keeps following the file and
+    capturing its final writes into the archive until it goes quiet, like any agent's."""
+    for aid in list(AGENTS):
+        want = snapshot.get(aid) if aid.startswith('c:') else None
+        if AGENTS.get(aid, {}).get('continued_by') != want:
+            facts(aid, False, continued_by=want)
+
+
+def officer_find(name, hidden=()):
     """An agent by id, or by name (case-insensitive; a unique prefix will do); None if there is none or several."""
     name = str(name or '').strip()
     if name in AGENTS:
         return name
     low = name.lower()
-    hits = [aid for aid, a in AGENTS.items() if str(a.get('name', '')).lower() == low]
+    # An earlier transcript of a continued chat is that chat's history: never matched by name.
+    named = [(aid, a) for aid, a in AGENTS.items() if not a.get('continued_by') and aid not in hidden]
+    hits = [aid for aid, a in named if str(a.get('name', '')).lower() == low]
     if not hits and low:
-        hits = [aid for aid, a in AGENTS.items() if str(a.get('name', '')).lower().startswith(low)]
+        hits = [aid for aid, a in named if str(a.get('name', '')).lower().startswith(low)]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -3499,6 +3522,11 @@ def officer_message_target(name, cue=False):
     from chat_directory import DirectoryError
     from peer_bridge import PeerError
     name = name.strip()
+    # One snapshot of continued chats for this whole resolution, stage and directory alike.
+    continued = continuation_snapshot()
+    newest = set(continued.values())
+    if name in continued:
+        return None, None, continued_chats.CONTINUED
     with LOCK:
         agents = dict(AGENTS)
     if name in agents:
@@ -3506,6 +3534,8 @@ def officer_message_target(name, cue=False):
     low = name.casefold()
     eligible = {}
     for aid, agent in agents.items():
+        if aid in continued:
+            continue                                # an earlier transcript of a continued chat is not a choice
         try:
             validate_target(aid, agents)
         except MessagingError:
@@ -3526,7 +3556,7 @@ def officer_message_target(name, cue=False):
                     page = shared.directory.list_agents(query=None if name[:2] in ('x:', 'c:') else name, cursor=cursor)
                     directory_complete = directory_complete and page.get('directory', {}).get('complete') is True
                     for row in page['agents']:
-                        if row['agent_id'] in agents and row['agent_id'] not in eligible:
+                        if row['agent_id'] in agents and row['agent_id'] not in eligible or row['agent_id'] in continued:
                             continue
                         if row['agent_id'] == name or row['name'].casefold() == low:
                             matches[row['agent_id']] = row
@@ -3534,7 +3564,7 @@ def officer_message_target(name, cue=False):
                     if not cursor:
                         break
         except (DirectoryError, PeerError, OSError, ValueError):
-            stage = officer_find(name)
+            stage = officer_find(name, continued)
             if stage and all(aid in agents for aid in matches):
                 return stage, None, None
             return None, None, 'The chat directory could not be checked; nothing was sent.'
@@ -3543,6 +3573,10 @@ def officer_message_target(name, cue=False):
         # An incomplete directory may still hide another chat, so it keeps the question.
         receivable = {aid: row for aid, row in matches.items()
                       if aid in eligible or row.get('capability') != 'unavailable'}
+        if receivable and any(aid in newest and aid not in receivable for aid in matches):
+            # A continued chat that can't receive now is still the chat the owner may mean: never pick another.
+            return None, None, (name[:120] + " can't take messages right now, and another chat has the same name. "
+                                'Nothing was sent.')
         if receivable:
             matches = receivable
     if len(matches) > 1:
@@ -3565,7 +3599,7 @@ def officer_message_target(name, cue=False):
         aid, row = next(iter(matches.items()))
         return aid, row.get('identity_revision') if aid not in agents else None, None
     # Keep the stage's existing unique-prefix behavior.
-    stage = officer_find(name)
+    stage = officer_find(name, continued)
     if not stage and not directory_complete:
         return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
     if not stage:
@@ -6086,6 +6120,10 @@ def watch():
                 tails.pop(p, None)
                 drop_agent(getattr(t, 'aid', None), tails)
         expire_hooked(tails, now)
+        try:
+            apply_continuations(continuation_snapshot())
+        except Exception as e:
+            print('continued chats', type(e).__name__)
         if SCAN['ready'] and now - LAST_PRUNE[0] > 3600:     # not before the logs have been found once: their agents are then seen again first
             LAST_PRUNE[0] = now
             prune_links(now)

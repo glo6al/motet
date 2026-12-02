@@ -3477,6 +3477,9 @@ function handle(e){
   if(e.kind==='gap'){idleFenceReset();location.reload(); return}                 /* events were missed: rebuild from a clean snapshot */
   if(e.kind==='forget'){forget(e.agent); return}
   if(!e.agent) return;
+  /* an earlier transcript of a continued chat is that chat's history: its row goes (its later events find no row and
+     are dropped here as for any forgotten agent); the server still archives it */
+  if(e.kind==='agent'&&e.continued_by){forget(e.agent); return}
   if(!A[e.agent]&&e.kind!=='agent') return;   /* only the server's description of an agent creates a monitor; nothing else conjures one */
   const a=agent(e.agent); a.dirty=true; a.forgetLater=false;       /* it is doing something again: it stays */
   const lastBefore=a.last;                                          /* the newest log record known before this event */

@@ -3170,6 +3170,28 @@ const memoryResumeLine=html.split('\n').find(l=>l.startsWith('function workspace
   console.log('ok phone sliding filters: nearest own-row visibility, project/resize transitions, manual swipe, cyclic keys and desktop/Classic guards; 9 causal mutants');
 }
 
+/* A continued chat's earlier transcript loses its row; its later events stay off the page. */
+{
+  const assert=require('assert'),start=html.indexOf('function handle(e){'),end=html.indexOf('/* ---------- what state an agent is in',start),handler=html.slice(start,end);
+  function exercise(h){
+    const A={},forgotten=[],made=[];
+    const c={A,forget:id=>{forgotten.push(id);delete A[id]},agent:id=>{made.push(id);return A[id]||(A[id]={id,turn:'in',last:0,ticks:[],calls:{},asks:{},perms:{},story:[]})},
+      MAT:[],TICK:{},note(){},revive(){},LABEL:{},DEMO:false,order:[],layout(){},sessionFactMerge(){},str:x=>x,focus:null,WORKSPACE:false};
+    const api=vm.runInNewContext(h+';({handle})',c);
+    api.handle({agent:'c:old',kind:'agent',name:'Fennel'});assert(A['c:old'],'an ordinary agent event makes a row');
+    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:'c:new'});assert.deepEqual(forgotten,['c:old']);assert(!A['c:old']);
+    const before=made.length;
+    api.handle({agent:'c:old',kind:'say',ts:5,text:'Fictional final words.'});
+    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:'c:new'});
+    assert.equal(made.length,before,'no row comes back for its later events');assert(!A['c:old']);
+    api.handle({agent:'c:old',kind:'agent',name:'Fennel',continued_by:null});assert(A['c:old'],'when the link clears, the row returns');
+  }
+  exercise(handler);
+  for(const h of [handler.replace("if(e.kind==='agent'&&e.continued_by){forget(e.agent); return}","")]){
+    assert.notEqual(h,handler,'mutation applies');let caught=false;try{exercise(h)}catch(e){caught=true}assert.ok(caught,'continued-chat mutation must fail')}
+  console.log("ok a continued chat's earlier transcript has no row and its later events stay off the page; causal mutant");
+}
+
 /* Focused desk turn ending remains exempt after leaving until a new turn. */
 {
   const assert=require('assert'),start=html.indexOf('function handle(e){'),end=html.indexOf('/* ---------- what state an agent is in',start),handler=html.slice(start,end),health=html.match(/^function idleHealth\(e\).*$/m)[0];

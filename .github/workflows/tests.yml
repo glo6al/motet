@@ -238,6 +238,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_chat_directory.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_continued_chats.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_watch_peer.py
         if: ${{ !cancelled() }}
       - run: python tests/test_install_antigravity_bridge.py

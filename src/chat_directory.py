@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 import codex_transcript
+import continued_chats
 import private_storage
 
 MAX_LINE = 262144
@@ -233,6 +234,9 @@ class ChatDirectory:
         self._index_generation = self._completed_index_generation = 0
         self._pass_dirty = False
         self._files, self._titles, self._entries = {}, {}, {}
+        # A continued Claude chat is one chat: its earlier transcripts are history, never a second chat to choose.
+        self.continuations = continued_chats.Continuations(lambda path: _open(self.claude_root, path))
+        self._continued = {}
         self._index = None
         self._walk = None
         self._claude_walk = None
@@ -691,6 +695,18 @@ class ChatDirectory:
         for aid in duplicates:
             entries[aid]['capability'] = 'unavailable'
             entries[aid]['reason'] = 'Multiple local metadata files claim this native chat identity.'
+
+        def selectable(aid):
+            # The newest file of a continued chat must be a verified, published entry with its title.
+            entry = entries.get(aid)
+            if not entry or entry['provider'] != 'claude' or not entry.get('name') or aid in duplicates:
+                return False
+            state = self._files.get(entry['identity']['path'])
+            return bool(state and state.get('done') and state.get('native_id_verified') and not state.get('invalid')
+                        and not state.get('uncertain') and not state.get('partial'))
+        continued = continued_chats.resolve_chains(self.continuations.links(), selectable)
+        for predecessor in continued:
+            entries.pop(predecessor, None)
         try:
             if 'codex' in self.policy['providers']:
                 native_error |= native != codex_transcript.index(self.codex_root, limit=self.max_entries)
@@ -711,6 +727,7 @@ class ChatDirectory:
                 e['project_label'] += ' [' + e['project_id'][:8] + ']'
         with self.lock:
             self._entries = entries
+            self._continued = continued
             self._published_status = {'complete': self._complete, 'reasons': list(self._reasons), 'refreshed_at': self._refreshed}
 
     @staticmethod
@@ -773,6 +790,9 @@ class ChatDirectory:
                 fingerprint = self._fingerprint(before)
                 visited.add(path)
                 budget, done = self._read_chat(provider, path, ident, budget)
+                if provider == 'claude' and budget > 0:
+                    # The new file's own head says which transcript it continues; read within the same budget.
+                    budget = self.continuations.advance(path, ident, budget)
                 after = self._files.get(path)
                 self._pass_dirty |= fingerprint != self._fingerprint(after) or not done
                 if path in self._files:
@@ -791,6 +811,7 @@ class ChatDirectory:
                 confirmation_pending = self._index_generation != self._pass_index_generation
                 self._pass_dirty |= any(p not in self._seen for p in self._files)
                 self._files = {p: s for p, s in self._files.items() if p in self._seen}
+                self.continuations.retain(self._seen)
             metadata_complete = all(s['done'] and not s['uncertain'] and not s['pending'] and not s['skip'] and not s.get('partial')
                                     for s in self._files.values())
             reasons = sorted(self._scan_errors)
@@ -826,6 +847,16 @@ class ChatDirectory:
     def status(self):
         with self.lock:
             return copy.deepcopy(self._published_status)
+
+    def continued(self, agent_id):
+        """The newest chat that this earlier transcript continued into, or None."""
+        with self.lock:
+            return self._continued.get(agent_id)
+
+    def continuations_published(self):
+        """One snapshot: {earlier transcript's agent id: newest agent id}, published with the entries."""
+        with self.lock:
+            return dict(self._continued)
 
     def list_agents(self, query=None, provider=None, project_id=None, cursor=None, limit=50):
         if (query is not None and (not isinstance(query, str) or len(query) > MAX_TITLE)
@@ -872,6 +903,8 @@ class ChatDirectory:
                 or not isinstance(identity_revision, str) or len(identity_revision) != 64):
             raise DirectoryError(400, 'Invalid selected chat identity.')
         with self.lock:
+            if agent_id in self._continued:
+                raise DirectoryError(409, continued_chats.CONTINUED)
             old = copy.deepcopy(self._entries.get(agent_id))
         if not old or old['identity_revision'] != identity_revision:
             raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
