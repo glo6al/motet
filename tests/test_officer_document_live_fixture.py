@@ -108,6 +108,29 @@ class StartEvidenceTests(unittest.TestCase):
         self.assertIn('[start evidence] no line within the 0.2 s wait', message)
 
 
+    def test_a_line_that_lands_as_the_wait_ends_counts_for_neither_readiness_nor_evidence(self):
+        real, release = time.monotonic, threading.Event()
+        class Ready(self.Child):
+            def readline(self):
+                return 'OFFLINE fixture URL: http://127.0.0.1:43210/#k=fictional\n'
+
+            def kill(self):                       # the evidence is taken by now: let the reader finish
+                super().kill()
+                release.set()
+        def monotonic():
+            # The reader has its line and is about to take the time: hold it there until this harness has given up.
+            if threading.current_thread() is not threading.main_thread():
+                release.wait(5)
+            return real()
+        try:
+            with mock.patch.object(time, 'monotonic', monotonic):
+                message = self.failed_start(Ready())
+        finally:
+            release.set()
+        self.assertIn('[start evidence] no line within the 0.2 s wait; reader still waiting', message)
+        self.assertNotIn('held no URL', message)
+        self.assertNotIn('43210', message)
+
 class FictionalClockBoundTests(unittest.TestCase):
     """The fixture's creation clock follows real time (FixtureBoundaryTests checks that), so its bound must too."""
 
@@ -149,14 +172,15 @@ class FixtureProcess(unittest.TestCase):
         self.addCleanup(self.stop)
         reader = None
         began = time.monotonic()
-        seen = {}                                 # what reading the first line found; reported only on failure
+        # What reading the first line found, published once as one record: ('line', text, at) or ('error', repr, at).
+        # A single assignment, so the thread below and this one never see a line without its time.
+        published = [None]
         def read_first():
             try:
-                seen['line'] = self.child.stdout.readline()
+                record = ('line', self.child.stdout.readline())
             except BaseException as error:        # recorded for the failure report
-                seen['error'] = repr(error)
-            seen['at'] = time.monotonic()
-            seen['after'] = seen['at'] - began
+                record = ('error', repr(error))
+            published[0] = record + (time.monotonic(),)
         if self.THREAD_READER:
             reader = threading.Thread(target=read_first, daemon=True)
             reader.start()
@@ -165,14 +189,16 @@ class FixtureProcess(unittest.TestCase):
             ready, _, _ = select.select([self.child.stdout], [], [], startup)
             if ready:
                 read_first()
-        line = seen.get('line') or ''
+        # One snapshot decides readiness and, on failure, the evidence: a line that lands later counts for neither.
+        snapshot = published[0]
+        line = snapshot[1] if snapshot is not None and snapshot[0] == 'line' else ''
         match = re.search(r'http://127\.0\.0\.1:\d+', line)
         if match is None:
             self.stopped = True
             # Read the evidence before the kill: killing the child closes its stdout, and a reader still waiting would
             # then see end of file, hiding a real timeout.
-            evidence = self.start_evidence(dict(seen), reader is not None and reader.is_alive(), self.child.poll(),
-                                           time.monotonic() - began, startup)
+            evidence = self.start_evidence(snapshot, began, reader is not None and snapshot is None,
+                                           self.child.poll(), time.monotonic() - began, startup)
             self.child.kill()
             if reader is not None:
                 reader.join(5)                    # its pipe closed with the child: it returns before communicate reads
@@ -182,7 +208,7 @@ class FixtureProcess(unittest.TestCase):
                 err = '[stderr could not be read: %r]' % error
             self.fail('Fixture did not print its ready URL: ' + (err or '')[-4000:] + '\n' + evidence
                       + '; exit code after the kill: ' + self.exit_text(self.child.returncode))
-        self.ready_after = seen['at'] - self.launched     # the seed is done by the time the ready line is printed
+        self.ready_after = snapshot[2] - self.launched     # the seed is done by the time the ready line is printed
         self.origin = match[0]
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if arguments is not None:
@@ -228,17 +254,17 @@ class FixtureProcess(unittest.TestCase):
         return '%d (0x%08X)' % (value, value & 0xFFFFFFFF) if value < 0 or value > 255 else str(value)
 
     @classmethod
-    def start_evidence(cls, seen, reading, exited, waited, startup):
-        """Why the first stdout line held no URL, taken before the kill: for a failure message only."""
-        if 'error' in seen:
-            read = 'reader raised ' + seen['error']
-        elif 'line' not in seen:
+    def start_evidence(cls, snapshot, began, reading, exited, waited, startup):
+        """Why the first stdout line held no URL, from the same snapshot that decided it: for a failure message only."""
+        if snapshot is None:
             read = 'no line within the %g s wait' % startup + ('; reader still waiting' if reading else '')
-        elif seen['line'] == '':
+        elif snapshot[0] == 'error':
+            read = 'reader raised ' + snapshot[1]
+        elif snapshot[1] == '':
             read = 'end of file on stdout'
         else:
-            read = 'first line held no URL: ' + repr(seen['line'][:300])
-        timing = ('read returned after %.1f s; ' % seen['after']) if 'after' in seen else ''
+            read = 'first line held no URL: ' + repr(snapshot[1][:300])
+        timing = ('read returned after %.1f s; ' % (snapshot[2] - began)) if snapshot is not None else ''
         return ('[start evidence] %s; %sgave up after %.1f s; child exit code before the kill: %s'
                 % (read, timing, waited, cls.exit_text(exited)))
 
