@@ -447,6 +447,19 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn('Which chat', result.get('text', ''))
         self.assertEqual([row['agent'] for row in self.store._rows()], [self.aid])
 
+    def test_incomplete_directory_keeps_the_question_for_same_name_chats(self):
+        server.AGENTS.clear()
+        live = self.directory_target(aid='x:' + str(uuid.uuid4()))
+        gone = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable',
+                                     reason='No compatible live chat is connected.')
+        page = {'agents': [live, gone], 'next_cursor': None, 'directory': {'complete': False}}
+        with patch.object(self.store.shared.directory, 'list_agents', return_value=page), \
+                patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertIn('Which chat', result['text'])
+        send.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+
     def test_same_name_question_lists_only_chats_that_can_receive(self):
         server.AGENTS.clear()
         first = self.directory_target(aid='x:' + str(uuid.uuid4()))

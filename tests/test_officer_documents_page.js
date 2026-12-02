@@ -662,6 +662,11 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
  }
  await test('pending receipt restores without replay and only exact digest match replaces it',()=>localQuestionProof());
  await kills('page cannot replace a pending question on another receipt’s match',s=>s.replace("match?.id!==receipt.id||",''),localQuestionProof);
+ // The page's real Thinking line, fed by this controller's own send state.
+ function thinkingShown(h){
+  const p={hidden:true,_text:''},ctx={$:()=>p,OF:{busy:false,pending:null},OFUI:{recipient:'watch'},cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),cuTarget:()=>null,cuScrollSnapshot:()=>({near:false}),txt:(n,v)=>{n._text=v},ofLog:{lastElementChild:p,append(){}},ofScrollToLatest(){},workspaceLiveDocumentsSending:()=>h.controller.fileSending()};
+  vm.createContext(ctx);vm.runInContext(source('ofProgressPaint')+'\nofProgressPaint();',ctx);return !p.hidden&&p._text==='Thinking';
+ }
  async function inFlightQuestionProof(mutate=x=>x){
   const s=snapshot();
   s.draft=draft();
@@ -672,9 +677,11 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
   assert.equal(failures(h.log).length,0,'no failure card while this tab is still sending');
   assert.doesNotMatch(h.log.textContent,/did not hear whether this question was recorded|Not confirmed/);
   assert.equal(h.controller.fileSending(),true,'the Thinking line shows while the send runs');
+  assert.equal(thinkingShown(h),true,'the real Thinking line is shown');
   const lost=h.clients[0].snapshot();lost.busy=false;lost.uncertain=true;
   await h.resolve('send',lost);
   assert.equal(h.controller.fileSending(),false);
+  assert.equal(thinkingShown(h),false,'the real Thinking line goes when the send ends');
   assert.equal(failures(h.log).length,1,'a send that ends uncertain still shows the card');
   assert.match(h.log.textContent,/Not confirmed.*did not hear whether this question was recorded/s);
   const reload=await harness({state:lost,pendingState:h.journal.snapshot().receipt,mutate}).mount();
@@ -682,8 +689,28 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
   assert.equal(failures(reload.log).length,1,'a reload with an unmatched receipt still shows the card');
  }
  await test('a file question still sending waits with the Thinking line and no failure card',()=>inFlightQuestionProof());
+ async function otherTabReceiptProof(mutate=x=>x){
+  const s=snapshot();
+  s.draft=draft();
+  const h=await harness({state:s,captureReceipt:false,mutate}).mount();
+  const failures=log=>log.querySelectorAll('.workspace-attachments-send-failure');
+  h.input.value='This tab’s fictional question';h.controller.send();await tick();
+  // Another tab's receipt lands in the shared journal while this tab's own send has not captured one.
+  h.publishReceipt({id:'0c6b9a51-2f1e-4d8e-9b7a-3e5f1c2d4a6b',conversationId:s.conversation?.id||null,draftId:null,scopeId:h.env.scopeId,question:'Another tab’s fictional question',files:[],phase:'captured',requestId:null,submittedAt:108});
+  await tick();
+  assert.equal(h.controller.fileSending(),false,'this tab does not claim a receipt its send did not capture');
+  assert.equal(thinkingShown(h),false);
+  assert.doesNotMatch(h.log.textContent,/Another tab’s fictional question/,'an unclaimed receipt waits until this tab’s send ends');
+  assert.equal(failures(h.log).length,0);
+  const lost=h.clients[0].snapshot();lost.busy=false;lost.uncertain=true;
+  await h.resolve('send',lost);
+  assert.match(h.log.textContent,/Another tab’s fictional question/);
+  assert.equal(failures(h.log).length,1,'once this tab’s send ends, the unmatched receipt shows the recovery card');
+ }
+ await test('a receipt this tab’s send did not capture is never drawn as this tab’s waiting question',()=>otherTabReceiptProof());
+ await kills('page claims any receipt seen during its own send',s=>s.replace("ownSend={stamp:operation.stamp,id:record.id};","").replace("unclaimed={stamp:operation.stamp,id:pendingAttempt.id};","ownSend={stamp:operation.stamp,id:pendingAttempt.id};"),otherTabReceiptProof);
  await kills('page shows the failure card while its own send is running',s=>s.replace('if(sendingOwn())add(','if(false)add('),inFlightQuestionProof);
- await kills('a finished send cannot keep the waiting state',s=>s.replace("pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&","pendingAttempt&&"),inFlightQuestionProof);
+ await kills('a finished send cannot keep the waiting state',s=>s.replace("pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&ownSend.id===pendingAttempt.id","pendingAttempt&&ownSend?.id===pendingAttempt.id"),inFlightQuestionProof);
  await test('verified no-dispatch outcome keeps a local question outside the editable draft',async()=>{
   const h=await harness().mount();selectRetained(h);
   h.input.value='A fictional question whose earlier answers changed';h.controller.send();

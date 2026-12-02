@@ -5618,7 +5618,7 @@ const OMODEL={signature:'',key:'',token:0,loading:false,saving:false,available:f
 function officerModelVisible(){return (typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())||OFUI.recipient==='watch'&&(OFUI.docked||typeof WSO!=='undefined'&&WSO.active||!ofEl.classList.contains('fold'))}
 function officerModelContext(){const signature=JSON.stringify([KEY,OFUI.epoch,OFUI.recipient,officerModelVisible()]);if(signature!==OMODEL.signature){if(KEY!==OMODEL.key){OMODEL.selected='';OMODEL.name=''}OMODEL.key=KEY;OMODEL.signature=signature;OMODEL.token++;OMODEL.loading=false;OMODEL.models=[];OMODEL.available=false;OMODEL.complete=false;OMODEL.error='';$('#ofModelMenu').hidden=true}officerModelPaint()}
 function officerModelValue(value){if(!value||typeof value.available!=='boolean'||typeof value.complete!=='boolean'||!Array.isArray(value.models)||typeof value.selected_model!=='string'||typeof value.selected_name!=='string'||value.models.some(r=>!r||typeof r.id!=='string'||!r.id||typeof r.display_name!=='string'||!r.display_name)||new Set(value.models.map(r=>r.id)).size!==value.models.length)throw Error('Invalid model list.');return value}
-function officerModelDisplayName(){if(typeof OENGINE!=='undefined'&&OENGINE.key===KEY&&OENGINE.view?.choice)return officerEngineSelected().name;const live=typeof workspaceLiveDocumentsModelDisplay==='function'?workspaceLiveDocumentsModelDisplay():null,proof=OMODEL.displayProof;if(live?.file)return live.label;/* Until the saved choice is read, an API name could hide a picked plan. */if(typeof OENGINE!=='undefined'&&!DEMO&&(OENGINE.key!==KEY||!OENGINE.view&&!OENGINE.failures))return '';if(!live)return OMODEL.name;if(proof&&proof.key===KEY&&proof.epoch===OFUI.epoch&&proof.signature===OMODEL.signature&&proof.scope===OFUI.scope&&proof.station===cuTarget()&&proof.selected===live.selected)return proof.label;return live.label}
+function officerModelDisplayName(){if(typeof OENGINE!=='undefined'&&OENGINE.key===KEY&&OENGINE.view?.choice)return officerEngineSelected().name;const live=typeof workspaceLiveDocumentsModelDisplay==='function'?workspaceLiveDocumentsModelDisplay():null,proof=OMODEL.displayProof;if(live?.file)return live.label;/* Until the saved choice is read, an API name could hide a picked plan. */if(typeof OENGINE!=='undefined'&&!officerEngineKnown())return '';if(!live)return OMODEL.name;if(proof&&proof.key===KEY&&proof.epoch===OFUI.epoch&&proof.signature===OMODEL.signature&&proof.scope===OFUI.scope&&proof.station===cuTarget()&&proof.selected===live.selected)return proof.label;return live.label}
 function officerModelApply(value,selectionConfirmed=true,publish=selectionConfirmed){if(publish&&typeof workspaceLiveDocumentsModelPublished==='function')workspaceLiveDocumentsModelPublished(value.selected_model);if(selectionConfirmed){const selected=value.models.find(model=>model.id===value.selected_model);if(selected)OMODEL.displayProof={key:KEY,epoch:OFUI.epoch,signature:OMODEL.signature,scope:OFUI.scope,station:cuTarget(),selected:selected.id,label:selected.display_name};}OMODEL.models=value.models;OMODEL.available=value.available;OMODEL.complete=value.complete;OMODEL.selected=value.selected_model;OMODEL.name=value.selected_name;OMODEL.error=typeof value.error==='string'?value.error.slice(0,300):''}
 function officerModelPaint(){const displayName=officerModelDisplayName(),host=$('#ofModelPicker'),menu=$('#ofModelMenu'),button=$('#ofModelButton');host.hidden=OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned());if(typeof WSO!=='undefined'&&WSO.active)button.setAttribute('aria-disabled',String(OFUI.recipient!=='watch'&&!(typeof workspaceSettingsModelOwned==='function'&&workspaceSettingsModelOwned())));txt(button,displayName||'Choose model');button.title='Motet model: '+(displayName||'Choose model');button.setAttribute('aria-label',button.title);button.setAttribute('aria-expanded',String(!menu.hidden));if(typeof officerEnginePaint==='function')officerEnginePaint()}
 
@@ -5665,7 +5665,7 @@ async function officerModelSave(id,restore=true){
 function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModelMenu').hidden;if(!open)return;$('#ofModelMenu').hidden=true;if(typeof OENGINE!=='undefined'){officerEngineCancelHover();OENGINE.submenu='';OENGINE.error='';$('#ofModelFlyout').hidden=true;}if(typeof workspaceOfficerCovered==='function'&&(WSO.active||typeof workspaceStationIsActive==='function'&&workspaceStationIsActive()))responseInvalidate();if(invalidate&&!OMODEL.saving){OMODEL.token++;OMODEL.loading=false}$('#ofModelButton').setAttribute('aria-expanded','false');if(restore&&open)$('#ofModelButton').focus();if(typeof officerEngineSchedule==='function')officerEngineSchedule()}
 function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu,true);else officerModelClose();return true}
 /* Engine picker state is owner-scoped; the API picker retains its existing save path. */
-const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
+const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,quiet:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
 function officerEngineDemoCatalog(){
   const source=(models,effort_labels,state='running',reason='')=>{
     const efforts=Object.keys(effort_labels);
@@ -5678,7 +5678,7 @@ function officerEngineDemoCatalog(){
   }};
 }
 function officerEngineContext(){
-  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
+  if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,quiet:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
   if(DEMO&&!OENGINE.view)OENGINE.view=officerEngineDemoCatalog();
 }
 function officerEngineValue(v){
@@ -5691,6 +5691,7 @@ function officerEngineValue(v){
   if(v.choice&&!v.sources[v.choice.source])throw Error('Invalid engine choice.');
   return v;
 }
+function officerEngineKnown(){return DEMO||OENGINE.key===KEY&&!!OENGINE.view}
 function officerEngineSelected(){
   if(OENGINE.optimistic)return OENGINE.optimistic;
   const v=OENGINE.view,c=v?.choice;
@@ -5796,7 +5797,7 @@ function officerEngineMenuPaint(){
 }
 function officerEnginePaint(){
   officerEngineContext();const selected=officerEngineSelected(),button=$('#ofModelButton');
-  if(OENGINE.view?.choice||OMODEL.selected||OENGINE.optimistic){button.replaceChildren();const stopped=['cant_run','no_longer_offered'].includes(selected.state),suffix=selected.state==='no_longer_offered'?'no longer offered':selected.state==='cant_run'?'can’t run':selected.state==='starting'?'starting…':'';
+  if(OENGINE.view?.choice||OMODEL.selected&&officerEngineKnown()||OENGINE.optimistic){button.replaceChildren();const stopped=['cant_run','no_longer_offered'].includes(selected.state),suffix=selected.state==='no_longer_offered'?'no longer offered':selected.state==='cant_run'?'can’t run':selected.state==='starting'?'starting…':'';
     if(stopped)button.append(officerEngineMark(false,selected.reason,suffix[0].toUpperCase()+suffix.slice(1)));const name=document.createElement('span');name.textContent=selected.name||selected.model||'Choose model';button.append(name);
     if(suffix||selected.effortLabel&&selected.model!=='@automatic'){const level=document.createElement('span');level.className=stopped?'of-model-stopped':'of-model-effort';level.textContent=' '+(suffix||selected.effortLabel);button.append(level);}
     button.title='Motet model: '+button.textContent;button.setAttribute('aria-label',button.title);
@@ -5813,7 +5814,7 @@ function officerEnginePlace(){
   if(!fly.hidden){const r=menu.getBoundingClientRect(),anchor=menu.querySelector('[data-picker-key="'+OENGINE.submenu+'"]')?.getBoundingClientRect();fly.style.left=r.right+181<=innerWidth-12?'calc(100% + 5px)':'auto';fly.style.right=r.right+181<=innerWidth-12?'auto':'calc(100% + 5px)';fly.style.bottom=(anchor?Math.round(r.bottom-anchor.bottom-8):0)+'px';fly.style.maxHeight=Math.min(420,Math.max(34,(anchor?.bottom||r.bottom)-20))+'px';}
 }
 function officerEngineNeedsPoll(){
-  return !$('#ofModelMenu').hidden||['starting','cant_run','no_longer_offered'].includes(officerEngineSelected().state);
+  return !$('#ofModelMenu').hidden||!OENGINE.quiet&&['starting','cant_run','no_longer_offered'].includes(officerEngineSelected().state);
 }
 function officerEngineSchedule(){
   const needed=!DEMO&&!!KEY&&!locked&&!claiming&&!document.hidden&&!OENGINE.loading&&!OENGINE.saving&&!OMODEL.saving&&officerEngineNeedsPoll();
@@ -5823,6 +5824,8 @@ function officerEngineSchedule(){
 }
 async function officerEngineRead(force=false){
   officerEngineContext();if(DEMO||!KEY||locked||claiming||document.hidden||OENGINE.loading||OENGINE.saving||OMODEL.saving||!force&&(OENGINE.attempted||!officerModelVisible()))return;
+  // A load read for the folded Workspace composer is one-shot; it starts no state polling.
+  OENGINE.quiet=!force&&typeof WSO!=='undefined'&&WSO.active&&!OFUI.docked&&ofEl.classList.contains('fold');
   OENGINE.attempted=true;OENGINE.loading=true;officerEngineSchedule();
   const token=++OENGINE.token,key=KEY;
   try{
@@ -5847,7 +5850,8 @@ function officerEngineApply(v,key=KEY){
   if(!v.pending_question&&!v.answer)OENGINE.pending=null;
   const old=OENGINE.view?.choice,choice=v.choice;
   OENGINE.view=v;
-  if(!DEMO&&choice&&(choice.source!==old?.source||choice.model!==old?.model)&&
+  // The first catalog only reports the saved choice; it must not retire a file send.
+  if(!DEMO&&old&&choice&&(choice.source!==old.source||choice.model!==old.model)&&
     !(choice.legacy&&choice.model===OMODEL.selected)&&typeof workspaceLiveDocumentsModelPublished==='function'){
     workspaceLiveDocumentsModelPublished(choice.model,true);
   }
@@ -10069,7 +10073,7 @@ function createWorkspaceOfficerDocumentsController(o){
   let fileDragOverPage=false,dragExitAt=null,dragEscapeHeld=false;
   let controls=null,tray=null,content=null,dialog=null,dialogKind=null,opener=null,nestedReturn=null,modalHandle=null,scrollFrame=0,follow=false,readerIntent=null,readerTimer=0,readerGeneration=0,observer=null,paintedContent='',filesOpen=false,deletionOpen=false,removalTarget=null,pendingDialogFocus=null;
   let fileChoice=false,stagedSelection=false,keptFiles=[],trayNotice='',transferredDraft=null,transferredFiles=new Set(),composerDefaults=null,routeChoice=null,routeChoiceNote=null,eligibilityNotice=null;
-  let fileRows=[],pendingAttempt=null,ownSend=null,pendingReady=false,pendingError=null,journal=null,journalStarted=false,journalPaused=false;
+  let fileRows=[],pendingAttempt=null,ownSend=null,unclaimed=null,pendingReady=false,pendingError=null,journal=null,journalStarted=false,journalPaused=false;
   let composerId=0;
   const resolvedTimes=new Map(),localNotAsked=new Map();
   const resumeHolds=new Map(),cancelHeld=new Set(),listeners=[],now=o.now||Date.now,later=o.setTimeout||setTimeout,cancelTimer=o.clearTimeout||clearTimeout;
@@ -10093,14 +10097,15 @@ function createWorkspaceOfficerDocumentsController(o){
     pendingAttempt=state.receipt;
     pendingReady=state.status==='ready';
     pendingError=state.error;
-    // A receipt written during this tab's send belongs to that send until it returns.
-    if(pendingAttempt&&before?.id!==pendingAttempt.id&&operation?.name==='send')ownSend={stamp:operation.stamp,id:pendingAttempt.id};
+    // A new receipt seen during this tab's send waits for that send to claim it or finish.
+    if(pendingAttempt&&before?.id!==pendingAttempt.id&&operation?.name==='send')unclaimed={stamp:operation.stamp,id:pendingAttempt.id};
     const matched=correlatedPendingId(before,snapshot);
     if(matched)resolvedTimes.set(matched,{id:before.id,submittedAt:before.submittedAt});
     if(pendingAttempt&&before?.id!==pendingAttempt.id&&(fileChoice||stagedSelection)&&operation?.name!=='send')fileChoice=true;
     if(current())paint();
   }
   function sendingOwn(){return !!(pendingAttempt&&operation?.name==='send'&&ownSend?.stamp===operation.stamp&&ownSend.id===pendingAttempt.id)}
+  function receiptUnclaimed(){return !!(pendingAttempt&&operation?.name==='send'&&!sendingOwn()&&unclaimed?.stamp===operation.stamp&&unclaimed.id===pendingAttempt.id)}
   function startJournal(){
     if(journalStarted&&!journalPaused)return;
     journalPaused=false;
@@ -10137,6 +10142,7 @@ function createWorkspaceOfficerDocumentsController(o){
   function onCaptured(record){
     // The client calls this only after durable capture returns, before any mutation.
     if(!current()||operation?.name!=='send'||record.id!==pendingAttempt?.id)return false;
+    ownSend={stamp:operation.stamp,id:record.id};
     transferredDraft=record.draftId;transferredFiles=new Set(record.files.map(f=>f.id));fileChoice=false;keptFiles=[];trayNotice='';stagedSelection=false;pendingSelection=false;
     eligibilityNotice=null;input.value='';editGeneration++;composerId++;o.clearOrdinaryDraft?.();
     paint();
@@ -10586,7 +10592,7 @@ function createWorkspaceOfficerDocumentsController(o){
       if(!o.renderConversation){content.setAttribute('aria-label','Motet document conversation');log.append(content);}
       if(o.ResizeObserver){observer=new o.ResizeObserver(followPaint);observer.observe(log);if(!o.renderConversation)observer.observe(content);}
     }
-    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,sendingOwn(),[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
+    const visible=snapshot?.complete&&operation?.name!=='refresh';const absent=!!snapshot?.conversation&&(snapshot.documentsEnabled===false||snapshot.context?.modelId===null)&&!snapshot.available&&!snapshot.answers.length&&!snapshot.busy&&!operation&&!gatePending&&!needsRead;const signature=JSON.stringify([visible,absent,snapshot?.requests,snapshot?.answers,snapshot?.files,snapshot?.management.files,snapshot?.deletions,snapshot?.usableFileCount,snapshot?.pendingMatch,pendingAttempt,sendingOwn(),receiptUnclaimed(),[...resolvedTimes],[...localNotAsked.keys()],route(),[...cancelHeld],cancelNotice,(pendingAttempt||snapshot?.requests.some(r=>r.canAbandon||['unknown','prepared','preparing'].includes(r.state)))?[snapshot?.busy,!!operation]:null]);
     if(signature!==paintedContent){
       paintedContent=signature;
       const entries=[],previous=new Map(fileRows.map(entry=>[entry.id,entry])),history=o.historyContext?.()||{scope:'room'},scope=context.scopeId;
@@ -10611,7 +10617,7 @@ function createWorkspaceOfficerDocumentsController(o){
         node.append(note);
         add('request',r.id,r.submittedAt,node,r.id);
       }
-      if(pendingAttempt&&!pendingId&&!localNotAsked.has(pendingAttempt.id)){
+      if(pendingAttempt&&!pendingId&&!localNotAsked.has(pendingAttempt.id)&&!receiptUnclaimed()){
         const r=pendingAttempt,node=el('article','workspace-attachments-message');
         if(r.question)node.append(el('span','workspace-attachments-message-bubble',r.question));
         if(r.files.length)node.append(pendingFileCards(r.files));

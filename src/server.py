@@ -3534,8 +3534,9 @@ def officer_message_target(name):
             if stage and all(aid in agents for aid in matches):
                 return stage, None, None
             return None, None, 'The chat directory could not be checked; nothing was sent.'
-    if len(matches) > 1:
+    if len(matches) > 1 and directory_complete:
         # A same-name chat that can't receive is not a real choice. Stage agents stay.
+        # An incomplete directory may still hide another chat, so it keeps the question.
         receivable = {aid: row for aid, row in matches.items()
                       if aid in eligible or row.get('capability') != 'unavailable'}
         if receivable:
