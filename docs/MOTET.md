@@ -142,9 +142,11 @@ Ask Motet about your agents using your Claude plan, your ChatGPT plan or the Ant
 
 For Claude, sign in with your Claude plan in a separate Claude Code profile. For ChatGPT, sign in with your ChatGPT plan in a separate Codex profile. Use `CLAUDE_CONFIG_DIR` or `CODEX_HOME` to point the program at that profile during sign-in. When you start Motet, set `MOTET_CLAUDE_ENGINE_FOLDER` or `MOTET_CODEX_ENGINE_FOLDER` to the absolute path of the signed-in profile. Motet looks for the program on your path. Set `MOTET_CLAUDE_ENGINE_BINARY` or `MOTET_CODEX_ENGINE_BINARY` to choose a different executable. Motet checks sign-in through the program. The version checks require Claude Code 2.1.323 and Codex 0.167.0. The ChatGPT engine is unavailable on Windows.
 
-For the API, save your Anthropic key in `~/.live-room/anthropic-key` as a private regular file with mode `0600`. On Windows, follow [Keys and settings on Windows](#keys-and-settings-on-windows). Start Motet and choose a model or **Automatic by job** (shown as **Auto**) under **API**. File questions and cues through Motet need this API option.
+For the API, save your Anthropic key in `~/.live-room/anthropic-key` as a private regular file with mode `0600`. On Windows, follow [Keys and settings on Windows](#keys-and-settings-on-windows). Start Motet and choose a model or **Automatic by job** (shown as **Auto**) under **API**. File questions use this key with a supported API model. Cues through Motet use this key with any model selected.
 
-Subscription engines answer owner questions only, including retries of held questions after a plan’s allowance resets. Agenda and heartbeat work are outside that answer path.
+With the key set up, Motet sends just your latest message to the Anthropic API first. That check handles requests to message, steer or stop an agent. Your selected plan answers ordinary questions. Without a usable key, your plan can still answer ordinary questions.
+
+Subscription engines answer owner questions only, including retries of held questions after a plan’s allowance resets. The API checks fresh owner messages. Agenda, heartbeat work and held-question retries skip that check.
 
 On POSIX, engine processes use the operating-system account's home as `HOME` and inherit `USER` and `LOGNAME` when present for saved sign-in; `CLAUDE_CONFIG_DIR` / `CODEX_HOME` still select the engine folder, and Windows behavior is unchanged.
 

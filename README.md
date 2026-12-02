@@ -34,7 +34,7 @@ Motet is an agent of its own. It follows what each of your agents records, so yo
 - **It answers.** *What did I miss? Is anything stuck? Who changed this file?* It answers from the records, links the entries it used, and says what it can't confirm. With **Automatic by job** (shown as **Auto**) under **API**, Motet picks a quick model for everyday questions and a stronger one for summaries and handovers.
 - **It cues a desk.** Ask Motet to put a question to an agent. It carries your words to that desk and brings the answer back. On verified versions of the Codex app it can also steer or stop a running turn.
 
-Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. On a Claude or ChatGPT plan, Motet treats a request to message an agent as a question and sends nothing to the agent. Pick an API model to cue an agent.
+Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. Motet can message, steer or stop an agent while you have a Claude or ChatGPT plan selected. These requests need your Anthropic API key.
 
 <p align="center"><img src="docs/media/workspace-motet.png" width="1000" alt="Motet's desk in Workspace. Asked Who is waiting on me?, Motet answers with a short list: Ada wants permission to update the pricing snapshots, and Esme probably asked a question. Under the answer are a link to two pieces of recorded evidence and the note Scripted demo answer, no live agents contacted. Above the question box the model list is open: four made-up sample models with one ticked and two marked as unable to run right now, then Effort, More models and API. A panel on the right names the selected model and lists Watch, Actions, Evidence and Memory."></p>
 <p align="center"><sub><b>Motet's desk.</b> Ask about the stage and read the answer with the recorded evidence behind it. In the demo the answers are scripted and say so.</sub></p>
@@ -78,9 +78,9 @@ Motet is not another model plan, and it does not sit between you and one. Your a
 
 Your agents keep their own sign-ins. An engine is your Claude or ChatGPT plan answering for Motet. Motet uses a separate profile you sign in to. If you pick the Anthropic API, you supply the key and Anthropic bills that account.
 
-Answers on a plan use that plan’s allowance, and Motet adds no charge.
+Answers on a plan use that plan’s allowance. With an Anthropic API key set up, Motet first checks each new message on the API. Your plan answers if the check finds a question for Motet. Anthropic may charge your API account for the check.
 
-Cues and file questions need the API option and its key.
+Cues need your Anthropic API key with any model selected. File questions need the key and a supported API model.
 
 File questions also need a local spending policy. Watching, messaging an agent directly, sending files and starting chats need neither Anthropic key. See [Usage and cost](docs/MOTET.md#motet-usage-and-cost).
 
@@ -101,7 +101,7 @@ These setups are optional.
 
 | To do this | Set up this |
 |---|---|
-| Ask Motet questions (cues and file questions need the API key) | Set up a separate signed-in profile for your Claude or ChatGPT plan, or save your Anthropic API key. Then pick a model on Motet’s box. See [Set up Motet’s engines](docs/MOTET.md#engines). |
+| Ask Motet questions or cue an agent | Set up a separate signed-in profile for your Claude or ChatGPT plan, or save your Anthropic API key. Then pick a model on Motet’s box. Save the API key to enable cues with any model. File questions use a supported API model. See [Set up Motet’s engines](docs/MOTET.md#engines). |
 | See and answer Claude Code's permission prompts in Motet | With the server running, `python3 scripts/install_hooks.py`, then switch **Answer prompts here** on in a window. Read [Privacy and trust](#privacy-and-trust) first. |
 | Message a Claude Code chat, or send it files | The optional plugin for Claude Code. See [Messaging an existing Claude chat](docs/MESSAGING.md#messaging-an-existing-claude-chat). |
 | Let a Claude Code chat and a Codex chat talk to each other | The bridge. See [the bridge guide](docs/PEER_BRIDGE.md). |
@@ -175,7 +175,7 @@ Motet reads the session logs your agents already write, and it never changes the
 
 **What leaves your computer**
 
-- **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where it goes. File questions send the selected files to Anthropic under your API key.
+- **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where the answer runs. If you set up an Anthropic API key, Motet first sends just your latest message to the Anthropic API to check whether you asked it to cue an agent, even when a plan is selected. File questions send the selected files to Anthropic under your API key.
 - **A message, a cue or a new chat** goes to that agent's own app, and from there to its provider, just as if you had typed it there.
 - **A file you send to an agent** is copied into that agent's project folder. Its provider can receive it when the agent reads it.
 - **The model picker** asks configured providers which models they offer. With a separate admin key, Motet can ask Anthropic for your organization’s usage figures. These requests carry no logs.

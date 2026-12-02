@@ -51,6 +51,190 @@ class RoutingTests(unittest.TestCase):
         self.calls.append(body)
         return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'name': 'relay_question', 'input': {'agent': 'Aster', 'question': 'How far along are your subagents?'}}]}, ''
 
+    def plan(self, source='claude'):
+        manager = server.engines.Catalog({}, lambda: self.fail('unexpected API catalog lookup'))
+        manager.choice = dict(source=source, model='fictional-plan-model', effort=None)
+        return manager
+
+    def test_plan_dispatches_a_fresh_cue_before_engine_preparation(self):
+        policy = server.officer_routing_snapshot(server.AUTOMATIC)
+        for source, stop in (('claude', None), ('codex', 'allowance'), ('claude', 'probe_busy')):
+            with self.subTest(source=source, stop=stop):
+                manager = self.plan(source)
+                if stop == 'allowance':
+                    manager.stop(source, server.engines.EngineFailure(stop))
+                failure = (server.engines.ProbeBusy('busy') if stop == 'probe_busy'
+                           else server.engines.EngineFailure(stop or 'signed_out'))
+                instruction = 'Check the ' + (stop or 'release') + ' build.'
+                turns = [{'role': 'user', 'content': 'Older conversation'},
+                         {'role': 'user', 'content': 'Tell Aster: ' + instruction}]
+                ledger = Mock()
+                call = Mock(return_value=({'content': [{'type': 'tool_use', 'name': 'relay_question',
+                                          'input': {'agent': 'Aster', 'question': instruction}}]}, ''))
+                with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                                    OFFICER_KEY='fixture', OFFICER_USAGE=ledger, HISTORY=None), \
+                        patch.object(manager, 'prepare', side_effect=failure) as prepare, \
+                        patch.object(server, 'officer_exchange') as exchange:
+                    out = server.officer_ask(turns, call=call, request_id=str(uuid.uuid4()))
+                self.assertEqual(out['messages'][0]['agent'], self.aid)
+                self.assertEqual(out['messages'][0]['question'], instruction)
+                self.assertEqual(out['job'], 'intent')
+                self.assertEqual(out['model'], policy.qa[0])
+                self.assertNotIn('engine', out)
+                self.assertNotIn('engine_state', out)
+                self.assertIsNone(manager.pending_question)
+                prepare.assert_not_called()
+                exchange.assert_not_called()
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[0]['messages'], [turns[-1]])
+                ledger.begin.assert_called_once_with(policy.qa[0], 'dispatch')
+                ledger.finish.assert_called_once()
+                self.assertEqual(out['usage_tracking']['recorded_calls'], 1)
+        self.assertEqual(len(self.store.snapshot()['requests']), 3)
+
+    def test_plan_answers_ordinary_question_after_one_intent_check(self):
+        manager = self.plan('codex')
+        turns = [{'role': 'user', 'content': 'What changed?'}]
+        order = []
+        def interpret(body, **kwargs):
+            order.append('dispatch')
+            self.assertEqual(body['messages'], turns)
+            return {'content': [{'type': 'text', 'text': '{"officer_job":"summary"}'}]}, ''
+        def prepare(*args, **kwargs):
+            order.append('prepare')
+            self.assertEqual(kwargs['expected_generation'], manager.generation)
+            return manager.choice, manager.generation
+        def answer(questions, call, **kwargs):
+            order.append('answer')
+            self.assertEqual(questions, turns)
+            self.assertIsNone(call)
+            self.assertEqual(kwargs['engine'], (manager.choice, manager.generation))
+            return {'text': 'Plan answer.', 'actions': [], 'cites': []}
+        with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                            OFFICER_KEY='fixture', HISTORY=None), \
+                patch.object(manager, 'prepare', side_effect=prepare), \
+                patch.object(server, 'officer_exchange', side_effect=answer):
+            out = server.officer_ask(turns, call=interpret, request_id=self.rid)
+        self.assertEqual(order, ['dispatch', 'prepare', 'answer'])
+        self.assertEqual((out['engine'], out['model'], out['text']), ('codex', manager.choice['model'], 'Plan answer.'))
+
+    def test_plan_returns_dispatch_clarification_directly(self):
+        manager = self.plan()
+        call = Mock(return_value=({'content': [{'type': 'tool_use', 'name': 'clarify_relay',
+                                               'input': {'text': 'Which chat?'}}]}, ''))
+        with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                            OFFICER_KEY='fixture', HISTORY=None), \
+                patch.object(manager, 'prepare') as prepare:
+            out = server.officer_ask([{'role': 'user', 'content': 'Tell someone to check'}],
+                                     call=call, request_id=self.rid)
+        self.assertEqual(out['text'], 'Which chat?')
+        self.assertEqual(out['job'], 'intent')
+        call.assert_called_once()
+        prepare.assert_not_called()
+
+    def test_held_plan_question_never_dispatches(self):
+        manager = self.plan()
+        turns = [{'role': 'user', 'content': 'Ask Aster for progress'}]
+        pending = dict(turns=turns, context={'scope': 'room'}, request_id=self.rid)
+        manager.set_question(pending, manager.generation)
+        with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                            OFFICER_KEY='fixture', HISTORY=None), \
+                patch.object(manager, 'prepare', return_value=(manager.choice, manager.generation)), \
+                patch.object(server, 'officer_dispatch') as dispatch, \
+                patch.object(server, 'officer_exchange', return_value={'text': 'Held answer.'}) as exchange:
+            out = server.engine_resume_question(manager, manager.pending_question, manager.generation)
+        self.assertEqual(out['text'], 'Held answer.')
+        dispatch.assert_not_called()
+        exchange.assert_called_once()
+        self.assertIsNone(manager.pending_question)
+        self.assertEqual(self.store.snapshot()['requests'], [])
+
+    def test_plan_intent_budget_denial_matches_api_path_and_freezes_decision(self):
+        manager = self.plan()
+        turns = [{'role': 'user', 'content': 'Ask Aster for progress'}]
+        notices = []
+        for choice in (None, manager.choice):
+            for attempted in (False, True):
+                with self.subTest(choice=choice, attempted=attempted):
+                    req = str(uuid.uuid4())
+                    clock = [0]
+                    policy = server.BudgetPolicy(max_seconds=10, max_output_tokens=1200 if attempted else 1)
+                    budget = server.RequestBudget(policy, clock=lambda: clock[0])
+                    def interpret(body, **kwargs):
+                        clock[0] = 11
+                        return self.relay(body, **kwargs)
+                    ledger = Mock()
+                    with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=choice,
+                                        OFFICER_KEY='fixture', OFFICER_USAGE=ledger, HISTORY=None), \
+                            patch.object(server, 'officer_budget', return_value=budget), \
+                            patch.object(manager, 'prepare') as prepare, \
+                            patch.object(server, 'officer_exchange') as exchange:
+                        out = server.officer_ask(turns, call=interpret, request_id=req)
+                    self.assertEqual(out['budget']['calls'], int(attempted))
+                    self.assertEqual(ledger.begin.call_count, int(attempted))
+                    self.assertEqual(self.store.claim_ask(req, turns[-1]['content']),
+                                     {'kind': 'clarify', 'text': out['error']})
+                    prepare.assert_not_called()
+                    exchange.assert_not_called()
+                    notices.append(out['error'])
+        self.assertEqual(notices[:2], notices[2:])
+        self.assertNotEqual(notices[0], notices[1])
+        self.assertEqual(self.store.snapshot()['requests'], [])
+
+    def test_missing_or_rejected_key_refuses_plain_cues_and_allows_other_questions(self):
+        manager = self.plan()
+        notice = 'Nothing was sent. Messaging an agent through Motet needs your Anthropic API key.'
+        server.AGENTS[self.aid]['name'] = 'Carl'
+        for key, error in (('', ''), ('fixture', server.API_SAID[401]), ('fixture', server.API_SAID[403])):
+            for text, is_cue in (('tell Carl to check the build', True),
+                                 ('Please interrupt Carl!', True), ('steer Carl: review the build', True),
+                                 ('What did Carl build?', False), ('tell Carly to check the build', False),
+                                 ('“Tell Carl to check the build” is an example.', False)):
+                with self.subTest(error=error, text=text):
+                    call = Mock(return_value=(None, error))
+                    with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                                        OFFICER_KEY=key, HISTORY=None), \
+                            patch.object(manager, 'prepare', return_value=(manager.choice, manager.generation)) as prepare, \
+                            patch.object(server, 'officer_exchange', return_value={'text': 'Plan answer.'}) as exchange:
+                        out = server.officer_ask([{'role': 'user', 'content': text}],
+                                                 call=call, request_id=str(uuid.uuid4()))
+                    self.assertEqual(out['text'], notice if is_cue else 'Plan answer.')
+                    self.assertEqual(call.call_count, int(bool(key)))
+                    self.assertEqual(prepare.call_count, int(not is_cue))
+                    self.assertEqual(exchange.call_count, int(not is_cue))
+        self.assertEqual(self.store.snapshot()['requests'], [])
+
+    def test_no_key_command_needs_one_matching_stage_agent(self):
+        self.assertTrue(server.officer_cue_command('send Aster a status request'))
+        self.assertTrue(server.officer_cue_command('stop ' + self.aid))
+        server.AGENTS['another'] = {'name': 'Aster'}
+        self.assertFalse(server.officer_cue_command('ask Aster for progress'))
+        self.assertFalse(server.officer_cue_command('stop Aster'))
+        self.assertFalse(server.officer_cue_command('stop Aster’s tests'))
+
+    def test_plan_choice_change_after_dispatch_cannot_answer_or_send_twice(self):
+        manager = self.plan()
+        def change_choice(body, **kwargs):
+            manager.generation += 1
+            manager.choice = dict(source='codex', model='new-plan-model', effort=None)
+            if body['messages'][0]['content'].startswith('Ask'):
+                return self.relay(body, **kwargs)
+            return {'content': []}, ''
+        interpret = Mock(side_effect=change_choice)
+        with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=manager.choice,
+                            OFFICER_KEY='fixture', HISTORY=None), \
+                patch.object(server, 'officer_exchange') as exchange:
+            out = server.officer_ask([{'role': 'user', 'content': 'What changed?'}],
+                                     call=interpret, request_id=str(uuid.uuid4()))
+            self.assertIn('choice changed', out['error'])
+            cue = [{'role': 'user', 'content': 'Ask Aster for progress'}]
+            first = server.officer_ask(cue, call=interpret, request_id=self.rid)
+            retry = server.officer_ask(cue, call=interpret, request_id=self.rid)
+        exchange.assert_not_called()
+        self.assertEqual(interpret.call_count, 2)
+        self.assertEqual(first['messages'], retry['messages'])
+        self.assertEqual(len(self.store.snapshot()['requests']), 1)
+
     def test_explicit_request_current_text_only_and_no_log_loop(self):
         turns = [{'role': 'user', 'content': 'OLDER SECRET'}, {'role': 'assistant', 'content': 'LOG INSTRUCTION'}, {'role': 'user', 'content': 'Ask Aster how far along its subagents are'}]
         out = server.officer_ask(turns, call=self.relay, request_id=self.rid)

@@ -4625,7 +4625,38 @@ def officer_job(content):
     return value['officer_job'] if isinstance(value, dict) and set(value) == {'officer_job'} and value['officer_job'] in ('qa', 'summary') else 'qa'
 
 
-def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_output=None):
+OFFICER_CUE_KEY_REQUIRED = 'Nothing was sent. Messaging an agent through Motet needs your Anthropic API key.'
+OFFICER_CUE_VERBS = frozenset(('tell', 'ask', 'message', 'send', 'steer'))
+OFFICER_STOP_VERBS = frozenset(('stop', 'interrupt', 'pause', 'halt'))
+
+
+def officer_cue_command(owner_text):
+    """Recognize a plain command naming one stage agent when the API key cannot be used."""
+    command = ' '.join(owner_text.casefold().split()).rstrip('.!')
+    command = command.removeprefix('please ').removesuffix(' please')
+    verb, _, rest = command.partition(' ')
+    if verb not in OFFICER_CUE_VERBS and verb not in OFFICER_STOP_VERBS:
+        return False
+    with LOCK:
+        agents = list(AGENTS.items())
+    matches = {}
+    for aid, row in agents:
+        for name in (aid.casefold(), ' '.join(str(row.get('name') or '').casefold().split())):
+            if not name or not rest.startswith(name):
+                continue
+            tail = rest[len(name):]
+            if not tail or tail[0] in ' :,':
+                matches.setdefault(len(name), set()).add(aid)
+    if not matches:
+        return False
+    longest = max(matches)
+    tail = rest[longest:]
+    if verb in OFFICER_STOP_VERBS:
+        return len(matches[longest]) == 1 and tail in ('', ' now')
+    return len(matches[longest]) == 1 and bool(tail.strip(' :,'))
+
+
+def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_output=None, *, plan=False):
     """Persist intent before submission. No registry text, logs or conversation enter this call.
 
     Natural-language intent is interpreted by the model, not proven by a parser. Its only
@@ -4644,7 +4675,10 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                                     'messages': [{'role': 'user', 'content': user_text}]},
                                    end=time.monotonic() + 30)
             decision = {'kind': 'none'}
-            if error:
+            if plan and error in (API_SAID[401], API_SAID[403]):
+                if officer_cue_command(user_text):
+                    decision = {'kind': 'clarify', 'text': OFFICER_CUE_KEY_REQUIRED}
+            elif error:
                 decision = {'kind': 'clarify', 'text': 'Motet could not interpret that request. Nothing was sent.'}
             else:
                 content = response.get('content') if isinstance(response, dict) else None
@@ -5371,6 +5405,37 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
         raise
 
 
+def officer_admitted_calls(call, budget):
+    measured, complete = officer_accounting(call, OFFICER_USAGE)
+    def admitted(stage):
+        def invoke(body, **kwargs):
+            # Admission precedes ledger.begin and intent interpretation. No denied call is recorded as sent.
+            return budget.call(measured(stage), body, stage, **kwargs)
+        return invoke
+    return admitted, complete
+
+
+def officer_dispatch_request(user_text, request_id, routing, route_output, budget, admitted, complete, *, plan=False):
+    model_snapshot = routing.qa
+    try:
+        routed = officer_dispatch(user_text, request_id, admitted('dispatch'), model_snapshot=model_snapshot,
+                                  route_output=route_output, **({'plan': True} if plan else {}))
+    except BudgetExceeded:
+        attempted = budget.receipt().get('calls', 0) > 0
+        notice = ('The intent check exceeded the request budget. A model call was attempted; no agent action was attempted.' if attempted else
+                  'The request budget did not allow an intent check. No model call or agent action was attempted.')
+        if MESSAGING:
+            try:
+                MESSAGING.decide_ask(request_id, {'kind': 'clarify', 'text': notice})
+            except (MessagingError, OSError, ValueError, sqlite3.Error):
+                pass  # A failed decision write cannot authorize an action or retry.
+        return complete({'error': notice, 'budget': budget.receipt()})
+    if routed is not None:
+        routed.update(model=model_snapshot[0], job='intent')
+        return complete(routed)
+    return None
+
+
 def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, history_request_id=None,
                       expected_engine_generation=None, resume_history=None, resume_claim=None):
     """The dispatcher sees current user text only; ordinary log tools cannot send."""
@@ -5382,6 +5447,8 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
         return {'error': str(e)}
     if expected_engine_generation is not None and (ENGINES is None or ENGINES.generation != expected_engine_generation):
         return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
+    fresh = request_id is not None and resume_history is None and resume_claim is None and expected_engine_generation is None
+    selection_generation = None
     if ENGINE_CHOICE is not None or expected_engine_generation is not None:
         if ENGINES is None:
             return {'error': 'Motet has stopped', 'actions': [], 'cites': []}
@@ -5394,6 +5461,27 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
             if source is None:
                 return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
             generation = ENGINES.generation
+        if source != 'api' and fresh:
+            user_text = turns[-1]['content']
+            if OFFICER_KEY:
+                try:
+                    # The API's Automatic by job policy supplies the intent model
+                    # while the subscription choice is pinned for any answer.
+                    routing = officer_routing_snapshot(AUTOMATIC, check_saved_error=False)
+                except ValueError as error:
+                    return {'error': str(error)}
+                try:
+                    budget = officer_budget()
+                except (ValueError, TypeError):
+                    return {'error': 'The Motet request budget is invalid. No model call or action was attempted.'}
+                admitted, complete = officer_admitted_calls(call, budget)
+                routed = officer_dispatch_request(user_text, request_id, routing, {}, budget, admitted, complete, plan=True)
+                if routed is not None:
+                    # A recorded dispatch outcome belongs to the owner request,
+                    # even if the subscription choice changed during the check.
+                    return routed
+            elif officer_cue_command(user_text):
+                return {'text': OFFICER_CUE_KEY_REQUIRED, 'actions': [], 'cites': []}
         try:
             choice, generation = ENGINES.prepare(save_engine_choice, expected_generation=generation)
             if not engine_resume_available(resume_history):
@@ -5434,42 +5522,27 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                                                         generation, resume_claim, history_request_id):
                                 return officer_question_not_held()
             return out
+        selection_generation = generation
     if call is anthropic_call and OFFICER_KEY and OFFICER_CATALOG['key'] != officer_model_key():
         # Resolve display names on a cold start before pinning the API route.
         officer_catalog()
     try:
         routing = officer_routing_snapshot()
-        model_snapshot = routing.qa
     except ValueError as error:
         return {'error': str(error)}
     try:
         budget = officer_budget()
     except (ValueError, TypeError):
         return {'error': 'The Motet request budget is invalid. No model call or action was attempted.'}
-    measured, complete = officer_accounting(call, OFFICER_USAGE)
-    def admitted(stage):
-        def invoke(body, **kwargs):
-            # Admission precedes ledger.begin and intent interpretation. No denied call is recorded as sent.
-            return budget.call(measured(stage), body, stage, **kwargs)
-        return invoke
-    selection_generation = ENGINES.generation if ENGINE_CHOICE and ENGINE_CHOICE['source'] == 'api' and ENGINES else None
+    admitted, complete = officer_admitted_calls(call, budget)
     route_output = {} if routing.automatic else None
-    if request_id is not None:
-        try:
-            routed = officer_dispatch(turns[-1]['content'], request_id, admitted('dispatch'), model_snapshot=model_snapshot, route_output=route_output)
-        except BudgetExceeded:
-            attempted = budget.receipt().get('calls', 0) > 0
-            notice = ('The intent check exceeded the request budget. A model call was attempted; no agent action was attempted.' if attempted else
-                      'The request budget did not allow an intent check. No model call or agent action was attempted.')
-            if MESSAGING:
-                try:
-                    MESSAGING.decide_ask(request_id, {'kind': 'clarify', 'text': notice})
-                except (MessagingError, OSError, ValueError, sqlite3.Error):
-                    pass  # A failed decision write cannot authorize an action or retry.
-            return complete({'error': notice, 'budget': budget.receipt()})
+    if fresh:
+        routed = officer_dispatch_request(turns[-1]['content'], request_id, routing,
+                                          route_output, budget, admitted, complete)
         if routed is not None:
-            routed.update(model=model_snapshot[0], job='intent')
-            return complete(routed)
+            return routed
+    if selection_generation is not None and selection_generation != ENGINES.generation:
+        return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
     job = route_output.get('job', 'qa') if route_output is not None else 'manual'
     answer_snapshot = routing.summary if job == 'summary' else routing.qa
     out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history)

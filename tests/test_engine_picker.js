@@ -161,7 +161,33 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
  await test('API removed model drops off while its closed caption is stopped',async()=>{const h=await harness().ready(),v=catalog();v.choice=null;await h.api.officerEngineApply(v);h.api.officerModelApply({...apiCatalog(),selected_model:'retired-api',selected_name:'Retired Meadow'});h.api.officerModelPaint();h.activate('api');assert.equal(h.node('#ofModelButton').textContent,'Retired Meadow no longer offered');assert(!h.find('api:retired-api'));assert(h.api.officerEngineStopped());});
  await test('unconfigured engines leave the API choices usable',async()=>{const h=await harness().ready();h.api.OENGINE.view=null;const read=h.api.officerEngineRead(true);h.answer(h.requests[0],{error:'Engines are not configured.'},false);await read;h.activate('api');assert(h.find('api:api1'));assert(!h.find('api:api1').disabled);});
  await test('schema rejects malformed levels, duplicate ids and unknown source states',async()=>{const h=harness();for(const edit of [v=>v.sources.north.models[0].efforts=null,v=>v.sources.north.models.push(v.sources.north.models[0]),v=>v.sources.north.state='invented']){const v=catalog();edit(v);assert.throws(()=>h.api.officerEngineValue(v));}});
- await test('stopped composer disables Send, changes placeholder and guards ordinary send',async()=>{const h=await harness().ready(),v=catalog();v.sources.north.state='cant_run';await h.api.officerEngineApply(v);Object.assign(h.ctx,{cuCapabilityRefresh(){},ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',ofLabel:()=>'',cuPaint(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSources(){},CU:{busy:new Set()}});h.node('#ofScope').querySelectorAll=()=>[];h.node('#recipient').querySelectorAll=()=>[];vm.runInContext(html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('function cuSelectRecipient(')),h.ctx);h.ctx.ofContextPaint();assert.equal(h.node('#ofIn').placeholder,'Motet has stopped');assert(h.node('#ofSend').disabled);vm.runInContext(html.slice(html.indexOf('async function ofSend(){'),html.indexOf('/* officer evidence acceptance:')),h.ctx);await h.ctx.ofSend();await h.ctx.ofSendOrdinary('fictional question');assert.equal(h.requests.length,0);h.ctx.OFUI.recipient='agent';h.ctx.ofContextPaint();assert(!h.node('#ofSend').disabled);assert.match(h.node('#ofIn').placeholder,/Message/);});
+ await test('stopped plan composer allows typed cues and stopped API still disables Send',async()=>{
+  const h=await harness().ready(),v=catalog();
+  v.sources.north.state='cant_run';
+  await h.api.officerEngineApply(v);
+  Object.assign(h.ctx,{cuCapabilityRefresh(){},ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',ofLabel:()=>'',cuPaint(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSources(){},CU:{busy:new Set()}});
+  h.node('#ofScope').querySelectorAll=()=>[];
+  h.node('#recipient').querySelectorAll=()=>[];
+  vm.runInContext(html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('function cuSelectRecipient(')),h.ctx);
+  vm.runInContext(html.slice(html.indexOf('async function ofSend(){'),html.indexOf('/* officer evidence acceptance:')),h.ctx);
+  h.ctx.ofContextPaint();
+  assert.equal(h.node('#ofIn').placeholder,'Ask Motet to cue an agent…');
+  assert(!h.node('#ofSend').disabled);
+  await h.ctx.ofSendOrdinary('fictional question');
+  assert.equal(h.requests.length,0);
+  v.choice=null;
+  v.sources.api.state='cant_run';
+  h.api.OENGINE.view=v;
+  h.ctx.ofContextPaint();
+  assert.equal(h.node('#ofIn').placeholder,'Motet has stopped');
+  assert(h.node('#ofSend').disabled);
+  await h.ctx.ofSend();
+  assert.equal(h.requests.length,0);
+  h.ctx.OFUI.recipient='agent';
+  h.ctx.ofContextPaint();
+  assert(!h.node('#ofSend').disabled);
+  assert.match(h.node('#ofIn').placeholder,/Message/);
+ });
  await test('a cold reload uses the retained name and suppresses a removed model even in a stale catalog',async()=>{
   const h=harness(),v=catalog();v.choice.display_name='Retained Orbit';v.sources.north.state='no_longer_offered';v.sources.north.reason_code='model_removed';
   await h.ready(v);assert.equal(h.node('#ofModelButton').textContent,'Retained Orbit no longer offered');

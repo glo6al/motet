@@ -4299,6 +4299,32 @@ async function quietControlChecks(mutate=x=>x){
   for(const [action,state,expected,warning] of [['interrupt','sending','Interrupting · not confirmed yet',false],['interrupt','no_op','Nothing was running to interrupt · clock 1800000000',false],['interrupt','failed','Interrupt failed · bad &lt;reason&gt;',true],['interrupt','unknown','Interrupt not confirmed · do not repeat it',true],['steer','sending','Steering · not confirmed yet',false],['steer','acknowledged','Steer accepted · not confirmed that it was acted on',false],['steer','failed','Steer failed · bad &lt;reason&gt;',true],['steer','unknown','Steer not confirmed · do not repeat it',true]]){const x=quietRelayHarness(mutate);x.ofControlMerge([{...r,action,state,error:'bad <reason>',instruction:action==='steer'?' Exact Ω\n<script>keep these words</script> ':''}]);const card=x.OFM.controls.get(r.request_id).el;assert(card.innerHTML.includes(expected),state);assert(card.innerHTML.includes('data-warning="'+warning+'"'));assert.doesNotMatch(card.innerHTML,/<script>|<button/);if(action==='steer')assert(card.innerHTML.includes(' Exact Ω\n&lt;script&gt;keep these words&lt;/script&gt; '));if(state==='sending'){const restored=quietRelayHarness(mutate,x.storage);restored.c.connected=false;restored.ofMessageLoad();assert.match(restored.OFM.controls.get(r.request_id).el.innerHTML,/not confirmed · do not repeat it/);restored.ofControlMerge([],{snapshot:true});assert.match(restored.OFM.controls.get(r.request_id).el.innerHTML,/not confirmed · do not repeat it/);}}
   const classic=quietRelayHarness(mutate,new Map(),false);classic.ofControlMerge([r]);const old=classic.OFM.controls.get(r.request_id);assert.match(old.el.innerHTML,/This does not mean the agent remains paused/);assert.match(old.el.innerHTML,/Historical control record/);assert.equal(old.el.hidden,false);classic.c.OFUI.recipient='agent';classic.c.focus=r.agent;classic.cuPaint();assert(old.el.hidden,'Classic retains its existing lane');assert.equal(h.calls.length+classic.calls.length,0,'painting controls never sends or polls');
 }
+async function stoppedPlanCueChecks(){
+  const selectGate=html.slice(html.indexOf('function officerEngineStopped('),html.indexOf('function officerEngineLabel('));
+  const send=html.slice(html.indexOf('async function ofSend(){'),html.indexOf('/* officer evidence acceptance:'));
+  for(const source of ['claude','codex','api']){
+    const h=quietRelayHarness(),{c}=h,held={dispatchId:'earlier-held-question'};
+    c.OENGINE={key:c.KEY,pending:held};
+    c.OMODEL={saving:false};
+    c.officerEngineSelected=()=>({source,state:'cant_run'});
+    c.officerEngineHeld=answer=>{if(answer.engine_state)c.OENGINE.pending=answer;};
+    vm.runInContext(selectGate+'\n'+send,c);
+    await c.ofSendOrdinary('Suggested question');
+    assert.equal(h.calls.length,0,'stopped model keeps suggested questions blocked');
+    c.ofIn.value='Tell Atlas to check the build';
+    await c.ofSend();
+    assert.equal(h.calls.filter(x=>x.path==='/ask').length,source==='api'?0:1);
+    assert.equal(c.OENGINE.pending,held,'a cue leaves the earlier held question alone');
+    if(source!=='api'){
+      assert.equal(h.OFM.records.size,1,'the dispatch result uses the ordinary message record');
+      assert.deepEqual(Array.from(c.OF.turns,turn=>turn.content),
+        ['Tell Atlas to check the build','The message and its delivery status are shown here.']);
+    }
+  }
+}
+stoppedPlanCueChecks().then(()=>console.log('ok stopped plans still post fresh cues through the ordinary answer path'))
+  .catch(error=>{console.error(error);process.exitCode=1});
+
 async function quietRelayChecks(mutate=x=>x){
   const h=quietRelayHarness(mutate),send=async(text='Ask Atlas for progress')=>{h.c.ofIn.value=text;await h.ofSendOrdinary();return [...h.WQR.links.values()].at(-1)};
   const link=await send(),id=[...h.WQR.links.keys()][0];assert(link,'exact live response links both existing UI anchors');assert.equal(h.WQR.links.size,1);assert.equal(link.assistant.el.hidden,true);assert.match(link.status.innerHTML,/Asked .*Atlas.* · waiting/);assert.equal(h.c.OF.turns.length,2);assert.equal(h.c.OF.turns[1].content,'The message and its delivery status are shown here.','stored model turn is unchanged');

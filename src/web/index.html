@@ -5697,6 +5697,9 @@ function officerEngineSelected(){
   return {source,model:id,row,name,effort:c?.effort??null,effortLabel,legacy:c?.legacy,state,reason:reading?.reason||''};
 }
 function officerEngineStopped(){if(typeof OENGINE==='undefined'||OENGINE.key!==KEY)return false;return ['cant_run','no_longer_offered'].includes(officerEngineSelected().state);}
+function officerEngineBlocksAsk(suggestion=false){
+  return officerEngineStopped()&&(suggestion||officerEngineSelected().source==='api');
+}
 function officerEngineLabel(row,level){return typeof level==='string'?(row?.effort_labels?.[level]||''):'';}
 function officerEngineMark(spin,reason,stoppedLabel='Can’t run'){const n=document.createElement('span');n.className=spin?'of-model-spinner':'of-model-dot';const label=spin?'Starting':stoppedLabel+(reason?': '+reason:'');n.setAttribute('role','img');n.setAttribute('aria-label',label);n.title=label;return n;}
 function officerEngineIcon(kind){const n=document.createElement('span');n.className='of-model-key';n.setAttribute('aria-hidden','true');n.innerHTML='<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="'+({tick:'m3.5 8.5 3 3 6-7',go:'m6 4 4 4-4 4',back:'m10 4-4 4 4 4'}[kind]||'')+'"/></svg>';return n;}
@@ -5907,14 +5910,14 @@ function officerEngineHeld(answer,request){if(!answer?.engine_state)return;offic
 function ofContextPaint(){
   cuCapabilityRefresh();const id=cuTarget(),c=ofCurrent().history,direct=OFUI.recipient==='agent',blocked=direct?cuSendReason(id):'',name=A[id]?.name||(id===OFUI.target?OFUI.targetName:'')||'Choose agent';
   txt($('#ofSubject'),direct?name:c.scope==='station'?ofLabel(c):'Whole stage');$('#ofSubject').title=$('#ofSubject').textContent;
-  ofIn.placeholder=direct?'Message '+name+'…':typeof officerEngineStopped==='function'&&officerEngineStopped()?'Motet has stopped':c.scope==='station'?'Ask Motet about '+ofLabel(c)+'…':'Ask Motet about the stage…';ofIn.setAttribute('aria-label',ofIn.placeholder.replace('…',''));ofIn.maxLength=direct?2000:4000;
+  ofIn.placeholder=direct?'Message '+name+'…':typeof officerEngineStopped==='function'&&officerEngineStopped()?(officerEngineBlocksAsk()?'Motet has stopped':'Ask Motet to cue an agent…'):c.scope==='station'?'Ask Motet about '+ofLabel(c)+'…':'Ask Motet about the stage…';ofIn.setAttribute('aria-label',ofIn.placeholder.replace('…',''));ofIn.maxLength=direct?2000:4000;
   $('#ofScope').hidden=direct;for(const b of $('#ofScope').querySelectorAll('button')){b.setAttribute('aria-pressed',String(b.dataset.scope===c.scope));b.disabled=b.dataset.scope==='station'&&!id}
   for(const b of $('#recipient').querySelectorAll('[data-recipient]')){b.setAttribute('aria-pressed',String(b.dataset.recipient===OFUI.recipient));if(b.dataset.recipient==='agent')b.textContent=name}
   $('#cuChooseAgent').hidden=true;if(focus&&!(typeof workspaceOfficerUnifiedMenu==='function'&&workspaceOfficerUnifiedMenu()))cuChooserClose(false);if(typeof officerModelContext==='function')officerModelContext();if(typeof officerEngineRead==='function')officerEngineRead()
-  $('#ofQuick').hidden=direct;$('#ofSuggestions').hidden=direct||OFUI.docked;if(direct||OFUI.docked)$('#ofSuggestions').open=false;txt($('#ofSend'),direct?'Send ↗':'Ask Motet ↗');$('#ofSend').disabled=direct?CU.busy.has(id)||!!blocked:OF.busy||(typeof OMODEL!=='undefined'&&OMODEL.saving)||(typeof officerEngineStopped==='function'&&officerEngineStopped())||(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable());if(typeof workspaceOfficerOffPaint==='function')workspaceOfficerOffPaint(direct);if(typeof workspaceStationAboutPaint==='function')workspaceStationAboutPaint(direct,c);
+  $('#ofQuick').hidden=direct;$('#ofSuggestions').hidden=direct||OFUI.docked;if(direct||OFUI.docked)$('#ofSuggestions').open=false;txt($('#ofSend'),direct?'Send ↗':'Ask Motet ↗');$('#ofSend').disabled=direct?CU.busy.has(id)||!!blocked:OF.busy||(typeof OMODEL!=='undefined'&&OMODEL.saving)||(typeof officerEngineBlocksAsk==='function'&&officerEngineBlocksAsk())||(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable());if(typeof workspaceOfficerOffPaint==='function')workspaceOfficerOffPaint(direct);if(typeof workspaceStationAboutPaint==='function')workspaceStationAboutPaint(direct,c);
   const hint=direct?(blocked||'Messages queue for the agent; sending does not steer its current turn.'):'Motet answers from logs and can act on explicit requests.';txt($('#sendHint'),hint);$('#sendHint').hidden=!direct;if(typeof workspaceOfficerSetBlocked==='function')workspaceOfficerSetBlocked(!!blocked);$('#ofSend').title=hint;
   if(!focus&&A[id])cuSources(A[id]);cuClaudeSetupPaint();cuChooserPaint();ofProgressPaint();cuPaint();if(typeof workspaceOfficerPaint==='function')workspaceOfficerPaint();if(typeof workspaceStationPaint==='function')workspaceStationPaint();if(typeof workspaceManagedComposerPaint==='function')workspaceManagedComposerPaint();if(typeof workspaceAttachmentsSync==='function')workspaceAttachmentsSync();if(typeof workspaceLiveDocumentsSync==='function')workspaceLiveDocumentsSync();if(typeof workspaceNativeAttachments==='function')workspaceNativeAttachments()?.sync();if(typeof workspaceDictationRefresh==='function')workspaceDictationRefresh();
-  if(typeof officerEngineStopped==='function'){const stopped=!direct&&officerEngineStopped();ofEl.dataset.engineStopped=String(stopped);if(stopped){ofIn.placeholder='Motet has stopped';ofIn.setAttribute('aria-label',ofIn.placeholder);$('#ofSend').disabled=true;}}
+  if(typeof officerEngineBlocksAsk==='function'){const stopped=!direct&&officerEngineBlocksAsk();ofEl.dataset.engineStopped=String(stopped);if(stopped)$('#ofSend').disabled=true;}
 }
 function cuSelectRecipient(recipient){if(recipient!==OFUI.recipient&&typeof workspaceDictationContextChanging==='function')workspaceDictationContextChanging('recipient');$('#ofSuggestions').open=false;cuDraftSave();OFUI.recipient=recipient;OFUI.epoch++;cuDraftRestore();ofContextPaint()}
 function cuChooserClose(restore=true){const list=$('#cuAgentChoices');if(!list||list.hidden)return;list.hidden=true;$('#recipient [data-recipient="agent"]').setAttribute('aria-expanded','false');if(restore)$('#recipient [data-recipient="agent"]').focus()}
@@ -6245,7 +6248,7 @@ function ofAct(x,request){      /* [done, words]: done only when the screen actu
 /* Direct sending is an explicit transport choice; it never passes through the Officer. */
 async function cuSend(){
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
-  if(typeof officerEngineStopped==='function'&&OFUI.recipient==='watch'&&(officerEngineStopped()||OMODEL.saving))return;
+  if(typeof officerEngineBlocksAsk==='function'&&OFUI.recipient==='watch'&&(officerEngineBlocksAsk()||OMODEL.saving))return;
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   if(typeof workspaceNativeAttachments==='function'&&workspaceNativeAttachments()?.blocksSend())return;
@@ -6282,13 +6285,13 @@ async function cuSend(){
 }
 async function ofSend(){
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
-  if(typeof officerEngineStopped==='function'&&OFUI.recipient==='watch'&&(officerEngineStopped()||OMODEL.saving))return;
+  if(typeof officerEngineBlocksAsk==='function'&&OFUI.recipient==='watch'&&(officerEngineBlocksAsk()||OMODEL.saving))return;
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   return ofSendOrdinary();
 }
 async function ofSendOrdinary(suggestion=null){
-  if(typeof officerEngineStopped==='function'&&(officerEngineStopped()||OMODEL.saving))return;
+  if(typeof officerEngineBlocksAsk==='function'&&(officerEngineBlocksAsk(suggestion!==null)||OMODEL.saving))return;
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
   if(typeof workspaceOfficerHistoryActive==='function'&&workspaceOfficerHistoryActive())return;
   if(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable())return;const q=(suggestion??ofIn.value).trim();if(!q||OF.busy)return;if([...q].length>4000){ofAdd('k','Question is too long; nothing was sent.',{context:ofCurrent().history});if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();return;}
@@ -10818,7 +10821,7 @@ function workspaceNativeAttachments(){
     setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:timer=>clearTimeout(timer),
     attachmentStylesInUse:()=>document.documentElement.classList.contains('workspace-live-documents')||!!workspaceAttachmentsInstall.current?.owned,
     setHintHidden:hidden=>{$('#sendHint').hidden=hidden},
-    restoreSend:()=>{const direct=OFUI.recipient==='agent';$('#sendHint').hidden=!direct;$('#ofSend').disabled=direct?CU.busy.has(cuTarget())||!!cuSendReason(cuTarget()):OF.busy||workspaceOfficerUnavailable()||(typeof officerEngineStopped==='function'&&officerEngineStopped())},
+    restoreSend:()=>{const direct=OFUI.recipient==='agent';$('#sendHint').hidden=!direct;$('#ofSend').disabled=direct?CU.busy.has(cuTarget())||!!cuSendReason(cuTarget()):OF.busy||workspaceOfficerUnavailable()||(typeof officerEngineBlocksAsk==='function'&&officerEngineBlocksAsk())},
   });
   workspaceNativeAttachments.current=page;
   return page;
