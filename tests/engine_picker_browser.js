@@ -67,7 +67,7 @@ for(const [name,width,height,theme,mode]of scenarios){
  const contextPaint=html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('\nfunction cuSelectRecipient('));
  const init=html.split('\n').find(line=>line.startsWith('function ofInit('));
  const name='desktop-load',setup=`
- const $=s=>document.querySelector(s),txt=(n,v)=>n.textContent=v,WORKSPACE=true,DEMO=false,KEY='fictional-owner',locked=false,claiming=false,OFUI={recipient:'watch',epoch:1,docked:false,scope:'room'},WSO={active:true},ofEl=$('#officer'),requests=[],labels=[];
+ const $=s=>document.querySelector(s),txt=(n,v)=>n.textContent=v,WORKSPACE=true,DEMO=false,KEY='fictional-owner',keyChecked='fictional-owner',locked=false,claiming=false,OFUI={recipient:'watch',epoch:1,docked:false,scope:'room'},WSO={active:true},ofEl=$('#officer'),requests=[],labels=[];
  function cuTarget(){return null}function cuChooserClose(){}function ofSnapshot(){return {history:{scope:'room'},context:{scope:'room'}}}function ofSave(){}function ofShow(){}function ofAdd(){}function cuTurnMeta(){return {}}const OF={turns:[],busy:false,loaded:false},OFE={eraseEpoch:0},restored=[];
  function ofLoad(){restored.push('ofLoad')}function ofMessageLoad(){restored.push('ofMessageLoad')}
  ${init}

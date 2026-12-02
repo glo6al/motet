@@ -30,7 +30,7 @@ test('d: stage layout never moves progress out of the conversation',()=>{
 });
 test('f: stopped plan advertises cues only with a positively loaded API key',()=>{
  const nodes=new Map(),node=q=>{if(!nodes.has(q))nodes.set(q,{textContent:'',dataset:{},setAttribute(){},querySelectorAll:()=>[]});return nodes.get(q)};
- const ctx={$:node,txt:(n,t)=>n.textContent=t,ofIn:node('#ofIn'),ofEl:node('#officer'),OF:{busy:false},OFUI:{recipient:'watch',docked:true},OENGINE:{view:{}},A:{},CU:{busy:new Set()},focus:null,cuTarget:()=>null,ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',ofLabel:()=>'',officerEngineStopped:()=>true,officerEngineBlocksAsk:()=>false};
+ const ctx={$:node,txt:(n,t)=>n.textContent=t,ofIn:node('#ofIn'),ofEl:node('#officer'),OF:{busy:false,loaded:true},OFUI:{recipient:'watch',docked:true},OENGINE:{view:{}},A:{},CU:{busy:new Set()},focus:null,cuTarget:()=>null,ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',ofLabel:()=>'',officerEngineStopped:()=>true,officerEngineBlocksAsk:()=>false};
  for(const n of ['cuCapabilityRefresh','cuClaudeSetupPaint','cuChooserPaint','ofProgressPaint','cuPaint'])ctx[n]=()=>{};
  const code=html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('function cuSelectRecipient(')),paint=vm.runInNewContext(code+';ofContextPaint',ctx);
  for(const loaded of [undefined,false,true]){ctx.OENGINE.view.api_key_loaded=loaded;paint();assert.equal(ctx.ofIn.placeholder,loaded===true?'Ask Motet to cue an agent…':'Motet has stopped');assert.equal(node('#ofSend').disabled,false,'typed requests remain allowed; placeholder is not a send gate');}

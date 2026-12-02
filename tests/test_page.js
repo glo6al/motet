@@ -2585,7 +2585,7 @@ function workspaceGlobalNoticeChecks(source){const rows=[{global:true,el:{textCo
 const globalNoticeLine=html.split('\n').find(l=>l.startsWith('function workspaceOfficerMarkNotices('));workspaceGlobalNoticeChecks(globalNoticeLine);
 
 /* An empty Motet conversation shows no welcome line: opening it adds no turn. */
-(()=>{const added=[],ctx={WORKSPACE:true,WSO:{active:true},OF:{loaded:false,turns:[]},ofLoad(){},ofMessageLoad(){},ofAdd:(kind,h)=>{added.push(h);return {dataset:{}}}};
+(()=>{const added=[],ctx={WORKSPACE:true,DEMO:false,KEY:'fictional-owner',keyChecked:'fictional-owner',claiming:false,locked:false,WSO:{active:true},OF:{loaded:false,turns:[]},ofLoad(){},ofMessageLoad(){},ofAdd:(kind,h)=>{added.push(h);return {dataset:{}}}};
   const initSource=html.split('\n').find(l=>l.startsWith('function ofInit('));const api=vm.runInNewContext(initSource+';({ofInit})',ctx);api.ofInit();
   assert.equal(added.length,0,'empty conversation adds no welcome turn');assert.ok(!/Choose the agent to send a direct message/.test(html),'welcome sentence is gone');assert.ok(!/workspaceOfficerRegisterWelcome|workspaceWelcome|data-workspace-welcome/.test(html),'welcome plumbing is gone');console.log('ok no welcome line: empty Motet conversation shows nothing')})();
 
@@ -3049,7 +3049,7 @@ function workspaceSettingsSubflowChecks(source){const calls=[],origin={isConnect
 const subflowSource=html.split('\n').filter(l=>/^function workspaceSettings(Subflow|Resume)\(/.test(l)).join('\n');workspaceSettingsSubflowChecks(subflowSource);let subflowCaught=false;try{workspaceSettingsSubflowChecks(subflowSource.replace('workspaceClose(true)',''))}catch(e){subflowCaught=true}assert.ok(subflowCaught,'overlapping Settings subflow mutation detected');
 
 /* Actual context repaint and Officer initialization cannot eagerly load models inside Settings. */
-async function workspaceAutomaticModelEntryChecks(ensureSource,editContext=x=>x){let reads=0;const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{hidden:false,open:false,title:'',textContent:'',querySelectorAll:()=>[],setAttribute(){}});return nodes.get(id)},ctx={WORKSPACE:true,WS:{controls:{open:true}},OMODEL:{loading:false,saving:false,attempted:false,token:0,signature:'x'},KEY:'k',DEMO:false,claiming:false,locked:false,OFUI:{recipient:'watch',epoch:1,docked:false},OF:{loaded:true,busy:false},CU:{busy:new Set()},focus:null,A:{},ofIn:{setAttribute(){}},$:node,txt:(n,v)=>n.textContent=v,officerModelContext(){},officerModelVisible:()=>true,officerModelPaint(){},officerModelValue:x=>x,officerModelApply(){},fetch:async()=>{reads++;return {ok:true,json:async()=>({})}},AbortSignal,cuCapabilityRefresh(){},cuTarget:()=>null,ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',cuChooserClose(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuPaint(){}};const contextSource=html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('function cuSelectRecipient(')),initSource=html.split('\n').find(l=>l.startsWith('function ofInit('));const api=vm.runInNewContext(ensureSource+'\n'+editContext(contextSource)+'\n'+initSource+';({ofContextPaint,ofInit})',ctx);api.ofContextPaint();api.ofInit();await new Promise(done=>setImmediate(done));assert.equal(reads,0,'actual context and initialization paths do not fetch while Settings is open')}
+async function workspaceAutomaticModelEntryChecks(ensureSource,editContext=x=>x){let reads=0;const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{hidden:false,open:false,title:'',textContent:'',querySelectorAll:()=>[],setAttribute(){}});return nodes.get(id)},ctx={WORKSPACE:true,WS:{controls:{open:true}},OMODEL:{loading:false,saving:false,attempted:false,token:0,signature:'x'},KEY:'k',keyChecked:'k',DEMO:false,claiming:false,locked:false,OFUI:{recipient:'watch',epoch:1,docked:false},OF:{loaded:true,busy:false},CU:{busy:new Set()},focus:null,A:{},ofIn:{setAttribute(){}},$:node,txt:(n,v)=>n.textContent=v,officerModelContext(){},officerModelVisible:()=>true,officerModelPaint(){},officerModelValue:x=>x,officerModelApply(){},fetch:async()=>{reads++;return {ok:true,json:async()=>({})}},AbortSignal,cuCapabilityRefresh(){},cuTarget:()=>null,ofCurrent:()=>({history:{scope:'room'}}),cuSendReason:()=>'',cuChooserClose(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuPaint(){}};const contextSource=html.slice(html.indexOf('function ofContextPaint(){'),html.indexOf('function cuSelectRecipient(')),initSource=html.split('\n').find(l=>l.startsWith('function ofInit('));const api=vm.runInNewContext(ensureSource+'\n'+editContext(contextSource)+'\n'+initSource+';({ofContextPaint,ofInit})',ctx);api.ofContextPaint();api.ofInit();await new Promise(done=>setImmediate(done));assert.equal(reads,0,'actual context and initialization paths do not fetch while Settings is open')}
 workspaceAutomaticModelEntryChecks(modelEnsureLine).then(async()=>{
   await assert.rejects(()=>workspaceAutomaticModelEntryChecks(modelEnsureLine,
     src=>src.replace('function ofContextPaint(){','function ofContextPaint(){officerModelEnsure();')));
@@ -4226,7 +4226,7 @@ function quietRelayHarness(mutate=x=>x,storage=new Map(),workspace=true){
     querySelectorAll(q){const all=walk(this).slice(1);if(q.includes(' '))return [];if(q[0]==='.')return all.filter(n=>n.classList.contains(q.slice(1)));return all.filter(n=>n.tagName===q)}querySelector(q){return this.querySelectorAll(q)[0]||null}
   }
   const nodes={},node=q=>nodes[q]||(nodes[q]=new E()),calls=[],reports=[];
-  c={innerWidth:1440,innerHeight:900,getComputedStyle:el=>({visibility:el.visibility||'visible',display:'block'}),WSR:{popover:null,toolbar:null},WOD:{mobile:false,panelOpen:false},workspaceOfficerDeskActive:()=>false,WORKSPACE:workspace,KEY:'fictional-owner',locked:false,claiming:false,connected:true,DEMO:false,STEADY:false,OF:{turns:[],busy:false,loaded:true,day:new Date().toDateString()},OFUI:{recipient:'watch',scope:'room',epoch:1,docked:false},CU:{nodes:new Map(),drafts:new Map(),busy:new Set(),serial:0},A:{[QUIET_A]:{id:QUIET_A,name:'Atlas',story:[],q:[]},[QUIET_B]:{id:QUIET_B,name:'Atlas',story:[],q:[]}},focus:null,WSO:{active:true,historyOpen:true,activating:false,desktop:{toggle:new E('button')},narrow:null,popover:Object.assign(new E(),{hidden:true})},OFE:{eraseEpoch:0},document:{visibilityState:'visible',createElement:t=>new E(t),createTextNode:s=>Object.assign(new E('text'),{_text:s}),activeElement:null},Date:class extends Date{static now(){return ++now*1000}},crypto:{randomUUID:()=> '11111111-1111-4111-8111-'+String(++serial).padStart(12,'0')},AbortSignal:{timeout:()=>({})},$:node,esc:safeEsc,clock:t=>'clock '+t,OF_SCROLL_TOLERANCE:8,nearEnd:()=>false,cuScrollSnapshot:()=>({near:false,top:37,anchor:null}),cuPendingPaint(){},ofDay(){},cuDraftSave(){},cuDraftRestore(){},ofContextPaint(){},ofStatus:t=>c.ofSt.textContent=t,ofReplyNotice(){},ofAct:()=>[false,''],ofSuggestion(){},ofCite:()=>'',ofSavedSources(){},workspaceOfficerShowHistory(){},workspaceForeground:()=>false,ofAcceptEvidence:async r=>r,ofSnapshot:(scope,id,agents,epoch)=>({context:Object.freeze(scope==='station'?{scope,agent:id}:{scope:'room'}),history:Object.freeze(scope==='station'?{scope,agent:id,name:agents[id]?.name||id}:{scope:'room'}),epoch}),setFocus:id=>reports.push({focus:id}),store:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},setTimeout,clearTimeout};
+  c={innerWidth:1440,innerHeight:900,getComputedStyle:el=>({visibility:el.visibility||'visible',display:'block'}),WSR:{popover:null,toolbar:null},WOD:{mobile:false,panelOpen:false},workspaceOfficerDeskActive:()=>false,WORKSPACE:workspace,KEY:'fictional-owner',keyChecked:'fictional-owner',locked:false,claiming:false,connected:true,DEMO:false,STEADY:false,OF:{turns:[],busy:false,loaded:true,day:new Date().toDateString()},OFUI:{recipient:'watch',scope:'room',epoch:1,docked:false},CU:{nodes:new Map(),drafts:new Map(),busy:new Set(),serial:0},A:{[QUIET_A]:{id:QUIET_A,name:'Atlas',story:[],q:[]},[QUIET_B]:{id:QUIET_B,name:'Atlas',story:[],q:[]}},focus:null,WSO:{active:true,historyOpen:true,activating:false,desktop:{toggle:new E('button')},narrow:null,popover:Object.assign(new E(),{hidden:true})},OFE:{eraseEpoch:0},document:{visibilityState:'visible',createElement:t=>new E(t),createTextNode:s=>Object.assign(new E('text'),{_text:s}),activeElement:null},Date:class extends Date{static now(){return ++now*1000}},crypto:{randomUUID:()=> '11111111-1111-4111-8111-'+String(++serial).padStart(12,'0')},AbortSignal:{timeout:()=>({})},$:node,esc:safeEsc,clock:t=>'clock '+t,OF_SCROLL_TOLERANCE:8,nearEnd:()=>false,cuScrollSnapshot:()=>({near:false,top:37,anchor:null}),cuPendingPaint(){},ofDay(){},cuDraftSave(){},cuDraftRestore(){},ofContextPaint(){},ofStatus:t=>c.ofSt.textContent=t,ofReplyNotice(){},ofAct:()=>[false,''],ofSuggestion(){},ofCite:()=>'',ofSavedSources(){},workspaceOfficerShowHistory(){},workspaceForeground:()=>false,ofAcceptEvidence:async r=>r,ofSnapshot:(scope,id,agents,epoch)=>({context:Object.freeze(scope==='station'?{scope,agent:id}:{scope:'room'}),history:Object.freeze(scope==='station'?{scope,agent:id,name:agents[id]?.name||id}:{scope:'room'}),epoch}),setFocus:id=>reports.push({focus:id}),store:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},setTimeout,clearTimeout};
   c.document.body=new E('body');c.document.activeElement=c.document.body;c.ofEl=node('#officer');c.ofLog=node('#ofLog');c.ofIn=node('#ofIn');c.ofSt=node('#ofSt');c.document.body.append(c.ofEl);c.ofEl.append(c.ofLog,c.ofIn);node('#ofModelMenu').hidden=true;c.ofToggle=()=>{c.ofEl.classList.remove('fold');c.cuPaint()};
   c.fetch=async(path,options)=>{calls.push({path,options});return {ok:true,json:async()=>({requests:[],controls:[],available:true})}};c.post=async(path,body)=>{calls.push({path,body});return {ok:true,json:async()=>({request_id:body.request_id,text:'The message and its delivery status are shown here.',messages:[{request_id:body.request_id,agent:QUIET_A,name:'Atlas',question:'Exact delivered question',created:1800000000,state:'queued',reply:'',error:''}],actions:[],cites:[]})}};
   const helper=source.slice(source.indexOf('/* agent message helpers:'),source.indexOf('/* end agent message helpers */'));
@@ -4299,55 +4299,103 @@ async function motetScrollChecks(){
   console.log('ok Motet stage and page follow delayed saved conversation restores and owner sends, and preserve reading position');
 }
 motetScrollChecks().catch(error=>{console.error(error);process.exitCode=1});
-/* Workspace starts up as an opened docked box does: the real ofContextPaint() calls the real ofInit(), whose engine read
-   may bring a held answer. The saved conversation must be restored first, so the day is never saved over. */
-async function heldAnswerOnLoadChecks(mutate=x=>x,blocked=null){
-  const storage=new Map(),h=quietRelayHarness(x=>x,storage),{c}=h,key=c.KEY;
-  c.OF.loaded=false;c.OF.turns=[];delete c.OF.day;c.WSO.active=true;c.OFUI.recipient='watch';c.OFUI.docked=false;c.ofEl.classList.add('fold');
-  const saved=[{role:'user',content:'Fictional earlier question',context:{scope:'room'}},{role:'assistant',content:'Fictional earlier answer',context:{scope:'room'}}];
+/* No caller restores the live Motet conversation before the current key has passed /check, no unlock claim is pending and
+   the stage is unlocked. Drives the real takeKey(), start(), lock(), ofPlace(), ofToggle() (composer focus), ofContextPaint()
+   and ofInit() with deferred /claim and /check replies. A held answer on the first read must keep every saved turn,
+   including the turns another tab saved during the wait. */
+async function unlockStartupChecks(mutate=x=>x,path='claim'){
+  const storage=new Map(),h=quietRelayHarness(x=>x,storage),{c}=h,node=h.node;
+  const turn=(role,content)=>({role,content,context:{scope:'room'}});
+  const saved=[turn('user','Fictional earlier question'),turn('assistant','Fictional earlier answer')];
   storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:saved}));
+  Object.assign(c.OF,{loaded:false,turns:[]});delete c.OF.day;
+  Object.assign(c.OFUI,{recipient:'watch',docked:false,tab:'officer'});c.WSO.active=true;c.ofEl.classList.add('fold');c.focus=null;
   const engines={generation:1,pending_question:false,choice:{source:'north',model:'n1',display_name:'Orbit',effort:null},
     sources:{north:{state:'running',reason:'',models:[{id:'n1',display_name:'Orbit',efforts:[],default_effort:null}]}},
     answer:{text:'Fictional held answer',context:{scope:'room'},request_id:'fictional-held'}};
-  const reads=[];let releaseEngines=null;
-  c.fetch=async(path,options)=>{reads.push(path);if(path==='/officer/engines')return new Promise(done=>{releaseEngines=()=>done({ok:true,json:async()=>JSON.parse(JSON.stringify(engines))})});return new Promise(()=>{})};
-  Object.assign(c,{OFE:{eraseEpoch:0},document:Object.assign(c.document,{hidden:false}),
-    txt:(n,v)=>{n.textContent=v},cuCapabilityRefresh(){},cuSources(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSendReason:()=>'',officerEngineStopped:()=>false,officerEngineBlocksAsk:()=>false,cuChooserClose(){},
+  const pending=new Map(),requests=[];
+  const later=(name,fallback)=>new Promise(done=>pending.set(name,value=>done(value===undefined?fallback:value)));
+  c.fetch=(url,options)=>{requests.push(url);
+    if(url==='/claim')return later('claim',{ok:true,text:async()=>'fictional-fresh-key'});
+    if(url.startsWith('/check?k='))return later('check '+decodeURIComponent(url.slice(9)),null);
+    if(url==='/officer/engines')return later('engines',{ok:true,json:async()=>JSON.parse(JSON.stringify(engines))});
+    return new Promise(()=>{})};
+  const reply=async(name,value)=>{const go=pending.get(name);assert(go,'waiting for '+name);pending.delete(name);go(value);await settle();};
+  const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r))};
+  const checkReply=ok=>ok?{ok:true}:{ok:false,status:401};
+  const location={hash:'',pathname:'/',search:''},local=new Map();
+  Object.assign(c,{location,history:{replaceState(){location.hash=''}},URLSearchParams,localStorage:{getItem:k=>local.get(k)??null,setItem:(k,v)=>local.set(k,v),removeItem:k=>local.delete(k)},
+    STEADY:false,setTimeout:()=>0,hid(){},nativeSync(){},connect(){},here(){},workspaceAppIconsReset(){},workspaceAppIconsLoad(){},APP_ICONS:{batch:null,icons:{}},
+    ofTab(){},OFE:{eraseEpoch:0},document:Object.assign(c.document,{hidden:false}),txt:(n,v)=>{n.textContent=v},
+    cuCapabilityRefresh(){},cuSources(){},cuClaudeSetupPaint(){},cuChooserPaint(){},ofProgressPaint(){},cuSendReason:()=>'',officerEngineStopped:()=>false,officerEngineBlocksAsk:()=>false,cuChooserClose(){},
     officerModelContext(){},officerModelPaint(){},officerEngineSchedule(){},officerEngineCancelHover(){},workspaceSettingsModelOwned:()=>false,OMODEL:{saving:false,selected:''}});
   const piece=name=>{const a=html.search(new RegExp('(?:async )?function '+name+'\\(')),b=html.indexOf('\nfunction ',a+12),d=html.indexOf('\nasync function ',a+12),e=Math.min(...[b,d].filter(x=>x>a));return html.slice(a,e)};
-  const source=[html.split('\n').find(l=>l.startsWith('const OENGINE=')),...['officerModelVisible','officerEngineContext','officerEngineValue','officerEngineRead','officerEngineResponse','officerEngineApply','officerEngineAnswer','ofContextPaint'].map(piece)].join('\n');
+  const source=['var keyChecked="",authN=0,ES=null;',html.split('\n').find(l=>l.startsWith('const OENGINE=')),
+    ...['officerModelVisible','officerEngineContext','officerEngineValue','officerEngineRead','officerEngineResponse','officerEngineApply','officerEngineAnswer','ofContextPaint'].map(piece),
+    html.slice(html.indexOf('function takeKey('),html.indexOf('\ntakeKey();')),html.slice(html.indexOf('\nfunction start(){'),html.indexOf('\n/* tell the server a visible room window exists')),
+    ...['function lock(on)','function ofPlace(','function ofToggle('].map(start=>html.split('\n').find(l=>l.startsWith(start))),
+    html.split('\n').find(l=>l.startsWith('function ofInit('))].join('\n');
+  node('#officerSlot').appendChild=()=>{};node('#officerHome').after=()=>{};
   vm.runInContext(mutate(source),c);
-  const realInit=c.ofInit;let inits=0;c.ofInit=(...args)=>{inits++;return realInit(...args)};
-  const settle=async()=>{for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r))};
-  let expected=['Fictional earlier question','Fictional earlier answer'];
-  if(blocked){
-    // Before the stage is unlocked, the Workspace startup waits; another tab saves a newer question and answer meanwhile.
-    if(blocked==='claiming')c.claiming=true;else if(blocked==='locked')c.locked=true;else c.KEY='';
-    c.ofContextPaint();await settle();
-    assert.equal(inits,0,'no Workspace startup while '+blocked);assert.equal(c.OF.loaded,false);assert.deepEqual(reads,[]);
-    const newer=[{role:'user',content:'Fictional newer question',context:{scope:'room'}},{role:'assistant',content:'Fictional newer answer',context:{scope:'room'}}];
-    storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:[...saved,...newer]}));expected=[...expected,...newer.map(t=>t.content)];
-    if(blocked==='claiming')c.claiming=false;else if(blocked==='locked')c.locked=false;else c.KEY=key;
+  const restores=()=>c.OF.loaded,engineReads=()=>requests.filter(u=>u==='/officer/engines').length;
+  // Every caller that can start the conversation: paint, docking a station, composer focus.
+  const callers=()=>{c.ofContextPaint();c.focus='c:fictional-station';c.ofPlace();c.focus=null;c.ofPlace();c.ofToggle(true);c.ofToggle(false);c.ofEl.classList.add('fold');};
+  const waitAndTry=async what=>{callers();await settle();assert.equal(restores(),false,'no restore '+what);assert.equal(engineReads(),0,'no engine read '+what);};
+  const newer=[turn('user','Fictional newer question'),turn('assistant','Fictional newer answer')];
+  const otherTabSaves=()=>storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:[...saved,...newer]}));
+  let expected=[...saved.map(t=>t.content)];
+  assert.equal(c.locked,false,'a page starts unlocked, as the real page does');
+  if(path==='claim'){
+    c.KEY='';location.hash='#p=fictional-one-time-code';vm.runInContext('takeKey()',c);
+    assert.equal(c.claiming,true);await waitAndTry('while the claim is pending');
+    otherTabSaves();expected=[...expected,...newer.map(t=>t.content)];
+    await reply('claim');assert.equal(c.KEY,'fictional-fresh-key');assert.equal(c.claiming,false);
+    await waitAndTry('while the claimed key is being checked');
+    await reply('check fictional-fresh-key',checkReply(true));
+  }else if(path==='claim after check'){
+    // The cached key passes its check, then an unlock link starts a claim before anything has painted.
+    c.KEY='fictional-cached-key';vm.runInContext('start()',c);await reply('check fictional-cached-key',checkReply(true));
+    location.hash='#p=fictional-one-time-code';vm.runInContext('takeKey()',c);assert.equal(c.claiming,true);
+    await waitAndTry('while a claim is pending over a checked key');
+    otherTabSaves();expected=[...expected,...newer.map(t=>t.content)];
+    await reply('claim');assert.equal(c.KEY,'fictional-fresh-key');
+    await waitAndTry('while the claimed key is being checked');
+    await reply('check fictional-fresh-key',checkReply(true));
+  }else if(path==='expired'){
+    c.KEY='fictional-expired-key';vm.runInContext('start()',c);
+    await waitAndTry('while the cached key is being checked');
+    await reply('check fictional-expired-key',checkReply(false));assert.equal(c.KEY,'');assert.equal(c.locked,true);
+    await waitAndTry('after the cached key failed its check');
+    otherTabSaves();expected=[...expected,...newer.map(t=>t.content)];
+    location.hash='#k=fictional-fresh-key';assert.equal(vm.runInContext('takeKey()',c),true);vm.runInContext('start()',c);
+    await waitAndTry('while the replacement key is being checked');
+    await reply('check fictional-fresh-key',checkReply(true));
+  }else{
+    c.KEY='fictional-fresh-key';vm.runInContext('start()',c);
+    await waitAndTry('while the cached key is being checked');
+    await reply('check fictional-fresh-key',checkReply(true));
   }
+  assert.equal(c.locked,false);
+  const realInit=c.ofInit;let inits=0;c.ofInit=(...args)=>{inits++;return realInit(...args)};
   c.ofContextPaint();await settle();
-  assert.equal(inits,1,'the first eligible paint starts up through ofInit once, before the held answer is released');
-  assert(releaseEngines,'the startup read is waiting');releaseEngines();await settle();
-  expected=[...expected,'Fictional held answer'];
+  assert.equal(inits,1,'the first paint after the check starts up through ofInit once');
+  assert.equal(restores(),true,'the conversation is restored');assert.equal(engineReads(),1,'one startup read, waiting');
+  await reply('engines');expected=[...expected,'Fictional held answer'];
   const contents=t=>Array.from(t,x=>x.content);
-  assert.deepEqual(reads.filter(p=>p==='/officer/engines'),['/officer/engines'],'one startup read');
-  assert.equal(c.OF.loaded,true,'startup went through ofInit');
-  assert.deepEqual(contents(c.OF.turns),expected,'earlier turns are restored before the held answer is added');
-  const stored=JSON.parse(storage.get('liveRoomShift'));
-  assert.equal(stored.day,new Date().toDateString());
-  assert.deepEqual(contents(stored.turns),expected,'the saved day keeps every earlier turn and the answer');
-  c.ofContextPaint();await new Promise(r=>setImmediate(r));
-  assert.equal(reads.filter(p=>p==='/officer/engines').length,1,'no second startup read');assert.equal(inits,1,'no second startup');
+  assert.deepEqual(contents(c.OF.turns),expected,'every saved turn is restored before the held answer is added');
+  assert.deepEqual(contents(JSON.parse(storage.get('liveRoomShift')).turns),expected,'the saved day keeps every turn and the answer');
+  callers();await settle();assert.equal(engineReads(),1,'no second startup read');assert.deepEqual(contents(c.OF.turns),expected,'no second restore');
 }
 (async()=>{
-  for(const blocked of [null,'claiming','locked','no key'])await heldAnswerOnLoadChecks(x=>x,blocked);
-  await assert.rejects(()=>heldAnswerOnLoadChecks(code=>code.replace("if(typeof WSO!=='undefined'&&WSO.active&&OFUI.recipient==='watch'&&!OF.loaded&&KEY&&!claiming&&!locked)ofInit();else ","")),'without the Workspace startup the held answer saves over the day');
-  for(const blocked of ['claiming','locked','no key'])await assert.rejects(()=>heldAnswerOnLoadChecks(code=>code.replace('&&!OF.loaded&&KEY&&!claiming&&!locked)ofInit()','&&!OF.loaded)ofInit()'),blocked),'without the unlock guard the startup runs while '+blocked);
-  console.log('ok Workspace startup follows ofInit once the stage is unlocked: a held answer keeps every saved turn, including another tab\'s during an unlock wait; four causal mutations');
+  for(const path of ['cached','claim','claim after check','expired'])await unlockStartupChecks(x=>x,path);
+  const guard="function ofInit(){if(!DEMO&&!(KEY&&KEY===keyChecked&&!claiming&&!locked))return;";
+  for(const [name,edit,paths] of [
+    ['no guard',s=>s.replace(guard,'function ofInit(){'),['claim','claim after check','expired']],
+    ['no check needed',s=>s.replace('KEY&&KEY===keyChecked&&','KEY&&'),['claim','claim after check']],
+    ['claim ignored',s=>s.replace('&&!claiming&&!locked))return;','&&!locked))return;'),['claim after check']],
+    ['check result not kept',s=>s.replace('if(r.ok){keyChecked=k;','if(r.ok){'),['cached','claim','expired']]])
+    for(const path of paths)await assert.rejects(()=>unlockStartupChecks(edit,path),Error,name+' / '+path);
+  console.log('ok no caller restores the live conversation before a checked, unlocked key: cached-key, claim, claim-after-check and expired-key paths through takeKey(), start(), ofPlace() and composer focus; eleven causal mutation runs');
 })().catch(error=>{console.error(error);process.exitCode=1});
 async function quietControlChecks(mutate=x=>x){
   const h=quietRelayHarness(mutate),r={...control,instruction:'',created:1800000000};h.c.focus=r.agent;h.c.A[r.agent]={id:r.agent,name:'Atlas',story:[],q:[]};h.c.OFUI={recipient:'agent',scope:'station',epoch:1,docked:true};
