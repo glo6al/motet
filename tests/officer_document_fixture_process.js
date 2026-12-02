@@ -47,10 +47,13 @@ const stopFixture=WINDOWS?child=>{child.stdin.end('stop\n');}:child=>child.kill(
 // Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a flush to
 // disk there: wait longer on Windows; a start that succeeds returns as soon as it is ready.
 const STARTUP_MS=WINDOWS?120000:10000;
+// The fixture's startup traceback walks every thread while they run, which can crash a busy child (a Windows 3.9
+// seed-51 start stopped in the middle of one). Ask for it only shortly before this deadline, so a healthy start never runs it.
+const TRACE_STARTUP_S=Math.max(5,STARTUP_MS/1000-10);
 const CLEANUP_MS=WINDOWS?60000:5000;     // likewise for a fixture's clean stop
 
 async function ownerFixture(run,args=[],{model='claude-haiku-5-5',spawnChild=spawn,now=ownerNow,setTimer=setTimeout,clearTimer=clearTimeout,cleanupMs=CLEANUP_MS,killWaitMs=1000,stop=stopFixture,stdinStop=WINDOWS}={}) {
-  const variant=['--model',model,'--trace-startup',...args,...(stdinStop?['--stop-on-stdin']:[])],started=now();let child;
+  const variant=['--model',model,'--trace-startup='+TRACE_STARTUP_S,...args,...(stdinStop?['--stop-on-stdin']:[])],started=now();let child;
   try{child=spawnChild(PYTHON,[path.join(__dirname,'officer_document_live_fixture.py'),...variant],{env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'},stdio:[stdinStop?'pipe':'ignore','pipe','pipe']});}
   catch(error){throw ownerFixtureError(`startup spawn failed (${error.message})`,variant,started,now,()=>'');}
   if(child?.stdin)child.stdin.on('error',()=>{});     // a fixture that already exited gives EPIPE: its close is what counts
@@ -128,7 +131,11 @@ async function ownerStartupChecks({causals=true}={}) {
   const failure=lifecycle('kill-error'),primary=Error('fictional callback failure');await assert.rejects(()=>ownerFixture(async()=>{throw primary},[],{...signalled,spawnChild:()=>failure.child,cleanupMs:0}),error=>error===primary,'cleanup cannot replace callback failure');assert(failure.observed(),'signal failure still waits for observed close');assert.deepEqual(failure.signals,['SIGINT','SIGKILL'],'failed first signal still reaches owned fallback');
   const forced=lifecycle('forced');await assert.rejects(()=>ownerFixture(async()=>{},[],{...signalled,spawnChild:()=>forced.child,cleanupMs:0}),/cleanup timed out \(SIGKILL close observed=true\)/);assert.deepEqual(forced.signals,['SIGINT','SIGKILL']);assert(forced.reaped(),'SIGKILL is followed by observed close');
   if(causals){const Module=require('node:module'),source=require('node:fs').readFileSync(__filename,'utf8');for(const [before,after]of [["scrub(readStderr().slice(-OWNER_STDERR_LIMIT)).slice(-OWNER_STDERR_LIMIT)","''"],["child.on('close',onClose)","child.on('exit',onClose)"],["clearTimer(timer);","void timer;"]]){assert(source.includes(before));const mutant=new Module(__filename,module);mutant.filename=__filename;mutant.paths=module.paths;mutant._compile(source.replace(before,after),__filename);await assert.rejects(()=>mutant.exports.ownerStartupChecks({causals:false}),{name:'AssertionError'},'startup diagnostic causal guard');}}
+  // The startup traceback fires only shortly before this harness gives up, so a healthy start never runs it.
+  let launched;const traced=lifecycle('success');await ownerFixture(async()=>0,[],{...signalled,spawnChild:(command,argv)=>{launched=argv;return traced.child}});
+  const trace=launched.find(arg=>arg.startsWith('--trace-startup')),after=Number(/^--trace-startup=(\d+)$/.exec(trace||'')?.[1]);
+  assert(after<STARTUP_MS/1000&&after>=STARTUP_MS/1000-15,'the fixture is told to dump its startup traceback just before this deadline: '+trace);
   console.log('ok fixture startup diagnostics and listener cleanup');
 }
 
-module.exports={ownerFixture,waitForOwnerReady,ownerStartupChecks,CLEANUP_MS,PYTHON,scrub,stopFixture,WINDOWS,STARTUP_MS};
+module.exports={ownerFixture,waitForOwnerReady,ownerStartupChecks,CLEANUP_MS,PYTHON,scrub,stopFixture,WINDOWS,STARTUP_MS,TRACE_STARTUP_S};

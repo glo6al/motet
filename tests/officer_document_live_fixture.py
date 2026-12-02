@@ -97,7 +97,10 @@ def main():
     parser.add_argument('--browser-fault', choices=BROWSER_FAULTS, default='none')
     parser.add_argument('--management-fault', choices=('none', 'unreadable-once'), default='none')
     parser.add_argument('--upload-fault', choices=('none', 'interrupted-once'), default='none')
-    parser.add_argument('--trace-startup', action='store_true', help='Print a traceback if startup takes five seconds')
+    parser.add_argument('--trace-startup', nargs='?', const=5.0, type=float, metavar='SECONDS',
+                        help='Print a traceback if startup takes this long (5 s if no time is given). The dump walks '
+                             'every thread while they run and can crash a busy process, so a caller passes a time just '
+                             'under its own startup deadline')
     parser.add_argument('--stop-on-stdin', action='store_true',
                         help='Also stop, as Ctrl-C does, when standard input reads "stop" or closes (Windows has no '
                              'Ctrl-C for a child process)')
@@ -125,10 +128,10 @@ def main():
                           'browserFault': args.browser_fault, 'managementFault': args.management_fault,
                           'uploadFault': args.upload_fault, 'clock': 'advancing-fictional', **extra_metadata}))
         return
-    if args.trace_startup:
-        # Emit before the consumer's ten-second deadline, so even a stalled
-        # import, filesystem operation or seed leaves evidence in its stderr.
-        faulthandler.dump_traceback_later(5)
+    if args.trace_startup is not None:
+        # Emit shortly before the caller's own startup deadline, so a stalled import, filesystem operation or seed
+        # leaves evidence in its stderr while a healthy start, however slow, never runs the dump.
+        faulthandler.dump_traceback_later(args.trace_startup)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
     import server
     import officer_documents as documents
@@ -565,7 +568,7 @@ def main():
         if os.name != 'nt':
             signal.signal(signal.SIGINT, lambda signum, frame: requested.append('signal'))
         server.PORT = httpd.server_port
-        if args.trace_startup:
+        if args.trace_startup is not None:
             faulthandler.cancel_dump_traceback_later()
         print('OFFLINE fixture URL: http://127.0.0.1:%d/#k=%s' % (httpd.server_port, KEY), flush=True)
         print('Fictional owner key: ' + KEY + '\nStop with Ctrl-C; temporary state is removed.', flush=True)

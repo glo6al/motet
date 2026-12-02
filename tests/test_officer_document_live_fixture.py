@@ -26,6 +26,43 @@ from attachment_host import POSIX, POSIX_WHY, STORE, STORE_WHY
 KEY = 'fictional-officer-browser-fixture-key'
 
 
+class StartupTraceTests(unittest.TestCase):
+    """The fixture's startup traceback walks every thread while they run and can crash a busy child. A Windows 3.9
+    seed-51 start stopped in the middle of one when the dump still fired at five seconds into a 120-second wait, so
+    the dump must fire only shortly before the harness's own deadline."""
+
+    def launched_trace(self):
+        seen = []
+        def capture(argv, **kwargs):
+            seen.append(argv)
+            raise RuntimeError('fictional launch stop')
+        probe = FixtureProcess('stop')
+        with mock.patch.object(subprocess, 'Popen', side_effect=capture), self.assertRaises(RuntimeError):
+            probe.start(arguments=['--seed-file', '--seed-count', '51'])
+        traces = [arg for arg in seen[0] if arg.startswith('--trace-startup')]
+        self.assertEqual(len(traces), 1, seen[0])
+        return traces[0]
+
+    def test_harness_asks_for_the_trace_just_before_its_deadline(self):
+        trace = self.launched_trace()
+        match = re.fullmatch(r'--trace-startup=(\d+)', trace)
+        self.assertIsNotNone(match, trace)
+        deadline = 120 if os.name == 'nt' else 30
+        self.assertLess(int(match[1]), deadline)
+        self.assertGreaterEqual(int(match[1]), deadline - 15, 'a healthy slow start must not run the dump')
+        self.assertEqual(FixtureProcess.trace_startup_after(120), 110)
+        self.assertEqual(FixtureProcess.trace_startup_after(30), 20)
+
+    def test_fixture_accepts_a_trace_time_and_the_bare_flag(self):
+        script = str(Path(__file__).with_name('officer_document_live_fixture.py'))
+        for flag in ('--trace-startup=110', '--trace-startup'):
+            with self.subTest(flag=flag):
+                done = subprocess.run([sys.executable, script, flag, '--metadata'], capture_output=True, text=True,
+                                      timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr[-500:])
+                self.assertTrue(json.loads(done.stdout)['offline'])
+
+
 @unittest.skipUnless(STORE, STORE_WHY)
 class FixtureProcess(unittest.TestCase):
     expected_fake_calls = 0
@@ -39,15 +76,15 @@ class FixtureProcess(unittest.TestCase):
         # Windows has no Ctrl-C for a child process and cannot select on a pipe: there the fixture is stopped
         # through its standard input, and its first line is read on a helper thread.
         windows = os.name == 'nt'
+        # Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a
+        # flush to disk there. A start that succeeds returns as soon as it is ready.
+        startup = 120 if windows else 30
         self.child = subprocess.Popen([sys.executable, str(Path(__file__).with_name('officer_document_live_fixture.py')),
-            '--trace-startup', *flags, *(['--stop-on-stdin'] if windows else [])],
+            '--trace-startup=%d' % self.trace_startup_after(startup), *flags, *(['--stop-on-stdin'] if windows else [])],
             stdin=subprocess.PIPE if windows else subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
         self.stopped = False
         self.addCleanup(self.stop)
-        # Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a
-        # flush to disk there. A start that succeeds returns as soon as it is ready.
-        startup = 120 if windows else 30
         reader = None
         began = time.monotonic()
         seen = {}                                 # what reading the first line found; reported only on failure
@@ -92,6 +129,15 @@ class FixtureProcess(unittest.TestCase):
         self.cid = cid
         self.used = self.request('/api/attachments/storage')['usedBytes']
         self.assertGreater(self.used, 0)
+
+    @staticmethod
+    def trace_startup_after(startup):
+        """Seconds before the fixture dumps its startup traceback: shortly before this harness gives up.
+
+        The dump walks every thread while they run, which can crash a busy child; a Windows 3.9 seed-51 start stopped
+        in the middle of one when the dump still fired at five seconds into a 120-second wait. Firing it only near the deadline
+        keeps it out of every healthy start and still leaves evidence for a stalled one."""
+        return max(5, startup - 10)
 
     @staticmethod
     def start_evidence(seen, reader, exited, code, waited, startup):
