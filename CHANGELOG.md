@@ -16,12 +16,12 @@
 - When Motet turns a request down, it now reads the request first, so on Windows the sender gets the refusal instead of a dropped connection.
 - Sending a file to a Claude chat is no longer refused now and then while Motet refreshes its list of chats.
 - When Motet shuts down, Memory gets up to 30 seconds to save what it was writing, instead of 2.
-- In Workspace, the model button shows your chosen model and effort without a click.
+- In Workspace, the model button shows your chosen model when the page loads, without opening the picker.
 - A question about a file no longer flashes a "did not hear whether this question was recorded" box while it is being sent.
-- **A continued chat is one chat.** When a long Claude chat continues into a new transcript, Motet lists only the newest transcript once it has confirmed the link, so messaging the chat by name no longer asks which one. Messages to the old transcript are turned down, except for chats Motet started itself, which are not covered yet.
-- When no chat with the name you used can take messages, Motet says so in one sentence, without chat IDs, gives the reason when it can, and sends nothing.
-- When you steer a Claude chat, the instruction is passed on as a regular message.
-- **Known limit.** A Claude chat receives Motet messages only while it is working in its project folder or a folder inside it. While it works anywhere else, such as its own scratch folder, a message may be refused or wait until the chat is back, and Motet's reply may not say that the folder is the reason. A fix is planned.
+- **A continued chat is one chat.** When a long Claude chat continues into a new transcript, Motet confirms the link and then lists the chat once, under its newest transcript, so its old transcript no longer makes the name look taken twice. New messages addressed to the old transcript are turned down. Chats Motet started itself are not covered yet.
+- When you ask Motet to message an agent by name and none of the chats with that name can take messages, Motet sends nothing and says so plainly, without chat IDs, giving the reason when it can.
+- When you ask Motet to steer a Claude chat, Motet queues its instruction as a regular message.
+- **Known limit.** Through the Motet plugin, a Claude chat takes new messages only while it is working in its project folder or a folder inside it. While it works anywhere else, such as its own scratch folder, a message may be refused, or wait until the chat is back or the message expires, and Motet may not say that the folder is the reason. We plan to fix this in 0.3.1.
 
 ## 0.2.0 — 2026-11-29
 
