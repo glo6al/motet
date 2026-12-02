@@ -63,6 +63,51 @@ class StartupTraceTests(unittest.TestCase):
                 self.assertTrue(json.loads(done.stdout)['offline'])
 
 
+class StartEvidenceTests(unittest.TestCase):
+    """A failed start reports what really happened, read before the child is killed."""
+
+    class Child:
+        """A fictional child whose stdout waits until it is killed, as a stalled fixture's does."""
+        def __init__(self, stderr='fictional partial stderr'):
+            self.killed, self.returncode, self.err, self.stdout = threading.Event(), None, stderr, self
+
+        def readline(self):
+            self.killed.wait(10)
+            return ''                             # killing a child closes its stdout: end of file
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = 1
+            self.killed.set()
+
+        def communicate(self, input=None, timeout=None):
+            if isinstance(self.err, Exception):
+                raise self.err
+            return '', self.err
+
+    def failed_start(self, child):
+        probe = FixtureProcess('stop')
+        probe.THREAD_READER = True                # the Windows reader, which is the one the kill can mislead
+        with mock.patch.object(subprocess, 'Popen', return_value=child), self.assertRaises(AssertionError) as caught:
+            probe.start(arguments=['--seed-file'], startup=0.2)
+        return str(caught.exception)
+
+    def test_a_real_timeout_is_reported_as_a_timeout_not_end_of_file(self):
+        message = self.failed_start(self.Child())
+        self.assertIn('[start evidence] no line within the 0.2 s wait; reader still waiting', message)
+        self.assertNotIn('end of file', message)
+        self.assertIn('child exit code before the kill: still running', message)
+        self.assertIn('exit code after the kill: 1', message)
+        self.assertIn('fictional partial stderr', message)
+
+    def test_the_evidence_survives_an_unreadable_stderr(self):
+        message = self.failed_start(self.Child(UnicodeDecodeError('cp1252', b'\x81', 0, 1, 'undefined')))
+        self.assertIn('[stderr could not be read: UnicodeDecodeError', message)
+        self.assertIn('[start evidence] no line within the 0.2 s wait', message)
+
+
 class FictionalClockBoundTests(unittest.TestCase):
     """The fixture's creation clock follows real time (FixtureBoundaryTests checks that), so its bound must too."""
 
@@ -79,25 +124,27 @@ class FictionalClockBoundTests(unittest.TestCase):
 
 @unittest.skipUnless(STORE, STORE_WHY)
 class FixtureProcess(unittest.TestCase):
+    # Windows cannot select on a pipe, so the first line is read on a helper thread there. A test may switch it on.
+    THREAD_READER = os.name == 'nt'
     expected_fake_calls = 0
     expected_ordinary_blocks = 0
     expected_ordinary_calls = None
     expected_ordinary_marker_hits = 0
     expected_seeded_answer_calls = None
 
-    def start(self, outcome='normal', *, arguments=None):
+    def start(self, outcome='normal', *, arguments=None, startup=None):
         flags = ['--reading-off', '--deletion-outcome', outcome] if arguments is None else arguments
         # Windows has no Ctrl-C for a child process and cannot select on a pipe: there the fixture is stopped
         # through its standard input, and its first line is read on a helper thread.
         windows = os.name == 'nt'
         # Windows runners can be slow to start Python, and a 51-file seed makes hundreds of durable commits, each a
         # flush to disk there. A start that succeeds returns as soon as it is ready.
-        startup = 120 if windows else 30
+        startup = startup or (120 if windows else 30)
         self.launched = time.monotonic()
         self.child = subprocess.Popen([sys.executable, str(Path(__file__).with_name('officer_document_live_fixture.py')),
             '--trace-startup=%d' % self.trace_startup_after(startup), *flags, *(['--stop-on-stdin'] if windows else [])],
             stdin=subprocess.PIPE if windows else subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True)
+            stderr=subprocess.PIPE, text=True, errors='replace')     # an undecodable byte never hides the evidence
         self.stopped = False
         self.addCleanup(self.stop)
         reader = None
@@ -108,8 +155,9 @@ class FixtureProcess(unittest.TestCase):
                 seen['line'] = self.child.stdout.readline()
             except BaseException as error:        # recorded for the failure report
                 seen['error'] = repr(error)
-            seen['after'] = time.monotonic() - began
-        if windows:
+            seen['at'] = time.monotonic()
+            seen['after'] = seen['at'] - began
+        if self.THREAD_READER:
             reader = threading.Thread(target=read_first, daemon=True)
             reader.start()
             reader.join(startup)
@@ -121,14 +169,20 @@ class FixtureProcess(unittest.TestCase):
         match = re.search(r'http://127\.0\.0\.1:\d+', line)
         if match is None:
             self.stopped = True
-            waited = time.monotonic() - began
-            exited = self.child.poll()            # an exit code here means the child ended on its own, before the kill
+            # Read the evidence before the kill: killing the child closes its stdout, and a reader still waiting would
+            # then see end of file, hiding a real timeout.
+            evidence = self.start_evidence(dict(seen), reader is not None and reader.is_alive(), self.child.poll(),
+                                           time.monotonic() - began, startup)
             self.child.kill()
             if reader is not None:
                 reader.join(5)                    # its pipe closed with the child: it returns before communicate reads
-            _, err = self.child.communicate(timeout=5)
-            self.fail('Fixture did not print its ready URL: ' + err[-4000:] + '\n' + self.start_evidence(
-                seen, reader, exited, self.child.returncode, waited, startup))
+            try:
+                _, err = self.child.communicate(timeout=5)
+            except Exception as error:            # the evidence above still reaches the report
+                err = '[stderr could not be read: %r]' % error
+            self.fail('Fixture did not print its ready URL: ' + (err or '')[-4000:] + '\n' + evidence
+                      + '; exit code after the kill: ' + self.exit_text(self.child.returncode))
+        self.ready_after = seen['at'] - self.launched     # the seed is done by the time the ready line is printed
         self.origin = match[0]
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if arguments is not None:
@@ -151,7 +205,8 @@ class FixtureProcess(unittest.TestCase):
 
     def assertClockBounded(self, times, elapsed):
         """The fixture's clock is its base time plus real elapsed time, stepping 1 ms on a read when no real time has
-        passed. Its creation times may span the real time the seed took plus those steps, and never more. A fixed
+        passed. Its creation times may span the real time the seed took plus those steps, and never more. The seed is
+        done before the ready line, so `elapsed` is launch-to-ready time: later page reads add no slack. A fixed
         bound failed on a slow Windows seed that really took 68 seconds."""
         self.assertLess(times[-1] - times[0], elapsed + self.CLOCK_STEP_ALLOWANCE,
                         'fictional clock advancement must remain bounded by the real time the seed took')
@@ -166,25 +221,26 @@ class FixtureProcess(unittest.TestCase):
         return max(5, startup - 10)
 
     @staticmethod
-    def start_evidence(seen, reader, exited, code, waited, startup):
-        """One line on why the first stdout line held no URL: for a failure message only."""
-        def exit_text(value):
-            if value is None:
-                return 'still running'
-            # A Windows crash shows as an NTSTATUS such as 0xC0000005 (access violation).
-            return '%d (0x%08X)' % (value, value & 0xFFFFFFFF) if value < 0 or value > 255 else str(value)
+    def exit_text(value):
+        if value is None:
+            return 'still running'
+        # A Windows crash shows as an NTSTATUS such as 0xC0000005 (access violation).
+        return '%d (0x%08X)' % (value, value & 0xFFFFFFFF) if value < 0 or value > 255 else str(value)
+
+    @classmethod
+    def start_evidence(cls, seen, reading, exited, waited, startup):
+        """Why the first stdout line held no URL, taken before the kill: for a failure message only."""
         if 'error' in seen:
             read = 'reader raised ' + seen['error']
         elif 'line' not in seen:
-            read = 'no line within the %d s wait' % startup + ('; reader still running' if reader is not None
-                                                               and reader.is_alive() else '')
+            read = 'no line within the %g s wait' % startup + ('; reader still waiting' if reading else '')
         elif seen['line'] == '':
             read = 'end of file on stdout'
         else:
             read = 'first line held no URL: ' + repr(seen['line'][:300])
         timing = ('read returned after %.1f s; ' % seen['after']) if 'after' in seen else ''
-        return ('[start evidence] %s; %sgave up after %.1f s; child exit code before the kill: %s; after: %s'
-                % (read, timing, waited, exit_text(exited), exit_text(code)))
+        return ('[start evidence] %s; %sgave up after %.1f s; child exit code before the kill: %s'
+                % (read, timing, waited, cls.exit_text(exited)))
 
     def stop(self):
         if self.stopped:
@@ -329,7 +385,7 @@ class FixtureExtensionTests(FixtureProcess):
         rows = page['items'] + rest['items']
         times = sorted(r['createdAt'] for r in rows)
         self.assertEqual(len(set(times)), 51)
-        self.assertClockBounded(times, time.monotonic() - self.launched)
+        self.assertClockBounded(times, self.ready_after)
         self.assertTrue(all(r['state'] == 'retained_local' and r['notAskedReason'] == 'no_question' for r in rows))
         self.assertEqual(self.request('/fixture/metadata')['fakeProviderCalls'], 0)
 
