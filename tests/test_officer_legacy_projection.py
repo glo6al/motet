@@ -19,9 +19,9 @@ class LegacyProjectionTests(unittest.TestCase):
         kinds = ('run', 'read', 'write', 'edit', 'patch', 'spawn', 'web',
                  'search', 'tool', 'see', 'say', 'ask', 'user', 'perm',
                  'perm_end', 'turn_end', 'turn_start', 'waiting', 'forget', 'result')
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
         for seq, kind in enumerate(kinds):
-            event = dict(seq=seq, agent='x:demo-tallis', kind=kind,
+            event = dict(seq=seq, agent='x:demo-corvin', kind=kind,
                          text='Fictional activity.', ts=self.f.now)
             self.assertIsNotNone(server.officer_step(event), kind)
             server.LOG.append(event)
@@ -46,16 +46,16 @@ class LegacyProjectionTests(unittest.TestCase):
 
     def busy_case(self, name, inp, parallel=False):
         f = self.f
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
-        server.AGENTS['x:demo-virgil'] = dict(name='Virgil', runtime='Codex')
-        server.LOG.append(dict(seq=0, agent='x:demo-tallis', kind='say',
-                               text='Tallis to Virgil: the tests passed.', ts=f.now))
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
+        server.AGENTS['x:demo-ondine'] = dict(name='Ondine', runtime='Codex')
+        server.LOG.append(dict(seq=0, agent='x:demo-corvin', kind='say',
+                               text='Corvin to Ondine: the tests passed.', ts=f.now))
         def model(body):
             if body['tools'] == server.DISPATCH_TOOLS:
                 return message([], 'end_turn')
             if len(f.calls) == 2:
                 for kind in ('perm', 'perm_end', 'waiting', 'forget', 'see'):
-                    server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-tallis',
+                    server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin',
                                            kind=kind, text='Fictional room activity.', ts=f.now))
                 server.AGENTS['x:new-agent'] = dict(name='New arrival', runtime='Codex')
                 server.LOG.append(dict(seq=len(server.LOG), agent='x:new-agent',
@@ -66,15 +66,15 @@ class LegacyProjectionTests(unittest.TestCase):
                 return message(calls)
             supplied = f.supplied(body)[-1]
             self.assertTrue(supplied.get('steps') or supplied.get('hits'))
-            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-tallis',
+            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin',
                                    kind='say', text='Later activity.', ts=f.now + 1))
             self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
-            return message([dict(type='text', text=json.dumps(dict(text='Tallis told Virgil that the tests passed.', references=supplied['references'], assertions=[])))], 'end_turn')
-        result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Tallis sent Virgil?')])
+            return message([dict(type='text', text=json.dumps(dict(text='Corvin told Ondine that the tests passed.', references=supplied['references'], assertions=[])))], 'end_turn')
+        result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Corvin sent Ondine?')])
         self.assertEqual(len(f.calls), 3)
         self.assertTrue(result['evidence_checked'], result)
         self.assertEqual(result['verification'], 'supported')
-        self.assertEqual(result['text'], 'Tallis told Virgil that the tests passed.')
+        self.assertEqual(result['text'], 'Corvin told Ondine that the tests passed.')
         self.assertEqual(f.history.evidence_state()['erasure'], 0)
 
     def test_api_older_reads_advertise_schema_and_refuse_free_prose(self):
@@ -101,13 +101,13 @@ class LegacyProjectionTests(unittest.TestCase):
                         self.assertNotIn('Fictional result.', str(out))
 
     def test_timeline_accepts_busy_structural_events(self):
-        self.busy_case('agent_timeline', dict(agent='Tallis'))
+        self.busy_case('agent_timeline', dict(agent='Corvin'))
 
     def test_recent_events_accept_busy_structural_events(self):
-        self.busy_case('events_since', dict(minutes=30, agent='Tallis'))
+        self.busy_case('events_since', dict(minutes=30, agent='Corvin'))
 
     def test_search_accepts_busy_structural_events(self):
         self.busy_case('search_events', dict(text='Fictional'))
 
     def test_parallel_agents_and_timeline_accept_busy_structural_events(self):
-        self.busy_case('agent_timeline', dict(agent='Tallis'), parallel=True)
+        self.busy_case('agent_timeline', dict(agent='Corvin'), parallel=True)

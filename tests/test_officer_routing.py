@@ -569,18 +569,18 @@ class RoutingTests(unittest.TestCase):
 
     def test_unreachable_claude_uses_plain_named_owner_reply(self):
         import claude_mod
-        target = self.directory_target(name='Ender', aid='c:' + str(uuid.uuid4()),
+        target = self.directory_target(name='Sorrel', aid='c:' + str(uuid.uuid4()),
                                        capability='unavailable', reason=claude_mod.PEER_UNAVAILABLE)
         target.update(provider='claude', supported_transport='claude_mod')
         server.AGENTS.clear()
         def relay(body, **kwargs):
             return {'content': [{'type': 'tool_use', 'name': 'relay_question',
-                                 'input': {'agent': 'Ender', 'question': 'Progress?'}}]}, ''
+                                 'input': {'agent': 'Sorrel', 'question': 'Progress?'}}]}, ''
         new_chat = Mock()
         with patch.object(server, 'NEW_CHAT', new_chat), patch.object(self.store, '_send') as send, \
                 patch.object(self.store.shared, '_preflight') as preflight:
-            result = server.officer_dispatch('Ask Ender for progress', self.rid, relay)
-        self.assertEqual(result['error'], "Ender can't take messages right now because its chat isn't open and running or isn't set up for Motet messages. Nothing was sent.")
+            result = server.officer_dispatch('Ask Sorrel for progress', self.rid, relay)
+        self.assertEqual(result['error'], "Sorrel can't take messages right now because its chat isn't open and running or isn't set up for Motet messages. Nothing was sent.")
         self.assertEqual(target['reason'], claude_mod.PEER_UNAVAILABLE)
         self.assertEqual(self.store._rows(), [])
         self.assertEqual(self.store._controls(), [])
@@ -689,7 +689,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.store._controls(), [])
 
     def test_embedded_directory_name_suggests_without_sending(self):
-        self.directory_target(name='Janus', capability='unverified', reason='This chat is idle.')
+        self.directory_target(name='Larch', capability='unverified', reason='This chat is idle.')
         server.AGENTS.clear()
         directory = self.store.shared.directory
         def filtered_list(query=None, cursor=None):
@@ -697,10 +697,10 @@ class RoutingTests(unittest.TestCase):
                                if not query or query.casefold() in row['name'].casefold()],
                     'next_cursor': None, 'directory': {'complete': True}}
         with patch.object(directory, 'list_agents', side_effect=filtered_list) as listed:
-            self.check_name_suggestion('i Janus',
-                'Did you mean Janus? Nothing was sent; ask again using that name.')
+            self.check_name_suggestion('i Larch',
+                'Did you mean Larch? Nothing was sent; ask again using that name.')
         self.assertEqual([call.kwargs for call in listed.call_args_list],
-                         [{'query': 'i Janus', 'cursor': None}, {'query': None, 'cursor': None}])
+                         [{'query': 'i Larch', 'cursor': None}, {'query': None, 'cursor': None}])
 
     def test_exact_directory_name_sends_without_suggestion_scan(self):
         target = self.directory_target()
@@ -717,10 +717,10 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(len(self.store._rows()), 1)
 
     def test_embedded_stage_and_directory_names_use_or(self):
-        server.AGENTS[self.aid]['name'] = 'Janus'
+        server.AGENTS[self.aid]['name'] = 'Larch'
         self.directory_target(name='Carl', aid='x:' + str(uuid.uuid4()))
-        self.check_name_suggestion('i Janus and Carl',
-            'Did you mean Janus or Carl? Nothing was sent; ask again using one name.')
+        self.check_name_suggestion('i Larch and Carl',
+            'Did you mean Larch or Carl? Nothing was sent; ask again using one name.')
 
     def test_embedded_longer_name_replaces_shorter_name(self):
         server.AGENTS.clear()
@@ -730,10 +730,10 @@ class RoutingTests(unittest.TestCase):
             'Did you mean Carl Jr.? Nothing was sent; ask again using that name.')
 
     def test_embedded_names_are_case_insensitive_and_distinct(self):
-        server.AGENTS[self.aid]['name'] = 'Janus'
-        self.directory_target(name='JANUS', aid='x:' + str(uuid.uuid4()))
-        self.check_name_suggestion('i jAnUs',
-            'Did you mean Janus? Nothing was sent; ask again using that name.')
+        server.AGENTS[self.aid]['name'] = 'Larch'
+        self.directory_target(name='LARCH', aid='x:' + str(uuid.uuid4()))
+        self.check_name_suggestion('i lArCh',
+            'Did you mean Larch? Nothing was sent; ask again using that name.')
 
     def test_embedded_two_letter_name_is_not_suggested(self):
         server.AGENTS.clear()
@@ -742,35 +742,35 @@ class RoutingTests(unittest.TestCase):
             'I could not find one agent matching "i Jo". Use its full name or chat ID. Nothing was sent.')
 
     def test_no_embedded_name_keeps_not_found_reply(self):
-        self.directory_target(name='Janus')
+        self.directory_target(name='Larch')
         server.AGENTS.clear()
         self.check_name_suggestion('i nobody',
             'I could not find one agent matching "i nobody". Use its full name or chat ID. Nothing was sent.')
 
     def test_embedded_name_requires_whole_words(self):
         server.AGENTS.clear()
-        self.directory_target(name='Janus')
-        for name in ('i Janusian', 'i SuperJanus', 'i Janus_2'):
+        self.directory_target(name='Larch')
+        for name in ('i Larchian', 'i SuperLarch', 'i Larch_2'):
             with self.subTest(name=name):
                 self.check_name_suggestion(name,
                     'I could not find one agent matching "' + name + '". Use its full name or chat ID. Nothing was sent.')
-        self.check_name_suggestion('i (Janus)',
-            'Did you mean Janus? Nothing was sent; ask again using that name.')
+        self.check_name_suggestion('i (Larch)',
+            'Did you mean Larch? Nothing was sent; ask again using that name.')
 
     def test_embedded_names_skip_ineligible_stage_chats_and_directory_copies(self):
         server.AGENTS.clear()
-        for name, attrs in (('Janus', {'runtime': 'Codex', 'observed': True}),
+        for name, attrs in (('Larch', {'runtime': 'Codex', 'observed': True}),
                             ('Carl', {'runtime': 'Claude', 'sub': True}),
                             ('River', {'runtime': 'Cursor'})):
             aid = ('c:' if attrs['runtime'] == 'Claude' else 'x:') + str(uuid.uuid4())
             server.AGENTS[aid] = dict(name=name, **attrs)
             self.directory_target(name=name, aid=aid)
-        self.check_name_suggestion('i Janus Carl River',
-            'I could not find one agent matching "i Janus Carl River". Use its full name or chat ID. Nothing was sent.')
+        self.check_name_suggestion('i Larch Carl River',
+            'I could not find one agent matching "i Larch Carl River". Use its full name or chat ID. Nothing was sent.')
 
     def test_embedded_names_limit_is_five(self):
         server.AGENTS.clear()
-        names = ['Janus', 'Carl', 'River', 'Aster', 'Maple']
+        names = ['Larch', 'Carl', 'River', 'Aster', 'Maple']
         for name in names:
             self.directory_target(name=name, aid='x:' + str(uuid.uuid4()))
         self.check_name_suggestion('i ' + ' '.join(names),
@@ -783,43 +783,43 @@ class RoutingTests(unittest.TestCase):
 
     def test_embedded_names_include_later_directory_pages(self):
         server.AGENTS.clear()
-        target = self.directory_target(name='Janus')
+        target = self.directory_target(name='Larch')
         pages = [{'agents': [], 'next_cursor': None, 'directory': {'complete': True}},
                  {'agents': [], 'next_cursor': 'second', 'directory': {'complete': True}},
                  {'agents': [target], 'next_cursor': None, 'directory': {'complete': True}}]
         with patch.object(self.store.shared.directory, 'list_agents', side_effect=pages) as listed:
-            self.check_name_suggestion('i Janus',
-                'Did you mean Janus? Nothing was sent; ask again using that name.')
+            self.check_name_suggestion('i Larch',
+                'Did you mean Larch? Nothing was sent; ask again using that name.')
         self.assertEqual(listed.call_args.kwargs, {'query': None, 'cursor': 'second'})
 
     def test_embedded_name_in_incomplete_directory_keeps_loading_reply(self):
-        server.AGENTS[self.aid]['name'] = 'Janus'
-        target = self.directory_target(name='Janus')
+        server.AGENTS[self.aid]['name'] = 'Larch'
+        target = self.directory_target(name='Larch')
         pages = [{'agents': [target], 'next_cursor': 'second', 'directory': {'complete': False}},
                  {'agents': [], 'next_cursor': None, 'directory': {'complete': True}}]
         with patch.object(self.store.shared.directory, 'list_agents', side_effect=pages):
-            self.check_name_suggestion('i Janus',
+            self.check_name_suggestion('i Larch',
                 'Motet is still loading the list of chats; try again in a minute; nothing was sent.')
 
     def test_suggestion_scan_becoming_incomplete_does_not_suggest(self):
         server.AGENTS.clear()
-        target = self.directory_target(name='Janus')
+        target = self.directory_target(name='Larch')
         pages = [{'agents': [], 'next_cursor': None, 'directory': {'complete': True}},
                  {'agents': [target], 'next_cursor': 'second', 'directory': {'complete': True}},
                  {'agents': [], 'next_cursor': None, 'directory': {'complete': False}}]
         with patch.object(self.store.shared.directory, 'list_agents', side_effect=pages):
-            self.check_name_suggestion('i Janus',
+            self.check_name_suggestion('i Larch',
                 'Motet is still loading the list of chats; try again in a minute; nothing was sent.')
 
     def test_suggestion_scan_page_error_does_not_suggest(self):
         from chat_directory import DirectoryError
         server.AGENTS.clear()
-        target = self.directory_target(name='Janus')
+        target = self.directory_target(name='Larch')
         pages = [{'agents': [], 'next_cursor': None, 'directory': {'complete': True}},
                  {'agents': [target], 'next_cursor': 'second', 'directory': {'complete': True}},
                  DirectoryError(409, 'Directory page changed; restart discovery.')]
         with patch.object(self.store.shared.directory, 'list_agents', side_effect=pages):
-            self.check_name_suggestion('i Janus', 'The chat directory could not be checked; nothing was sent.')
+            self.check_name_suggestion('i Larch', 'The chat directory could not be checked; nothing was sent.')
 
     def test_incomplete_directory_keeps_stage_prefix_route(self):
         self.store.shared.directory = FixtureDirectory()

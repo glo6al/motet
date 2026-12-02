@@ -16,12 +16,12 @@ class BusyRoomTests(unittest.TestCase):
 
     def test_room_question_accepts_live_events_appended_during_model_call(self):
         f = self.f
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
-        server.AGENTS['x:demo-virgil'] = dict(name='Virgil', runtime='Codex')
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
+        server.AGENTS['x:demo-ondine'] = dict(name='Ondine', runtime='Codex')
         def append(text):
-            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-tallis',
+            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin',
                                    kind='say', text=text, ts=f.now))
-            f.add(text, chat='x:demo-tallis', name='Tallis', stamp=f.now)
+            f.add(text, chat='x:demo-corvin', name='Corvin', stamp=f.now)
             f.settle_archive()
         for index in range(25):
             append('Earlier room update ' + str(index))
@@ -37,23 +37,23 @@ class BusyRoomTests(unittest.TestCase):
                 return message([], 'end_turn')
             if len(f.calls) == 2:
                 # The session cutoff was captured before this paid call began.
-                append('Tallis to Virgil: the tests passed.')
+                append('Corvin to Ondine: the tests passed.')
                 return message([tool('list_agents', {}, 'agents'),
                                 tool('events_since', dict(minutes=30, limit=40), 'recent')])
             supplied = f.supplied(body)
-            self.assertIn('Tallis to Virgil: the tests passed.', str(supplied))
+            self.assertIn('Corvin to Ondine: the tests passed.', str(supplied))
             append('Unrelated newer room update.')
             self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
-            return message([dict(type='text', text=json.dumps(dict(text='Tallis last told Virgil that the tests passed.', references=supplied[-1]['references'], assertions=[])))], 'end_turn')
+            return message([dict(type='text', text=json.dumps(dict(text='Corvin last told Ondine that the tests passed.', references=supplied[-1]['references'], assertions=[])))], 'end_turn')
         with patch.object(EvidenceSession, 'prepare_pending_refs', observe):
-            result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Tallis sent Virgil?')])
+            result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Corvin sent Ondine?')])
         self.assertEqual(f.history.evidence_state()['erasure'], before['erasure'])
         self.assertTrue(f.history.evidence_state()['available'])
         self.assertGreater(f.history.evidence_state()['fence'], before['fence'])
         self.assertEqual(checks[0][0], 24)
         self.assertIn('live:' + server.BOOT + ':25', checks[0][1])
         self.assertTrue(checks[0][2]['valid'], checks)
-        self.assertEqual(result['text'], 'Tallis last told Virgil that the tests passed.')
+        self.assertEqual(result['text'], 'Corvin last told Ondine that the tests passed.')
         self.assertEqual(result['verification'], 'supported')
         self.assertEqual(len(f.calls), 3)
         self.assertIn('live:' + server.BOOT + ':25', [cite['ref'] for cite in result['cites']])
@@ -92,8 +92,8 @@ class BusyRoomTests(unittest.TestCase):
 
     def test_unavailable_legacy_reference_does_not_claim_deletion(self):
         f = self.f
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
-        server.LOG.append(dict(seq=0, agent='x:demo-tallis', kind='say', text='Private live observation.', ts=f.now))
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
+        server.LOG.append(dict(seq=0, agent='x:demo-corvin', kind='say', text='Private live observation.', ts=f.now))
         original = server.officer_tool
         def read_then_trim(*args, **kwargs):
             result = original(*args, **kwargs)
@@ -134,12 +134,12 @@ class BusyRoomTests(unittest.TestCase):
 
     def test_room_snapshot_and_query_keep_original_population_during_appends(self):
         f = self.f; f.seed()
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
-        server.LOG.append(dict(seq=0, agent='x:demo-tallis', kind='say', text='Original report.', ts=f.now))
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
+        server.LOG.append(dict(seq=0, agent='x:demo-corvin', kind='say', text='Original report.', ts=f.now))
         def model(body):
             if body['tools'] == server.DISPATCH_TOOLS:
                 return message([], 'end_turn')
-            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-tallis', kind='say', text='Newer report.', ts=f.now))
+            server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin', kind='say', text='Newer report.', ts=f.now))
             f.add('New saved activity.'); f.settle_archive()
             if len(f.calls) == 2:
                 return message([tool('room_snapshot', {}, 'room'),
@@ -147,9 +147,9 @@ class BusyRoomTests(unittest.TestCase):
             result = f.supplied(body)[1]
             self.assertEqual(result['population']['counts']['live']['events'], 1)
             self.assertEqual(result['population']['counts']['retained']['events'], 1)
-            return message([f.finish(result, text='Tallis reported the original update.', include_quantity=False)])
+            return message([f.finish(result, text='Corvin reported the original update.', include_quantity=False)])
         result = f.execute(model, ask=True)
-        self.assertEqual(result['text'], 'Tallis reported the original update.')
+        self.assertEqual(result['text'], 'Corvin reported the original update.')
         self.assertEqual(len(f.calls), 3)
         self.assertEqual(result['verification'], 'supported')
 

@@ -12,8 +12,8 @@ from test_officer_capabilities import message, tool
 import server
 
 
-TALLIS = 'x:demo-tallis'
-VIRGIL = 'x:demo-virgil'
+CORVIN = 'x:demo-corvin'
+ONDINE = 'x:demo-ondine'
 ANSWER = 'The bounded room read is complete.'
 LEGACY_READS = ('search_history', 'session_day_summary', 'list_agents',
                 'agent_timeline', 'search_events', 'events_since', 'open_session_link')
@@ -31,14 +31,14 @@ class RoomToolMatrixTests(unittest.TestCase):
             'available': False, 'qualification': 'Fictional reporting is unavailable.'})
         reporting.start()
         self.addCleanup(reporting.stop)
-        server.AGENTS[TALLIS] = dict(name='Tallis', runtime='Codex')
-        server.AGENTS[VIRGIL] = dict(name='Virgil', runtime='Codex')
-        self.append('Tallis to Virgil: the original update.')
+        server.AGENTS[CORVIN] = dict(name='Corvin', runtime='Codex')
+        server.AGENTS[ONDINE] = dict(name='Ondine', runtime='Codex')
+        self.append('Corvin to Ondine: the original update.')
         self.f.settle_archive()
         self.initial_erasure = self.f.history.evidence_state()['erasure']
         self.rounds = 0
 
-    def append(self, text, agent=TALLIS, name='Tallis', kind='say'):
+    def append(self, text, agent=CORVIN, name='Corvin', kind='say'):
         server.LOG.append(dict(seq=len(server.LOG), agent=agent, kind=kind,
                                text=text, q=text, ts=self.f.now + len(server.LOG) / 1000))
         self.f.add(text, chat=agent, name=name, stamp=self.f.now)
@@ -46,7 +46,7 @@ class RoomToolMatrixTests(unittest.TestCase):
     def busy(self, kinds=('say',)):
         self.rounds += 1
         for kind in kinds:
-            self.append('Tallis to Virgil: busy update ' + str(self.rounds), kind=kind)
+            self.append('Corvin to Ondine: busy update ' + str(self.rounds), kind=kind)
         newcomer = 'x:demo-new-' + str(self.rounds)
         server.AGENTS[newcomer] = dict(name='New arrival ' + str(self.rounds), runtime='Codex')
         self.append('A new chat appeared.', newcomer, 'New arrival ' + str(self.rounds))
@@ -54,20 +54,20 @@ class RoomToolMatrixTests(unittest.TestCase):
 
     def inputs(self, name):
         return {
-            'search_history': dict(query='Virgil', chat=TALLIS),
-            'session_day_summary': dict(day=time.strftime('%Y-%m-%d', time.localtime(self.f.now)), chat=TALLIS),
-            'list_agents': {}, 'agent_timeline': dict(agent=TALLIS, limit=40),
-            'search_events': dict(text='Virgil', limit=30),
-            'events_since': dict(minutes=30, agent=TALLIS, limit=60),
-            'open_session_link': dict(agent=TALLIS),
+            'search_history': dict(query='Ondine', chat=CORVIN),
+            'session_day_summary': dict(day=time.strftime('%Y-%m-%d', time.localtime(self.f.now)), chat=CORVIN),
+            'list_agents': {}, 'agent_timeline': dict(agent=CORVIN, limit=40),
+            'search_events': dict(text='Ondine', limit=30),
+            'events_since': dict(minutes=30, agent=CORVIN, limit=60),
+            'open_session_link': dict(agent=CORVIN),
             'room_snapshot': dict(fields=['last_activity', 'model', 'context', 'branch', 'parent', 'owner_request']),
             'evidence_query': dict(view='records'),
             # A canonical live handle is available from the retained prior ring.
             'evidence_expand': dict(refs=['live:' + server.BOOT + ':0']),
             'finish_answer': dict(text=ANSWER, references=[], assertions=[]),
             'draft_watch_rule': dict(words='fictional check', show_as='check'),
-            'room_filter': dict(project=''), 'room_go_to': dict(agent=TALLIS),
-            'room_dismiss': dict(agent=TALLIS), 'draft_to_clipboard': dict(text='Fictional draft'),
+            'room_filter': dict(project=''), 'room_go_to': dict(agent=CORVIN),
+            'room_dismiss': dict(agent=CORVIN), 'draft_to_clipboard': dict(text='Fictional draft'),
             'officer_spend': {}, 'anthropic_spend': {}, 'load_skill': dict(skill='handover'),
         }[name]
 
@@ -100,7 +100,7 @@ class RoomToolMatrixTests(unittest.TestCase):
                             for row in result.get('evidence', []) + result.get('facts', [])))
                 return message([tool('finish_answer', dict(text=ANSWER, references=refs[:100], assertions=[]))])
             return message([dict(type='text', text=ANSWER)], 'end_turn')
-        result = self.f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Tallis sent Virgil?')])
+        result = self.f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Corvin sent Ondine?')])
         self.assertEqual(result.get('text'), ANSWER, result)
         self.assertTrue(result.get('evidence_checked'), result)
         self.assertIn(result['verification'], ('supported', 'stale'))
@@ -135,7 +135,7 @@ class RoomToolMatrixTests(unittest.TestCase):
 
     def test_snapshot_discovery_then_filtered_query(self):
         original = self.inputs
-        self.inputs = lambda name: dict(view='records', scope=dict(chat_ids=[TALLIS])) if name == 'evidence_query' else original(name)
+        self.inputs = lambda name: dict(view='records', scope=dict(chat_ids=[CORVIN])) if name == 'evidence_query' else original(name)
         self.run_reads([('room_snapshot',), ('evidence_query',)])
 
     def test_all_legacy_reads_in_parallel_with_busy_nonmessage_events(self):

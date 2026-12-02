@@ -14,9 +14,9 @@ class SupplyLimitTests(unittest.TestCase):
         self.f = fixtures.OfficerCapabilityTests()
         self.f.setUp()
         self.addCleanup(self.f.tearDown)
-        server.AGENTS['x:demo-tallis'] = dict(name='Tallis', runtime='Codex')
+        server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
         for seq in range(230):
-            server.LOG.append(dict(seq=seq, agent='x:demo-tallis', kind='say',
+            server.LOG.append(dict(seq=seq, agent='x:demo-corvin', kind='say',
                                    text='Fictional report ' + str(seq), ts=self.f.now))
 
     def execute(self, calls, inspect=None, generous=True):
@@ -97,7 +97,7 @@ class SupplyLimitTests(unittest.TestCase):
             self.assertEqual(len(results[0]['steps']), 200)
             self.assertEqual(results[0]['omitted_by_supply_limit'], 30)
         with patch.object(server, 'officer_tool', side_effect=large):
-            self.execute([tool('agent_timeline', dict(agent='Tallis'))], inspect)
+            self.execute([tool('agent_timeline', dict(agent='Corvin'))], inspect)
 
     def test_shared_over_200_refs_is_trimmed_before_tracking(self):
         for index in range(50):

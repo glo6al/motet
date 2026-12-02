@@ -1291,8 +1291,6 @@ class Fixture(unittest.TestCase):
         self.assertFalse(self.manager.stop(run_id, request, 'c:' + native)['already'], 'the replay, as the original')
         self.assertTrue(self.manager.stop(run_id, uid(), 'c:' + native)['already'], 'a new request: already stopped')
 
-    # Logos, round 2.
-
     def test_the_stop_record_has_an_id_no_request_can_hold(self):
         run_id, native = self.start()
         key = self.manager._stop_record_id(run_id)
