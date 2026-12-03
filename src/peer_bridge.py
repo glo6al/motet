@@ -935,10 +935,13 @@ class SharedBridge:
     def _resolve(self, agent_id, revision, *, quiet=False):
         """A reachable chat, or, with `quiet`, a Codex chat refused only by the outside-room fallback whose freshly
         pinned rollout proves it has been quiet: its message is queued for the owner to open (codex_quiet)."""
+        from chat_directory import ContinuationCheckDeferred
         if self.directory is None:
             raise PeerError(503, 'The chat directory is unavailable.')
         try:
             target = self.directory.resolve(agent_id, revision)
+        except ContinuationCheckDeferred as error:
+            raise PeerRetry(error.status, str(error)) from None
         except Exception as error:
             if agent_id.startswith('c:') and str(error) in ('Not connected yet. Retry the same selection.', continued_chats.CONTINUED):
                 raise PeerError(409, str(error)) from None

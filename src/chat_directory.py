@@ -41,6 +41,10 @@ class DirectoryError(Exception):
         super().__init__(message)
 
 
+class ContinuationCheckDeferred(DirectoryError):
+    """The continuation check ran out of time without deciding the pin."""
+
+
 def _uuid(value):
     try:
         return isinstance(value, str) and str(uuid.UUID(value)) == value
@@ -974,10 +978,15 @@ class ChatDirectory:
     def _claude_folder_heads(self, path, ident):
         """Reuse bounded head parsing, but check every sibling's current file version before trusting it."""
         if not self._claude_pinned_lock.acquire(timeout=self.max_scan_seconds):
-            raise DirectoryError(409, 'Claude continuation verification is busy. Retry the same selection.')
+            raise ContinuationCheckDeferred(409, 'Claude continuation verification is busy. Retry the same selection.')
         try:
             folder = os.path.dirname(path)
             deadline = time.monotonic() + self.max_scan_seconds
+
+            def check_time():
+                if time.monotonic() >= deadline:
+                    raise ContinuationCheckDeferred(409, 'Claude continuation verification reached its work limit. Retry the same selection.')
+
             def siblings():
                 found = {}
                 try:
@@ -986,7 +995,8 @@ class ChatDirectory:
                     hold = private_storage.open_folder(folder) if private_storage.WIN else nullcontext()
                     with hold as held, os.scandir(folder) as items:
                         for count, item in enumerate(items, 1):
-                            if count > self.max_entries or time.monotonic() >= deadline:
+                            check_time()
+                            if count > self.max_entries:
                                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
                             if item.path == path or not item.name.endswith('.jsonl') or not _uuid(item.name[:-6]):
                                 continue
@@ -1017,8 +1027,7 @@ class ChatDirectory:
             checks = []
             for sibling, observed_file in sorted(paths.items()):
                 native, observed, size = observed_file[:3]
-                if time.monotonic() >= deadline:
-                    raise DirectoryError(409, 'Selected chat folder could not be verified within the continuation work limit.')
+                check_time()
                 cached = self._claude_pinned_passes.get(sibling)
                 if cached is None or cached['identity'] != observed:
                     cached = dict(identity=observed, heads=continued_chats.Continuations(lambda p: _open(self.claude_root, p)),
@@ -1042,8 +1051,7 @@ class ChatDirectory:
                 raise DirectoryError(409, 'Claude continuation heads changed. Retry the same selection.')
             linked = False
             for sibling, heads, state, proof in checks:
-                if time.monotonic() >= deadline:
-                    raise DirectoryError(409, 'Claude continuation verification reached its work limit. Retry the same selection.')
+                check_time()
                 cached = self._claude_pinned_passes[sibling]
                 if proof[0] != current[sibling][1]:
                     valid = False
@@ -1060,6 +1068,7 @@ class ChatDirectory:
                     if state[0] == 'linked' and state[1] == ident:
                         linked = True
             if pending:
+                check_time()
                 raise DirectoryError(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
             if linked:
                 raise DirectoryError(409, continued_chats.CONTINUED)

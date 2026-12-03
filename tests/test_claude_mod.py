@@ -884,6 +884,36 @@ class ClaudeModTests(unittest.TestCase):
             self.assertEqual(status, 200, poll)
             self.assert_shared_mod_unsent(tid, request_id, poll)
 
+    def test_shared_mod_rechecks_pin_after_continuation_check_times_out(self):
+        import chat_directory
+
+        tid, request_id, client = self.shared_progress_request()
+        directory = self.store.shared.directory
+        scandir = os.scandir
+        folder = str(self.base/'claude'/'fictional')
+        with patch.object(chat_directory, 'time', wraps=time) as clock:
+            started = time.monotonic()
+            clock.monotonic.return_value = started
+
+            def delayed_inventory(path):
+                if path == folder and directory._claude_pinned_lock.locked():
+                    clock.monotonic.return_value = started + directory.max_scan_seconds + 1
+                return scandir(path)
+
+            with patch.object(chat_directory.os, 'scandir', side_effect=delayed_inventory):
+                status, poll = self.global_poll(client)
+
+        self.assertEqual(status, 200, poll)
+        self.assertIsNone(poll['claim'])
+        self.assertEqual(self.store.shared.result(request_id)['state'], 'sending')
+        self.assertEqual(peer_lifecycle.get(self.store.db, tid)['execution'], 'reserved')
+        self.assertIsNone(self.store.db.execute('SELECT launched FROM shared_bridge_requests WHERE transport_id=?',
+                                               (tid,)).fetchone()[0])
+        status, poll = self.global_poll(client)
+        self.assertEqual(status, 200, poll)
+        self.assertEqual(poll['claim']['request_id'], tid)
+        self.assertIsNone(self.global_poll(client)[1]['claim'])
+
     def test_shared_mod_claim_deadline_rechecked_at_serialized_boundary(self):
         tid, request_id, client = self.shared_progress_request()
         original_poll = self.store.mods.poll

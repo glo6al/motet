@@ -51,7 +51,14 @@ try{
  assert.deepEqual(runtimes.map(r=>r.submissions.length),[0,0],'oversize rejection never reaches native submit');
  const sent=await rpc('send_message',request);assert.equal(sent.duplicate,false);
  const duplicate=await rpc('send_message',request);assert.equal(duplicate.duplicate,true);assert.equal(duplicate.request_id,sent.request_id);
- await until(async()=>runtimes[0].submissions.length===1&&[...storage.values()].some(v=>v?.requests&&Object.values(v.requests).some(r=>r.phase==='completed'&&r.capture==='answered'&&r.completed===true&&r.events.length===0)));
+ await until(async()=>{
+  if(!runtimes[0].submissions.length){
+   const pending=await rpc('get_reply',{request_id:sent.request_id});
+   assert(!['failed','expired','unknown'].includes(pending.state),pending.error||pending.state);
+   return false;
+  }
+  return runtimes[0].submissions.length===1&&[...storage.values()].some(v=>v?.requests&&Object.values(v.requests).some(r=>r.phase==='completed'&&r.capture==='answered'&&r.completed===true&&r.events.length===0));
+ });
  const reply=await rpc('get_reply',{request_id:sent.request_id});assert.equal(reply.state,'answered');assert.equal(reply.reply,'Cedar is blue.');
  assert.deepEqual(runtimes.map(r=>r.submissions.length),[1,0],'same-project sibling never receives the peer question');
  const hidden=await fetch(url+'/agent-messages',{headers:{'X-Live-Room-Key':config.owner_key}});assert.deepEqual((await hidden.json()).requests,[],'peer text is absent from owner history');

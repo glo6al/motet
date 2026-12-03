@@ -1054,6 +1054,8 @@ class ClaudeMod:
         for row in candidates:
             try:
                 prepared[row['request_id']] = self.store.shared.prepare_mod_claim(row)
+            except peer_bridge.PeerRetry:
+                continue  # A later poll can verify the same unclaimed request before its deadline.
             except Exception:
                 prepared[row['request_id']] = None
         # A chat that reports working in a folder inside its project may receive a new claim only on a resolution
@@ -1130,7 +1132,7 @@ class ClaudeMod:
                     continue
                 if self.peer_row(row):
                     if row['request_id'] not in prepared:
-                        continue  # A competing reservation was not prepared by this poll.
+                        continue  # No decision for this reservation on this poll.
                     evidence = prepared[row['request_id']]
                     try:
                         if evidence is None:
