@@ -359,15 +359,15 @@ class DirectoryTests(unittest.TestCase):
         self.assertFalse(result['directory']['complete'])
         self.assertTrue(result['directory']['reasons'])
 
-    def test_claude_name_filter_waits_for_an_empty_or_unplaced_possible_match(self):
+    def test_claude_name_filter_allows_empty_but_waits_for_unplaced_possible_match(self):
         self.claude_chat(name='Vega')
         ident = uid()
         path = os.path.join(self.claude, 'project-key', ident + '.jsonl')
         with open(path, 'w', encoding='utf-8'):
             pass
         directory = self.directory()
-        self.assertFalse(directory.list_agents(query='Vega', provider='claude')['directory']['complete'])
-        self.assertFalse(directory.list_agents(query='Vega')['directory']['complete'])
+        self.assertTrue(directory.list_agents(query='Vega', provider='claude')['directory']['complete'])
+        self.assertTrue(directory.list_agents(query='Vega')['directory']['complete'])
 
         self.append(path, {'type': 'custom-title', 'customTitle': 'Vega', 'sessionId': ident})
         directory.refresh(force=True)
@@ -1151,6 +1151,8 @@ class PinnedClaudeTests(unittest.TestCase):
             f.write(json.dumps({'type':'system','subtype':'compact_boundary','parentUuid':None,'sessionId':sibling,'uuid':uid()})+'\n')
             f.write(json.dumps({'type':'user','sessionId':sibling,'isCompactSummary':True,
                                'message':{'content':'read the full transcript at: '+path}})+'\n')
+        # A changed resolved prefix is invalidated first; its bounded reparse identifies the continuation.
+        with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
         with self.assertRaisesRegex(d.DirectoryError,'continued'):directory.resolve(aid,revision)
 
     def test_head_work_progresses_across_calls_and_final_rechecks_reuse_versions(self):
@@ -1182,6 +1184,83 @@ class PinnedClaudeTests(unittest.TestCase):
             with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
         with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
 
+    def test_complete_metadata_only_heads_allow_pins_and_growth_is_rechecked(self):
+        aid,path,revision=self.selected()
+        directory=self.directory();self.covered(directory)
+        for records in ([],[{'type':'summary','summary':'Fictional'}],
+                        [{'type':'file-history-snapshot'}],[{'type':'custom-title','customTitle':'Empty'}]):
+            native=uid();sibling=os.path.join(os.path.dirname(path),native+'.jsonl')
+            with open(sibling,'w') as f:
+                for record in records:f.write(json.dumps(record)+'\n')
+            self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+            self.append(sibling,{'type':'system','subtype':'compact_boundary','parentUuid':None,'sessionId':native,'uuid':uid()})
+            with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+            self.append(sibling,{'type':'user','sessionId':native,'isCompactSummary':True,
+                                 'message':{'content':'read the full transcript at: '+path}})
+            with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+            os.unlink(sibling)
+
+    def test_normal_tail_append_during_verification_keeps_stable_head(self):
+        aid,path,revision=self.selected();other,sibling=self.claude_chat(name='Sibling')
+        directory=self.directory();self.covered(directory)
+        advance=d.continued_chats.Continuations.advance
+        def append(heads,filename,native,budget,more):
+            remaining=advance(heads,filename,native,budget,more)
+            self.append(filename,{'type':'assistant','sessionId':native,'message':{'content':'Fictional tail'}})
+            return remaining
+        with patch.object(d.continued_chats.Continuations,'advance',append):
+            self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+        self.append(sibling,{'type':'assistant','sessionId':other[2:],'message':{'content':'Another tail'}})
+        self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+
+    def test_short_concurrent_pin_lock_waits_without_losing_selection(self):
+        import threading
+        aid,path,revision=self.selected();directory=self.directory(max_scan_seconds=.2);self.covered(directory)
+        directory._claude_pinned_lock.acquire()
+        release=threading.Timer(.02,directory._claude_pinned_lock.release);release.start()
+        try:self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+        finally:release.join()
+
+    def test_large_stable_head_verification_progresses_across_byte_budgets(self):
+        aid,path,revision=self.selected();native=uid()
+        sibling=os.path.join(os.path.dirname(path),native+'.jsonl')
+        self.append(sibling,{'type':'file-history-snapshot','data':'x'*900})
+        self.append(sibling,{'type':'user','sessionId':native,'message':{'content':'Fictional'}})
+        directory=self.directory(max_bytes=256,max_scan_seconds=1);self.covered(directory)
+        waits=0
+        for _ in range(30):
+            try:
+                target=directory.resolve(aid,revision)
+                break
+            except d.DirectoryError:waits+=1
+        else:self.fail('large stable head did not finish bounded parsing and verification')
+        self.assertGreater(waits,1)
+        self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
+
+    def test_final_proof_and_published_continuation_are_mandatory(self):
+        aid,path,revision=self.selected();directory=self.directory();self.covered(directory)
+        self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+        with patch.object(directory,'claude_proof_current',return_value=False):
+            with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+        directory._continued[aid]='c:'+uid()
+        with self.assertRaisesRegex(d.DirectoryError,'continued'):directory.resolve(aid,revision)
+
+    def test_empty_names_are_complete_unless_changed_during_the_pass(self):
+        aid,path,revision=self.selected()
+        empty=os.path.join(os.path.dirname(path),uid()+'.jsonl');open(empty,'w').close()
+        directory=self.directory();self.assertTrue(self.complete(directory)['directory']['complete'])
+        self.assertTrue(directory.list_agents(provider='claude')['directory']['complete'])
+        original=directory._update_claude_completeness;changed=[]
+        def grow(finished):
+            if not changed and finished:
+                changed.append(True)
+                self.append(empty,{'type':'custom-title','customTitle':'New sibling'})
+            return original(finished)
+        with patch.object(directory,'_update_claude_completeness',side_effect=grow):
+            result=directory.refresh(force=True)
+        self.assertTrue(changed)
+        self.assertFalse(result['complete'])
+
 
 class PinnedClaudePeerTests(unittest.TestCase):
     def test_offline_derived_selection_keeps_retry_identity_without_accepting_send(self):
@@ -1199,7 +1278,16 @@ class PinnedClaudePeerTests(unittest.TestCase):
             with self.assertRaises(peer_bridge.PeerError) as refused:
                 fixture.store.shared.send(fixture.credential,target['agent_id'],'0'*64,'Fictional question',uid())
             self.assertNotIn('Retry the same selection',str(refused.exception))
-        finally:fixture.tearDown()
+            pinned=fixture.directory.resolve(target['agent_id'],target['identity_revision'],False)
+            for changed in (dict(pinned,identity=dict(pinned['identity'],mod_enrollment=uid())),
+                            dict(pinned,project=fixture.project+'/other')):
+                with patch.object(fixture.directory,'resolve',return_value=changed):
+                    with self.assertRaises(peer_bridge.PeerError) as refused:
+                        fixture.store.shared.send(fixture.credential,target['agent_id'],target['identity_revision'],'Fictional question',uid())
+                self.assertNotIn('Retry the same selection',str(refused.exception))
+        finally:
+            try:fixture.tearDown()
+            finally:fixture.doCleanups()
 
 
 if __name__ == '__main__':

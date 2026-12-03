@@ -9,6 +9,7 @@ read; only its existence is checked, on every publish, so restoring an old file 
 changing.
 """
 import json
+import hashlib
 import os
 import re
 import stat
@@ -61,12 +62,13 @@ def summary_reference(record, folder, ident):
 
 
 class _Head:
-    __slots__ = ('token', 'offset', 'carry', 'records', 'phase', 'after', 'boundary', 'result', 'predecessor')
+    __slots__ = ('token', 'offset', 'carry', 'records', 'phase', 'after', 'boundary', 'result', 'predecessor', 'digest', 'eof')
 
     def __init__(self, token):
         self.token, self.offset, self.carry, self.records = token, 0, b'', 0
         self.phase, self.after, self.boundary = 'start', 0, None
         self.result, self.predecessor = 'pending', None
+        self.digest, self.eof = hashlib.sha256(), False
 
 
 def _classify(head, record, ident, folder):
@@ -102,6 +104,7 @@ class Continuations:
     def __init__(self, opener):
         self._open = opener                            # path -> (fd, stat): the directory's safe open
         self._heads = {}
+        self._checks = {}
         self._lock = threading.Lock()
 
     def advance(self, path, ident, budget, more=lambda: True):
@@ -117,7 +120,8 @@ class Continuations:
             return budget
         try:
             token = (st.st_dev, st.st_ino)
-            if head is None or head.token != token or st.st_size < head.offset + len(head.carry):
+            if (head is None or head.token != token or st.st_size < head.offset + len(head.carry)
+                    or head.eof and st.st_size != head.offset):
                 head = _Head(token)
             if head.result == 'pending':
                 budget = self._read(fd, st, head, ident, os.path.dirname(path), budget, more)
@@ -150,6 +154,7 @@ class Continuations:
             head.carry = data[end + 1:]
             for line in data[:end].split(b'\n'):
                 head.offset += len(line) + 1
+                head.digest.update(line + b'\n')
                 head.records += 1
                 try:
                     record = json.loads(line)
@@ -159,9 +164,53 @@ class Continuations:
                 _classify(head, record, ident, folder)
                 if head.result != 'pending' or head.records >= HEAD_RECORDS:
                     break
+        if head.result == 'pending' and head.phase == 'start' and not head.carry and head.offset == st.st_size:
+            head.result, head.eof = 'none', True
         if head.result != 'pending':
             head.carry = b''
         return budget
+
+    def proof(self, path):
+        """The exact consumed prefix; only an undecided EOF also depends on the file ending there."""
+        with self._lock:
+            head = self._heads.get(path)
+            if head is None or head.result == 'pending':
+                return None
+            return head.token, head.offset, head.digest.digest(), head.eof
+
+    def verify(self, path, proof, budget, more=lambda: True):
+        """Fresh bounded prefix validation. None means more budget is needed, False means changed/unreadable."""
+        token, length, digest, eof = proof
+        try:
+            fd, st = self._open(path)
+        except OSError:
+            return budget, False
+        try:
+            if (st.st_dev, st.st_ino) != token or st.st_size < length or eof and st.st_size != length:
+                self._checks.pop(path, None)
+                return budget, False
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            previous = self._checks.get(path)
+            offset, found = (previous[2], previous[3]) if previous and previous[:2] == (proof, stamp) else (0, hashlib.sha256())
+            os.lseek(fd, offset, os.SEEK_SET)
+            while offset < length and budget > 0 and more():
+                raw = os.read(fd, min(READ_STEP, length - offset, budget))
+                if not raw:
+                    self._checks.pop(path, None)
+                    return budget, False
+                found.update(raw); offset += len(raw); budget -= len(raw)
+            after = os.fstat(fd)
+            if offset < length:
+                after_stamp = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                if after_stamp == stamp:
+                    self._checks[path] = (proof, stamp, offset, found)
+                else:
+                    self._checks.pop(path, None)
+                return budget, None
+            self._checks.pop(path, None)
+            return budget, (found.digest() == digest and after.st_size >= length and (not eof or after.st_size == length))
+        finally:
+            os.close(fd)
 
     def retain(self, paths):
         with self._lock:

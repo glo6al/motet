@@ -886,9 +886,19 @@ class ChatDirectory:
         # Name matching needs every Claude candidate, including unavailable ones.
         # The Codex title index and Codex parser errors cannot affect that set.
         reasons = sorted(self._claude_name_errors)
-        for state in self._files.values():
+        for path, state in self._files.items():
             if state.get('provider') != 'claude':
                 continue
+            if state['size'] == 0:
+                try:
+                    fd, current = _open(self.claude_root, path)
+                    os.close(fd)
+                    unchanged = current.st_size == 0 and (current.st_dev, current.st_ino) == state['token']
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    reasons.append('An empty Claude transcript changed during discovery; retry later.')
+                    break
             if state['uncertain'] or not state['done'] or state['pending'] or state['skip'] or state.get('partial'):
                 reasons.append('Some Claude metadata is incomplete or unverifiable; name uniqueness cannot be confirmed.')
                 break
@@ -897,7 +907,7 @@ class ChatDirectory:
                 project = metadata.get('project')
                 # A named chat with no usable project cannot be placed in or out
                 # of this search. A fully read, untitled history has no name match.
-                if state['size'] == 0 or (_text(metadata.get('name'), MAX_TITLE)
+                if (_text(metadata.get('name'), MAX_TITLE)
                         and (not _text(project, 4096) or not os.path.isabs(project))):
                     reasons.append('Some Claude chats cannot yet be placed in a name search.')
                     break
@@ -962,7 +972,7 @@ class ChatDirectory:
 
     def _claude_folder_heads(self, path, ident):
         """Reuse bounded head parsing, but check every sibling's current file version before trusting it."""
-        if not self._claude_pinned_lock.acquire(blocking=False):
+        if not self._claude_pinned_lock.acquire(timeout=self.max_scan_seconds):
             raise DirectoryError(409, 'Claude continuation verification is busy. Retry the same selection.')
         try:
             folder = os.path.dirname(path)
@@ -979,7 +989,7 @@ class ChatDirectory:
                             if _link(item) or not item.is_file(follow_symlinks=False):
                                 raise DirectoryError(409, 'A Claude continuation head is unreadable.')
                             st = item.stat(follow_symlinks=False)
-                            found[item.path] = (item.name[:-6], (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                            found[item.path] = (item.name[:-6], (st.st_dev, st.st_ino), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                 except OSError:
                     raise DirectoryError(409, 'The selected Claude folder is unreadable.') from None
                 return found
@@ -993,37 +1003,55 @@ class ChatDirectory:
             if len(self._claude_pinned_passes) + sum(p not in self._claude_pinned_passes for p in paths) > self.max_entries:
                 self._claude_pinned_passes.clear()
             budget, reads, pending = self.max_bytes, 0, False
-            for sibling, (native, observed) in sorted(paths.items()):
+            checks = []
+            for sibling, observed_file in sorted(paths.items()):
+                native, observed, size = observed_file[:3]
                 if time.monotonic() >= deadline:
                     raise DirectoryError(409, 'Selected chat folder could not be verified within the continuation work limit.')
-                try:
-                    fd, st = _open(self.claude_root, sibling)
-                    os.close(fd)
-                except OSError:
-                    self._claude_pinned_passes.pop(sibling, None)
-                    raise DirectoryError(409, 'A Claude continuation head is unreadable.') from None
-                version = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                if version != observed:
-                    self._claude_pinned_passes.pop(sibling, None)
-                    raise DirectoryError(409, 'A Claude continuation head changed during verification.')
                 cached = self._claude_pinned_passes.get(sibling)
-                if cached is None or cached[0] != version:
-                    cached = (version, continued_chats.Continuations(lambda p: _open(self.claude_root, p)))
+                if cached is None or cached['identity'] != observed:
+                    cached = dict(identity=observed, heads=continued_chats.Continuations(lambda p: _open(self.claude_root, p)),
+                                  verified_stamp=None, parsed_stamp=None)
                     self._claude_pinned_passes[sibling] = cached
-                heads = cached[1]
-                state = heads.state(sibling)
-                if state is None or state[0] == 'pending':
-                    if reads < self.max_files and budget > 0:
-                        budget = heads.advance(sibling, native, budget, lambda: time.monotonic() < deadline)
-                        reads += 1
-                    state = heads.state(sibling)
-                if state is None or state[0] == 'pending':
+                heads = cached['heads']
+                previous = heads.proof(sibling)
+                if previous is None and cached['parsed_stamp'] is not None and cached['parsed_stamp'] != observed_file[2:]:
+                    heads = cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                if (previous is None or previous[3] and previous[1] != size) and reads < self.max_files and budget > 0:
+                    budget = heads.advance(sibling, native, budget, lambda: time.monotonic() < deadline)
+                    cached['parsed_stamp'] = observed_file[2:]
+                    reads += 1
+                state, proof = heads.state(sibling), heads.proof(sibling)
+                if proof is None:
                     pending = True
-                elif state[0] == 'linked' and state[1] == ident:
-                    raise DirectoryError(409, continued_chats.CONTINUED)
+                else:
+                    checks.append((sibling, heads, state, proof))
             current = siblings()
-            if current != paths or pending:
+            if {p:v[:2] for p,v in current.items()} != {p:v[:2] for p,v in paths.items()}:
+                raise DirectoryError(409, 'Claude continuation heads changed. Retry the same selection.')
+            linked = False
+            for sibling, heads, state, proof in checks:
+                if time.monotonic() >= deadline:
+                    raise DirectoryError(409, 'Claude continuation verification reached its work limit. Retry the same selection.')
+                cached = self._claude_pinned_passes[sibling]
+                if proof[0] != current[sibling][1]:
+                    valid = False
+                elif cached['verified_stamp'] == current[sibling][2:]:
+                    valid = True
+                else:
+                    budget, valid = heads.verify(sibling, proof, budget, lambda: time.monotonic() < deadline)
+                if valid is False:
+                    self._claude_pinned_passes.pop(sibling, None)
+                if valid is not True:
+                    pending = True
+                else:
+                    cached['verified_stamp'] = current[sibling][2:]
+                    if state[0] == 'linked' and state[1] == ident:
+                        linked = True
+            if pending:
                 raise DirectoryError(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
+            if linked:
+                raise DirectoryError(409, continued_chats.CONTINUED)
         finally:
             self._claude_pinned_lock.release()
 

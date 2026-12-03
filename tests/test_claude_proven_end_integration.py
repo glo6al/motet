@@ -61,14 +61,8 @@ class ClaudeProvenEndIntegration(unittest.TestCase):
         server.AGENTS[sibling] = dict(runtime='Claude', name='Fictional sibling', cwd=self.project)
         transcripts = self.base / 'claude-projects' / 'fictional'; transcripts.mkdir(parents=True)
         for native, name in ((self.sid, 'Fictional target'), (sibling_native, 'Fictional sibling')):
-            records = (
-                dict(type='custom-title', customTitle=name, sessionId=native, cwd=self.project),
-                # A title alone leaves the continuation head unfinished. These
-                # fixtures are existing chats with an ordinary first turn.
-                dict(type='user', sessionId=native, cwd=self.project,
-                     message=dict(role='user', content='Fictional first turn.')),
-            )
-            (transcripts / (native + '.jsonl')).write_text(''.join(json.dumps(record) + '\n' for record in records))
+            (transcripts / (native + '.jsonl')).write_text(json.dumps(dict(
+                type='custom-title', customTitle=name, sessionId=native, cwd=self.project)) + '\n')
         codex = self.base / 'codex'; (codex / 'sessions').mkdir(parents=True)
         directory = chat_directory.ChatDirectory(str(codex), str(transcripts.parent),
             policy={'providers': ['claude'], 'history_days': 'all'}, cache_seconds=0,
