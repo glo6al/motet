@@ -3519,7 +3519,7 @@ def officer_message_target(name, cue=False):
     Only a cue (a relayed question) skips same-name chats that can't receive;
     steering and interrupting keep the question about which chat to use.
     """
-    from chat_directory import DirectoryError
+    from chat_directory import DirectoryError, DISCOVERY_PENDING, NAME_DISCOVERY_INCOMPLETE, name_discovery_refusal
     from peer_bridge import PeerError
     name = name.strip()
     # One snapshot of continued chats for this whole resolution, stage and directory alike.
@@ -3531,6 +3531,8 @@ def officer_message_target(name, cue=False):
         agents = dict(AGENTS)
     if name in agents:
         return name, None, None
+    exact_id = name[:2] in ('x:', 'c:') and valid_uuid(name[2:])
+    lookup_key = 'agent_id' if exact_id else 'name'
     low = name.casefold()
     eligible = {}
     for aid, agent in agents.items():
@@ -3544,21 +3546,23 @@ def officer_message_target(name, cue=False):
     matches = {aid: dict(agent_id=aid, name=a.get('name', aid), provider=a.get('runtime', ''),
                          project_label=os.path.basename(str(a.get('cwd') or '').rstrip('/\\')),
                          last_seen=None)
-               for aid, a in eligible.items() if str(a.get('name', '')).casefold() == low}
+               for aid, a in eligible.items() if not exact_id and str(a.get('name', '')).casefold() == low}
     shared = getattr(MESSAGING, 'shared', None)
-    directory_complete = True
+    discovery_refusal = None
     if shared is not None:
         try:
             shared.ensure_directory()
             if shared.directory is not None:
                 cursor = None
                 while True:
-                    page = shared.directory.list_agents(query=None if name[:2] in ('x:', 'c:') else name, cursor=cursor)
-                    directory_complete = directory_complete and page.get('directory', {}).get('complete') is True
+                    page = shared.directory.list_agents(query=None if exact_id else name, cursor=cursor)
+                    status = page.get('directory', {})
+                    if status.get('complete') is not True and discovery_refusal != NAME_DISCOVERY_INCOMPLETE:
+                        discovery_refusal = name_discovery_refusal(status)
                     for row in page['agents']:
                         if row['agent_id'] in agents and row['agent_id'] not in eligible or row['agent_id'] in continued:
                             continue
-                        if row['agent_id'] == name or row['name'].casefold() == low:
+                        if row[lookup_key].casefold() == low:
                             matches[row['agent_id']] = row
                     cursor = page.get('next_cursor')
                     if not cursor:
@@ -3566,28 +3570,25 @@ def officer_message_target(name, cue=False):
         except (DirectoryError, PeerError, OSError, ValueError):
             if continuation_snapshot() != continued:
                 # A continued chat was published while the directory was read (its page cursor went stale).
-                return None, None, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.'
-            stage = officer_find(name, continued)
-            if stage and all(aid in agents for aid in matches):
-                return stage, None, None
-            return None, None, 'The chat directory could not be checked; nothing was sent.'
+                return None, None, DISCOVERY_PENDING
+            return None, None, NAME_DISCOVERY_INCOMPLETE
         if continuation_snapshot() != continued:
             # The listing published a continued chat after this resolution began: it read one snapshot, so it starts
             # again rather than mix two.
-            return None, None, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.'
-    if cue and len(matches) > 1 and directory_complete:
+            return None, None, DISCOVERY_PENDING
+    if discovery_refusal and (not exact_id or not matches):
+        return None, None, discovery_refusal
+    if cue and len(matches) > 1:
         # A same-name chat that can't receive is not a real choice. Stage agents stay.
-        # An incomplete directory may still hide another chat, so it keeps the question.
         receivable = {aid: row for aid, row in matches.items()
                       if aid in eligible or row.get('capability') != 'unavailable'}
         if receivable and any(aid in newest and aid not in receivable for aid in matches):
             # A continued chat that can't receive now is still the chat the owner may mean: never pick another.
-            return None, None, (name[:120] + " can't take messages right now, and another chat has the same name. "
-                                'Nothing was sent.')
+            return None, None, "The selected chat can't receive messages and another chat has the same name, so nothing was sent."
         if not receivable:
             # Not one of them can receive: say so plainly, for the most recently active, with no chat IDs.
             latest = max(matches.values(), key=lambda row: row.get('last_seen') if type(row.get('last_seen')) in (int, float) else 0)
-            return None, None, directory_owner_unavailable(dict(latest, name=name[:120]))
+            return None, None, directory_owner_unavailable(latest)
         matches = receivable
     if len(matches) > 1:
         choices = []
@@ -3608,10 +3609,10 @@ def officer_message_target(name, cue=False):
     if matches:
         aid, row = next(iter(matches.items()))
         return aid, row.get('identity_revision') if aid not in agents else None, None
+    if exact_id:
+        return None, None, None
     # Keep the stage's existing unique-prefix behavior.
     stage = officer_find(name, continued)
-    if not stage and not directory_complete:
-        return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
     if not stage:
         names = [str(a.get('name') or '') for a in eligible.values()]
         # Only an unresolved name needs the unfiltered list; keep exact routing unchanged.
@@ -3620,15 +3621,16 @@ def officer_message_target(name, cue=False):
                 cursor = None
                 while True:
                     page = shared.directory.list_agents(query=None, cursor=cursor)
-                    if page.get('directory', {}).get('complete') is not True:
-                        return None, None, 'Motet is still loading the list of chats; try again in a minute; nothing was sent.'
+                    status = page.get('directory', {})
+                    if status.get('complete') is not True:
+                        return None, None, name_discovery_refusal(status)
                     names.extend(row['name'] for row in page['agents']
                                  if row['agent_id'] not in agents or row['agent_id'] in eligible)
                     cursor = page.get('next_cursor')
                     if not cursor:
                         break
             except (DirectoryError, PeerError, OSError, ValueError):
-                return None, None, 'The chat directory could not be checked; nothing was sent.'
+                return None, None, NAME_DISCOVERY_INCOMPLETE
 
         def embedded(short, long):
             return re.search(r'(?<!\w)' + re.escape(short) + r'(?!\w)', long) is not None
@@ -4823,11 +4825,7 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
         # This exact subclass guarantees the ordinary queue insert was not attempted.
         out = {'error': str(e), 'delivery': 'not_submitted', 'request_id': request_id}
         if isinstance(decision, dict) and decision.get('kind') == 'relay':
-            agent = decision['agent']
-            with LOCK:
-                name = str(AGENTS.get(agent, {}).get('name') or agent)[:120]
-            out.update(agent=agent, error='Motet could not send your message to ' + name +
-                       '. Nothing was sent. It could not check the message queue.')
+            out['agent'] = decision['agent']
         return out
     except MessagingError as e:
         return {'error': str(e)}
@@ -7588,15 +7586,14 @@ def shared_directory_snapshot(store):
         for entry in entries:
             aid = entry['agent']
             item = active.get(aid)
-            veto = aid in active and (not claude_mod.local_parent(aid, item)
-                                      or not claude_mod.within_project(item.get('cwd'), entry['project']))
-            peer_ready = not veto and store.mods.peer_ready(entry)
-            result[aid] = dict(capability='reachable' if peer_ready else 'unavailable',
-                               reason='' if peer_ready else 'Agent receiving requires explicit Motet setup and a compatible live official plugin in this exact Claude chat.',
+            cause = store.mods.readiness_cause(aid, entry, item, peer=True)
+            result[aid] = dict(capability='reachable' if not cause else 'unavailable', readiness_cause=cause,
+                               reason=claude_mod.readiness_refusal(cause),
                                supported_transport='claude_mod', mod_enrollment=entry['id'], project=entry['project'])
     # MCP channels follow the current native conversation after an in-process
     # switch. Descriptor identity and a listening socket cannot prove targeting.
-    result['__claude_transport__'] = {'capability': 'unavailable', 'reason': claude_mod.PEER_UNAVAILABLE}
+    result['__claude_transport__'] = {'capability': 'unavailable', 'reason': claude_mod.readiness_refusal('unverified'),
+                                    'readiness_cause': 'unverified'}
     return result
 
 
@@ -7608,7 +7605,8 @@ def configure_shared_directory(store, home):
         # Without it the bridge has no directory; owner messaging to Claude chats on the stage is unaffected.
         return
     def factory(policy):
-        live = {'snapshot': {'__claude_transport__': {'capability': 'unavailable', 'reason': claude_mod.PEER_UNAVAILABLE}}}
+        live = {'snapshot': {'__claude_transport__': {'capability': 'unavailable', 'readiness_cause': 'unverified',
+                                                     'reason': claude_mod.readiness_refusal('unverified')}}}
         def capture():
             while not store.stop.is_set():
                 live['snapshot'] = shared_directory_snapshot(store)

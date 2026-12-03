@@ -676,8 +676,8 @@ class DirectoryMessagingTests(unittest.TestCase):
         cases = (
             ('No compatible live Claude channel is connected.', "because its chat isn't open and running."),
             ('Chat is not set up for Motet messages.', "because it isn't set up for Motet messages."),
-            ('Chat metadata scan is incomplete; identity is not verified.', 'because Motet has not checked its identity yet; try again in a minute.'),
-            ('Claude parent metadata identity or uniqueness is not verified.', 'because Motet has not checked its identity yet; try again in a minute.'),
+            ('Chat metadata scan is incomplete; identity is not verified.', 'because Motet could not verify its identity.'),
+            ('Claude parent metadata identity or uniqueness is not verified.', 'because Motet could not verify its identity.'),
             ('Chat is archived.', 'because its chat is archived.'),
             ('Chat is not eligible.', "because this chat isn't eligible for Motet messages."),
             ('Internal detail with a private path.', None),
@@ -685,9 +685,9 @@ class DirectoryMessagingTests(unittest.TestCase):
         for reason, detail in cases:
             with self.subTest(reason=reason), patch.object(self.store.shared, '_preflight') as preflight:
                 self.target.update(capability='unavailable', reason=reason)
-                with self.assertRaises(m.MessagingError) as caught:
+                with self.assertRaises(m.MessageNotSubmitted) as caught:
                     self.store.directory_owner_target(self.agent, 'b' * 64)
-                expected = "Aster can't take messages right now" + (' ' + detail if detail else '.') + ' Nothing was sent.'
+                expected = ("Aster can't take messages right now" + (' ' + detail if detail else '')).rstrip('.') + ', so nothing was sent.'
                 self.assertEqual(str(caught.exception), expected)
                 self.assertEqual(caught.exception.status, 409)
                 self.assertEqual(self.target['reason'], reason)
@@ -1092,7 +1092,7 @@ class CodexOffMac(unittest.TestCase):
                 with self.assertRaises(m.MessagingError) as refused:
                     self.store.submit(self.codex, 'A fictional question.', str(uuid.uuid4()), self.agents)
                 self.assertEqual((refused.exception.status, str(refused.exception)),
-                                 (503, 'Messaging Codex needs the Codex desktop app on a Mac for now.'))
+                                 (503, 'Messaging Codex needs the Codex desktop app on a Mac for now, so nothing was sent.'))
 
     def test_codex_controls_are_refused_before_any_read_or_save(self):
         for platform in ('linux', 'win32'):
@@ -1175,7 +1175,8 @@ class CodexOffMac(unittest.TestCase):
             self.store.codex_available, self.store.reason = self.store.probe()
         capability = self.store.owner_capabilities(self.claude, self.agents)
         self.assertEqual(capability['claude_setup']['state'], 'setup_needed')
-        self.assertEqual(capability['actions']['queue']['reason'], 'Set up Claude once in Motet to connect eligible local chats.')
+        self.assertEqual(capability['actions']['queue']['reason'],
+                         "Motet couldn't verify the selected chat's connection, so nothing was sent.")
         self.assertEqual(capability['actions']['steer']['reason'], 'Live controls support local parent Codex desktop chats only.')
 
     def test_mac_reason_is_unchanged(self):

@@ -179,8 +179,9 @@ class ClaudeChannelTests(unittest.TestCase):
         self.write_manifest()
         facts = server.shared_directory_snapshot(self.store)
         self.assertEqual(facts['__claude_transport__']['capability'], 'unavailable')
-        self.assertIn('official plugin', facts['__claude_transport__']['reason'])
-        self.assertNotIn('identity can change', facts['__claude_transport__']['reason'])
+        self.assertEqual(facts['__claude_transport__']['readiness_cause'], 'unverified')
+        self.assertEqual(facts['__claude_transport__']['reason'],
+                         "Motet couldn't verify the selected chat's connection, so nothing was sent.")
         sender = peer_bridge.enroll(self.store.db, 'Legacy sender', 'codex', str(uuid.uuid4()), self.base, {})
         recipient = peer_bridge.enroll(self.store.db, 'Claude', 'claude', self.sid, self.base,
             {'instance_id': self.instance}, binding='launch')
@@ -198,8 +199,8 @@ class ClaudeChannelTests(unittest.TestCase):
         with self.assertRaises(peer_bridge.PeerError) as rejected:
             self.store.shared.send(auth, self.agent, 'a'*64, 'peer payload', str(uuid.uuid4()))
         self.assertEqual(rejected.exception.status, 409)
-        self.assertIn('official Motet plugin', str(rejected.exception))
-        self.assertIn('native conversation identity', str(rejected.exception))
+        self.assertIn("couldn't verify the selected chat's connection", str(rejected.exception))
+        self.assertIn('nothing was sent', str(rejected.exception))
         self.assertEqual(self.calls, [])
 
     def test_reserved_peer_send_fails_without_network_and_prior_peer_reply_still_polls(self):

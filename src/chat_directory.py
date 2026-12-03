@@ -23,6 +23,15 @@ MAX_LINE = 262144
 _SKIP_STRING = re.compile(rb'["\\\n]')
 MAX_TITLE = 240
 MAX_TIMESTAMP = 253402300799
+DISCOVERY_PENDING = 'Motet is still finding chats, so nothing was sent.'
+NAME_DISCOVERY_INCOMPLETE = "Motet couldn't check every chat, so it can't confirm the name is unique."
+_WALK_PENDING = 'Metadata discovery is still in progress; retry later without polling.'
+_CLAUDE_WALK_PENDING = 'Claude metadata discovery is still in progress; retry later without polling.'
+_INDEX_PENDING = 'Codex title metadata is still incomplete; retry later without polling.'
+_INDEX_CONFIRMING = 'Chat titles changed during discovery; a confirmation pass is pending. Retry later without polling.'
+_EMPTY_CHAT_CHANGED = 'An empty Claude transcript changed during discovery; retry later.'
+_DISCOVERY_PROGRESS = frozenset((_WALK_PENDING, _CLAUDE_WALK_PENDING, _INDEX_PENDING,
+                                _INDEX_CONFIRMING, _EMPTY_CHAT_CHANGED))
 PUBLIC = ('agent_id', 'native_id', 'provider', 'name', 'project_id', 'project_label',
           'last_seen', 'capability', 'reason', 'identity_revision', 'supported_transport')
 
@@ -43,6 +52,13 @@ class DirectoryError(Exception):
 
 class ContinuationCheckDeferred(DirectoryError):
     """The current pass could not decide the pin and may be retried."""
+
+
+def name_discovery_refusal(status):
+    reasons = status.get('reasons', ())
+    if reasons and all(reason in _DISCOVERY_PROGRESS for reason in reasons):
+        return DISCOVERY_PENDING
+    return NAME_DISCOVERY_INCOMPLETE
 
 
 def _uuid(value):
@@ -262,7 +278,7 @@ class ChatDirectory:
         self.work_pending = True
         self._refreshed = self.now()
         self._last_attempt = None
-        self._reasons = ['Metadata discovery is still in progress; retry later without polling.']
+        self._reasons = [_WALK_PENDING]
         self._published_status = {'complete': False, 'reasons': list(self._reasons), 'refreshed_at': self._refreshed}
         self._published_claude_status = dict(self._published_status)
 
@@ -381,9 +397,16 @@ class ChatDirectory:
         if not isinstance(agent_id, str) or not agent_id.startswith('c:') or not _uuid(agent_id[2:]):
             raise DirectoryError(409, 'Claude metadata identity is not verified.')
         ident = agent_id[2:]
-        paths = self._claude_candidates(ident)
-        if len(paths) != 1:
-            raise DirectoryError(409, 'Claude identity coverage is incomplete or ambiguous.')
+        with self.lock:
+            if self._claude_errors:
+                raise DirectoryError(409, "Motet couldn't verify the selected chat's identity, so nothing was sent.")
+            if not self._claude_covered:
+                raise DirectoryError(409, DISCOVERY_PENDING)
+            paths = self._claude_candidates(ident)
+        if not paths:
+            raise DirectoryError(409, "Motet couldn't find the selected chat, so nothing was sent.")
+        if len(paths) > 1:
+            raise DirectoryError(409, 'The selected chat identity is ambiguous, so nothing was sent.')
         path = next(iter(paths))
         with self._file_lock(path):
             # Reuse completed identity parsing only for a cold selected cache. The
@@ -397,6 +420,12 @@ class ChatDirectory:
             # Progress for this selected path cannot depend on broad provider traversal.
             _, done = self._read_chat_locked('claude', path, ident, self.max_bytes, self._claude_selected, True)
             state = self._claude_selected.get(path)
+            if (state and broad and broad.get('stamp') == state.get('stamp')
+                    and any(broad.get(k) for k in ('invalid', 'uncertain', 'skip'))):
+                raise DirectoryError(409, 'Claude parent metadata is unverified; this chat is unavailable.')
+            if state and not any(state.get(k) for k in ('invalid', 'uncertain', 'skip')) and (
+                    not done or not state.get('done') or state.get('partial') or state.get('pending')):
+                raise DirectoryError(409, DISCOVERY_PENDING)
             if (not done or not state or not state.get('done') or state.get('invalid') or state.get('uncertain')
                     or state.get('partial') or state.get('pending') or state.get('skip') or not state.get('native_id_verified')):
                 raise DirectoryError(409, 'Claude parent metadata is incomplete or unverified.')
@@ -631,6 +660,7 @@ class ChatDirectory:
         fallback = '__codex_transport__' if provider == 'codex' else '__claude_transport__'
         facts = live.get(aid, live.get(fallback, {}))
         facts = facts if isinstance(facts, dict) else {}
+        readiness_cause = facts.get('readiness_cause', 'unverified')
         capability = facts.get('capability')
         if capability not in ('reachable', 'unverified', 'unavailable'):
             capability = 'unverified' if provider == 'codex' else 'unavailable'
@@ -639,21 +669,27 @@ class ChatDirectory:
             reason = ('Native transport has not been verified for this chat.' if provider == 'codex'
                       else 'No compatible live Claude channel is connected.')
         if s['uncertain']:
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Chat contains unverifiable metadata; identity and exact name cannot be confirmed.'
         elif not s['done'] or s['pending'] or s['skip'] or s.get('partial'):
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Chat metadata scan is incomplete; identity is not verified.'
         if provider == 'codex' and self._index and self._index['uncertain']:
             capability, reason = 'unavailable', 'Codex title metadata is unverifiable; exact name and revision cannot be confirmed.'
         mod_transport = provider == 'claude' and facts.get('supported_transport') == 'claude_mod'
         if mod_transport and (not s.get('native_id_verified') or self._claude_candidates(ident) != {path}):
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Claude parent metadata identity or uniqueness is not verified.'
         enrollment = facts.get('mod_enrollment') if mod_transport else None
         instance = facts.get('instance_id') if provider == 'claude' and not mod_transport else None
-        if mod_transport and capability == 'reachable' and not _uuid(enrollment):
+        if mod_transport and not _uuid(enrollment):
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Claude official plugin enrollment is not verified.'
         if provider == 'claude' and not mod_transport and capability == 'reachable' and not _uuid(instance):
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Claude channel instance identity is not verified.'
-        if provider == 'claude' and capability == 'reachable' and facts.get('project') != project:
+        if provider == 'claude' and (capability == 'reachable' or mod_transport) and facts.get('project') != project:
+            readiness_cause = 'identity_unverified'
             capability, reason = 'unavailable', 'Claude channel project does not match the selected chat.'
         identity = {'path': path, 'device': s['token'][0], 'inode': s['token'][1]}
         if _uuid(instance):
@@ -676,6 +712,8 @@ class ChatDirectory:
         if (provider == 'codex' and aid not in live and facts.get('outside_room') is True
                 and capability == 'unverified' and reason == facts.get('reason')):
             result['outside_room'] = True
+        if provider == 'claude':
+            result['readiness_cause'] = readiness_cause
         if _timestamp(s['last_seen']):
             result['last_seen'] = s['last_seen']
         return result
@@ -857,25 +895,26 @@ class ChatDirectory:
             if not index_done:
                 if self._index and self._index['uncertain']:
                     reasons.append('1 Codex title index contains unverifiable records; exact names and revisions cannot be confirmed.')
-                else:
-                    reasons.append('Codex title metadata is still incomplete; retry later without polling.')
+                elif self._index and self._index['offset'] < self._index['observed_size']:
+                    reasons.append(_INDEX_PENDING)
+                elif not self._scan_errors:
+                    reasons.append('Codex title metadata could not be verified.')
             if not finished and (not self._complete or self._pass_dirty):
-                reasons.append('Metadata discovery is still in progress; retry later without polling.')
+                reasons.append(_WALK_PENDING)
             unverifiable = sum(bool(s['uncertain']) for s in self._files.values())
             if unverifiable:
                 # A later valid title cannot establish what an unreadable record
                 # said about another title, native identity or initial project.
                 reasons.append(str(unverifiable) + ' chat metadata file(s) contain unverifiable records or exceed safe parsing bounds; name uniqueness cannot be confirmed.')
-            elif not metadata_complete:
-                reasons.append('Some chat metadata is still incomplete; retry later without polling.')
+            elif any(s['done'] and (s['pending'] or s['skip'] or s.get('partial')) for s in self._files.values()):
+                reasons.append('Some chat metadata could not be verified.')
             if confirmation_pending:
-                reasons.append('Chat titles changed during discovery; a confirmation pass is pending. Retry later without polling.')
+                reasons.append(_INDEX_CONFIRMING)
             self._update_claude_completeness(finished)
             safe = index_done and metadata_complete and not self._scan_errors and not self._walk_errors
             if 'claude' in self.policy['providers'] and not self._claude_complete:
                 safe = False
-                if not reasons:
-                    reasons.extend(self._claude_reasons)
+                reasons.extend(reason for reason in self._claude_reasons if reason not in reasons)
             self._complete = safe and not confirmation_pending and (finished or self._complete and not self._pass_dirty)
             if self._complete:
                 reasons = []
@@ -900,14 +939,15 @@ class ChatDirectory:
                     os.close(fd)
                     unchanged = current.st_size == 0 and (current.st_dev, current.st_ino) == state['token']
                 except OSError:
-                    unchanged = False
-                if not unchanged:
-                    reasons.append('An empty Claude transcript changed during discovery; retry later.')
+                    reasons.append('Some Claude metadata files could not be read safely.')
                     break
-            if state['uncertain'] or not state['done'] or state['pending'] or state['skip'] or state.get('partial'):
-                reasons.append('Some Claude metadata is incomplete or unverifiable; name uniqueness cannot be confirmed.')
+                if not unchanged:
+                    if _EMPTY_CHAT_CHANGED not in reasons:
+                        reasons.append(_EMPTY_CHAT_CHANGED)
+            if state['uncertain'] or state['done'] and (state['pending'] or state['skip'] or state.get('partial')):
+                reasons.append('Some Claude metadata is unverifiable; name uniqueness cannot be confirmed.')
                 break
-            if not state['invalid']:
+            if not state['invalid'] and state['done']:
                 metadata = state['meta']
                 project = metadata.get('project')
                 # A named chat with no usable project cannot be placed in or out
@@ -917,7 +957,7 @@ class ChatDirectory:
                     reasons.append('Some Claude chats cannot yet be placed in a name search.')
                     break
         if not finished and (not self._claude_complete or self._claude_pass_dirty):
-            reasons.append('Claude metadata discovery is still in progress; retry later without polling.')
+            reasons.append(_CLAUDE_WALK_PENDING)
         self._claude_complete = not reasons
         self._claude_reasons = reasons
 
@@ -978,14 +1018,14 @@ class ChatDirectory:
     def _claude_folder_heads(self, path, ident):
         """Reuse bounded head parsing, but check every sibling's current file version before trusting it."""
         if not self._claude_pinned_lock.acquire(timeout=self.max_scan_seconds):
-            raise ContinuationCheckDeferred(409, 'Claude continuation verification is busy. Retry the same selection.')
+            raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
         try:
             folder = os.path.dirname(path)
             deadline = time.monotonic() + self.max_scan_seconds
 
             def check_time():
                 if time.monotonic() >= deadline:
-                    raise ContinuationCheckDeferred(409, 'Claude continuation verification reached its work limit. Retry the same selection.')
+                    raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
 
             def siblings():
                 found = {}
@@ -1016,7 +1056,9 @@ class ChatDirectory:
                 return found
             with self.lock:
                 if not self._claude_covered or self._claude_errors:
-                    raise DirectoryError(409, 'Claude filename coverage is incomplete.')
+                    if self._claude_errors:
+                        raise DirectoryError(409, "Motet couldn't verify the selected chat's identity, so nothing was sent.")
+                    raise DirectoryError(409, DISCOVERY_PENDING)
             paths = siblings()
             if len(paths) > self.max_entries:
                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification limit.')
@@ -1048,7 +1090,7 @@ class ChatDirectory:
                     checks.append((sibling, heads, state, proof))
             current = siblings()
             if {p:v[:2] for p,v in current.items()} != {p:v[:2] for p,v in paths.items()}:
-                raise ContinuationCheckDeferred(409, 'Claude continuation heads changed. Retry the same selection.')
+                raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
             linked = False
             for sibling, heads, state, proof in checks:
                 check_time()
@@ -1068,7 +1110,7 @@ class ChatDirectory:
                     if state[0] == 'linked' and state[1] == ident:
                         linked = True
             if pending:
-                raise ContinuationCheckDeferred(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
+                raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
             if linked:
                 raise DirectoryError(409, continued_chats.CONTINUED)
         finally:
@@ -1076,10 +1118,7 @@ class ChatDirectory:
 
     def _resolve_claude(self, agent_id, identity_revision, require_reachable):
         # Filename coverage and a selected read, independent of broad publication and the Codex title index.
-        try:
-            proof = self.claude_metadata(agent_id, None)
-        except DirectoryError as error:
-            raise DirectoryError(error.status, 'Selected chat is unavailable: ' + str(error)) from None
+        proof = self.claude_metadata(agent_id, None)
         path = proof['identity']['path']
         self._claude_folder_heads(path, agent_id[2:])
         with self.lock:
@@ -1092,8 +1131,9 @@ class ChatDirectory:
             if not fresh or fresh['identity_revision'] != identity_revision or not self.claude_proof_current(proof):
                 raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
             if require_reachable and fresh['capability'] != 'reachable':
-                reason = ('Not connected yet. Retry the same selection.' if fresh['supported_transport'] == 'claude_mod'
-                          else 'Selected chat is ' + fresh['capability'] + ': ' + fresh['reason'])
+                import claude_mod
+                reason = (fresh['reason'].rstrip('.') + ', so nothing was sent.' if fresh['readiness_cause'] == 'identity_unverified'
+                          else claude_mod.readiness_refusal(fresh['readiness_cause'], fresh['name']))
                 raise DirectoryError(409, reason)
             with self.lock:
                 old = self._entries.get(agent_id)

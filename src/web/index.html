@@ -6263,7 +6263,7 @@ async function cuSend(){
   if([...q].length>2000||q.includes('\0'))return fail('Message must contain 1–2000 characters and no null characters. Nothing was sent.');
   if(!DEMO&&(!KEY||claiming||locked))return fail('Unlock the stage before sending. Nothing was sent.');
   if(!DEMO&&!connected)return fail('Stage connection is offline. Nothing was sent.');
-  const unavailable=cuSendReason(id);if(unavailable){if(unavailable==='Checking messaging availability…')return;return fail(unavailable+' Nothing was sent.')}
+  const unavailable=cuSendReason(id);if(unavailable){if(unavailable==='Checking messaging availability…')return;return fail(/nothing was sent\.$/i.test(unavailable)?unavailable:unavailable+' Nothing was sent.')}
   const request_id=globalThis.crypto?.randomUUID?.();if(!request_id)return fail('This browser cannot create a secure request ID. Nothing was sent.');
   const r={request_id,agent:id,name:a.name||id,question:q,state:'sending',created:Date.now()/1000};
   CU.busy.add(id);OFM.records.set(request_id,r);ofMessagePaint(r);ofMessageSave();ofIn.value='';cuDraftSave();ofContextPaint();if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();
@@ -6273,9 +6273,7 @@ async function cuSend(){
     if(!res.ok){
       const error=(await res.text()).slice(0,1000)||'Message could not be accepted ('+res.status+').';
       let refused=null;
-      if(res.status===503){
-        try{const body=JSON.parse(error);if(body?.delivery==='not_submitted'&&typeof body.error==='string')refused=body}catch{}
-      }
+      try{const body=JSON.parse(error);if(body?.delivery==='not_submitted'&&typeof body.error==='string')refused=body}catch{}
       if(r.state==='sending'){
         r.state=refused?'not_sent':res.status>=500?'unknown':'failed';
         r.error=refused?refused.error:error;

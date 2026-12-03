@@ -1118,7 +1118,8 @@ class PinnedClaudeTests(unittest.TestCase):
             self.assertEqual(target['identity']['path'],path)
             self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
         self.live[aid]['capability']='unavailable'
-        with self.assertRaisesRegex(d.DirectoryError,'Not connected yet. Retry the same selection.'):
+        self.live[aid]['readiness_cause']='lease_absent'
+        with self.assertRaisesRegex(d.DirectoryError,"isn't connected to Motet, so nothing was sent and you can retry the same selection later"):
             directory.resolve(aid,revision)
         self.assertEqual(directory.resolve(aid,revision,False)['identity_revision'],revision)
 
@@ -1172,7 +1173,7 @@ class PinnedClaudeTests(unittest.TestCase):
         # A new same-folder transcript is checked even before the next filename coverage pass.
         sibling=uid();other=os.path.join(os.path.dirname(path),sibling+'.jsonl')
         with open(other,'w') as f:f.write('{"unfinished":')
-        with self.assertRaises(d.ContinuationCheckDeferred):directory.resolve(aid,revision)
+        with self.assertRaisesRegex(d.ContinuationCheckDeferred,'Motet is still finding chats'):directory.resolve(aid,revision)
         with open(other,'w') as f:f.write(json.dumps({'type':'user','sessionId':sibling,'message':{'content':'Ordinary'}})+'\n')
         self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
         with open(other,'w') as f:
@@ -1300,20 +1301,20 @@ class PinnedClaudePeerTests(unittest.TestCase):
             fixture.setup_global();target=fixture.target()
             with fixture.store.lock,fixture.store.db:
                 fixture.store.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0')
-            with self.assertRaisesRegex(peer_bridge.PeerError,'Not connected yet. Retry the same selection.'):
+            with self.assertRaisesRegex(peer_bridge.PeerError,"isn't connected to Motet, so nothing was sent and you can retry the same selection later"):
                 fixture.store.shared.send(fixture.credential,target['agent_id'],target['identity_revision'],'Fictional question',uid())
             self.assertEqual(fixture.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0],0)
             # An altered revision is not granted the retry promise for a verified pin.
             with self.assertRaises(peer_bridge.PeerError) as refused:
                 fixture.store.shared.send(fixture.credential,target['agent_id'],'0'*64,'Fictional question',uid())
-            self.assertNotIn('Retry the same selection',str(refused.exception))
+            self.assertNotIn('retry the same selection',str(refused.exception))
             pinned=fixture.directory.resolve(target['agent_id'],target['identity_revision'],False)
             for changed in (dict(pinned,identity=dict(pinned['identity'],mod_enrollment=uid())),
                             dict(pinned,project=fixture.project+'/other')):
                 with patch.object(fixture.directory,'resolve',return_value=changed):
                     with self.assertRaises(peer_bridge.PeerError) as refused:
                         fixture.store.shared.send(fixture.credential,target['agent_id'],target['identity_revision'],'Fictional question',uid())
-                self.assertNotIn('Retry the same selection',str(refused.exception))
+                self.assertNotIn('retry the same selection',str(refused.exception))
         finally:
             try:fixture.tearDown()
             finally:fixture.doCleanups()

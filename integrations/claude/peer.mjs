@@ -58,12 +58,11 @@ export async function readCredentialChecked(file,python,helper=HELPER){
 class PlatformRefusal extends Error {}
 const fail=()=>new Error(OPERATION_FAILED);
 class PeerReplyError extends Error{
-  constructor(status,reason,inbox=false){
+  constructor(status,reason,inbox=false,nativeSend=false){
     super(status<500?'Peer request rejected ('+status+'): '+reason:'Peer server error ('+status+'): '+reason+' Delivery may be uncertain; check '+(inbox?'list_inbox_requests or get_inbox_reply':'list_requests or get_reply')+' before sending again.');
-    // Only a signed, explicit pre-admission rejection can establish this.
-    // Generic errors and response loss still require request-ID recovery.
-    this.notAccepted=(status===429&&reason.includes('The new request was not accepted'))||
-      (status===400&&/^(Message too long: |Message too long for this Claude plugin: |Message envelope is too long\.)/.test(reason)&&reason.endsWith('Nothing was sent.'));
+    // The authenticated send_message contract refuses every 4xx before admission.
+    // This says nothing about an earlier attempt using a caller-supplied key.
+    this.notAccepted=nativeSend&&status<500;
   }
 }
 export async function readCredential(file){
@@ -138,7 +137,7 @@ export class PeerClient{
         if(response.status<400||response.status>599||Object.keys(value).length!==1||!Object.hasOwn(value,'error'))throw fail();
         const reason=scalarText(value.error,512);
         if(!reason.trim()||/[\x00-\x1f\x7f]/.test(reason))throw fail();
-        throw new PeerReplyError(response.status,reason,inboxMethod(method));
+        throw new PeerReplyError(response.status,reason,inboxMethod(method),method==='send_message');
       }
       if(!Object.hasOwn(value,'result')||Object.hasOwn(value,'error'))throw fail();
       const result=safeResult(method,value.result);
@@ -290,7 +289,9 @@ export async function main(){
       const content=[{type:'text',text:(error instanceof PeerReplyError||error instanceof MessageLengthError)?error.message:OPERATION_FAILED}];
       if(inboxMethod(params.name)&&typeof params.arguments?.request_id==='string'&&validRequestId(params.arguments.request_id))requestId=params.arguments.request_id;
       if(requestId&&inboxMethod(params.name))content.push({type:'text',text:'Inbox request ID: '+requestId+'. Use get_inbox_reply or list_inbox_requests to check. Keep the original claim token private for claim recovery; never begin or repeat work merely because a response was lost. Nothing was retried.'});
-      // A signed refusal before admission means Motet never stored this ID, so get_reply could not find it: give none.
+      // A supplied key may refer to an earlier admitted attempt, even though this retry was refused.
+      else if(requestId&&error instanceof PeerReplyError&&error.notAccepted&&params.arguments?.request_id===requestId)content.push({type:'text',text:'This retry was refused and the earlier attempt is still unconfirmed, so use get_reply with request ID '+requestId+' to check before sending again.'});
+      // A generated key belongs only to this proved refusal, so offer no tracking ID.
       else if(requestId&&!(error instanceof PeerReplyError&&error.notAccepted))content.push({type:'text',text:'Request ID: '+requestId+'. Acceptance is not confirmed. Use get_reply or list_requests to check; do not resend.'});
       return {isError:true,content};
     }

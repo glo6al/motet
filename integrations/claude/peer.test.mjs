@@ -68,8 +68,8 @@ async function fixture(){
   const result=p.method==='list_inboxes'?{inboxes:[]}:p.method==='list_agents'?{agents:[{...target,native_id:native,capability:'unavailable',reason:'No transport',last_seen:Date.now()/1000,supported_transport:'codex_queue',secret:'SHOULD NOT DISPLAY'}],next_cursor:null,directory:{complete:false,reasons:['Scan bounded'],refreshed_at:Date.now()/1000}}:p.method==='list_requests'?{requests:[{...record,request_id:randomUUID()}],next_cursor:null}:record;
   if(mode==='claude_mod'&&p.method==='list_agents')Object.assign(result.agents[0],{agent_id:'c:'+native,provider:'claude',capability:'reachable',reason:'',supported_transport:'claude_mod'});
   const unsupportedDiscovery=mode==='legacy-discovery'&&p.method==='list_inboxes';
-  const status=unsupportedDiscovery||mode==='message-too-long'?400:mode==='reject409'||mode==='reject-long'||mode==='reject-control'?409:['reject429','not-accepted','busy-progress'].includes(mode)?429:mode==='error500'?500:mode==='error503'?503:200;
-  const reason=unsupportedDiscovery?'Unsupported fixture method.':mode==='message-too-long'?'Message too long for this Claude plugin: 4500 envelope characters; maximum is 4000. Reload the updated Motet plugin or reduce the message. Nothing was sent.':mode==='not-accepted'?'Four peer deliveries are active. The new request was not accepted.':mode==='busy-progress'?busyReason:mode==='reject-long'?'x'.repeat(513):mode==='reject-control'?'Invalid\nreason':status===409?'Answer your incoming peer request first.':status===429?'Peer delivery capacity is full.':'Peer service failed.';
+  const status=mode==='reject401'?401:mode==='reject403'?403:unsupportedDiscovery||mode==='message-too-long'||mode==='reject400'?400:mode==='reject409'||mode==='reject-long'||mode==='reject-control'?409:['reject429','not-accepted','busy-progress'].includes(mode)?429:mode==='error500'?500:mode==='error503'?503:200;
+  const reason=mode==='reject401'?'Sign-in could not be checked.':mode==='reject403'?'Agent receiving is off.':mode==='reject400'?'The selected chat identity changed.':unsupportedDiscovery?'Unsupported fixture method.':mode==='message-too-long'?'Message too long for this Claude plugin: 4500 envelope characters; maximum is 4000. Reload the updated Motet plugin or reduce the message. Nothing was sent.':mode==='not-accepted'?'Four peer deliveries are active. The new request was not accepted.':mode==='busy-progress'?busyReason:mode==='reject-long'?'x'.repeat(513):mode==='reject-control'?'Invalid\nreason':status===409?'Answer your incoming peer request first.':status===429?'Peer delivery capacity is full.':'Peer service failed.';
   const body=mode==='huge'?'x'.repeat(65537):JSON.stringify(status===200?{result}:{error:reason}),signature=hmac(credential.secret,['watch-bridge-response-v2',String(credential.port),run,n,String(status),hash(body)]);
   res.writeHead(status,{'Content-Length':Buffer.byteLength(body),'X-Watch-Signature':mode==='altered'?'b'.repeat(64):signature});res.end(body);
  });
@@ -116,7 +116,7 @@ test('strict tool validation and response bounds',()=>{
  assert.equal(validArgs('list_agents',{}),true);assert.equal(validArgs('list_requests',{sender:'fake'}),false);assert.equal(validArgs('send_message',{agent_id:'x:'+randomUUID(),identity_revision:'d'.repeat(64),request_id:randomUUID(),text:'😀'.repeat(16000)}),true);assert.equal(validArgs('send_message',{agent_id:'x:'+randomUUID(),identity_revision:'d'.repeat(64),request_id:randomUUID(),text:'x'.repeat(16001)}),false);
  assert.throws(()=>safeResult('list_requests',{requests:Array(51).fill({}),next_cursor:null}));assert.throws(()=>safeResult('get_reply',{request_id:'wrong'}));
 });
-test('optional request UUIDs are minted once and retained after uncertain delivery and signed rejection',async()=>{
+test('optional request UUIDs are minted once, retained after loss and omitted after signed refusal',async()=>{
  const f=await fixture(),client=new Client({name:'UUID recovery host',version:'1'});let connected=false;
  try{
   await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
@@ -128,7 +128,8 @@ test('optional request UUIDs are minted once and retained after uncertain delive
    f.setMode(mode);const before=f.seen.length,response=await client.callTool({name:'send_message',arguments:args});assert.equal(response.isError,true);
    const calls=f.seen.slice(before).filter(r=>r.path==='/bridge/v2/rpc');assert.equal(calls.length,1,'exactly one transport attempt');
    const minted=JSON.parse(calls[0].raw).params.request_id;assert.ok(validRequestId(minted));assert.notEqual(minted,result.request_id);
-   assert.match(response.content[1].text,new RegExp(minted));assert.match(response.content[1].text,/Acceptance is not confirmed/);assert.match(response.content[1].text,/do not resend/);
+   if(mode==='loss'){assert.match(response.content[1].text,new RegExp(minted));assert.match(response.content[1].text,/Acceptance is not confirmed/);assert.match(response.content[1].text,/do not resend/);}
+   else{assert.equal(response.content.length,1);assert(!JSON.stringify(response).includes(minted),'refused generated key is not tracking');}
    assert.equal(response.content[0].text,mode==='loss'?'Peer operation could not be confirmed. No request was retried.':'Peer request rejected (409): Answer your incoming peer request first.');
   }
  }finally{if(connected)await client.close();await f.close()}
@@ -410,8 +411,8 @@ test('explicit signed capacity rejection does not suggest an unconfirmed accepta
   const lost=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional uncertain check'}});
   const kept=/^Request ID: [0-9a-f-]{36}\. Acceptance is not confirmed\. Use get_reply or list_requests to check; do not resend\.$/;
   assert.match(lost.content[1].text,kept);
-  // A server error or a refusal that does not say the request was turned away keeps the ID for get_reply.
-  for(const mode of ['error503','error500','reject429']){
+  // A server error keeps the ID for get_reply; every signed 4xx send refusal is tested separately below.
+  for(const mode of ['error503','error500']){
    f.setMode(mode);
    const uncertain=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional '+mode+' check'}});
    assert.equal(uncertain.isError,true,mode);assert.equal(uncertain.content.length,2,mode);
@@ -465,4 +466,41 @@ test('signed inbox server errors direct recovery to inbox reads without native r
   });
   assert.equal(f.seen.filter(r=>r.path==='/bridge/v2/rpc').length,1);
  }finally{await f.close()}
+});
+
+
+test('signed native 4xx refusals preserve the cause and omit newly generated tracking IDs',async()=>{
+ const f=await fixture(),client=new Client({name:'refusal certainty fixture',version:'1'});let connected=false;
+ try{
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
+  for(const [mode,code,cause] of [['reject400',400,'The selected chat identity changed.'],['reject401',401,'Sign-in could not be checked.'],['reject403',403,'Agent receiving is off.'],['reject409',409,'Answer your incoming peer request first.'],['reject429',429,'Peer delivery capacity is full.']]){
+   f.setMode(mode);const before=f.seen.length,result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional refused message'}});
+   assert.equal(result.isError,true);assert.equal(result.content[0].text,`Peer request rejected (${code}): ${cause}`);assert.equal(result.content.length,1,mode);
+   const proposed=JSON.parse(f.seen.at(-1).raw).params.request_id;assert(validRequestId(proposed));assert(!JSON.stringify(result).includes(proposed),'unadmitted generated ID is not offered as tracking');assert.equal(f.seen.length-before,2,'no automatic retry');
+  }
+ }finally{if(connected)await client.close();await f.close()}
+});
+
+test('signed refusal of a caller-key retry keeps earlier acceptance unconfirmed and recovers with that key',async()=>{
+ const f=await fixture(),client=new Client({name:'same-key recovery fixture',version:'1'});let connected=false;
+ try{
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
+  for(const mode of ['reject400','reject401','reject403','reject409','reject429','not-accepted','message-too-long']){
+   const request_id=randomUUID();f.setMode(mode);const before=f.seen.length,result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional recovery retry',request_id}});
+   assert.equal(result.isError,true);assert.match(result.content[0].text,/^Peer request rejected/);assert.equal(result.content.length,2,mode);
+   assert.equal(result.content[1].text,'This retry was refused and the earlier attempt is still unconfirmed, so use get_reply with request ID '+request_id+' to check before sending again.');assert.equal(f.seen.length-before,2);
+   f.setMode('normal');const reply=await client.callTool({name:'get_reply',arguments:{request_id}});assert.equal(JSON.parse(reply.content[0].text).untrusted_peer_data.request_id,request_id);assert.equal(JSON.parse(f.seen.at(-1).raw).params.request_id,request_id);
+  }
+ }finally{if(connected)await client.close();await f.close()}
+});
+
+test('lost, server-error and deadline send responses retain the exact supplied recovery key without retry',{timeout:20000},async()=>{
+ const f=await fixture(),client=new Client({name:'uncertain sender fixture',version:'1'});let connected=false;
+ try{
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
+  for(const mode of ['loss','error500','error503','hang-rpc']){
+   const request_id=randomUUID();f.setMode(mode);const before=f.seen.length,result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional uncertain message',request_id}});
+   assert.equal(result.isError,true);assert.equal(result.content[1].text,'Request ID: '+request_id+'. Acceptance is not confirmed. Use get_reply or list_requests to check; do not resend.');assert.equal(f.seen.length-before,2,'uncertain outcome never triggers redispatch');
+  }
+ }finally{if(connected)await client.close();await f.close()}
 });

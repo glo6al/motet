@@ -59,8 +59,6 @@ RETAINED_STATE_BUSY = ('Agent messaging could not start: another program was usi
 STATE_FOLDER_REFUSED = 'Messaging state directory must be private and owned by you.'
 LOCK_REFUSED = 'Messaging lock must be a private regular file.'
 DATABASE_REFUSED = 'Messaging database must be a private regular file.'
-CLAUDE_OWNER_UNAVAILABLE = ("Exact named-chat delivery requires the official Motet plugin connected in this Claude chat. "
-                           "Connect it before sending. Nothing was sent.")
 
 
 class MessagingError(Exception):
@@ -105,20 +103,21 @@ def validate_target(agent, agents):
     return str(a.get('name') or agent)[:120]
 
 
-def directory_owner_unavailable(target):
-    """Plain owner wording only; directory and peer-route reasons stay unchanged."""
-    name = str(target.get('name') or 'That chat')[:120]
+def directory_owner_unavailable(target, *, verified=False):
+    """Only a verified selection can contribute a name to the refusal."""
+    name = str(target.get('name') or '')[:120] if verified else None
+    cause = target.get('readiness_cause')
+    if cause or target.get('provider') == 'claude':
+        return claude_mod.readiness_refusal(cause or 'unverified', name)
     reason = str(target.get('reason') or '').casefold()
-    start = name + " can't take messages right now"
+    start = (name or 'The selected chat') + " can't take messages right now"
     if 'archived' in reason:
         detail = ' because its chat is archived.'
     elif 'not eligible' in reason or 'ineligible' in reason:
         detail = " because this chat isn't eligible for Motet messages."
     elif any(word in reason for word in ('metadata', 'identity', 'not verified', 'cannot be verified',
                                          'has not been verified', 'not finished finding', 'does not match')):
-        detail = ' because Motet has not checked its identity yet; try again in a minute.'
-    elif reason == claude_mod.PEER_UNAVAILABLE.casefold():
-        detail = " because its chat isn't open and running or isn't set up for Motet messages."
+        detail = ' because Motet could not verify its identity.'
     elif 'setup' in reason or 'set up' in reason:
         detail = " because it isn't set up for Motet messages."
     elif any(word in reason for word in ('no compatible live claude channel', 'idle', 'not running')):
@@ -129,7 +128,13 @@ def directory_owner_unavailable(target):
         detail = ' because Motet has not found it running; try again in a minute.'
     else:
         detail = '.'
-    return start + detail + ' Nothing was sent.'
+    return (start + detail).rstrip('.') + ', so nothing was sent.'
+
+
+def _not_sent_reason(reason):
+    if reason.casefold().endswith('nothing was sent.'):
+        return reason
+    return reason.rstrip('.!?') + ', so nothing was sent.'
 
 
 OWNER_GUIDANCE = ('This message relays the owner\'s request. Preserve its scope and authorization: '
@@ -732,13 +737,12 @@ class MessagingStore:
         claude_setup = None
         if isinstance(agent, str) and agent.startswith('c:'):
             status = self.mods.setup_status(agents)
-            ready, entry, _ = self.mods.capability(agent, agents.get(agent, {}))
+            ready, entry, claude_reason = self.mods.capability(agent, agents.get(agent, {}))
             state = ('connected' if ready else 'setup_needed' if not status['authorized']
                      else 'disconnected' if entry else 'waiting')
             claude_setup = dict(authorized=status['authorized'], state=state, peer_receive=status['peer_receive'])
         if not reason and not codex:
-            queue_reason = ('' if ready else 'Waiting for this Claude chat to load or reconnect the Motet plugin.'
-                            if status['authorized'] else 'Set up Claude once in Motet to connect eligible local chats.')
+            queue_reason = claude_reason
         elif codex and (self.worker_failed or not (self.available if self.codex_available is None else self.codex_available)):
             queue_reason = self.reason or 'Codex queue transport is unavailable.'
         if codex and not queue_reason:
@@ -772,15 +776,13 @@ class MessagingStore:
                 raise MessagingError(503, 'The chat directory is unavailable')
             target = self.shared.directory.resolve(agent, revision, require_reachable=False)
             if target.get('capability') != 'reachable':
-                raise MessagingError(409, target.get('reason') or 'That chat cannot receive messages right now')
+                raise MessagingError(409, directory_owner_unavailable(target, verified=True))
             transport = self.shared._preflight(target)
         except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
-            if target is not None and target.get('capability') != 'reachable':
-                raise MessagingError(getattr(error, 'status', 409), directory_owner_unavailable(target)) from None
-            reason = str(error).split('. ', 1)[0].rstrip('.!?')
-            raise MessagingError(getattr(error, 'status', 409), reason + '; nothing was sent.') from None
+            reason = 'Motet could not verify the selected chat' if isinstance(error, (OSError, ValueError)) else str(error)
+            raise MessageNotSubmitted(getattr(error, 'status', 409), _not_sent_reason(reason)) from None
         agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude'}[target['provider']],
                               name=target['name'], cwd=target['project'])}
         validate_target(agent, agents)
@@ -790,7 +792,7 @@ class MessagingStore:
         try:
             return self.directory_owner_target(agent, revision)
         except peer_bridge.PeerRetry:
-            raise MessagingError(409, 'The chat is being updated; try again shortly; nothing was sent.') from None
+            raise MessageNotSubmitted(409, 'Motet is still checking the selected chat, so nothing was sent and you can try again shortly.') from None
 
     def _check_directory_owner(self, agent, revision):
         # Cached identity only: no filesystem preflight while holding the store lock.
@@ -800,7 +802,7 @@ class MessagingStore:
                 current = directory._entries.get(agent)
                 if current and current['identity_revision'] == revision:
                     return
-        raise MessagingError(409, 'The selected chat changed; choose it again; nothing was sent.')
+        raise MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')
 
     def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None):
         """The authenticated owner gateway. Replay checks precede new-send eligibility.
@@ -889,7 +891,7 @@ class MessagingStore:
             if directory_revision is None:
                 queue = self.owner_capabilities(agent, agents)['actions']['queue']
                 if not queue['available']:
-                    raise MessagingError(503, queue['reason'])
+                    raise MessageNotSubmitted(503, _not_sent_reason(queue['reason']))
             now = time.time()
             guard = self._attachment_guard
             rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get('origin') != 'peer']
@@ -938,9 +940,9 @@ class MessagingStore:
                        envelope=envelope(request_id, question, version=3, author=author))
             return row
         if agent.startswith('c:'):
-            ready, enrollment, _ = self.mods.capability(agent, agents[agent])
+            ready, enrollment, reason = self.mods.capability(agent, agents[agent])
             if not ready:
-                raise MessagingError(503, CLAUDE_OWNER_UNAVAILABLE)
+                raise MessageNotSubmitted(503, reason)
             row.update(runtime='claude', transport=claude_mod.TRANSPORT,
                        mod_enrollment=enrollment['id'], mod_project=enrollment['project'],
                        envelope=envelope(request_id, question, version=3, author=author))

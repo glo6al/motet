@@ -20,7 +20,6 @@ import uuid
 
 import claude_channel
 import codex_transcript
-import continued_chats
 import private_storage
 
 RETENTION = 86400
@@ -943,8 +942,9 @@ class SharedBridge:
         except ContinuationCheckDeferred as error:
             raise PeerRetry(error.status, str(error)) from None
         except Exception as error:
-            if agent_id.startswith('c:') and str(error) in ('Not connected yet. Retry the same selection.', continued_chats.CONTINUED):
-                raise PeerError(409, str(error)) from None
+            import chat_directory
+            if agent_id.startswith('c:') and isinstance(error, chat_directory.DirectoryError):
+                raise PeerError(error.status, str(error)) from None
             # Only a Codex chat refused this way is looked at again, for the quiet path alone; anything that
             # isn't quiet-eligible keeps today's refusal exactly.
             refusal = PeerError(getattr(error, 'status', 409), 'The selected chat is unavailable or changed. List agents again.')
@@ -1003,15 +1003,18 @@ class SharedBridge:
 
     def _preflight(self, target):
         ready = self.store.available if self.store.codex_available is None else self.store.codex_available
-        if self.store.worker_failed or (target['provider'] == 'codex' and not ready):
+        if target['provider'] == 'codex' and (self.store.worker_failed or not ready):
             raise PeerError(503, 'The selected chat transport is unavailable.')
         if target['provider'] == 'claude':
+            import claude_mod
             if target.get('supported_transport') != 'claude_mod':
-                raise PeerError(409, claude_channel.PEER_IDENTITY_REASON)
+                raise PeerError(409, claude_mod.readiness_refusal('unverified', target.get('name')))
             item = dict(runtime='Claude', cwd=target['project'])
             ready, entry, reason = self.store.mods.peer_capability(target['agent_id'], item)
-            if not ready or entry['id'] != target['identity'].get('mod_enrollment'):
-                raise PeerError(409, reason or 'The selected Claude enrollment changed.')
+            if not ready:
+                raise PeerError(409, reason or claude_mod.readiness_refusal('unverified'))
+            if entry['id'] != target['identity'].get('mod_enrollment'):
+                raise PeerError(409, "The selected chat's connection changed, so nothing was sent.")
             return dict(runtime='claude', transport='claude_mod', mod_enrollment=entry['id'], mod_project=entry['project'],
                         mod_capacity_generation=entry['generation'], mod_peer_envelope_limit=entry['peer_envelope_limit'])
         endpoint = {'runtime': target['provider'], 'session': target['native_id'],
@@ -1057,25 +1060,33 @@ class SharedBridge:
             if old:
                 return old
         if agent_id.startswith('c:'):
-            # Preserve the legacy denial before directory lookup. Only an actual
-            # consented, negotiated mod connection can enter the new route.
+            import claude_mod
+            import chat_directory
             with self.store.lock:
                 active = self.store.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent_id,)).fetchone()
                 entry = self.store.mods.get(active[0]) if active else None
-                ready = self.store.mods.peer_ready(entry)
-                consent = (self.store.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
-                           (entry['grant_id'],)).fetchone() if entry and entry['grant_id'] else None)
-                known = bool(entry and entry['peer_protocol'] == 1 and consent and consent[0] == 1)
-            if not ready:
-                if known and self.directory is not None:
-                    try:
-                        pinned = self.directory.resolve(agent_id, identity_revision, require_reachable=False)
-                    except Exception:
-                        pinned = None
-                    if (pinned and pinned.get('supported_transport') == 'claude_mod'
-                            and pinned['identity'].get('mod_enrollment') == entry['id'] and pinned['project'] == entry['project']):
-                        raise PeerError(409, 'Not connected yet. Retry the same selection.')
-                raise PeerError(409, 'Connect the official Motet plugin with agent receiving enabled. Legacy channel peer delivery is blocked: native conversation identity can change while connected.')
+                cause = self.store.mods.readiness_cause(agent_id, entry, peer=True)
+            if cause:
+                if cause != 'lease_absent':
+                    raise PeerError(409, claude_mod.readiness_refusal(cause))
+                if self.directory is None:
+                    raise PeerError(409, claude_mod.readiness_refusal('unverified'))
+                try:
+                    pinned = self.directory.resolve(agent_id, identity_revision, require_reachable=False)
+                except chat_directory.DirectoryError as error:
+                    raise PeerError(error.status, str(error)) from None
+                except Exception:
+                    raise PeerError(409, claude_mod.readiness_refusal('unverified')) from None
+                if (pinned.get('supported_transport') != 'claude_mod'
+                        or pinned['identity'].get('mod_enrollment') != entry['id'] or pinned['project'] != entry['project']):
+                    raise PeerError(409, claude_mod.readiness_refusal('unverified'))
+                with self.store.lock:
+                    current = self.store.mods.get(entry['id'])
+                    cause = self.store.mods.readiness_cause(agent_id, current, peer=True)
+                if cause == 'lease_absent' and pinned.get('readiness_cause') == 'identity_unverified':
+                    raise PeerError(409, pinned['reason'].rstrip('.') + ', so nothing was sent.')
+                if cause:
+                    raise PeerError(409, claude_mod.readiness_refusal(cause, pinned['name']))
         target = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
         transport = self._preflight(target)
         now, tid = time.time(), str(uuid.uuid4())
@@ -1338,6 +1349,7 @@ def handle_shared_http(handler, bridge):
         handler.close_connection = True
         return handler.send(403, b'{"error":"Invalid shared Motet request."}', 'application/json')
     credential, nonce, inbox_target = None, None, None
+    send_attempt = False
     try:
         n = int(headers['Content-Length'])
         if not 1 <= n <= body_limit:
@@ -1366,14 +1378,19 @@ def handle_shared_http(handler, bridge):
         handler.bridge_inbox_challenge = None
         if scoped and scoped[0] == nonce:
             inbox_target = scoped[1:]
-        result = bridge.rpc(credential['id'], strict_json(raw), nonce=nonce, inbox_target=inbox_target)
+        request = strict_json(raw)
+        send_attempt = isinstance(request, dict) and request.get('method') == 'send_message'
+        result = bridge.rpc(credential['id'], request, nonce=nonce, inbox_target=inbox_target)
         status, response = 200, {'result': result}
     except PeerError as error:
         status, response = error.status, {'error': str(error)}
     except sqlite3.OperationalError:
         status, response = 503, {'error': 'Shared storage is busy; retry the same request identifier later.'}
     except Exception:
-        status, response = 400, {'error': 'Invalid or unavailable shared Motet request.'}
+        if send_attempt:
+            status, response = 503, {'error': 'This send could not be confirmed, so check its reply with the same request identifier.'}
+        else:
+            status, response = 400, {'error': 'Invalid or unavailable shared Motet request.'}
     try:
         raw_response = json.dumps(response, ensure_ascii=False).encode('utf-8')
     except UnicodeError:

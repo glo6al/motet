@@ -22,8 +22,23 @@ RESERVATION_TTL = 86400           # how long a reservation's answer can be asked
 RESERVATION_LIMIT = 4096          # the most reservations kept; the oldest go first
 COMMAND_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,15}$')
 TRANSPORT = 'claude_mod'
-PEER_UNAVAILABLE = 'Agent receiving requires explicit Motet setup and a compatible live official plugin in this exact Claude chat.'
 MAX_ENROLLMENTS = 256
+
+
+def readiness_refusal(cause, name=None):
+    """Plain pre-admission outcome; a name is supplied only after the caller verifies the pin."""
+    subject = name if isinstance(name, str) and name else 'The selected chat'
+    sentences = {
+        'owner_disconnected': subject + ' was disconnected by its owner, so nothing was sent.',
+        'receiving_off': subject + ' has agent receiving turned off, so nothing was sent.',
+        'receipt_only': subject + ' is only finishing earlier replies, so nothing was sent.',
+        'older_plugin': subject + ' is using an older plugin without agent receiving, so nothing was sent.',
+        'room_mismatch': subject + "'s current chat or project doesn't match its connection, so nothing was sent.",
+        'worker_failed': "Motet's delivery worker isn't running, so nothing was sent.",
+        'lease_absent': subject + " isn't connected to Motet, so nothing was sent and you can retry the same selection later.",
+        'unverified': "Motet couldn't verify " + (subject if name else 'the selected chat') + "'s connection, so nothing was sent.",
+    }
+    return '' if not cause else sentences.get(cause, sentences['unverified'])
 
 
 class ModError(Exception):
@@ -811,38 +826,50 @@ class ClaudeMod:
         return agent in current and (not local_parent(agent, current[agent])
                                      or not within_project(current[agent].get('cwd'), project))
 
+    def readiness_cause(self, agent, entry, item=None, *, peer=False):
+        """Ordered transaction-owned facts only; no filesystem, maintenance, lock acquisition or commits."""
+        if self._decision(agent)[1]:
+            return 'owner_disconnected'
+        if not entry or not entry['active']:
+            return 'unverified'
+        if peer:
+            grant = (self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
+                                    (entry['grant_id'],)).fetchone() if entry['grant_id'] else None)
+            if not grant or grant[0] != 1:
+                return 'receiving_off'
+        if entry['receipt_only']:
+            return 'receipt_only'
+        if peer and entry['peer_protocol'] != 1:
+            return 'older_plugin'
+        if self.room_veto(agent, entry['project']) or (item is not None and
+                (not (local_parent(agent, item) if peer else eligible(agent, item))
+                 or not within_project(item.get('cwd'), entry['project']))):
+            return 'room_mismatch'
+        if self.store.worker_failed:
+            return 'worker_failed'
+        if not entry['generation'] or entry['last_seen'] <= time.time() - LEASE:
+            return 'lease_absent'
+        return ''
+
     def capability(self, agent, item=None):
         with self.store.lock, self.db:
             self.maintain()
             row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
             entry = self.get(row[0]) if row else None
-            ready = bool(entry and entry['generation'] and entry['last_seen'] > time.time() - LEASE and not self.store.worker_failed
-                         and not entry['receipt_only'])          # receipts only: no new work is admitted
-            if entry and self.room_veto(agent, entry['project']):
-                ready = False
-            if item is not None and entry and (not eligible(agent, item) or not within_project(item.get('cwd'), entry['project'])):
-                ready = False
-            return ready, entry, ('' if ready else 'Connect the official Motet plugin in this exact existing Claude chat.')
+            cause = self.readiness_cause(agent, entry, item)
+            return not cause, entry, readiness_refusal(cause)
 
     def peer_ready(self, entry, item=None):
         """Transaction-owned facts only: no lock, filesystem, maintenance or commit."""
-        if (not entry or not entry['active'] or not entry['grant_id'] or entry['peer_protocol'] != 1
-                or not entry['generation'] or entry['last_seen'] <= time.time() - LEASE or self.store.worker_failed
-                or entry['receipt_only']
-                or self.room_veto(entry['agent'], entry['project'])):
-            return False
-        grant = self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
-                                (entry['grant_id'],)).fetchone()
-        return bool(grant and grant[0] == 1 and (item is None or
-                    local_parent(entry['agent'], item) and within_project(item.get('cwd'), entry['project'])))
+        return bool(entry and not self.readiness_cause(entry['agent'], entry, item, peer=True))
 
     def peer_capability(self, agent, item):
         with self.store.lock, self.db:
             self.maintain()
             row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
             entry = self.get(row[0]) if row else None
-            ready = self.peer_ready(entry, item)
-            return ready, entry, ('' if ready else 'Agent receiving requires explicit Motet setup and a compatible live official plugin in this exact Claude chat.')
+            cause = self.readiness_cause(agent, entry, item, peer=True)
+            return not cause, entry, readiness_refusal(cause)
 
     def any_ready(self):
         with self.store.lock, self.db:

@@ -524,10 +524,11 @@ class ClaudePeerBackendTests(unittest.TestCase):
         self.assertEqual(facts['supported_transport'],'claude_mod')
         self.assertEqual(facts['mod_enrollment'],self.registration['enrollment_id'])
         self.assertEqual(facts['project'],self.project)
-        self.assertIn('explicit Motet setup',facts['reason'])
+        self.assertEqual(facts['readiness_cause'],'receiving_off')
+        self.assertIn('agent receiving turned off',facts['reason'])
         target=self.target();self.assertEqual(target['supported_transport'],'claude_mod')
         self.assertEqual(target['capability'],'unavailable')
-        self.assertIn('compatible live official plugin',target['reason'])
+        self.assertIn('agent receiving turned off',target['reason'])
 
     def test_exact_peer_claim_answer_dedupe_private_owner_view_and_influence_warning(self):
         self.setup_global(); sent=self.send(); row=self.peer_row(sent['request_id'])
@@ -1525,7 +1526,7 @@ class ClaudePeerBackendTests(unittest.TestCase):
     def test_idle_missing_receiver_is_truthful_and_metadata_is_not_liveness(self):
         target=self.target();server.AGENTS.clear()
         self.assertEqual(target['capability'],'unavailable')
-        self.assertIn('official plugin',target['reason'])
+        self.assertIn("couldn't verify",target['reason'])
         self.assertNotIn('identity can change',target['reason'])
         with self.assertRaises(peer_bridge.PeerError): self.send()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0],0)

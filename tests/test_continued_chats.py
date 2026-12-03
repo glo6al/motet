@@ -356,7 +356,7 @@ class ServerTests(unittest.TestCase):
         self.directory._continued = {'c:' + OLD: 'c:' + NEW}
         aid, _, text = server.officer_message_target('Fennel', cue=True)
         self.assertIsNone(aid)
-        self.assertEqual(text, "Fennel can't take messages right now, and another chat has the same name. Nothing was sent.")
+        self.assertEqual(text, "The selected chat can't receive messages and another chat has the same name, so nothing was sent.")
         self.directory._continued = {}
         self.assertEqual(server.officer_message_target('Fennel', cue=True)[0], 'x:' + OTHER, 'an ordinary unavailable chat')
 
@@ -372,7 +372,7 @@ class ServerTests(unittest.TestCase):
         with patch.object(directory, 'list_agents', side_effect=publishing):
             aid, _, text = server.officer_message_target('Fennel', cue=True)
         self.assertIsNone(aid)
-        self.assertEqual(text, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.')
+        self.assertEqual(text, 'Motet is still finding chats, so nothing was sent.')
 
     def test_a_rollover_published_between_directory_pages_sends_nothing(self):
         # Page two's cursor goes stale when the link is published; the stage-only fallback must not run on the old snapshot.
@@ -390,7 +390,7 @@ class ServerTests(unittest.TestCase):
         with patch.object(directory, 'list_agents', side_effect=paged):
             aid, _, text = server.officer_message_target('Fennel', cue=True)
         self.assertIsNone(aid)
-        self.assertEqual(text, 'Motet is updating its list of chats; try again in a moment. Nothing was sent.')
+        self.assertEqual(text, 'Motet is still finding chats, so nothing was sent.')
 
     def test_a_fresh_submission_is_refused_after_the_receipt_lookup(self):
         aid = self.codex()
