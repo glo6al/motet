@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Fixture-only native metadata discovery; no user directories or transports."""
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import patch
@@ -1136,6 +1138,32 @@ class PinnedClaudeTests(unittest.TestCase):
         with open(path,'rb') as src,open(replacement,'wb') as dst:dst.write(src.read())
         os.replace(replacement,path)
         with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+
+    def test_windows_sibling_inventory_uses_open_file_identity(self):
+        from windows_simulation import simulated_windows
+
+        aid, _, revision = self.selected()
+        self.claude_chat(name='Sibling')
+        directory = self.directory()
+        self.covered(directory)
+        scandir = os.scandir
+
+        @contextmanager
+        def windows_scandir(folder):
+            with scandir(folder) as entries:
+                def without_file_id(entry):
+                    info = entry.stat(follow_symlinks=False)
+                    # Windows DirEntry.stat zeroes the identity even for a regular file.
+                    listed = SimpleNamespace(st_dev=0, st_ino=0, st_size=info.st_size,
+                                             st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns,
+                                             st_file_attributes=getattr(info, 'st_file_attributes', 0))
+                    return SimpleNamespace(name=entry.name, path=entry.path, is_symlink=entry.is_symlink,
+                                           is_file=entry.is_file, stat=lambda **kwargs: listed)
+                yield map(without_file_id, entries)
+
+        with simulated_windows() if os.name != 'nt' else nullcontext():
+            with patch.object(d.os, 'scandir', windows_scandir):
+                self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
 
     def test_all_sibling_heads_must_be_read_and_changed_head_is_rechecked(self):
         aid,path,revision = self.selected()

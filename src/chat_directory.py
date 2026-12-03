@@ -5,6 +5,7 @@ Refreshes advance an incremental scan outside the messaging store's lock.
 Transport readiness is supplied by the caller and never inferred from log age.
 """
 import base64
+from contextlib import nullcontext
 import copy
 import hashlib
 import json
@@ -980,7 +981,10 @@ class ChatDirectory:
             def siblings():
                 found = {}
                 try:
-                    with os.scandir(folder) as items:
+                    # Windows DirEntry.stat has no file identity. Use the same
+                    # descriptor metadata as the parser, holding the folder once.
+                    hold = private_storage.open_folder(folder) if private_storage.WIN else nullcontext()
+                    with hold as held, os.scandir(folder) as items:
                         for count, item in enumerate(items, 1):
                             if count > self.max_entries or time.monotonic() >= deadline:
                                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
@@ -988,7 +992,14 @@ class ChatDirectory:
                                 continue
                             if _link(item) or not item.is_file(follow_symlinks=False):
                                 raise DirectoryError(409, 'A Claude continuation head is unreadable.')
-                            st = item.stat(follow_symlinks=False)
+                            if held is None:
+                                st = item.stat(follow_symlinks=False)
+                            else:
+                                fd = held.open(item.name, single_link=True)
+                                try:
+                                    st = os.fstat(fd)
+                                finally:
+                                    os.close(fd)
                             found[item.path] = (item.name[:-6], (st.st_dev, st.st_ino), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                 except OSError:
                     raise DirectoryError(409, 'The selected Claude folder is unreadable.') from None
