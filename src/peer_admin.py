@@ -611,6 +611,18 @@ def release_eligible(store, tid):
         return False
 
 
+def held_for_owner_now(store, tid):
+    """Read-only: is this open delivery a message held for the owner (held_for_owner)? Used for its refusal."""
+    try:
+        with store.lock:
+            tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
+            row = _payload(tid, raw, meta, revision) if raw else None
+            return bool(record) and lifecycle.held_for_owner(row, record['execution'], record['capture'],
+                                                             record['evidence'])
+    except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
 class _NotReleased(Exception):
     """Raised inside the release transaction so a refused release changes nothing at all."""
 

@@ -253,8 +253,9 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(admin.release_overdue(self.store, now=later), [])
         busy = self.refused_after_admission()
         self.assertEqual(busy.status, 429)
-        self.assertNotIn('minutes', str(busy))           # no countdown is promised for it
-        self.assertIn('(request ' + cid + ')', str(busy))
+        self.assertEqual(str(busy), f"Busy: an earlier message (request {cid}) is waiting; the owner can dismiss it in "
+                                    "Motet, or it's freed 24 hours after Codex accepted it. The new request was not accepted.")
+        self.assertLessEqual(len(str(busy)), 200)
         self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'dismissed')
         self.assertEqual(self.store.shared.result(cid)['error'], life.DISMISS_MESSAGE)
         self.assertEqual(self.waiting(), [])

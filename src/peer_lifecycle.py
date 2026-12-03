@@ -581,7 +581,7 @@ def blockers(db, agent, *, excluding=None):
     return [r for r in rows if r[0] != excluding]
 
 
-def capacity_message(db, request_id, state, now, *, public_id=None, detail='', releasable=True):
+def capacity_message(db, request_id, state, now, *, public_id=None, detail='', releasable=True, held=False):
     """One refusal sentence stating when the earlier delivery can be released. It always ends with the
     adapter's required "The new request was not accepted." and names only an ID get_reply can read."""
     tail = ' The new request was not accepted.'
@@ -591,6 +591,10 @@ def capacity_message(db, request_id, state, now, *, public_id=None, detail='', r
     launched = isinstance(evidence, dict) and evidence.get('launched') is True
     if state in OPEN and launched and exact_admission(db, request_id) is None:
         return "Busy: Motet can't match an earlier message to this chat, so it can't release it by itself." + tail
+    if state == 'uncertain' and launched and held:
+        # A message held for the owner after Motet lost track of its quiet Codex chat (held_for_owner).
+        return (f"Busy: an earlier message{named} is waiting; the owner can dismiss it in Motet, or it's freed 24 hours "
+                'after Codex accepted it.' + tail)
     if state == 'uncertain' and launched and not releasable:
         # Only a hold the automatic release can verify gets a countdown.
         return f'Busy: an earlier message to this chat is unconfirmed{named}, and Motet can\'t release it by itself.' + tail
