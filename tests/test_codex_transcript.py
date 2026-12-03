@@ -910,6 +910,33 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reply']), ('answered', 'Fictional late successor answer.'))
         self.assertIsNone(peer_lifecycle.capacity_error(self.store.db, self.row['agent'], time.time(), 900))
 
+    def test_a_real_tick_releases_from_the_bound_turns_last_write_not_a_later_turns(self):
+        # 0.3.1: the release deadline is the bound turn's last transcript write + 30 minutes. A later turn in the same
+        # chat (the bound turn's end was never written) must not keep extending it.
+        self.retain_previous_worker_binding()
+        start = self.row['created'] + 10
+        def tick_at(when):
+            with patch.object(m.time, 'time', return_value=when), patch.object(m.subprocess, 'Popen') as launch:
+                self.store.tick()
+                launch.assert_not_called()
+            return peer_lifecycle.get(self.store.db, self.rid)
+        self.assertEqual(tick_at(start)['execution'], 'running')
+        self.append(self.old, 'event_msg', dict(type='token_count'))  # the bound turn is still writing
+        last_bound_write = start + 1000
+        record = tick_at(last_bound_write)
+        self.assertEqual(peer_lifecycle.release_due(record['evidence']), last_bound_write + peer_lifecycle.RELEASE_WAIT)
+        self.append(self.old, 'event_msg', dict(type='task_started', turn_id='later'))
+        self.append(self.old, 'event_msg', dict(type='token_count', turn_id='later'))
+        record = tick_at(start + 1500)
+        self.assertEqual(record['execution'], 'running')
+        self.assertEqual(peer_lifecycle.release_due(record['evidence']), last_bound_write + peer_lifecycle.RELEASE_WAIT)
+        self.append(self.old, 'event_msg', dict(type='token_count', turn_id='later'))
+        self.assertEqual(tick_at(last_bound_write + peer_lifecycle.RELEASE_WAIT - 20)['execution'], 'running')
+        record = tick_at(last_bound_write + peer_lifecycle.RELEASE_WAIT + 1)
+        self.assertEqual(record['execution'], 'retired')
+        self.assertIn('automatic_release', record['evidence'])
+        self.assertEqual(self.public_result(2)['error'], peer_lifecycle.AUTO_RELEASE_MESSAGE)
+
     @WITHOUT_RELEASE
     def test_bound_peer_age_does_not_expire_and_late_exact_end_is_captured(self):
         self.retain_previous_worker_binding()

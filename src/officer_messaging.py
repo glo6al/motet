@@ -1691,6 +1691,15 @@ class MessagingStore:
                    reply='', candidate_reply='', final='', final_turn='',
                    error=peer_lifecycle.withheld_message(gap=gap_seen, interrupted=interrupted))
 
+    @staticmethod
+    def _codex_record_turn(row, event):
+        """The turn a Codex record belongs to: its own turn_id, else the turn in progress when it was read."""
+        payload = event.get('payload')
+        explicit = payload.get('turn_id') if isinstance(payload, dict) else None
+        if isinstance(explicit, str) and explicit:
+            return explicit
+        return row.get('current_turn') or None
+
     def _consume(self, row, data):
         p = data.get('payload')
         if not isinstance(p, dict):
@@ -1866,7 +1875,7 @@ class MessagingStore:
                 row.pop('codex_discard_record', None)
                 data = data[consumed:]
             lines = data.split(b'\n')
-            stopped = False
+            stopped = bound_progress = False
             for raw in lines[:-1]:
                 current['cursor'] += len(raw) + 1
                 if len(raw) > MAX_LINE:
@@ -1879,6 +1888,8 @@ class MessagingStore:
                         kind = self._consume(row, event)
                         if kind:
                             observations.append(kind)
+                        if peer and row.get('bound_turn') and self._codex_record_turn(row, event) == row['bound_turn']:
+                            bound_progress = True
                     elif row.get('origin') == 'peer':
                         self._codex_gap(row)
                 except (ValueError, TypeError, RecursionError):
@@ -1887,9 +1898,9 @@ class MessagingStore:
                 if row['state'] in ('answered', 'quarantined') or row.get('tracking_stopped'):
                     stopped = True
                     break
-            if peer and row.get('bound_turn') and len(lines) > 1:
-                # New transcript records while the turn is bound are its progress: the release deadline counts
-                # from the last of them, so a healthy long turn keeps its slot.
+            if bound_progress:
+                # Records of the bound turn itself are its progress: the release deadline counts from the last of
+                # them, so a healthy long turn keeps its slot. A later turn in the same chat never extends it.
                 row['codex_progress_at'] = time.time()
             if not unchanged:
                 # Only an unfinished record at the end of the file waits; one cut

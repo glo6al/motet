@@ -369,7 +369,7 @@ def retire(store, data):
             raise peer_bridge.PeerError(409, 'Retirement conflicts with execution evidence.') from None
         return dict({selector: data[selector]}, transport_id=tid, agent=meta[0],
                     status='already_retired' if already else 'retired', provider_outcome='unknown',
-                    message=lifecycle.RETIRE_MESSAGE)
+                    message=lifecycle.retired_message(lifecycle.get(db, tid)))
 
 
 RELEASE_SCAN_INTERVAL = 10
@@ -426,25 +426,52 @@ def release_overdue(store, now=None):
     return released
 
 
+def release_eligible(store, tid):
+    """Read-only: would Motet's automatic release verify this open delivery? Used before promising a countdown."""
+    try:
+        with store.lock:
+            tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
+            if meta[2] is None or not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured':
+                return False
+            evidence = record['evidence']
+            if not isinstance(evidence, dict) or evidence.get('launched') is not True:
+                return False
+            row = _payload(tid, raw, meta, revision) if raw else None
+            return row is None or _payload_agrees(row, record['execution'], evidence)
+    except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+class _NotReleased(Exception):
+    """Raised inside the release transaction so a refused release changes nothing at all."""
+
+
 def _automatic_retire(store, tid, when):
-    with peer_bridge.transaction(store.db, store.lock):
-        db = store.db
-        tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
-        if meta[2] is None or not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured':
-            return False
-        row = _payload(tid, raw, meta, revision) if raw else None
-        if row is not None:
-            lifecycle.reconcile(db, row, meta)
-            record = lifecycle.get(db, tid)
-        evidence = record['evidence'] if record else None
-        if (not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured'
-                or not isinstance(evidence, dict) or evidence.get('launched') is not True
-                or (row is not None and not _payload_agrees(row, record['execution'], evidence))
-                or lifecycle.release_due(evidence) != when):
-            return False
-        lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
-                         source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
-        return True
+    try:
+        with peer_bridge.transaction(store.db, store.lock):
+            return _automatic_retire_in_transaction(store, tid, when)
+    except _NotReleased:
+        return False
+
+
+def _automatic_retire_in_transaction(store, tid, when):
+    db = store.db
+    tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
+    if meta[2] is None or not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured':
+        raise _NotReleased()
+    row = _payload(tid, raw, meta, revision) if raw else None
+    if row is not None:
+        lifecycle.reconcile(db, row, meta)
+        record = lifecycle.get(db, tid)
+    evidence = record['evidence'] if record else None
+    if (not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured'
+            or not isinstance(evidence, dict) or evidence.get('launched') is not True
+            or (row is not None and not _payload_agrees(row, record['execution'], evidence))
+            or lifecycle.release_due(evidence) != when):
+        raise _NotReleased()
+    lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
+                     source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
+    return True
 
 
 def handle_http(handler, store, owner_key, port):

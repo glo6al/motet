@@ -4950,3 +4950,89 @@ test('a released record survives a reconnect and a reload, is never submitted ag
     assert.equal(reload.ownData().requests[REQUEST].attempt_id,ATTEMPT);
   }finally{gate.release({text:ENVELOPE});}
 });
+
+test('a pending submit reconnects on the same enrollment after a lost connection, so a release can still reach it (0.6.8 review)',async()=>{
+  for(const loss of ['failed poll','Motet restart']){
+    const first=latch(),second=latch();let calls=0,lose=false;
+    const SECOND_ENVELOPE=ENVELOPE.replaceAll(REQUEST,R2),SECOND_ANSWER='WATCH_REPLY '+R2+'\nFictional progress.';
+    const h=await releaseHarness({submit:()=>++calls===1?first.hold():second.hold(),fetch:url=>{
+      if(!lose||!url.endsWith('/poll'))return null;
+      lose=false;
+      if(loss==='failed poll')throw Error('lost poll answer');
+      return responseJSON({error:'Motet is restarting.'},503);
+    }});
+    try{
+      h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+      await pollOnce(h);await h.waitSubmission(1);
+      const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
+      lose=true;await h.tick();
+      assert.equal((await statusOf(h)).connected,false,loss);
+      h.setNow(110000);
+      await h.drive(async()=>(await statusOf(h)).connected,'reconnect while the submit is pending ('+loss+')');
+      const again=h.calls.filter(c=>c.url.endsWith('/register')).slice(registers);
+      assert(again.length>=1,loss);
+      assert.equal(h.ownData().enrollment_id,ENROLLMENT);
+      // The pending attempt is kept as it was: still in flight, not resubmitted, not reported lost.
+      assert.equal((await statusOf(h)).pending,REQUEST);
+      const waiting=await pollOnce(h);
+      assert.equal(waiting.accept,false);assert(Array.isArray(waiting.pending_receipts));
+      assert(!h.events().some(e=>e.request_id===REQUEST&&e.kind==='unknown'));
+      // Motet releases it on the new connection; the chat then takes a new claim.
+      h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+      assert.equal((await pollOnce(h)).accept,false);
+      assert.equal((await statusOf(h)).pending,null);
+      h.motet.claims.push(ownerClaim(R2,A2));
+      assert.equal((await pollOnce(h)).accept,true);
+      await h.waitSubmission(2);
+      assert.deepEqual(h.submissions[1],{text:SECOND_ENVELOPE,asUser:false});
+      // The old submit settles late: the new attempt keeps its gate, flight and envelope.
+      first.release({text:ENVELOPE});await h.waitSettlement(1);
+      assert.equal((await h.waitForEvent('submitted')).request_id,REQUEST);
+      assert.equal((await statusOf(h)).pending,R2);
+      assert.equal((await pollOnce(h)).accept,false);
+      await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'second-turn'});
+      assert.equal((await h.waitForEvent('started')).request_id,R2);
+      await h.call('turn.complete',{turnId:'second-turn',answer:SECOND_ANSWER,isAborted:false,reason:'answer'});
+      await h.waitForEvent('completed');
+      assert.equal((await pollOnce(h)).accept,false,'the late settle must not have retired the new attempt\'s gate');
+      second.release({text:SECOND_ENVELOPE});await h.waitSettlement(2);
+      assert.equal((await pollOnce(h)).accept,true);
+      assert.equal(h.submissions.length,2);
+    }finally{first.release({text:ENVELOPE});second.release({text:SECOND_ENVELOPE});}
+  }
+});
+
+test('a release during the last identity check before submit stops the old attempt from submitting (0.6.8 review)',async()=>{
+  const held=latch(),gate=latch();let armed=true;
+  const SECOND_ENVELOPE=ENVELOPE.replaceAll(REQUEST,R2);
+  const h=await releaseHarness({submit:()=>gate.hold()});
+  // Hold the identity read the submit makes after it saved the attempt as pending: the last await before submit.
+  const id=h.$.session.id;
+  h.$.session.id=async()=>{
+    if(armed&&h.ownData()?.requests?.[REQUEST]?.phase==='pending'){armed=false;await held.hold();}
+    return id();
+  };
+  try{
+    h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+    await pollOnce(h);await held.entered;
+    // Motet releases the attempt while that read is pending; a new claim is then taken and submitted.
+    h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+    await pollOnce(h);
+    assert.equal(h.ownData().requests[REQUEST].released,true);
+    h.motet.claims.push(ownerClaim(R2,A2));
+    assert.equal((await pollOnce(h)).accept,true);
+    await h.waitSubmission(1);
+    held.release();
+    const aborted=await h.waitForEvent('unknown');
+    assert.equal(aborted.request_id,REQUEST);
+    assert.equal(h.submissions.length,1,'the released attempt never calls submit');
+    assert.deepEqual(h.submissions[0],{text:SECOND_ENVELOPE,asUser:false});
+    // The newer attempt keeps its envelope and binding: the old prompt binds nothing, the new one binds its turn.
+    await h.call('turn.start',{text:ENVELOPE,turnId:'old-turn'});
+    await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'new-turn'});
+    const started=await h.waitForEvent('started');
+    assert.equal(started.request_id,R2);assert.equal(started.turn_id,'new-turn');
+    assert.equal(h.events().filter(e=>e.kind==='started').length,1);
+    assert.equal((await statusOf(h)).pending,R2);
+  }finally{held.release();gate.release({text:SECOND_ENVELOPE});}
+});

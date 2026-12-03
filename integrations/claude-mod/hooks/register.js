@@ -555,8 +555,12 @@ async function submit($, state, request, envelope, epoch, granted = null) {
     if (!state.connected || state.epoch !== epoch || id !== state.data.native_id || !await claimFolderHolds($,state,granted)) {await failRequest($,state,request); return;}
     if (now / 1000 >= request.expires_at) {await event($,state,request,'dropped'); return;}
     await save($,state,()=>{request.attempted = true; request.phase = 'pending';});
-    // A release that arrived meanwhile retired this attempt: its prompt is never handed to the chat after that.
-    if (request.released || !state.connected || state.epoch !== epoch || await $.session.id() !== state.data.native_id || !await claimFolderHolds($,state,granted)) {await failRequest($,state,request); return;}
+    const current = await $.session.id(), folderHolds = await claimFolderHolds($,state,granted);
+    // Checked after the last await and right before the native call: a release, a reconnect or a newer attempt that
+    // arrived meanwhile retires this attempt, so its prompt is never handed to the chat and its envelope never
+    // replaces a newer one.
+    if (request.released || state.flight !== request || !state.connected || state.epoch !== epoch ||
+        current !== state.data?.native_id || !folderHolds) {await failRequest($,state,request); return;}
     state.envelope = envelope;
     const result = await $.prompt.submit({text:envelope,asUser:false});
     if (typeof result?.drop === 'string') {
@@ -722,6 +726,8 @@ async function connectDerived($, state, id, project, config, eligibilityEpoch) {
   checkEligibility(state,eligibilityEpoch);
   const same = state.data?.mode === 'derived' && state.data.native_id === id && state.data.project === project &&
     state.data.grant_id === config.grant_id && state.data.enrollment_id === response.enrollment_id;
+  // A pending submission keeps its own enrollment: a different one would set its attempt aside, so wait instead.
+  if (!same && state.submitting) throw Error('Motet enrollment changed while a submission is pending.');
   if (!same) {
     await state.writes;
     const scope = JSON.stringify([id,project,config.grant_id,response.enrollment_id]);
@@ -872,7 +878,9 @@ async function supervisor($, state) {
       state.serverOptedOut.delete(id);
     }
     if (!state.connected) {
-      if (state.submitting) return;
+      // A pending native submission may reconnect only on the connection it was claimed on (state.data), so its
+      // polls can carry pending receipts and Motet's release; they never accept new work while it is pending.
+      if (state.submitting && !state.data) return;
       if (!state.data) {
         const stored = await $.store.get(legacyKey(id));
         checkEligibility(state,eligibilityEpoch);
@@ -894,6 +902,8 @@ async function supervisor($, state) {
         // Report an earlier folder's retained outcomes first (receipts only, no claims); then move.
         const earlier = await earlierReceipts($,state,id,project,config);
         checkEligibility(state,eligibilityEpoch);
+        // While a submission is pending the connection never moves to another folder or receipt context.
+        if (state.submitting && (earlier !== null || state.receiptOnly || state.data?.project !== project)) return;
         state.receiptOnly = earlier !== null;
         state.receiptKey = earlier === null ? null : receiptContext('derived', earlier, config.grant_id);
         if (state.data && state.data.project !== (earlier ?? project)) {state.data = null; state.key = null;}

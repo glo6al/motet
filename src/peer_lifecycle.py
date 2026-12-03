@@ -538,7 +538,7 @@ def blockers(db, agent, *, excluding=None):
     return [r for r in rows if r[0] != excluding]
 
 
-def capacity_message(db, request_id, state, now, *, public_id=None, detail=''):
+def capacity_message(db, request_id, state, now, *, public_id=None, detail='', releasable=True):
     """One refusal sentence stating when the earlier delivery can be released. It always ends with the
     adapter's required "The new request was not accepted." and names only an ID get_reply can read."""
     tail = ' The new request was not accepted.'
@@ -548,6 +548,9 @@ def capacity_message(db, request_id, state, now, *, public_id=None, detail=''):
     launched = isinstance(evidence, dict) and evidence.get('launched') is True
     if state in OPEN and launched and exact_admission(db, request_id) is None:
         return "Busy: Motet can't match an earlier message to this chat, so it can't release it by itself." + tail
+    if state == 'uncertain' and launched and not releasable:
+        # Only a hold the automatic release can verify gets a countdown.
+        return f'Busy: an earlier message to this chat is unconfirmed{named}, and Motet can\'t release it by itself.' + tail
     if state == 'uncertain' and launched:
         clock = release_clock(evidence)
         due = release_due(evidence) if clock else now + RELEASE_WAIT

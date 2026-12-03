@@ -465,7 +465,10 @@ class PeerBridge:
                         pending.append((source, dest))
             if any(dest == sender['id'] for _, dest in pending):
                 raise PeerError(409, 'Answer the pending inbound peer request before sending another.')
-            capacity = peer_lifecycle.capacity_error(db, row['agent'], now, TTL)
+            import peer_admin  # Here only: peer_admin imports this module.
+            capacity = peer_lifecycle.capacity_error(db, row['agent'], now, TTL, describe_recipient=lambda tid, state: (
+                peer_lifecycle.capacity_message(db, tid, state, now, releasable=state != 'uncertain'
+                                                or peer_admin.release_eligible(self.store, tid))))
             if capacity:
                 raise PeerError(429, capacity)
             if (sum(source == sender['id'] and created > now - 3600 for source, _, created, _, _ in rows) >= 10
@@ -1079,8 +1082,10 @@ class SharedBridge:
                                 detail = found.removesuffix('.')
         except (PeerError, ValueError, TypeError, sqlite3.Error, RecursionError):
             pass  # Optional progress cannot change a capacity denial.
+        import peer_admin  # Here only: peer_admin imports this module.
+        releasable = state != 'uncertain' or peer_admin.release_eligible(self.store, transport_id)
         return peer_lifecycle.capacity_message(self.store.db, transport_id, state, time.time(),
-                                               public_id=public, detail=detail)
+                                               public_id=public, detail=detail, releasable=releasable)
 
     def result(self, request_id, *, duplicate=False, include_reply=True):
         item = self.store.db.execute('SELECT target,target_snapshot,transport_id,created,preview FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()

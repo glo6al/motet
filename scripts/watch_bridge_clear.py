@@ -104,8 +104,11 @@ def safe_receipt(result, selector, identifier, expected_agent, apply):
     if apply:
         if result.get('status') not in ('retired', 'already_retired') or result.get('provider_outcome') != 'unknown':
             raise ValueError('Owner response did not confirm retirement.')
+        # An earlier release may have been Motet's own, so an already-released attempt names no decision-maker.
+        explanation = ('Owner retirement releases this reservation only.' if result['status'] == 'retired'
+                       else 'This reservation was already released.')
         out.update(status=result['status'], provider_outcome='unknown',
-                   explanation='Owner retirement releases this reservation only. Nothing was cancelled or resent; late replies are withheld.')
+                   explanation=explanation + ' Nothing was cancelled or resent; late replies are withheld.')
     else:
         if (result.get('execution') not in ('reserved', 'submitted', 'running', 'uncertain', 'completed', 'dropped', 'retired')
                 or result.get('capture') not in ('pending', 'captured', 'unusable', 'withheld')

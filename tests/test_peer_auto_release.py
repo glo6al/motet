@@ -96,6 +96,7 @@ class ReleaseTests(unittest.TestCase):
         # The owner's Clear afterwards changes nothing.
         receipt = admin.retire(self.store, self.request())
         self.assertEqual(receipt['status'], 'already_retired')
+        self.assertEqual(receipt['message'], life.AUTO_RELEASE_MESSAGE)  # never credited to the owner
         self.assertEqual(life.get(self.store.db, self.tid), record)
         # The release is listed for the box line, by name and time only.
         listed = admin.held(self.store, {})['released']
@@ -135,6 +136,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_the_refusal_names_the_public_id_and_the_minutes_left(self):
         due = self.due()
+        self.assertTrue(admin.release_eligible(self.store, self.tid))
         message = self.store.shared._recipient_capacity(self.tid, self.agent, 'uncertain')
         self.assertRegex(message, r'^Busy: an earlier message to this chat is unconfirmed \(request '
                          + re.escape(self.cid) + r'\)\. Motet can free it in about \d+ minutes?\. '
@@ -157,6 +159,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.release(first + 1), [])
         self.assertEqual(life.get(self.store.db, self.tid)['execution'], 'running')
         self.assertEqual(self.release(later + life.RELEASE_WAIT), [self.tid])
+
+    def selected_then(self, change):
+        """Run the scan with a change committed after its candidates were selected."""
+        real = admin._release_candidates
+        def select(db):
+            rows = real(db)
+            change()
+            return rows
+        return patch.object(admin, '_release_candidates', side_effect=select)
+
+    def test_a_completion_committed_after_selection_wins(self):
+        due = self.due()
+        done = dict(self.row, state='answered', reply='Fictional answer', settled=True, execution_outcome='completed')
+        with self.selected_then(lambda: self.store._save(done)):
+            self.assertEqual(self.release(due + 1), [])
+        self.assertEqual(life.get(self.store.db, self.tid)['execution'], 'completed')
+
+    def test_a_receipt_wait_committed_after_selection_wins(self):
+        due = self.due()
+        def wait():
+            evidence = dict(life.get(self.store.db, self.tid)['evidence'])
+            self.assertTrue(life.note_receipt_wait(evidence))
+            with self.store.db:
+                self.store.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?',
+                                      (json.dumps(evidence), self.tid))
+        with self.selected_then(wait):
+            self.assertEqual(self.release(due + 1), [])
+        self.assertEqual(life.get(self.store.db, self.tid)['execution'], 'uncertain')
+        self.assertEqual(self.release(due + life.RELEASE_WAIT), [self.tid])
+
+    def test_a_hold_the_release_cannot_verify_gets_no_countdown(self):
+        due = self.due()
+        # The retained payload no longer agrees with the held record, so retirement would refuse it.
+        disagreeing = dict(self.row, state='awaiting_reply')
+        with self.store.db:
+            self.store.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(disagreeing), self.tid))
+        self.assertFalse(admin.release_eligible(self.store, self.tid))
+        message = self.store.shared._recipient_capacity(self.tid, self.agent, 'uncertain')
+        self.assertEqual(message, f"Busy: an earlier message to this chat is unconfirmed (request {self.cid}), and "
+                                  "Motet can't release it by itself. The new request was not accepted.")
+        self.assertEqual(self.release(due + 1), [])
+        self.assertEqual(life.get(self.store.db, self.tid)['execution'], 'uncertain')
 
     def test_the_scan_runs_at_most_every_ten_seconds(self):
         due = self.due()
