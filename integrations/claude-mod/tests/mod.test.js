@@ -5155,12 +5155,15 @@ test('a pending submit reconnects its own enrollment past an earlier folder\'s r
 });
 
 test('a completion whose save failed once settles its attempt when the retried receipt is acknowledged; a newer attempt is untouched (0.6.8 round 4)',async()=>{
-  const first=latch(),second=latch();let calls=0,failOnce=true,deferStarted=true;
+  const first=latch(),second=latch();let calls=0,failOnce=true,deferStarted=true,lose=false;
   const h=await releaseHarness({submit:()=>++calls===1?first.hold():second.hold(),
     // The write that records the completion fails once, as a full or busy disk might.
     storeSet:(key,value)=>{if(failOnce&&value?.requests?.[REQUEST]?.execution_completed){failOnce=false;throw Error('disk');}},
     // Motet is briefly unable to take this attempt's started receipt, so that receipt is acknowledged later.
-    fetch:(url,body)=>url.endsWith('/event')&&body.kind==='started'&&body.request_id===REQUEST&&deferStarted?responseJSON({error:'Busy.'},503):null});
+    fetch:(url,body)=>{
+      if(lose&&url.endsWith('/poll')){lose=false;throw Error('lost poll answer');}
+      return url.endsWith('/event')&&body.kind==='started'&&body.request_id===REQUEST&&deferStarted?responseJSON({error:'Busy.'},503):null;
+    }});
   try{
     h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
     await pollOnce(h);await h.waitSubmission(1);
@@ -5181,6 +5184,12 @@ test('a completion whose save failed once settles its attempt when the retried r
     await h.waitAck('started');
     assert.equal((await statusOf(h)).pending,R2);
     assert.equal((await pollOnce(h)).accept,false);
+    // With the connection lost, only the newer attempt's own submission gate holds: it must still refuse a reconnect.
+    lose=true;await h.drive(async()=>!(await statusOf(h)).connected,'connection lost');
+    assert.equal((await h.command('watch-connect')).text,'An existing Motet attempt is unresolved; nothing was resubmitted.');
+    h.setNow(300000);
+    await h.drive(async()=>(await statusOf(h)).connected,'reconnect on the same enrollment');
+    assert.equal((await statusOf(h)).pending,R2);
     first.release({text:ENVELOPE});await h.waitSettlement(1);
     assert.equal((await statusOf(h)).pending,R2);
     assert.equal((await pollOnce(h)).accept,false);
