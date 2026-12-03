@@ -5670,17 +5670,6 @@ function officerModelClose(restore=true,invalidate=true){const open=!$('#ofModel
 function officerModelEscape(e){if($('#ofModelMenu').hidden)return false;e.preventDefault();e.stopImmediatePropagation();if(typeof OENGINE!=='undefined'&&OENGINE.submenu)officerEngineSubmenu(OENGINE.submenu,true);else officerModelClose();return true}
 /* Engine picker state is owner-scoped; the API picker retains its existing save path. */
 const OENGINE={key:'',token:0,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null};
-function officerEngineDemoCatalog(){
-  const source=(models,effort_labels,state='running',reason='')=>{
-    const efforts=Object.keys(effort_labels);
-    return {state,reason,models:models.map(([id,display_name])=>({id,display_name,efforts,effort_labels,default_effort:efforts[0]??null}))};
-  };
-  return {generation:0,choice:{source:'orchard',model:'pip',effort:'simmer'},sources:{
-    orchard:source([['pip','Pip'],['quince','Quince'],['bosc','Bosc']],{glance:'Glance',simmer:'Simmer',ponder:'Ponder'}),
-    tidewater:source([['skiff','Skiff'],['shoal','Shoal'],['narrows','Narrows']],{glance:'Glance',chart:'Chart'},'cant_run','Tidewater is out of allowance.'),
-    api:source([['@automatic','Automatic by job'],['wick','Wick'],['glow','Glow'],['beacon','Beacon']],{})
-  }};
-}
 function officerEngineContext(){
   if(OENGINE.key!==KEY){if(OENGINE.saving)OMODEL.saving=false;officerEngineCancelHover();clearTimeout(OENGINE.timer);Object.assign(OENGINE,{key:KEY,token:OENGINE.token+1,loading:false,saving:false,attempted:false,view:null,failures:0,error:'',submenu:'',hoverTimer:null,timer:null,pending:null,optimistic:null});}
   if(DEMO&&!OENGINE.view)OENGINE.view=officerEngineDemoCatalog();
@@ -6398,6 +6387,23 @@ ofIn.addEventListener('keydown',ev=>{if(deskSubmitKey(ev)){ev.preventDefault();c
 addEventListener('keydown',e=>{if(e.isComposing||e.keyCode===229)return;if(typeof workspaceForeground==='function'&&workspaceForeground())return;if(typeof agDialogForeground==='function'&&agDialogForeground())return;if(typeof deckForeground==='function'&&deckForeground())return;if(e.key!=='Escape')return;if(typeof workspaceAttachmentsEscape==='function'&&workspaceAttachmentsEscape(e))return;if(typeof officerModelEscape==='function'&&officerModelEscape(e))return;if(!$('#cuAgentChoices').hidden&&!(typeof workspaceOfficerUnifiedMenu==='function'&&workspaceOfficerUnifiedMenu())){e.preventDefault();e.stopImmediatePropagation();cuChooserClose();return}if(typeof workspaceOfficerEscape==='function'&&workspaceOfficerEscape(e))return;if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive()&&WOD.recipient&&!WOD.recipient.hidden){e.preventDefault();e.stopImmediatePropagation();workspaceOfficerDeskRecipientClose();return}if($('#ofSuggestions').open&&!(typeof workspaceOfficerInlineSuggestions==='function'&&workspaceOfficerInlineSuggestions())&&!(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())){e.preventDefault();e.stopImmediatePropagation();$('#ofSuggestions').open=false;$('#ofSuggestions summary').focus();return}if(typeof workspaceDictationEscape==='function'&&workspaceDictationEscape(e))return;if(typeof workspaceOfficerDeskClosePhonePanel==='function'&&workspaceOfficerDeskClosePhonePanel()){e.preventDefault();e.stopImmediatePropagation();return}if(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive()){e.preventDefault();e.stopImmediatePropagation();workspaceOfficerDeskClose();return}if(OFUI.docked){if(ofEl.contains(e.target)||e.target===$('#ofScope')){e.preventDefault();e.stopImmediatePropagation();OFUI.epoch++;$('#recipient [aria-pressed="true"]').focus()}}else if(!ofEl.classList.contains('fold')){ofToggle(false);e.stopImmediatePropagation()}},true);
 addEventListener('pointerdown',e=>{if(typeof workspaceForeground==='function'&&workspaceForeground())return;if(typeof agDialogForeground==='function'&&agDialogForeground())return;if(typeof deckForeground==='function'&&deckForeground())return;if(!(typeof workspaceOfficerDeskActive==='function'&&workspaceOfficerDeskActive())&&!OFUI.docked&&!ofEl.classList.contains('fold')&&!ofEl.contains(e.target))ofToggle(false)},true);
 
+/* The demo's model picker list: real names, as the live lists show them. It lives with the demo data, outside the
+   picker code, which never carries model names of its own. */
+function officerEngineDemoCatalog(){
+  const source=(models,effort_labels,state='running',reason='')=>{
+    const efforts=Object.keys(effort_labels);
+    return {state,reason,models:models.map(([id,display_name])=>({id,display_name,efforts,effort_labels,default_effort:efforts[0]??null}))};
+  };
+  // Real names, as Motet's live lists show them: the Claude plan (tests/fixtures/engines/claude-init.json), a ChatGPT
+  // plan that can't run (appserver-models.json), and the API list in its live order.
+  return {generation:0,choice:{source:'claude',model:'claude-opus-5-5',effort:'medium'},sources:{
+    claude:source([['claude-opus-5-5','Opus 5.5'],['claude-fable-5-2','Fable 5.2'],['claude-sonnet-5-5','Sonnet 5.5']],
+      {low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max'}),
+    codex:source([['gpt-6.2-sol','GPT-6.2-Sol'],['gpt-6.2-astra','GPT-6.2-Astra'],['gpt-6.1-terra','GPT-6.1 Terra']],
+      {low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max',ultra:'Ultra'},'cant_run','Out of allowance'),
+    api:source([['@automatic','Automatic by job'],['claude-haiku-5-5','Claude Haiku 5.5'],['claude-sonnet-5-5','Claude Sonnet 5.5'],['claude-opus-5-5','Claude Opus 5.5']],{})
+  }};
+}
 function demo(){
   const now=()=>Date.now()/1000; let t=now()-900;
   KEY=''; APPROVE=false;      /* the two switches work on this page only: presence, decisions and notification permission are all guarded by DEMO */

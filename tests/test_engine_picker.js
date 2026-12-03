@@ -4,6 +4,8 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const html=fs.readFileSync(path.join(__dirname,'../src/web/index.html'),'utf8').replace(/\r\n?/g,'\n');
 const block=html.slice(html.indexOf('/* Officer model picker:'),html.indexOf('/* end Officer model picker */'));
+// The demo's list lives with the demo data, outside the picker code; the demo test loads it beside the picker.
+const demoCatalog=html.slice(html.indexOf('function officerEngineDemoCatalog(){'),html.indexOf('function demo(){'));
 const bindings=html.slice(html.indexOf("$('#ofModelButton').onclick="),html.indexOf("$('#recipient').onkeydown="));
 const copy=x=>JSON.parse(JSON.stringify(x)),tick=()=>new Promise(r=>setImmediate(r));
 class Node{
@@ -36,7 +38,7 @@ function harness({mutate=x=>x,search=''}={}){
  const ctx={console,document:doc,innerWidth:1440,innerHeight:900,WORKSPACE:true,KEY:'fictional-owner',DEMO:false,locked:false,claiming:false,OFUI:{recipient:'watch',epoch:1,docked:true,scope:'room'},ofEl:node('#officer'),ofIn:node('#ofIn'),focus:null,A:{},OF:{turns:[],busy:false,loaded:true},OFE:{eraseEpoch:0},WSO:{active:false},$:node,txt:(n,v)=>n.textContent=v,AbortSignal,cuChooserClose(){},cuTarget:()=>null,ofContextPaint(){},ofSnapshot:(scope,agent,agents,epoch)=>({history:{scope,agent},context:{scope,agent},epoch}),ofAcceptEvidence:async r=>r,cuTurnMeta:()=>({id:'fictional-turn',ts:42}),ofReceipt:v=>v,ofVerification:v=>v,ofWarnings:v=>v||[],ofShow:(v,r)=>shown.push({v,r}),ofSave(){},ofAdd:(...args)=>added.push(args),ofAttributed:(_,s)=>s,esc:s=>s,
   matchMedia:()=>({matches:true}),requestAnimationFrame:f=>frames.push(f),setTimeout:(f,ms)=>{const id=++serial;timers.set(id,{f:()=>{timers.delete(id);f()},ms});return id},clearTimeout:id=>timers.delete(id),addEventListener:(name,fn,capture)=>events.push({name,fn,capture}),fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve,reject}))};
  ctx.location={search};vm.createContext(ctx);
- vm.runInContext(html.match(/^const DEMO=.*$/m)[0]+"\nif(DEMO)KEY='';\n"+mutate(block)+'\n'+bindings+';this.api={OMODEL,OENGINE,officerModelPaint,officerModelApply,officerModelSave,officerModelEnsure,officerModelContext,officerModelEscape,officerModelClose,officerEngineApply,officerEngineRead,officerEngineSave,officerEngineRetry,officerEngineSelected,officerEngineStopped,officerEngineSubmenu,officerEngineSchedule,officerEnginePlace,officerEngineValue,officerEngineHeld,officerEngineAnswer};',ctx);
+ vm.runInContext(html.match(/^const DEMO=.*$/m)[0]+"\nif(DEMO)KEY='';\n"+mutate(block)+'\n'+demoCatalog+'\n'+bindings+';this.api={OMODEL,OENGINE,officerModelPaint,officerModelApply,officerModelSave,officerModelEnsure,officerModelContext,officerModelEscape,officerModelClose,officerEngineApply,officerEngineRead,officerEngineSave,officerEngineRetry,officerEngineSelected,officerEngineStopped,officerEngineSubmenu,officerEngineSchedule,officerEnginePlace,officerEngineValue,officerEngineHeld,officerEngineAnswer};',ctx);
  const api=ctx.api,answer=(r,value,ok=true,status=ok?200:503)=>r.resolve({ok,status,json:async()=>copy(value)});
  async function ready(value=catalog()){api.officerModelContext();api.officerModelApply(apiCatalog());api.OENGINE.attempted=true;await api.officerEngineApply(copy(value));node('#ofModelMenu').hidden=false;api.officerModelPaint();return h;}
  const buttons=()=>node('#ofModelMenu').querySelectorAll('button'),find=key=>buttons().find(b=>b.dataset.pickerKey===key),activate=key=>{
@@ -48,19 +50,19 @@ function harness({mutate=x=>x,search=''}={}){
  const h={ctx,api,doc,node,requests,timers,events,frames,shown,added,answer,ready,buttons,find,activate,reopen};return h;
 }
 async function run(){let count=0;async function test(name,fn){await fn();count++;console.log('ok picker '+count+' - '+name)}
- await test('demo picker loads fictional models, selects and retries locally, and issues no requests',async()=>{
+ await test('demo picker shows real model names, selects and retries locally, and issues no requests',async()=>{
   const h=harness({search:'?demo'});h.node('#ofModelButton').onclick();
-  assert.deepEqual(h.buttons().map(b=>b.textContent),['Pip','Quince','Skiff','Shoal','EffortSimmer','More models','API']);
-  assert.equal(h.node('#ofModelButton').textContent,'Pip Simmer');
-  h.activate('effort');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Glance','Simmer','Ponder']);
-  await h.activate('effort:ponder');assert.equal(h.node('#ofModelButton').textContent,'Pip Ponder');
+  assert.deepEqual(h.buttons().map(b=>b.textContent),['Opus 5.5','Fable 5.2','GPT-6.2-Sol','GPT-6.2-Astra','EffortMedium','More models','API']);
+  assert.equal(h.node('#ofModelButton').textContent,'Opus 5.5 Medium');
+  h.activate('effort');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Low','Medium','High','Extra High','Max']);
+  await h.activate('effort:high');assert.equal(h.node('#ofModelButton').textContent,'Opus 5.5 High');
   assert(h.node('#ofModelMenu').hidden);h.reopen();
-  h.activate('more');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Bosc','Narrows']);
-  await h.activate('tidewater:skiff');assert.equal(h.node('#ofModelButton').textContent,"Skiff can’t run");
-  h.reopen();h.activate('more');await h.activate('retry:tidewater');assert.equal(h.node('#ofModelButton').textContent,'Skiff Glance');
-  h.activate('api');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Automatic by job','Wick','Glow','Beacon']);
-  await h.activate('api:wick');assert.equal(h.node('#ofModelButton').textContent,'Wick');h.reopen();assert(h.find('effort').disabled);
-  h.node('#ofModelButton').onclick();h.node('#ofModelButton').onclick();assert.equal(h.node('#ofModelButton').textContent,'Wick');
+  h.activate('more');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Sonnet 5.5','GPT-6.1 Terra']);
+  await h.activate('codex:gpt-6.2-sol');assert.equal(h.node('#ofModelButton').textContent,"GPT-6.2-Sol can’t run");
+  h.reopen();h.activate('more');await h.activate('retry:codex');assert.equal(h.node('#ofModelButton').textContent,'GPT-6.2-Sol High','the chosen effort carries over when the model offers it');
+  h.activate('api');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Automatic by job','Claude Haiku 5.5','Claude Sonnet 5.5','Claude Opus 5.5']);
+  await h.activate('api:claude-sonnet-5-5');assert.equal(h.node('#ofModelButton').textContent,'Claude Sonnet 5.5');h.reopen();assert(h.find('effort').disabled);
+  h.node('#ofModelButton').onclick();h.node('#ofModelButton').onclick();assert.equal(h.node('#ofModelButton').textContent,'Claude Sonnet 5.5');
   await h.api.officerEngineRead(true);await h.api.officerModelEnsure(true);
   assert.deepEqual(h.requests,[]);assert.equal(h.timers.size,0);
  });
