@@ -3,8 +3,11 @@
 Motet never opens a chat by itself: it queues the message once, shows it as waiting, and opens the chat only when the
 owner clicks Open (or releases it on Dismiss). Native dispatch is mocked; the Codex opener is a recorder.
 """
+import copy
+import http.client
 import json
 import os
+import threading
 import shutil
 import subprocess
 import time
@@ -43,11 +46,21 @@ class WaitingTests(unittest.TestCase):
     def setUp(self):
         shared.SharedTests.setUp(self)
         self.directory.status = lambda: {'complete': True}
+        self.directory.resolve = self.resolve_like_the_directory
         self.store.room_quiet = QUIET
         self.opened, self.running = [], True
         self.store.codex_app_running = lambda: self.running
         self.store.codex_open = self.opened.append
         self.cedar = self.quiet_target('Cedar')
+
+    def resolve_like_the_directory(self, ident, revision, require_reachable=True):
+        # The refusal texts of chat_directory.ChatDirectory.resolve.
+        target = self.directory.targets[ident]
+        if target['identity_revision'] != revision:
+            raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
+        if require_reachable and target['capability'] != 'reachable':
+            raise d.DirectoryError(409, 'Selected chat is ' + target['capability'] + ': ' + target['reason'])
+        return copy.deepcopy(target)
 
     def quiet_target(self, name, age=3 * 3600, timestamp=True):
         target = self.target(name)
@@ -203,6 +216,69 @@ class WaitingTests(unittest.TestCase):
         self.store.shared.directory = self.directory
         self.assertEqual([item['name'] for item in self.waiting()], ['Cedar'])
 
+    def test_only_the_exact_outside_room_refusal_is_looked_at_again(self):
+        strict = self.resolve_like_the_directory
+        def changed(ident, revision, require_reachable=True):
+            if require_reachable:      # any other refusal, even if a second look would show the quiet mark
+                raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
+            return strict(ident, revision, require_reachable)
+        self.directory.resolve = changed
+        refusal = self.refused()
+        self.assertEqual((refusal.status, str(refusal)), (409, 'The selected chat is unavailable or changed. List agents again.'))
+        self.directory.resolve = strict
+        not_quiet = dict(self.quiet_target('Elsewhere'), outside_room=False)
+        self.directory.targets[not_quiet['agent_id']] = not_quiet
+        self.assertEqual(str(self.refused(not_quiet)), 'The selected chat is unavailable or changed. List agents again.')
+
+    def test_an_archived_or_replaced_log_keeps_the_message_the_owners_to_dismiss(self):
+        cid, row, _ = self.queued()
+        copy_path = row['path'] + '.copy'
+        shutil.copy2(row['path'], copy_path)
+        os.replace(copy_path, row['path'])                  # the log replaced after Codex accepted the message
+        self.tick()
+        self.cedar['identity']['inode'] = os.stat(row['path']).st_ino   # as discovery sees it after a rescan
+        self.assertEqual(self.row(cid)['state'], 'unknown')
+        record = life.get(self.store.db, row['request_id'])
+        self.assertEqual(record['execution'], 'uncertain')
+        [item] = self.waiting()
+        self.assertEqual((item['name'], item['can_open']), ('Cedar', False))
+        self.assertEqual(self.open()['message'], "Motet lost track of Cedar's log, so it can't open it. You can dismiss the message.")
+        self.assertEqual(self.opened, [])
+        later = life.release_due(record['evidence']) + 3600
+        self.store._release_scanned_at = 0
+        with patch.object(life, 'time', wraps=time) as clock:
+            clock.time.return_value = later
+            self.assertEqual(admin.release_overdue(self.store, now=later), [])
+        busy = self.refused_after_admission()
+        self.assertEqual(busy.status, 429)
+        self.assertNotIn('minutes', str(busy))           # no countdown is promised for it
+        self.assertIn('(request ' + cid + ')', str(busy))
+        self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'dismissed')
+        self.assertEqual(self.store.shared.result(cid)['error'], life.DISMISS_MESSAGE)
+        self.assertEqual(self.waiting(), [])
+
+    def test_every_waiting_message_is_listed_a_page_at_a_time_and_stays_actionable(self):
+        chats = [self.cedar] + [self.quiet_target('Quiet %02d' % n) for n in range(1, 33)]
+        start = time.time()
+        for batch in range(0, len(chats), 4):          # four open deliveries per 15 minutes at most
+            with patch('time.time', return_value=start + batch // 4 * 960):
+                for chat in chats[batch:batch + 4]:
+                    self.send(chat)
+                self.tick()
+        first = admin.held(self.store, {})
+        self.assertEqual(len(first['waiting']), 32)
+        self.assertIsInstance(first['waiting_next_cursor'], str)
+        more = admin.waiting(self.store, {'cursor': first['waiting_next_cursor']})
+        self.assertEqual((len(more['waiting']), more['next_cursor']), (1, None))
+        listed = [item['name'] for item in first['waiting'] + more['waiting']]
+        self.assertEqual(sorted(listed), sorted(chat['name'] for chat in chats))
+        last = more['waiting'][0]
+        self.assertEqual(admin.open_waiting(self.store, {'item_id': last['item_id']})['status'], 'opened')
+        self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': last['item_id']})['status'], 'dismissed')
+        for cursor in ('', 'x', '1:not-a-uuid', '99999999999999:' + str(uuid.uuid4())):
+            with self.assertRaises(p.PeerError):
+                admin.waiting(self.store, {'cursor': cursor})
+
     # -- no automatic release ---------------------------------------------------------------------------------------
 
     def test_a_waiting_message_is_never_released_by_itself(self):
@@ -216,6 +292,25 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(admin.release_overdue(self.store, now=later), [])
         self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'submitted')
         self.assertEqual(len(self.waiting()), 1)
+
+    def test_after_24_hours_it_is_freed_by_the_release_and_the_box_says_so(self):
+        # The owner's decision (3 Dec, "Free after 24 hours"): no click for a day, and item 1's release frees it.
+        cid, row, _ = self.queued()
+        record = life.get(self.store.db, row['request_id'])
+        self.assertIs(record['evidence'].get('codex_quiet'), True)    # kept after the row itself is pruned
+        later = record['created'] + 86400 + 120
+        self.store._release_scanned_at = 0
+        with patch('time.time', return_value=later):
+            self.tick()
+            record = life.get(self.store.db, row['request_id'])
+            self.assertEqual(record['execution'], 'retired')
+            self.assertIsInstance(record['evidence']['automatic_release'], dict)
+            box = admin.held(self.store, {})
+        self.assertEqual(box['waiting'], [])
+        [line] = box['released']
+        self.assertEqual((line['name'], line['waited']), ('Cedar', True))
+        self.assertEqual(self.store.shared.result(cid)['progress']['summary'], life.AUTO_RELEASE_MESSAGE)
+        self.assertEqual(self.opened, [])
 
     # -- Open --------------------------------------------------------------------------------------------------------
 
@@ -247,12 +342,59 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(self.open()['message'], "Motet can't check Cedar's log right now, so it wasn't opened.")
         self.assertEqual(self.opened, [])
 
+    def test_open_needs_a_complete_read_to_the_end_of_the_log(self):
+        _, row, _ = self.queued()
+        with open(row['path'], 'ab') as f:
+            f.write(b'{"type": "event_msg", "payload": {"type": "token_count"}}\n{"type": "event_msg"')
+        self.assertEqual(self.open()['message'], "Motet can't check Cedar's log right now, so it wasn't opened.")
+        self.assertEqual(self.opened, [])
+
+    def test_a_short_read_never_permits_open(self):
+        _, row, _ = self.queued()
+        self.append(row['path'], 'event_msg', {'type': 'token_count'})
+        real = admin._pinned_log
+        def short(store, current):
+            pinned = real(store, current)
+            if pinned is None:
+                return None
+            source, st = pinned
+            class Short:
+                def __enter__(self): return self
+                def __exit__(self, *a): source.close()
+                def seek(self, n): source.seek(n)
+                def read(self, n): return b''
+                def close(self): source.close()
+            return Short(), st
+        with patch.object(admin, '_pinned_log', side_effect=short):
+            self.assertEqual(self.open()['message'], "Motet can't check Cedar's log right now, so it wasn't opened.")
+        self.assertEqual(self.opened, [])
+
+    def test_the_log_is_checked_again_right_before_the_open(self):
+        _, row, _ = self.queued()
+        def running_then_written():
+            self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-late-turn'})
+            return True
+        self.store.codex_app_running = running_then_written
+        self.assertEqual(self.open()['message'], "Cedar has already started on it, so it wasn't opened.")
+        self.assertEqual(self.opened, [])
+
+    def test_a_log_moved_away_keeps_the_notice_and_open_refuses(self):
+        _, row, _ = self.queued()
+        archived = os.path.join(self.root, 'archived_sessions')
+        os.makedirs(archived)
+        shutil.move(row['path'], archived)
+        self.tick()
+        [item] = self.waiting()
+        self.assertEqual(self.open()['message'], "Cedar changed or was archived, so it wasn't opened.")
+        self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'dismissed')
+        self.assertEqual(self.opened, [])
+
     def test_open_refuses_a_replaced_or_archived_rollout(self):
         _, row, _ = self.queued()
         copy = row['path'] + '.copy'
         shutil.copy2(row['path'], copy)
         os.replace(copy, row['path'])                    # same name, another file
-        self.assertEqual(self.open()['message'], "Cedar changed, so it wasn't opened.")
+        self.assertEqual(self.open()['message'], "Cedar changed or was archived, so it wasn't opened.")
         archived = os.path.join(self.root, 'archived_sessions')
         os.makedirs(archived)
         shutil.move(row['path'], archived)
@@ -295,11 +437,60 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(self.opened, [])
         self.send(self.cedar)                             # the chat is free for the next message
 
+    def test_the_registered_routes_need_the_owner_and_do_the_work(self):
+        cid, row, _ = self.queued()
+        old = server.MESSAGING, server.KEY, server.PORT
+        server.MESSAGING, server.KEY = self.store, 'fictional-owner-key'
+        httpd = server.Server(('127.0.0.1', 0), server.H)
+        server.PORT = httpd.server_port
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True); thread.start()
+        def post(route, body, key='fictional-owner-key'):
+            conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=5)
+            conn.request('POST', '/bridge-admin/v1/' + route, json.dumps(body),
+                         {'X-Live-Room-Key': key, 'Content-Type': 'application/json'})
+            response = conn.getresponse(); value = json.loads(response.read()); status = response.status; conn.close()
+            return status, value
+        try:
+            status, held = post('held', {})
+            self.assertEqual(status, 200)
+            [item] = held['waiting']
+            self.assertEqual(post('open-waiting', {'item_id': item['item_id']}, key='wrong')[0], 403)
+            self.assertEqual(post('dismiss-waiting', {'item_id': item['item_id']}, key='wrong')[0], 403)
+            self.assertEqual(self.opened, [])
+            self.assertEqual(post('open-waiting', {'item_id': item['item_id']}), (200, {'status': 'opened', 'message': ''}))
+            self.assertEqual(self.opened, ['codex://threads/' + self.cedar['native_id']])
+            self.assertEqual(post('waiting', {'cursor': None})[0], 400)
+            self.assertEqual(post('dismiss-waiting', {'item_id': item['item_id']}), (200, {'status': 'dismissed', 'message': ''}))
+            self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'retired')
+        finally:
+            httpd.shutdown(); httpd.server_close(); thread.join()
+            server.MESSAGING, server.KEY, server.PORT = old
+
     def test_the_owner_routes_check_their_body(self):
         for body in ({}, {'item_id': 'x'}, {'item_id': '0' * 64, 'extra': 1}):
             for route in (admin.open_waiting, admin.dismiss_waiting):
                 with self.assertRaises(p.PeerError):
                     route(self.store, body)
+
+
+@unittest.skipIf(os.name == 'nt', 'POSIX private state')
+class StartupWiringTests(unittest.TestCase):
+    def test_start_up_gives_the_store_the_quiet_window_the_running_check_and_the_opener(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            home = os.path.realpath(home)
+            os.chmod(home, 0o700)
+            with patch.object(server, 'HOME', home), patch.object(server, 'CLAUDE_MANAGED', None), \
+                    patch.object(server, 'ATTACHMENTS', None), \
+                    patch.object(m.MessagingStore, 'start', lambda store: None):    # no worker, no Codex probe
+                store, why = server.start_messaging()
+            try:
+                self.assertIsNone(why)
+                self.assertEqual(store.room_quiet, server.ROOM_QUIET)
+                self.assertIs(store.codex_app_running, server.codex_desktop_running)
+                self.assertIs(store.codex_open, server.launch)
+            finally:
+                store.close()
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')

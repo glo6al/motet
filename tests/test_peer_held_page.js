@@ -205,12 +205,12 @@ test('Motet releases come with the first page and are dismissed one by one',asyn
 });
 
 test('a waiting message comes with the first page; Open and Dismiss go to their own routes',async()=>{
-  const id='a'.repeat(64),waiting=[{item_id:id,provider:'codex',name:'Cedar',accepted_at:950},
+  const id='a'.repeat(64),waiting=[{item_id:id,provider:'codex',name:'Cedar',accepted_at:950,can_open:true},
     {item_id:'bad',name:'Ignored',accepted_at:950},{item_id:'b'.repeat(64),name:'NoTime'}];
   let answer={status:'not_opened',message:"Cedar has already started on it, so it wasn't opened."};
   const t=setup((action)=>action==='held'?{...page([]),waiting}:answer);
   await t.controller.refresh();
-  assert.deepEqual(JSON.parse(JSON.stringify(t.controller.waitingLines())),[{id,name:'Cedar',note:'',busy:false}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.controller.waitingLines())),[{id,canOpen:true,name:'Cedar',note:'',busy:false}]);
   await t.controller.actWaiting(id,'open');
   assert.equal(actions(t),'held,open-waiting,held');
   assert.deepEqual(JSON.parse(JSON.stringify(t.calls[1].body)),{item_id:id});
@@ -224,6 +224,21 @@ test('a waiting message comes with the first page; Open and Dismiss go to their 
   assert.equal(t.calls.length,5,'only listed messages and the two actions reach Motet');
   t.key('another-owner');
   assert.equal(t.controller.waitingLines().length,0,'a different owner key starts empty');
+});
+
+test('every waiting message is fetched a page at a time, and a cursor loop stops',async()=>{
+  const line=n=>({item_id:String(n).repeat(64).slice(0,64),name:'Chat '+n,accepted_at:950,can_open:n!==3});
+  const t=setup((action,body)=>action==='held'?{...page([]),waiting:[line(1),line(2)],waiting_next_cursor:'c1'}
+    :body.cursor==='c1'?{waiting:[line(3)],next_cursor:'c2'}:{waiting:[line(4)],next_cursor:null});
+  await t.controller.refresh();
+  assert.equal(actions(t),'held,waiting,waiting');
+  assert.deepEqual(JSON.parse(JSON.stringify(t.controller.waitingLines().map(item=>[item.name,item.canOpen]))),
+    [['Chat 1',true],['Chat 2',true],['Chat 3',false],['Chat 4',true]]);
+  const loop=setup((action)=>action==='held'?{...page([]),waiting:[line(1)],waiting_next_cursor:'same'}
+    :{waiting:[line(2)],next_cursor:'same'});
+  await loop.controller.refresh();
+  assert.equal(actions(loop),'held,waiting');
+  assert.equal(loop.controller.snapshot().error,true,'a repeated cursor is refused, not followed forever');
 });
 
 test('demo clear changes only the disposable fixture',async()=>{
@@ -450,13 +465,25 @@ test('inspection failure allows read-only lookup, and an unverifiable hold canno
 test("Motet's box shows a waiting message by name, literally, with Open and Dismiss",async()=>{
   const suspicious='<img src=x onerror=alert(1)>',id='d'.repeat(64);
   const view=heldPageDOM('localhost','',[],undefined,{
-    '/bridge-admin/v1/held':()=>({ok:true,json:async()=>({...page([]),waiting:[{item_id:id,provider:'codex',name:suspicious,accepted_at:950}]})}),
+    '/bridge-admin/v1/held':()=>({ok:true,json:async()=>({...page([]),waiting:[{item_id:id,provider:'codex',name:suspicious,accepted_at:950,can_open:true},
+      {item_id:'e'.repeat(64),provider:'codex',name:'Lost',accepted_at:960,can_open:false}],
+      released:[{item_id:'f'.repeat(64),provider:'codex',name:'Wren',released_at:900,waited:true},
+        {item_id:'1'.repeat(64),provider:'codex',name:'Aster',released_at:900}]})}),
     '/bridge-admin/v1/open-waiting':()=>({ok:true,json:async()=>({status:'not_opened',message:"Codex isn't running, so it wasn't opened."})})
   });
   await view.api.workspaceHeldChatsRefresh();
   assert.equal(view.box.hidden,false);
-  const [line]=view.box.children;
+  const line=view.box.children.find(row=>row.dataset.waiting===id);
   assert.equal(line.dataset.waiting,id);
+  const lost=view.box.children.find(row=>row.dataset.waiting==='e'.repeat(64));
+  assert.deepEqual(JSON.parse(JSON.stringify(lost.querySelectorAll('button').map(button=>[button.textContent,!!button.hidden]))),
+    [['Open',true],['Dismiss',false]]);
+  assert.equal(view.box.children.find(row=>row.dataset.release==='f'.repeat(64)).textContent,
+    'Motet freed the message waiting for Wren after 24 hours; it hadn\u2019t started.×');
+  assert.equal(view.box.children.find(row=>row.dataset.release==='1'.repeat(64)).textContent,
+    'Motet released its reservation for Aster: an earlier message went unconfirmed.×');
+  for(const rule of ['#heldReleases .held-waiting button{','#heldReleases .held-waiting button[hidden]{display:none}'])
+    assert(html.includes(rule),'the waiting line keeps its own button style: '+rule);
   assert.equal(line.querySelector('span').textContent,suspicious+' has a message waiting');
   assert.deepEqual(line.querySelectorAll('button').map(button=>button.textContent),['Open','Dismiss']);
   assert.equal(view.markup.length,0,'the name is never parsed as markup');
@@ -464,6 +491,6 @@ test("Motet's box shows a waiting message by name, literally, with Open and Dism
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(view.calls.map(call=>call.url).slice(1,2),['/bridge-admin/v1/open-waiting']);
   assert.deepEqual(JSON.parse(view.calls[1].options.body),{item_id:id});
-  assert.equal(view.box.children[0].querySelector('span').textContent,
+  assert.equal(view.box.children.find(row=>row.dataset.waiting===id).querySelector('span').textContent,
     suspicious+" has a message waiting. Codex isn't running, so it wasn't opened.");
 });

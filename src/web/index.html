@@ -696,7 +696,7 @@ body.stepped #officer:not(.docked){max-height:calc(100dvh - 136px)}body.stepped.
 @media(pointer:coarse),(max-width:580px){#ofTools #nativeCheck,#ofSuggestions summary{min-height:32px}#ofAddress{gap:4px}}
 
 /* Dismissing a strip notice never changes the message's delivery state. */
-#heldReleases{display:flex;flex-direction:column;gap:2px;margin:0 0 8px;color:var(--mute);font:12px/1.5 system-ui}#heldReleases[hidden]{display:none}#heldReleases .held-release{display:flex;align-items:center;gap:6px;min-width:0}#heldReleases .held-release span{min-width:0;overflow-wrap:anywhere}#heldReleases button{flex:none;margin-left:auto;min-width:24px;min-height:24px;padding:2px;border:0;border-radius:6px;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#heldReleases button:hover,#heldReleases button:focus-visible{outline:none;background:var(--line);color:var(--ink)}#heldReleases .held-waiting button{min-width:0;padding:2px 6px;font:12px/1.5 system-ui}#heldReleases .held-waiting .held-dismiss{margin-left:0}#heldReleases .held-waiting button:disabled{opacity:.5;cursor:default}#pendingQueueHeading{display:flex;align-items:center;justify-content:space-between;gap:8px}#officer #pendingQueueDismissAll{flex:none;border:0;background:transparent;color:var(--mute);padding:3px 0;font:10px/1.5 system-ui;cursor:pointer}#officer #pendingQueueDismissAll[hidden]{display:none}#officer #pendingQueueDismissAll:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#officer #pendingQueue .pending-dismiss{flex:none;margin-left:auto;align-self:flex-start;min-width:24px;min-height:24px;padding:2px;border:0;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#officer #pendingQueue .pending-dismiss[hidden]{display:none}#officer #pendingQueue .pending-dismiss:hover{color:var(--ink)}#officer #pendingQueue .pending-dismiss:focus-visible{outline:2px solid var(--hl);outline-offset:-2px}@media(pointer:coarse),(max-width:580px){#officer #pendingQueue .pending-dismiss{min-width:32px;min-height:32px}}
+#heldReleases{display:flex;flex-direction:column;gap:2px;margin:0 0 8px;color:var(--mute);font:12px/1.5 system-ui}#heldReleases[hidden]{display:none}#heldReleases .held-release{display:flex;align-items:center;gap:6px;min-width:0}#heldReleases .held-release span{min-width:0;overflow-wrap:anywhere}#heldReleases button{flex:none;margin-left:auto;min-width:24px;min-height:24px;padding:2px;border:0;border-radius:6px;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#heldReleases button:hover,#heldReleases button:focus-visible{outline:none;background:var(--line);color:var(--ink)}#heldReleases .held-waiting button{min-width:0;padding:2px 6px;font:12px/1.5 system-ui}#heldReleases .held-waiting .held-dismiss{margin-left:0}#heldReleases .held-waiting button:disabled{opacity:.5;cursor:default}#heldReleases .held-waiting button[hidden]{display:none}#pendingQueueHeading{display:flex;align-items:center;justify-content:space-between;gap:8px}#officer #pendingQueueDismissAll{flex:none;border:0;background:transparent;color:var(--mute);padding:3px 0;font:10px/1.5 system-ui;cursor:pointer}#officer #pendingQueueDismissAll[hidden]{display:none}#officer #pendingQueueDismissAll:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#officer #pendingQueue .pending-dismiss{flex:none;margin-left:auto;align-self:flex-start;min-width:24px;min-height:24px;padding:2px;border:0;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#officer #pendingQueue .pending-dismiss[hidden]{display:none}#officer #pendingQueue .pending-dismiss:hover{color:var(--ink)}#officer #pendingQueue .pending-dismiss:focus-visible{outline:2px solid var(--hl);outline-offset:-2px}@media(pointer:coarse),(max-width:580px){#officer #pendingQueue .pending-dismiss{min-width:32px;min-height:32px}}
 #deckLog{position:fixed;top:8vh;left:50%;transform:translateX(-50%);z-index:40;width:500px;max-width:calc(100vw - 24px);max-height:84vh;max-height:84dvh;overflow:auto;padding:22px 24px;background:var(--panel);color:var(--ink);border:1px solid var(--line);box-shadow:0 8px 40px #0005;font:13px/1.6 system-ui}#deckLog[hidden]{display:none}#deckLog>header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:15px;padding-bottom:6px;background:var(--panel);box-shadow:0 -24px 0 var(--panel)}#deckLog h2{margin:0;font:700 12px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.09em;text-transform:uppercase}#deckLog p{margin:0}#deckLog .memory-intro{max-width:390px;color:var(--mute);font-size:13px;line-height:1.65;margin-bottom:22px}#deckLog .memory-label{display:block;color:var(--mute);font:10px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;margin:0 0 7px}#deckLog .memory-recording{padding-bottom:19px;border-bottom:1px solid var(--line)}#deckLog .memory-status-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}#deckStatus{font-size:12px;line-height:1.5}#deckLog .memory-actions{display:flex;gap:2px;align-items:center;flex-wrap:wrap}#deckLog button,#deckLog summary{cursor:pointer}#deckLog button{font:12px/1.4 system-ui;color:var(--ink);background:transparent;border:1px solid transparent;padding:7px 9px;min-height:32px;max-width:100%}#deckLog button:hover{background:var(--action-hover,var(--hbg))}#deckLog #deckEnable{color:var(--hl);border-color:var(--line)}#deckLog #deckDisable{color:var(--mute)}#deckLog #deckClose{margin-left:auto;padding:5px 0 5px 9px;color:var(--mute);font-size:12px;min-height:30px}#deckLog .memory-retention{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:18px 0 21px}#deckLog .memory-retention label{display:grid;grid-template-columns:minmax(0,1fr) 64px auto;align-items:center;gap:9px;min-width:0}#deckLog .memory-unit{font-size:12px;color:var(--mute)}#deckLog input,#deckLog select{background:var(--mon,var(--panel));color:var(--ink);border:1px solid var(--line);border-radius:0;font:13px/1.5 system-ui;padding:6px 8px;min-height:32px;max-width:100%;min-width:0}#deckLog #deckRetention{width:64px;text-align:center}#deckLog #deckSave{border-color:var(--line);padding-left:13px;padding-right:13px}#deckLog details{border-top:1px solid var(--line);margin:0;padding:14px 0}#deckLog details:last-of-type{padding-bottom:0}#deckLog summary{color:var(--mute);font:11px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.025em;min-height:20px}#deckLog details[open]>summary{color:var(--ink);margin-bottom:14px}#deckLog .memory-hint{color:var(--mute);font-size:12px;line-height:1.65;margin:0 0 18px}#deckLog .memory-scope+ .memory-scope{margin-top:21px;padding-top:19px;border-top:1px solid var(--line)}#deckLog .memory-scope label{display:block;min-width:0}#deckLog .memory-scope select{display:block;width:100%;margin-top:7px}#deckLog .memory-scope-actions{display:flex;align-items:center;gap:3px;margin-top:7px}#deckLog .memory-scope-actions button{padding:6px 8px}#deckLog .memory-scope-actions .memory-delete{margin-left:auto;color:var(--mute);font-size:11px}#deckLog .memory-scope-actions .memory-delete:hover,#deckLog #deckDeleteAll:hover{color:var(--del)}#deckLog .memory-delete-all{border-top:1px solid var(--line);margin-top:20px;padding-top:12px}#deckLog #deckDeleteAll{padding-left:0;color:var(--mute);font-size:12px}#deckLog button:focus-visible,#deckLog input:focus-visible,#deckLog select:focus-visible,#deckLog summary:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#deckLog small{display:block;color:var(--mute)}#deckNotice:not(:empty){border-top:1px solid var(--line);margin-top:16px;padding-top:12px;font-size:12px;color:var(--mute)}#deckCoverage{color:var(--mute);font-size:12px;line-height:1.7;margin-top:12px!important}#deckEvidence{white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0;padding:12px;background:var(--hbg);max-height:45vh;overflow:auto;font-size:14px;line-height:1.65}#deckSourceMeta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;font-size:12px;margin:14px 0}#deckSourceMeta dt{color:var(--mute)}#deckSourceMeta dd{margin:0;overflow-wrap:anywhere}#deckCoverage,#deckNotice,#deckSourceState{overflow-wrap:anywhere}@media(max-width:580px){#deckLog{top:12px;max-height:calc(100dvh - 24px);padding:18px}#deckLog .memory-intro{margin-bottom:19px}#deckLog .memory-status-row{grid-template-columns:1fr;gap:7px}#deckLog .memory-retention{gap:10px}#deckLog .memory-retention label{gap:7px}#deckLog input,#deckLog select{font-size:16px;min-height:40px}#deckLog button{min-height:40px}#deckLog #deckClose{min-height:40px}#deckLog summary{min-height:28px;display:list-item;padding:4px 0}#deckLog .memory-scope-actions{gap:0}#deckLog .memory-scope-actions .memory-delete{font-size:11px}}@media(pointer:coarse){#deckLog button,#deckLog summary{min-height:40px}}
 #ofAddress #recipient{position:relative}#ofModelPicker{position:relative;min-width:0;max-width:52%;margin-left:auto}#officer #ofModelButton{font:12px system-ui;text-transform:none;letter-spacing:0;border:0;background:transparent;color:var(--mute);padding:6px 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:32px}#ofModelMenu{position:absolute;bottom:100%;right:0;width:290px;max-width:calc(100vw - 40px);max-height:300px;overflow:auto;z-index:6;border:1px solid var(--line);background:var(--panel);padding:8px}#ofModelStatus{margin:3px 4px 7px;font:12px/1.5 system-ui;color:var(--mute)}#officer #ofModelOptions button,#officer #ofModelRetry{display:block;width:100%;text-align:left;min-height:40px;padding:8px;font:13px/1.4 system-ui;text-transform:none;letter-spacing:0;white-space:normal;overflow-wrap:anywhere;border:0;background:transparent;color:var(--ink)}#officer #ofModelOptions button:hover,#officer #ofModelRetry:hover{background:var(--action-hover)}#officer #ofModelOptions button[aria-pressed=true]{color:var(--hl)}#ofModelMenu small{display:block;margin:7px 4px 2px;color:var(--mute);font:11px/1.5 system-ui}#ofModelButton:focus-visible,#ofModelMenu button:focus-visible{outline:2px solid var(--hl);outline-offset:2px}@media(pointer:coarse),(max-width:580px){#officer #ofModelButton{min-height:40px}}
 /* Optional native Antigravity connection, using the current WATCH theme. */
@@ -8591,6 +8591,15 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
     return context;
   }
   const current=ticket=>ownerChanged()===ticket;
+  function addWaiting(list,values){
+    if(!Array.isArray(values))return;
+    for(const value of values.slice(0,32)){
+      if(typeof value?.item_id!=='string'||!/^[0-9a-f]{64}$/.test(value.item_id)||!Number.isFinite(value.accepted_at)
+          ||list.some(item=>item.id===value.item_id))continue;
+      list.push({id:value.item_id,canOpen:value.can_open===true,
+        name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat'});
+    }
+  }
   const stale=()=>error||loadedAt!==null&&time()-loadedAt>60;
   const serverNow=()=>checkedAt===null?null:checkedAt+Math.max(0,time()-loadedAt);
   const uncertain=id=>remembered(pendingStorage,unconfirmed,HELD_CHAT_UNCONFIRMED,id);
@@ -8605,7 +8614,7 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
     reading=true;changed();
     try{
       const next=new Map(),selectors=new Map(),cursors=new Set(),freed=[],held=[];
-      let cursor=null,checked;
+      let cursor=null,checked,waitingCursor=null;
       do{
         const page=await request(ticket.key,'held',cursor===null?{}:{cursor});
         if(!current(ticket))return;
@@ -8614,13 +8623,12 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
         checked=page.checked_at;
         if(cursor===null&&Array.isArray(page.released))for(const value of page.released.slice(0,32)){
           if(typeof value?.item_id!=='string'||!/^[0-9a-f]{64}$/.test(value.item_id)||!Number.isFinite(value.released_at))continue;
-          freed.push({id:value.item_id,at:value.released_at,
+          freed.push({id:value.item_id,at:value.released_at,waited:value.waited===true,
             name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat'});
         }
-        if(cursor===null&&Array.isArray(page.waiting))for(const value of page.waiting.slice(0,32)){
-          if(typeof value?.item_id!=='string'||!/^[0-9a-f]{64}$/.test(value.item_id)||!Number.isFinite(value.accepted_at))continue;
-          held.push({id:value.item_id,
-            name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat'});
+        if(cursor===null){
+          addWaiting(held,page.waiting);
+          waitingCursor=typeof page.waiting_next_cursor==='string'?page.waiting_next_cursor:null;
         }
         for(const value of page.items){
           if(value?.group==='open')continue;
@@ -8641,6 +8649,16 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
           cursors.add(cursor);
         }
       }while(cursor!==null);
+      // Every waiting message gets its line, a page at a time, however many there are.
+      const seenWaiting=new Set();
+      while(waitingCursor!==null){
+        if(waitingCursor.length>128||seenWaiting.has(waitingCursor)||held.length>4096)throw Error('Invalid waiting cursor');
+        seenWaiting.add(waitingCursor);
+        const more=await request(ticket.key,'waiting',{cursor:waitingCursor});
+        if(!current(ticket))return;
+        addWaiting(held,more?.waiting);
+        waitingCursor=typeof more?.next_cursor==='string'?more.next_cursor:null;
+      }
       items=next;results=new Map();released=freed;waiting=held;checkedAt=checked;loadedAt=time();error=false;
       for(const id of [...waitingNote.keys()])if(!held.some(item=>item.id===id))waitingNote.delete(id);
     }catch(err){if(current(ticket))error=true}
@@ -8920,6 +8938,7 @@ function workspaceHeldReleasesPaint(controller){
     }
     row.querySelector('span').textContent=item.name+' has a message waiting'+(item.note?'. '+item.note:'');
     for(const button of row.querySelectorAll('button'))button.disabled=item.busy;
+    row.querySelector('button').hidden=!item.canOpen;
   }
   for(const item of lines){
     if([...host.children].some(node=>node.dataset.release===item.id))continue;
@@ -8927,7 +8946,8 @@ function workspaceHeldReleasesPaint(controller){
     row.dataset.release=item.id;dismiss.type='button';
     dismiss.setAttribute('aria-label','Dismiss');
     dismiss.onclick=()=>controller.dismissRelease(item.id);
-    row.append(wncEl('span','','Motet released its reservation for '+item.name+': an earlier message went unconfirmed.'),dismiss);
+    row.append(wncEl('span','',item.waited?'Motet freed the message waiting for '+item.name+' after 24 hours; it hadn\u2019t started.'
+      :'Motet released its reservation for '+item.name+': an earlier message went unconfirmed.'),dismiss);
     host.append(row);
   }
   host.hidden=!lines.length&&!waits.length;

@@ -285,7 +285,8 @@ def _held_item(store, candidate, now):
     episode = lifecycle.hold_episode(record)
     if episode and episode['since'] >= launched:
         item.update(held_since=episode['since'], episode_id=episode['episode_id'])
-    item['release_at'] = lifecycle.release_due(evidence)
+    held = lifecycle.held_for_owner(row, execution, capture, evidence)
+    item['release_at'] = None if held else lifecycle.release_due(evidence)
     return item
 
 
@@ -308,7 +309,7 @@ def _released_items(db, now):
         except (sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
             name = None
         out.append(dict(item_id=_held_id(9, item['transport_id'], item['transport_id']), provider=provider,
-                        name=_display_name(name, provider), released_at=item['decided_at']))
+                        name=_display_name(name, provider), released_at=item['decided_at'], waited=item['waited']))
     return out
 
 
@@ -333,9 +334,9 @@ def held(store, data):
             cursor = f'{version}:{rowid}:{item["item_id"]}'
         first = data.get('cursor') is None
         released = _released_items(store.db, now) if first else []
-        waiting = [dict(item_id=w['item_id'], provider='codex', name=w['name'], accepted_at=w['accepted_at'])
-                   for w in _waiting(store)] if first else []
-    return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released, waiting=waiting)
+        held_items, waiting_next = _waiting(store, None, WAITING_PAGE) if first else ([], None)
+    return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released,
+                waiting=_waiting_public(held_items), waiting_next_cursor=waiting_next)
 
 
 def retire(store, data):
@@ -375,65 +376,111 @@ def retire(store, data):
                     message=lifecycle.retired_message(lifecycle.get(db, tid)))
 
 
-WAITING_LIMIT = 32
+WAITING_PAGE = 32
 WAITING_READ = 1024 * 1024
 _NOT_WAITING = 'This message is no longer waiting.'
 
 
-def _waiting(store):
-    """Messages queued for quiet Codex chats that wait for the owner to open the chat. Caller holds store.lock."""
-    out = []
-    for (tid,) in store.db.execute("SELECT request_id FROM peer_execution WHERE execution='submitted' "
-                                   "AND agent GLOB 'x:*' ORDER BY created LIMIT 512").fetchall():
+def _waiting_cursor(cursor):
+    if cursor is None:
+        return None
+    match = re.fullmatch(r'([0-9]{1,12}(?:\.[0-9]{1,9})?):([0-9a-f-]{36})', cursor) if isinstance(cursor, str) else None
+    if not match or not peer_bridge.is_uuid(match[2]) or _time(float(match[1])) is None:
+        raise peer_bridge.PeerError(400, 'Invalid waiting message cursor.')
+    return float(match[1]), match[2]
+
+
+def _waiting(store, after=None, limit=None):
+    """Messages queued for quiet Codex chats that the owner may open or dismiss, oldest first, from `after` (a
+    (created, transport ID) pair). Returns (items, next cursor). Caller holds store.lock."""
+    out, more = [], None
+    query = ("SELECT request_id,created FROM peer_execution WHERE execution IN ('submitted','uncertain') "
+             "AND agent GLOB 'x:*'" + (" AND (created>? OR created=? AND request_id>?)" if after else '')
+             + " ORDER BY created,request_id")
+    params = (after[0], after[0], after[1]) if after else ()
+    for tid, created in store.db.execute(query, params).fetchall():
         try:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             row = _payload(tid, raw, meta, revision) if raw else None
             if (meta[2] is None or meta[3] != 2 or row is None
-                    or not lifecycle.waiting_for_owner(row, record['execution'], record['capture'], record['evidence'])):
+                    or not lifecycle.held_for_owner(row, record['execution'], record['capture'], record['evidence'])):
                 continue
             snapshot = store.db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
                                         (tid,)).fetchone()
             name = json.loads(snapshot[0]).get('name') if snapshot else None
         except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             continue
-        out.append(dict(item_id=_held_id(10, tid, tid), transport_id=tid, agent=meta[0], meta=meta, row=row,
-                        name=_display_name(name, 'codex'),
-                        accepted_at=record['evidence']['progress']['accepted_at']))
-        if len(out) == WAITING_LIMIT:
+        if limit is not None and len(out) == limit:
+            more = f'{out[-1]["created"]!r}:{out[-1]["transport_id"]}'
             break
-    return out
+        out.append(dict(item_id=_held_id(10, tid, tid), transport_id=tid, created=created, agent=meta[0], row=row,
+                        name=_display_name(name, 'codex'), accepted_at=record['evidence']['progress']['accepted_at'],
+                        can_open=lifecycle.waiting_for_owner(row, record['execution'], record['capture'],
+                                                             record['evidence'])))
+    return out, more
+
+
+def _waiting_public(items):
+    return [dict(item_id=w['item_id'], provider='codex', name=w['name'], accepted_at=w['accepted_at'],
+                 can_open=w['can_open']) for w in items]
+
+
+def waiting(store, data):
+    """Later pages of the waiting messages; the first page comes with `held`."""
+    if set(data) != {'cursor'} or not isinstance(data['cursor'], str):
+        raise peer_bridge.PeerError(400, 'Expected one waiting message cursor.')
+    with store.lock:
+        items, more = _waiting(store, _waiting_cursor(data['cursor']), WAITING_PAGE)
+    return dict(waiting=_waiting_public(items), next_cursor=more)
 
 
 def _waiting_item(store, data):
+    """The waiting message with this identifier, found among all of them (not only the first page)."""
     if set(data) != {'item_id'} or not isinstance(data['item_id'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['item_id']):
         raise peer_bridge.PeerError(400, 'Expected one waiting message identifier.')
-    return next((item for item in _waiting(store) if item['item_id'] == data['item_id']), None)
+    return next((item for item in _waiting(store)[0] if item['item_id'] == data['item_id']), None)
+
+
+def _pinned_log(store, row):
+    """The chat's tracked log, re-pinned now: (open file, stat), or None if it changed, moved or was archived."""
+    import codex_transcript
+    try:
+        _, source, st, _ = codex_transcript.open_pinned(store.sessions_dir, row['path'], row['agent'][2:],
+                                                        row['target_project'])
+    except Exception:
+        return None
+    if (st.st_ino, st.st_dev) != (row['inode'], row['device']) or st.st_size < row['cursor']:
+        source.close()
+        return None
+    return source, st
 
 
 def _caught_up(store, row, name):
-    """None when the worker has read everything in the chat's log; otherwise why Open must not switch Codex now.
-    Read only: the worker alone writes transcript progress back."""
+    """None when everything in the chat's log up to its end has been read by the worker; otherwise why Open must not
+    switch Codex now. Read only: the worker alone writes transcript progress back."""
+    cant = f"Motet can't check {name}'s log right now, so it wasn't opened."
     if row.get('codex_tracking') or row.get('codex_tail_wait') or row.get('codex_discard_record'):
-        return f"Motet can't check {name}'s log right now, so it wasn't opened."
-    try:
-        import codex_transcript
-        _, source, st, _ = codex_transcript.open_pinned(store.sessions_dir, row['path'], row['agent'][2:],
-                                                        row['target_project'])
-        with source:
-            if (st.st_ino, st.st_dev) != (row['inode'], row['device']) or st.st_size < row['cursor']:
-                return f'{name} changed, so it wasn\'t opened.'
-            unread = st.st_size - row['cursor']
-            if unread > WAITING_READ:
-                return f"Motet can't check {name}'s log right now, so it wasn't opened."
+        return cant
+    pinned = _pinned_log(store, row)
+    if pinned is None:
+        return f"{name} changed or was archived, so it wasn't opened."
+    source, st = pinned
+    with source:
+        unread = st.st_size - row['cursor']
+        if unread > WAITING_READ:
+            return cant
+        try:
             source.seek(row['cursor'])
             data = source.read(unread)
-    except Exception:
-        return f'{name} changed or was archived, so it wasn\'t opened.'
-    if b'\n' in data:
-        return f'{name} has already started on it, so it wasn\'t opened.'   # any unread record: started or active
-    if data:
-        return f"Motet can't check {name}'s log right now, so it wasn't opened."   # a record still being written
-    return None
+        except OSError:
+            return cant
+    if len(data) != unread:
+        return cant                                  # a short read proves nothing
+    if not data:
+        return None
+    if not data.endswith(b'\n'):
+        return cant                                  # ends inside a record: wait until it is complete
+    return f"{name} has already started on it, so it wasn't opened."    # unread complete records: started or active
 
 
 def open_waiting(store, data):
@@ -443,6 +490,9 @@ def open_waiting(store, data):
         if item is None:
             return dict(status='not_opened', message=_NOT_WAITING)
         name, row = item['name'], item['row']
+        if not item['can_open']:
+            return dict(status='not_opened', message=f"Motet lost track of {name}'s log, so it can't open it. "
+                                                     'You can dismiss the message.')
         refusal = _caught_up(store, row, name)
         if refusal:
             return dict(status='not_opened', message=refusal)
@@ -454,6 +504,13 @@ def open_waiting(store, data):
             ready = False
         if not ready or not callable(launch):
             return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
+        # Right before the open: the same log, nothing new in it.
+        pinned = _pinned_log(store, row)
+        if pinned is None:
+            return dict(status='not_opened', message=f"{name} changed or was archived, so it wasn't opened.")
+        pinned[0].close()
+        if pinned[1].st_size != row['cursor']:
+            return dict(status='not_opened', message=f"{name} has already started on it, so it wasn't opened.")
         with peer_bridge.transaction(store.db):
             lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
                                    'submitted', 'submitted')
@@ -543,6 +600,8 @@ def release_eligible(store, tid):
             if not isinstance(evidence, dict) or evidence.get('launched') is not True:
                 return False
             row = _payload(tid, raw, meta, revision) if raw else None
+            if lifecycle.held_for_owner(row, record['execution'], record['capture'], evidence):
+                return False          # it waits for the owner: no countdown is promised
             return row is None or _payload_agrees(row, record['execution'], evidence)
     except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         return False
@@ -575,7 +634,7 @@ def _automatic_retire_in_transaction(store, tid, when):
             or (row is not None and not _payload_agrees(row, record['execution'], evidence))
             or lifecycle.release_due(evidence) != when):
         raise _NotReleased()
-    if lifecycle.waiting_for_owner(row, record['execution'], record['capture'], evidence):
+    if lifecycle.held_for_owner(row, record['execution'], record['capture'], evidence):
         raise _NotReleased()      # the owner's decision: a waiting message waits for Open or Dismiss
     lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
                      source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
@@ -606,7 +665,8 @@ def handle_http(handler, store, owner_key, port):
     try:
         parsed = urllib.parse.urlsplit(handler.path)
         operations = {'/bridge-admin/v1/inspect': inspect, '/bridge-admin/v1/retire': retire, '/bridge-admin/v1/held': held,
-                      '/bridge-admin/v1/open-waiting': open_waiting, '/bridge-admin/v1/dismiss-waiting': dismiss_waiting}
+                      '/bridge-admin/v1/waiting': waiting, '/bridge-admin/v1/open-waiting': open_waiting,
+                      '/bridge-admin/v1/dismiss-waiting': dismiss_waiting}
         if (handler.command != 'POST' or handler.path not in operations
                 or parsed.query or parsed.fragment or parsed.scheme or parsed.netloc):
             raise peer_bridge.PeerError(400, 'Invalid owner bridge route.')

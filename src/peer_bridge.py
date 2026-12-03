@@ -947,8 +947,10 @@ class SharedBridge:
                     relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
                 except Exception:
                     relaxed = None
+                # Only when the strict refusal was exactly the outside-room fallback's: never any other error.
                 if (relaxed is not None and relaxed.get('provider') == 'codex' and relaxed.get('capability') == 'unverified'
-                        and relaxed.get('outside_room') is True):
+                        and relaxed.get('outside_room') is True and isinstance(relaxed.get('reason'), str)
+                        and str(error) == 'Selected chat is unverified: ' + relaxed['reason']):
                     evidence = self._quiet_evidence(relaxed)
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)

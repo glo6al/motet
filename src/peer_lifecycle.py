@@ -187,19 +187,26 @@ def retired_message(record):
     return RETIRE_MESSAGE
 
 
-def waiting_for_owner(row, execution, capture, evidence):
-    """The one test for a message queued for a quiet Codex chat that waits for the owner to open the chat: admitted
-    with the quiet evidence, accepted by Codex (durable accepted_at), launched, and with no start, capture or
-    tracking stop seen. The box notice, the sender's wording, Open, Dismiss and the release skip all use it."""
+def held_for_owner(row, execution, capture, evidence):
+    """A message queued for a quiet Codex chat that Codex accepted and that has not been seen to start, even if Motet
+    has since lost track of the chat's log (archived, replaced): it stays the owner's to dismiss, is never released
+    automatically and keeps the chat reserved, because Codex may still hold it. Open needs waiting_for_owner too."""
     progress = evidence.get('progress') if isinstance(evidence, dict) else None
     return (isinstance(row, dict) and row.get('origin') == 'peer' and row.get('bridge_version') == 2
             and isinstance(row.get('agent'), str) and row['agent'].startswith('x:')
-            and isinstance(row.get('codex_quiet'), dict) and row.get('state') == 'queued'
-            and row.get('launched') is True and not row.get('bound_turn') and not row.get('tracking_stopped')
-            and not row.get('settled') and not row.get('execution_outcome')
-            and execution == 'submitted' and capture == 'pending' and evidence.get('launched') is True
-            and not evidence.get('bound_turn') and isinstance(progress, dict)
-            and _hold_timestamp(progress.get('accepted_at')))
+            and isinstance(row.get('codex_quiet'), dict) and row.get('launched') is True
+            and not row.get('bound_turn') and not row.get('settled') and not row.get('execution_outcome')
+            and execution in ('submitted', 'uncertain') and capture != 'captured'
+            and evidence.get('launched') is True and not evidence.get('bound_turn')
+            and isinstance(progress, dict) and _hold_timestamp(progress.get('accepted_at'))
+            and progress.get('started_at') is None)
+
+
+def waiting_for_owner(row, execution, capture, evidence):
+    """The one test for a held message whose chat Motet still follows, so the owner may open it: still queued, the
+    log still tracked. The box notice's Open, the sender's wording and Open's own check all use it."""
+    return (held_for_owner(row, execution, capture, evidence) and row.get('state') == 'queued'
+            and not row.get('tracking_stopped') and execution == 'submitted' and capture == 'pending')
 
 
 def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32):
@@ -222,8 +229,12 @@ def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32)
             continue
         if enrollment is not None and evidence.get('mod_enrollment') != enrollment:
             continue
+        progress = evidence.get('progress')
+        # A message that waited for the owner to open a quiet chat and never started (freed after a day).
+        waited = (evidence.get('codex_quiet') is True and not evidence.get('bound_turn')
+                  and isinstance(progress, dict) and progress.get('started_at') is None)
         out.append(dict(transport_id=tid, agent=agent, decided_at=decided, automatic=automatic,
-                        attempt_id=evidence.get('mod_attempt_id')))
+                        attempt_id=evidence.get('mod_attempt_id'), waited=waited))
         if len(out) == limit:
             break
     return out
@@ -402,6 +413,8 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
         evidence['codex_gap_seen'] = True
     if row.get('codex_abort_seen') is True:
         evidence['codex_abort_seen'] = True
+    if isinstance(row.get('codex_quiet'), dict):
+        evidence['codex_quiet'] = True      # durable: the row (and its quiet evidence) is pruned after a day
     for key in ('mod_enrollment', 'mod_attempt_id', 'mod_generation', 'mod_turn', 'bound_turn', 'lifecycle_protocol',
                 'completion_event_id', 'completion_fingerprint', 'answer_event_id', 'answer_fingerprint'):
         value = row.get(key)

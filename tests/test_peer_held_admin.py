@@ -26,10 +26,10 @@ class HeldAdminTests(unittest.TestCase):
     def held(self, body=None):
         status, value = self.http(HELD, json.dumps({} if body is None else body))
         self.assertEqual(status, 200, value)
-        self.assertEqual(set(value), {'items', 'next_cursor', 'checked_at', 'released', 'waiting'})
+        self.assertEqual(set(value), {'items', 'next_cursor', 'checked_at', 'released', 'waiting', 'waiting_next_cursor'})
         if body and 'cursor' in body:
             self.assertEqual(value['released'], [])  # The box lines come with the first page only.
-            self.assertEqual(value['waiting'], [])
+            self.assertEqual((value['waiting'], value['waiting_next_cursor']), ([], None))
         self.assertEqual(value['checked_at'], self.clock.return_value)
         return value
 
