@@ -879,16 +879,6 @@ async function supervisor($, state) {
       else state.data = {...data, project};
       return;
     }
-    if (state.connected && state.earlierDeferred && !state.submitting && !state.flight && !state.flushing && !state.recovering) {
-      // The attempt that reconnected ahead of an earlier folder's receipts has ended: report those receipts now.
-      state.earlierDeferred = false;
-      if (!state.receiptOnly && state.data.mode === 'derived' && await earlierReceipts($,state,id,project,state.config) !== null) {
-        checkEligibility(state,eligibilityEpoch);
-        suspend($,state);
-        return;
-      }
-      checkEligibility(state,eligibilityEpoch);
-    }
     if (now < state.retryAt) return;
     // Motet refused this chat because its owner opted it out in another window or copy: wait for /watch-connect, or
     // until Motet shows a newer reconnect from another window.
@@ -921,9 +911,8 @@ async function supervisor($, state) {
         if (!config || state.rejectedGrants.has(configurationId(config))) {await noteNoSignIn($,state,id); return;}
         if (state.rejectedIdentity === await refusalKey($,state,id,project,config)) return;
         // Report an earlier folder's retained outcomes first (receipts only, no claims); then move. A pending
-        // submission instead reconnects its own enrollment first, so its polls carry its receipts and Motet's release;
-        // the earlier folder's receipts wait until that attempt ends.
-        state.earlierDeferred ||= state.submitting;
+        // submission instead reconnects its own enrollment, so its polls carry its receipts and Motet's release; the
+        // earlier folder's receipts stay stored.
         const earlier = state.submitting ? null : await earlierReceipts($,state,id,project,config);
         checkEligibility(state,eligibilityEpoch);
         // While a submission is pending the connection never moves to another folder or receipt context.
@@ -1968,7 +1957,7 @@ async function resume($, state) {
 export function register(on) {
   const state = {clientId:crypto.randomUUID(),sequence:-1,data:null,key:null,config:null,generation:null,connected:false,epoch:0,eligibilityEpoch:0,desktopBinding:null,disconnecting:0,
     timer:null,peerProtocol:0,lifecycleProtocol:0,releaseProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
-    submitting:false,submittingAttempt:null,earlierDeferred:false,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
+    submitting:false,submittingAttempt:null,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
     observedCompletions:new Map(),recoverableTurns:[],shardKeys:new Map(),transientReceiptRetries:new WeakMap(),recovering:false,
     rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocols:new Map(),prunedGrants:new Set(),tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
   on('session.start',async($,e,next)=>{
