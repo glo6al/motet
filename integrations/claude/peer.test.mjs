@@ -481,14 +481,32 @@ test('signed native 4xx refusals preserve the cause and omit newly generated tra
  }finally{if(connected)await client.close();await f.close()}
 });
 
-test('signed refusal of a caller-key retry keeps earlier acceptance unconfirmed and recovers with that key',async()=>{
+test('signed first send refusal makes no claim of an earlier use of the supplied key',async()=>{
+ const f=await fixture(),client=new Client({name:'first supplied key fixture',version:'1'});let connected=false;
+ try{
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
+  const request_id=randomUUID();f.setMode('reject409');const before=f.seen.length;
+  const result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional first send',request_id}});
+  assert.equal(result.isError,true);
+  assert.equal(result.content[0].text,'Peer request rejected (409): Answer your incoming peer request first.');
+  assert.equal(result.content[1].text,'This send was refused. If you used request ID '+request_id+' for an earlier send, use get_reply to check that attempt before sending again.');
+  assert.equal(f.seen.length-before,2,'only one send reached the server');
+ }finally{if(connected)await client.close();await f.close()}
+});
+
+test('signed refusal after a lost response preserves the supplied key for recovery',async()=>{
  const f=await fixture(),client=new Client({name:'same-key recovery fixture',version:'1'});let connected=false;
  try{
   await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;
   for(const mode of ['reject400','reject401','reject403','reject409','reject429','not-accepted','message-too-long']){
-   const request_id=randomUUID();f.setMode(mode);const before=f.seen.length,result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional recovery retry',request_id}});
+   const request_id=randomUUID();
+   const request={agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional recovery retry',request_id};
+   f.setMode('loss');
+   const lost=await client.callTool({name:'send_message',arguments:request});
+   assert.equal(lost.isError,true);assert.match(lost.content[1].text,/Acceptance is not confirmed/);
+   f.setMode(mode);const before=f.seen.length,result=await client.callTool({name:'send_message',arguments:request});
    assert.equal(result.isError,true);assert.match(result.content[0].text,/^Peer request rejected/);assert.equal(result.content.length,2,mode);
-   assert.equal(result.content[1].text,'This retry was refused and the earlier attempt is still unconfirmed, so use get_reply with request ID '+request_id+' to check before sending again.');assert.equal(f.seen.length-before,2);
+   assert.equal(result.content[1].text,'This send was refused. If you used request ID '+request_id+' for an earlier send, use get_reply to check that attempt before sending again.');assert.equal(f.seen.length-before,2);
    f.setMode('normal');const reply=await client.callTool({name:'get_reply',arguments:{request_id}});assert.equal(JSON.parse(reply.content[0].text).untrusted_peer_data.request_id,request_id);assert.equal(JSON.parse(f.seen.at(-1).raw).params.request_id,request_id);
   }
  }finally{if(connected)await client.close();await f.close()}

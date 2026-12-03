@@ -107,6 +107,8 @@ def directory_owner_unavailable(target, *, verified=False):
     """Only a verified selection can contribute a name to the refusal."""
     name = str(target.get('name') or '')[:120] if verified else None
     cause = target.get('readiness_cause')
+    if cause == 'identity_unverified' and target.get('reason'):
+        return _not_sent_reason(target['reason'])
     if cause or target.get('provider') == 'claude':
         return claude_mod.readiness_refusal(cause or 'unverified', name)
     reason = str(target.get('reason') or '').casefold()
@@ -125,7 +127,7 @@ def directory_owner_unavailable(target, *, verified=False):
     elif 'codex desktop' in reason or 'native transport' in reason:
         detail = ' because its connection to Motet is not ready.'
     elif 'has not seen this codex chat active' in reason:
-        detail = ' because Motet has not found it running; try again in a minute.'
+        detail = ' because its chat is quiet and needs to be opened first.'
     else:
         detail = '.'
     return (start + detail).rstrip('.') + ', so nothing was sent.'

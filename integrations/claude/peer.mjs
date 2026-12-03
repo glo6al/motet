@@ -289,8 +289,10 @@ export async function main(){
       const content=[{type:'text',text:(error instanceof PeerReplyError||error instanceof MessageLengthError)?error.message:OPERATION_FAILED}];
       if(inboxMethod(params.name)&&typeof params.arguments?.request_id==='string'&&validRequestId(params.arguments.request_id))requestId=params.arguments.request_id;
       if(requestId&&inboxMethod(params.name))content.push({type:'text',text:'Inbox request ID: '+requestId+'. Use get_inbox_reply or list_inbox_requests to check. Keep the original claim token private for claim recovery; never begin or repeat work merely because a response was lost. Nothing was retried.'});
-      // A supplied key may refer to an earlier admitted attempt, even though this retry was refused.
-      else if(requestId&&error instanceof PeerReplyError&&error.notAccepted&&params.arguments?.request_id===requestId)content.push({type:'text',text:'This retry was refused and the earlier attempt is still unconfirmed, so use get_reply with request ID '+requestId+' to check before sending again.'});
+      // A supplied key can be new or can refer to an earlier attempt.
+      else if(requestId&&error instanceof PeerReplyError&&error.notAccepted&&params.arguments?.request_id===requestId){
+        content.push({type:'text',text:'This send was refused. If you used request ID '+requestId+' for an earlier send, use get_reply to check that attempt before sending again.'});
+      }
       // A generated key belongs only to this proved refusal, so offer no tracking ID.
       else if(requestId&&!(error instanceof PeerReplyError&&error.notAccepted))content.push({type:'text',text:'Request ID: '+requestId+'. Acceptance is not confirmed. Use get_reply or list_requests to check; do not resend.'});
       return {isError:true,content};

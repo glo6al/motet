@@ -617,6 +617,29 @@ class RoutingTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(new_chat.mock_calls, [])
 
+    def test_quiet_codex_refusal_says_to_open_the_chat(self):
+        with patch.dict(server.SCAN, {'ready': True}):
+            self.directory_target(capability='unverified', reason=server.codex_outside_room_reason())
+        server.AGENTS.clear()
+        with patch.object(self.store.shared, '_preflight') as preflight:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['error'], "Aster can't take messages right now because its chat is quiet and needs to be opened first, so nothing was sent.")
+        self.assertEqual(result['delivery'], 'not_submitted')
+        self.assertEqual(self.store._rows(), [])
+        preflight.assert_not_called()
+
+    def test_unverified_claude_identity_uses_specific_directory_reason(self):
+        reason = 'Multiple local metadata files claim this native chat identity.'
+        target = self.directory_target(aid='c:' + str(uuid.uuid4()), capability='unavailable', reason=reason)
+        target.update(provider='claude', supported_transport='claude_mod', readiness_cause='identity_unverified')
+        server.AGENTS.clear()
+        with patch.object(self.store.shared, '_preflight') as preflight:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['error'], 'Multiple local metadata files claim this native chat identity, so nothing was sent.')
+        self.assertEqual(result['delivery'], 'not_submitted')
+        self.assertEqual(self.store._rows(), [])
+        preflight.assert_not_called()
+
     def test_unreachable_claude_uses_plain_named_owner_reply(self):
         stale_reason = 'The fixture still has a generic connection hint.'
         target = self.directory_target(name='Sorrel', aid='c:' + str(uuid.uuid4()),
