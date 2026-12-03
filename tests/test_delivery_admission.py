@@ -29,7 +29,9 @@ class DeliveryAdmissionTests(unittest.TestCase):
         before = self.store.db.execute('SELECT id,data FROM requests ORDER BY id').fetchall()
         with self.assertRaises(messaging.MessageNotSubmitted) as caught:
             action()
-        self.assertEqual(str(caught.exception), 'Motet could not check the message queue. Nothing was sent.')
+        recipient = self.agents[self.agent]['name']
+        self.assertEqual(str(caught.exception),
+                         f'Motet could not check the message queue for {recipient}, so nothing was sent.')
         self.assertEqual(self.store.db.execute('SELECT id,data FROM requests ORDER BY id').fetchall(), before)
 
     def stale_bookkeeping(self, db=None):

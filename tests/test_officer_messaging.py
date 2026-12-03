@@ -1175,8 +1175,7 @@ class CodexOffMac(unittest.TestCase):
             self.store.codex_available, self.store.reason = self.store.probe()
         capability = self.store.owner_capabilities(self.claude, self.agents)
         self.assertEqual(capability['claude_setup']['state'], 'setup_needed')
-        self.assertEqual(capability['actions']['queue']['reason'],
-                         "Motet couldn't verify the selected chat's connection, so nothing was sent.")
+        self.assertEqual(capability['actions']['queue']['reason'], 'Set up Claude once in Motet to connect eligible local chats.')
         self.assertEqual(capability['actions']['steer']['reason'], 'Live controls support local parent Codex desktop chats only.')
 
     def test_mac_reason_is_unchanged(self):

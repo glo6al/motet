@@ -25,20 +25,31 @@ TRANSPORT = 'claude_mod'
 MAX_ENROLLMENTS = 256
 
 
-def readiness_refusal(cause, name=None):
-    """Plain pre-admission outcome; a name is supplied only after the caller verifies the pin."""
+def readiness_reason(cause, name=None):
+    """Current send availability, without an outcome for any message."""
     subject = name if isinstance(name, str) and name else 'The selected chat'
     sentences = {
-        'owner_disconnected': subject + ' was disconnected by its owner, so nothing was sent.',
-        'receiving_off': subject + ' has agent receiving turned off, so nothing was sent.',
-        'receipt_only': subject + ' is only finishing earlier replies, so nothing was sent.',
-        'older_plugin': subject + ' is using an older plugin without agent receiving, so nothing was sent.',
-        'room_mismatch': subject + "'s current chat or project doesn't match its connection, so nothing was sent.",
-        'worker_failed': "Motet's delivery worker isn't running, so nothing was sent.",
-        'lease_absent': subject + " isn't connected to Motet, so nothing was sent and you can retry the same selection later.",
-        'unverified': "Motet couldn't verify " + (subject if name else 'the selected chat') + "'s connection, so nothing was sent.",
+        'owner_disconnected': subject + ' was disconnected by its owner.',
+        'receiving_off': subject + ' has agent receiving turned off.',
+        'receipt_only': subject + ' is only finishing earlier replies.',
+        'older_plugin': subject + ' is using an older plugin without agent receiving.',
+        'room_mismatch': subject + "'s current chat or project doesn't match its connection.",
+        'worker_failed': "Motet's delivery worker isn't running.",
+        'lease_absent': subject + " isn't connected to Motet.",
+        'not_set_up': 'Claude needs to be set up once in Motet.',
+        'identity_unverified': "Motet couldn't verify the selected chat's identity.",
+        'unverified': "Motet couldn't verify " + (subject if name else 'the selected chat') + "'s connection.",
     }
     return '' if not cause else sentences.get(cause, sentences['unverified'])
+
+
+def readiness_refusal(cause, name=None):
+    """Outcome of a proved pre-admission refusal."""
+    reason = readiness_reason(cause, name)
+    if not reason:
+        return ''
+    suffix = ' and you can retry the same selection later' if cause == 'lease_absent' else ''
+    return reason.rstrip('.') + ', so nothing was sent' + suffix + '.'
 
 
 class ModError(Exception):
@@ -831,6 +842,8 @@ class ClaudeMod:
         if self._decision(agent)[1]:
             return 'owner_disconnected'
         if not entry or not entry['active']:
+            if not peer and not self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 LIMIT 1').fetchone():
+                return 'not_set_up'
             return 'unverified'
         if peer:
             grant = (self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
@@ -851,13 +864,16 @@ class ClaudeMod:
             return 'lease_absent'
         return ''
 
-    def capability(self, agent, item=None):
+    def capability(self, agent, item=None, *, preview=False):
         with self.store.lock, self.db:
             self.maintain()
             row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
             entry = self.get(row[0]) if row else None
             cause = self.readiness_cause(agent, entry, item)
-            return not cause, entry, readiness_refusal(cause)
+            if preview and cause == 'not_set_up':
+                return False, entry, 'Set up Claude once in Motet to connect eligible local chats.'
+            reason = readiness_reason(cause) if preview else readiness_refusal(cause)
+            return not cause, entry, reason
 
     def peer_ready(self, entry, item=None):
         """Transaction-owned facts only: no lock, filesystem, maintenance or commit."""

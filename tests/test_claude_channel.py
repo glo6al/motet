@@ -181,7 +181,7 @@ class ClaudeChannelTests(unittest.TestCase):
         self.assertEqual(facts['__claude_transport__']['capability'], 'unavailable')
         self.assertEqual(facts['__claude_transport__']['readiness_cause'], 'unverified')
         self.assertEqual(facts['__claude_transport__']['reason'],
-                         "Motet couldn't verify the selected chat's connection, so nothing was sent.")
+                         "Motet couldn't verify the selected chat's connection.")
         sender = peer_bridge.enroll(self.store.db, 'Legacy sender', 'codex', str(uuid.uuid4()), self.base, {})
         recipient = peer_bridge.enroll(self.store.db, 'Claude', 'claude', self.sid, self.base,
             {'instance_id': self.instance}, binding='launch')

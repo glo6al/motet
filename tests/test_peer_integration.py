@@ -212,7 +212,7 @@ with open(LAUNCHES,'a') as f:f.write(json.dumps(args)+'\\n')
                     self.assertNotIn('reply',sent[0])
                     second = {'agent_id':claude['agent_id'],'identity_revision':claude['identity_revision'],'text':'Report fixture progress','request_id':str(uuid.uuid4())}
                     rejected = rpc(client_one,'send_message',second,expect_error=True)
-                    self.assertIn('native conversation identity', rejected['content'][0]['text'])
+                    self.assertEqual("Peer request rejected (409): Motet couldn't verify the selected chat's connection, so nothing was sent.", rejected['content'][0]['text'])
                     store.tick(); store.tick()
                     self.assertEqual(len(launches.read_text().splitlines()),1)
                     self.assertFalse(events.exists(), 'Blocked shared delivery emits no Claude channel notification')

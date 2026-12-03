@@ -142,6 +142,79 @@ class DirectoryTests(unittest.TestCase):
                 return directory.list_agents()
         self.fail('Fixture scan did not complete: ' + repr(directory.status()))
 
+    def test_partial_title_index_ages_without_refresh_renewing_it_and_recovers(self):
+        self.codex_chat()
+        clock = [time.time()]
+        with open(self.index, 'a') as source:
+            source.write('{"id":"' + uid() + '","thread_name":"Vega"')
+        os.utime(self.index, (clock[0], clock[0]))
+        directory = self.directory(now=lambda: clock[0])
+        for _ in range(3):
+            status = directory.refresh(force=True)
+        self.assertFalse(status['complete'])
+        self.assertEqual(d.name_discovery_refusal(status), d.DISCOVERY_PENDING)
+        clock[0] += d.PARTIAL_TAIL_SECONDS + 1
+        for _ in range(3):
+            status = directory.refresh(force=True)
+        self.assertFalse(status['complete'])
+        self.assertEqual(d.name_discovery_refusal(status), d.NAME_DISCOVERY_INCOMPLETE)
+        with open(self.index, 'a') as source:
+            source.write('}\n')
+        self.complete(directory)
+
+    def test_partial_transcript_eof_fresh_stale_and_recovered_for_both_providers(self):
+        for provider in ('codex', 'claude'):
+            with self.subTest(provider=provider):
+                aid, path = self.codex_chat() if provider == 'codex' else self.claude_chat()
+                with open(path, 'rb') as source:
+                    original = source.read()
+                # Codex uses only its native first record. Claude scans the tail.
+                partial = original[:-2] if provider == 'codex' else original + b'{"type":"custom-title"'
+                ending = b'}\n' if provider == 'codex' else b',"customTitle":"Vega"}\n'
+                with open(path, 'wb') as source:
+                    source.write(partial)
+                clock = [time.time()]
+                os.utime(path, (clock[0], clock[0]))
+                directory = self.directory(now=lambda: clock[0], policy={'history_days':'all', 'providers':[provider]})
+                for _ in range(3):
+                    directory.refresh(force=True)
+                result = directory.list_agents(provider=provider)
+                self.assertFalse(result['directory']['complete'])
+                self.assertEqual(d.name_discovery_refusal(result['directory']), d.DISCOVERY_PENDING)
+                if provider == 'claude':
+                    with self.assertRaisesRegex(d.DirectoryError, 'still finding chats'):
+                        directory.claude_metadata(aid, self.root)
+                clock[0] += d.PARTIAL_TAIL_SECONDS + 1
+                for _ in range(3):
+                    directory.refresh(force=True)
+                result = directory.list_agents(provider=provider)
+                self.assertFalse(result['directory']['complete'])
+                self.assertEqual(d.name_discovery_refusal(result['directory']), d.NAME_DISCOVERY_INCOMPLETE)
+                if provider == 'claude':
+                    with self.assertRaises(d.DirectoryError) as caught:
+                        directory.claude_metadata(aid, self.root)
+                    self.assertNotIn('still finding', str(caught.exception))
+                with open(path, 'ab') as source:
+                    source.write(ending)
+                self.complete(directory)
+
+    def test_real_directory_persistent_error_wins_over_fresh_partial_tail(self):
+        self.codex_chat()
+        self.claude_chat()
+        _, broken = self.claude_chat()
+        with open(self.index, 'a') as source:
+            source.write('{"id":')
+        with open(broken, 'a') as source:
+            source.write('invalid metadata\n')
+        directory = self.directory()
+        for _ in range(3):
+            status = directory.refresh(force=True)
+        self.assertFalse(status['complete'])
+        self.assertEqual(d.name_discovery_refusal(status), d.NAME_DISCOVERY_INCOMPLETE)
+        claude = directory.list_agents(provider='claude')['directory']
+        self.assertFalse(claude['complete'])
+        self.assertEqual(d.name_discovery_refusal(claude), d.NAME_DISCOVERY_INCOMPLETE)
+
     def test_named_history_independent_of_activity_and_metadata_only(self):
         codex, cp = self.codex_chat()
         claude, _ = self.claude_chat()

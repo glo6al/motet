@@ -200,19 +200,29 @@ class ClaudeLineageTests(unittest.TestCase):
         self.assertFalse(claude_mod.eligible(CHILD_AID, child))
 
     def test_receiving_capability_ignores_reported_parent(self):
+        import claude_mod
         import sqlite3
         import threading
+        import time
         from types import SimpleNamespace
         from unittest.mock import Mock
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         db.execute('CREATE TABLE claude_mod_enrollments (id TEXT, active INTEGER)')
         db.execute("INSERT INTO claude_mod_enrollments VALUES ('fictional', 1)")
-        mods = Mock()
-        mods.get.return_value = dict(id='fictional', agent=CHILD_AID, project=str(self.root))
-        mods.peer_ready.return_value = True
+        db.execute('CREATE TABLE claude_mod_grants (id TEXT, active INTEGER, peer_receive INTEGER)')
+        db.execute("INSERT INTO claude_mod_grants VALUES ('fictional-grant', 1, 1)")
+        mods = object.__new__(claude_mod.ClaudeMod)
+        mods.db = db
+        mods.room_snapshot = None
+        mods.maintain = Mock()
+        mods._decision = Mock(return_value=(0, False, 0))
+        mods.get = Mock(return_value=dict(id='fictional', agent=CHILD_AID, project=str(self.root), active=True,
+                                          grant_id='fictional-grant', peer_protocol=1, receipt_only=False,
+                                          generation='fictional-generation', last_seen=time.time()))
         store = SimpleNamespace(available=False, codex_available=False, worker_failed=False,
                                 lock=threading.RLock(), db=db, mods=mods)
+        mods.store = store
         server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
         self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')
         server.describe(CHILD_AID, parent=PARENT_AID, via='matched launch', soft=True)

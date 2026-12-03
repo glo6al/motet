@@ -505,6 +505,32 @@ class RoutingTests(unittest.TestCase):
         deliver.assert_not_called()
         self.assertEqual(self.store._rows(), [])
 
+    def test_same_name_claude_refusal_keeps_cause_through_real_directory(self):
+        from chat_directory import ChatDirectory
+
+        project = os.path.realpath(self.tmp.name)
+        claude_root = os.path.join(project, 'claude-projects')
+        folder = os.path.join(claude_root, 'fictional')
+        os.makedirs(folder)
+        live = {}
+        for _ in range(2):
+            native = str(uuid.uuid4())
+            with open(os.path.join(folder, native + '.jsonl'), 'w', encoding='utf-8') as transcript:
+                transcript.write(json.dumps(dict(type='custom-title', customTitle='Aster', sessionId=native,
+                                                 cwd=project)) + '\n')
+            live['c:' + native] = dict(capability='unavailable', reason='Fictional availability description.',
+                                       readiness_cause='receiving_off', supported_transport='claude_mod',
+                                       mod_enrollment=str(uuid.uuid4()), project=project)
+        directory = ChatDirectory(project, claude_root, policy={'providers': ['claude'], 'history_days': 'all'},
+                                  live_snapshot=lambda: live, max_scan_seconds=1)
+        self.store.shared.directory = directory
+        server.AGENTS.clear()
+        with patch.object(self.store, 'owner_action') as send:
+            result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
+        self.assertEqual(result['text'], 'The selected chat has agent receiving turned off, so nothing was sent.')
+        send.assert_not_called()
+        self.assertEqual(self.store._rows(), [])
+
     def test_the_plain_sentence_uses_the_most_recently_active_chat(self):
         server.AGENTS.clear()
         old = self.directory_target(aid='x:' + str(uuid.uuid4()), capability='unavailable', reason='This chat is archived.')

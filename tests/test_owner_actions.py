@@ -108,7 +108,7 @@ class OwnerActionsTests(unittest.TestCase):
         rebuild.assert_called_once()
         self.assertEqual(status, 503)
         self.assertEqual(body['delivery'], 'not_submitted')
-        self.assertEqual(body['error'], 'Motet could not check the message queue. Nothing was sent.')
+        self.assertEqual(body['error'], 'Motet could not check the message queue for Atlas, so nothing was sent.')
         self.assertEqual(self.store._rows(), [])
 
         runtime.checkpoint()
@@ -127,9 +127,13 @@ class OwnerActionsTests(unittest.TestCase):
         before = self.store.db.total_changes
         with patch.object(messaging.claude_channel,'discover',side_effect=AssertionError('discovery')), patch.object(self.store,'_save',side_effect=AssertionError('request write')):
             status,out,_ = self.request('POST','/agent-message',self.payload(self.cid))
-            self.assertEqual(status,503); self.assertIn('Set up Claude once in Motet',out['error'])
+            self.assertEqual(status, 503)
+            self.assertEqual(out['error'], 'Claude needs to be set up once in Motet, so nothing was sent.')
+            self.assertEqual(out['delivery'], 'not_submitted')
             status,out,_ = self.request('POST','/ask',body)
-            self.assertEqual(status,200); self.assertIn('Set up Claude once in Motet',out['error'])
+            self.assertEqual(status, 200)
+            self.assertEqual(out['error'], 'Claude needs to be set up once in Motet, so nothing was sent.')
+            self.assertEqual(out['delivery'], 'not_submitted')
         self.assertEqual(self.store.db.total_changes,before)
         self.assertEqual(self.store._rows(),[])
 
@@ -140,9 +144,27 @@ class OwnerActionsTests(unittest.TestCase):
         server.officer_ask.__defaults__ = (model,)+old[1:]
         try:
             out = self.request('POST','/ask',{'turns':[{'role':'user','content':'Ask Mira for progress'}],'request_id':str(uuid.uuid4())})[1]
-            self.assertIn('Set up Claude once in Motet',out['error'])
+            self.assertEqual(out['error'], 'Claude needs to be set up once in Motet, so nothing was sent.')
         finally: server.officer_ask.__defaults__ = old
         self.assertEqual(self.store._rows(),[])
+
+    def test_claude_availability_has_no_submission_outcome(self):
+        path = '/agent-capabilities?agent=' + self.cid
+        setup = self.request('GET', path)[1]
+        self.assertEqual(setup['actions']['queue']['reason'],
+                         'Set up Claude once in Motet to connect eligible local chats.')
+        with self.store.lock, self.store.db:
+            self.store.db.execute('INSERT INTO claude_mod_grants (id,token_hash,created,active) VALUES (?,?,?,1)',
+                                  (str(uuid.uuid4()), 'a' * 64, 1))
+        authorized = self.request('GET', path)[1]
+        self.assertTrue(authorized['claude_setup']['authorized'])
+        self.assertEqual(authorized['actions']['queue']['reason'],
+                         "Motet couldn't verify the selected chat's connection.")
+        status, refusal, _ = self.request('POST', '/agent-message', self.payload(self.cid))
+        self.assertEqual(status, 503)
+        self.assertEqual(refusal['delivery'], 'not_submitted')
+        self.assertEqual(refusal['error'], "Motet couldn't verify the selected chat's connection, so nothing was sent.")
+        self.assertEqual(self.store._rows(), [])
 
     def test_all_three_owner_paths_reach_gateway_with_real_ledgers(self):
         with patch.object(self.store,'owner_action',wraps=self.store.owner_action) as gateway, patch('codex_desktop_control.execute',return_value={'state':'acknowledged'}) as bridge:
@@ -284,7 +306,7 @@ class GuardedRelayTests(unittest.TestCase):
         self.assertEqual(result['delivery'], 'not_submitted')
         self.assertEqual(result['agent'], self.aid)
         self.assertEqual(result['request_id'], body['request_id'])
-        self.assertEqual(result['error'], 'Motet could not send your message to Atlas. Nothing was sent. It could not check the message queue.')
+        self.assertEqual(result['error'], 'Motet could not check the message queue for Atlas, so nothing was sent.')
         self.assertEqual(self.store._rows(), [])
         self.assertEqual(self.store.claim_ask(body['request_id'], body['turns'][0]['content'])['kind'], 'relay')
 

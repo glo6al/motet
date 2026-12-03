@@ -7588,11 +7588,11 @@ def shared_directory_snapshot(store):
             item = active.get(aid)
             cause = store.mods.readiness_cause(aid, entry, item, peer=True)
             result[aid] = dict(capability='reachable' if not cause else 'unavailable', readiness_cause=cause,
-                               reason=claude_mod.readiness_refusal(cause),
+                               reason=claude_mod.readiness_reason(cause),
                                supported_transport='claude_mod', mod_enrollment=entry['id'], project=entry['project'])
     # MCP channels follow the current native conversation after an in-process
     # switch. Descriptor identity and a listening socket cannot prove targeting.
-    result['__claude_transport__'] = {'capability': 'unavailable', 'reason': claude_mod.readiness_refusal('unverified'),
+    result['__claude_transport__'] = {'capability': 'unavailable', 'reason': claude_mod.readiness_reason('unverified'),
                                     'readiness_cause': 'unverified'}
     return result
 
@@ -7606,7 +7606,7 @@ def configure_shared_directory(store, home):
         return
     def factory(policy):
         live = {'snapshot': {'__claude_transport__': {'capability': 'unavailable', 'readiness_cause': 'unverified',
-                                                     'reason': claude_mod.readiness_refusal('unverified')}}}
+                                                     'reason': claude_mod.readiness_reason('unverified')}}}
         def capture():
             while not store.stop.is_set():
                 live['snapshot'] = shared_directory_snapshot(store)

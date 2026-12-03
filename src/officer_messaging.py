@@ -719,7 +719,7 @@ class MessagingStore:
             return CODEX_NEEDS_MAC + ' ' + (CLAUDE_CONNECT_HINT if set_up else CLAUDE_SETUP_HINT)
         return self.reason
 
-    def owner_capabilities(self, agent, agents):
+    def owner_capabilities(self, agent, agents, *, preview=True):
         """Advisory eligibility only; never starts native observation or resolves a turn."""
         if self.managed is not None:
             try:
@@ -737,7 +737,7 @@ class MessagingStore:
         claude_setup = None
         if isinstance(agent, str) and agent.startswith('c:'):
             status = self.mods.setup_status(agents)
-            ready, entry, claude_reason = self.mods.capability(agent, agents.get(agent, {}))
+            ready, entry, claude_reason = self.mods.capability(agent, agents.get(agent, {}), preview=preview)
             state = ('connected' if ready else 'setup_needed' if not status['authorized']
                      else 'disconnected' if entry else 'waiting')
             claude_setup = dict(authorized=status['authorized'], state=state, peer_receive=status['peer_receive'])
@@ -889,7 +889,7 @@ class MessagingStore:
                 self._check_directory_owner(agent, directory_revision)
             name = validate_target(agent, agents)
             if directory_revision is None:
-                queue = self.owner_capabilities(agent, agents)['actions']['queue']
+                queue = self.owner_capabilities(agent, agents, preview=False)['actions']['queue']
                 if not queue['available']:
                     raise MessageNotSubmitted(503, _not_sent_reason(queue['reason']))
             now = time.time()
@@ -914,7 +914,7 @@ class MessagingStore:
                         self._check_owner_slots(*counts)
                         self._save(row, commit=False, ordinary_proof=proof)
                 except OwnerCapacityUnavailable:
-                    raise MessageNotSubmitted(503, 'Motet could not check the message queue. Nothing was sent.') from None
+                    raise MessageNotSubmitted(503, f'Motet could not check the message queue for {name}, so nothing was sent.') from None
                 except OwnerGuardError:
                     raise MessagingError(503, 'Owner attachment capacity is unavailable.') from None
                 self._history_outcome(row)

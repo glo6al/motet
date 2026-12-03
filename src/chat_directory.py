@@ -23,6 +23,9 @@ MAX_LINE = 262144
 _SKIP_STRING = re.compile(rb'["\\\n]')
 MAX_TITLE = 240
 MAX_TIMESTAMP = 253402300799
+# A recently modified incomplete EOF may still belong to an active writer.
+PARTIAL_TAIL_SECONDS = 30
+_TAIL_PENDING = 'Chat metadata has a recently written incomplete record; retry later.'
 DISCOVERY_PENDING = 'Motet is still finding chats, so nothing was sent.'
 NAME_DISCOVERY_INCOMPLETE = "Motet couldn't check every chat, so it can't confirm the name is unique."
 _WALK_PENDING = 'Metadata discovery is still in progress; retry later without polling.'
@@ -31,9 +34,9 @@ _INDEX_PENDING = 'Codex title metadata is still incomplete; retry later without 
 _INDEX_CONFIRMING = 'Chat titles changed during discovery; a confirmation pass is pending. Retry later without polling.'
 _EMPTY_CHAT_CHANGED = 'An empty Claude transcript changed during discovery; retry later.'
 _DISCOVERY_PROGRESS = frozenset((_WALK_PENDING, _CLAUDE_WALK_PENDING, _INDEX_PENDING,
-                                _INDEX_CONFIRMING, _EMPTY_CHAT_CHANGED))
+                                _INDEX_CONFIRMING, _EMPTY_CHAT_CHANGED, _TAIL_PENDING))
 PUBLIC = ('agent_id', 'native_id', 'provider', 'name', 'project_id', 'project_label',
-          'last_seen', 'capability', 'reason', 'identity_revision', 'supported_transport')
+          'last_seen', 'capability', 'reason', 'identity_revision', 'supported_transport', 'readiness_cause')
 
 
 def validate_policy(policy):
@@ -424,7 +427,7 @@ class ChatDirectory:
                     and any(broad.get(k) for k in ('invalid', 'uncertain', 'skip'))):
                 raise DirectoryError(409, 'Claude parent metadata is unverified; this chat is unavailable.')
             if state and not any(state.get(k) for k in ('invalid', 'uncertain', 'skip')) and (
-                    not done or not state.get('done') or state.get('partial') or state.get('pending')):
+                    not done or not state.get('done') or self._fresh_partial_tail(state)):
                 raise DirectoryError(409, DISCOVERY_PENDING)
             if (not done or not state or not state.get('done') or state.get('invalid') or state.get('uncertain')
                     or state.get('partial') or state.get('pending') or state.get('skip') or not state.get('native_id_verified')):
@@ -461,6 +464,13 @@ class ChatDirectory:
                     or state['meta'].get('project') != proof['metadata_project']):
                 return False
         return True
+
+    def _fresh_partial_tail(self, state):
+        # Never turn malformed/over-limit data into a temporary refusal. File
+        # age, not refresh age, ensures repeated reads cannot renew this window.
+        return bool(not state.get('uncertain') and not state.get('skip')
+                    and (state.get('partial') or state.get('pending'))
+                    and 0 <= self.now() - state.get('mtime', 0) / 1e9 <= PARTIAL_TAIL_SECONDS)
 
     def _file_lock(self, path):
         return self.file_locks[hash(path) % len(self.file_locks)]
@@ -757,6 +767,8 @@ class ChatDirectory:
         for aid in duplicates:
             entries[aid]['capability'] = 'unavailable'
             entries[aid]['reason'] = 'Multiple local metadata files claim this native chat identity.'
+            if entries[aid]['provider'] == 'claude':
+                entries[aid]['readiness_cause'] = 'identity_unverified'
 
         def selectable(aid):
             # The newest file of a continued chat must be a verified, published entry with its title.
@@ -895,7 +907,8 @@ class ChatDirectory:
             if not index_done:
                 if self._index and self._index['uncertain']:
                     reasons.append('1 Codex title index contains unverifiable records; exact names and revisions cannot be confirmed.')
-                elif self._index and self._index['offset'] < self._index['observed_size']:
+                elif self._index and (self._index['offset'] < self._index['observed_size']
+                                      or self._fresh_partial_tail(self._index)):
                     reasons.append(_INDEX_PENDING)
                 elif not self._scan_errors:
                     reasons.append('Codex title metadata could not be verified.')
@@ -906,8 +919,13 @@ class ChatDirectory:
                 # A later valid title cannot establish what an unreadable record
                 # said about another title, native identity or initial project.
                 reasons.append(str(unverifiable) + ' chat metadata file(s) contain unverifiable records or exceed safe parsing bounds; name uniqueness cannot be confirmed.')
-            elif any(s['done'] and (s['pending'] or s['skip'] or s.get('partial')) for s in self._files.values()):
-                reasons.append('Some chat metadata could not be verified.')
+            else:
+                tails = [s for s in self._files.values()
+                         if s['done'] and (s['pending'] or s['skip'] or s.get('partial'))]
+                if any(not self._fresh_partial_tail(s) for s in tails):
+                    reasons.append('Some chat metadata could not be verified.')
+                elif tails:
+                    reasons.append(_TAIL_PENDING)
             if confirmation_pending:
                 reasons.append(_INDEX_CONFIRMING)
             self._update_claude_completeness(finished)
@@ -945,8 +963,12 @@ class ChatDirectory:
                     if _EMPTY_CHAT_CHANGED not in reasons:
                         reasons.append(_EMPTY_CHAT_CHANGED)
             if state['uncertain'] or state['done'] and (state['pending'] or state['skip'] or state.get('partial')):
-                reasons.append('Some Claude metadata is unverifiable; name uniqueness cannot be confirmed.')
-                break
+                if self._fresh_partial_tail(state):
+                    if _TAIL_PENDING not in reasons:
+                        reasons.append(_TAIL_PENDING)
+                else:
+                    reasons.append('Some Claude metadata is unverifiable; name uniqueness cannot be confirmed.')
+                    break
             if not state['invalid'] and state['done']:
                 metadata = state['meta']
                 project = metadata.get('project')
