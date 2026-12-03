@@ -11,9 +11,19 @@ import uuid
 import time
 
 TERMINAL = ('completed', 'dropped', 'retired')
+OPEN = ('submitted', 'running', 'uncertain')
 RETIRE_REASON = 'owner_requested_clear_unresolved_attempt'
 RETIRE_MESSAGE = ('This attempt was retired by the owner. Provider outcome remains unknown; '
                   'late replies are withheld. Nothing was cancelled or resent.')
+# An open delivery is released after 30 minutes without confirmation, counted from when Motet first saw it
+# launched, moved forward by observed progress only (the first start; a Codex turn's transcript writes).
+RELEASE_WAIT = 1800
+AUTO_RELEASE_REASON = 'no_confirmation_after_deadline'
+AUTO_RELEASE_SOURCE = 'automatic_release'
+AUTO_RELEASE_MESSAGE = ('Motet released its reservation for this chat after no confirmation. The recipient may '
+                        'still act on the request; a late reply stays in its chat.')
+_RELEASE_VERSION = 1
+RELEASED_WINDOW = 86400
 DROP_MESSAGE = 'The native input was dropped before it started. Nothing was resubmitted.'
 CODEX_RETENTION_HOLD = 'Content retention passed before an end was observed.'
 HOLD_NOTICE_DELAY = 300
@@ -104,6 +114,99 @@ def begin_hold_episode(evidence, *, created, launched, now):
             evidence['hold'] = dict(version=_HOLD_VERSION, episode_id=str(uuid.uuid4()), since=now, due_at=due)
 
 
+def release_clock(evidence):
+    """The stored release clock of an open delivery, or None when absent or malformed."""
+    clock = evidence.get('release') if isinstance(evidence, dict) else None
+    if (not isinstance(clock, dict) or clock.get('version') != _RELEASE_VERSION
+            or not all(_hold_timestamp(clock.get(key)) for key in ('seen_at', 'deadline'))
+            or clock['deadline'] < clock['seen_at']):
+        return None
+    for key in ('start_seen_at', 'progress_at', 'receipt_wait_until'):
+        if key in clock and not _hold_timestamp(clock[key]):
+            return None
+    return clock
+
+
+def release_due(evidence):
+    """When an open delivery may be released: its deadline, or a later reported receipt wait."""
+    clock = release_clock(evidence)
+    if clock is None:
+        return None
+    return max(clock['deadline'], clock.get('receipt_wait_until', 0))
+
+
+def advance_release(evidence, execution, now, *, progress_at=None):
+    """Set the clock once for an open launched delivery and move it forward on observed progress only.
+
+    Returns True when the evidence changed. Restarts, state changes and repeated reports never move it.
+    """
+    if execution not in OPEN or evidence.get('launched') is not True or not _hold_timestamp(now):
+        return False
+    before = evidence.get('release')
+    clock = release_clock(evidence)
+    if clock is None:
+        seen = now
+        hold = evidence.get('hold')
+        # A dated hold from the earlier version keeps the time Motet observed it; nothing is backdated further.
+        if isinstance(hold, dict) and _hold_timestamp(hold.get('since')) and hold['since'] <= now:
+            seen = hold['since']
+        clock = dict(version=_RELEASE_VERSION, seen_at=seen, deadline=seen + RELEASE_WAIT)
+    else:
+        clock = dict(clock)
+    if execution == 'running' and 'start_seen_at' not in clock:
+        clock['start_seen_at'] = now
+        clock['deadline'] = max(clock['deadline'], now + RELEASE_WAIT)
+    if (execution == 'running' and _hold_timestamp(progress_at) and progress_at <= now
+            and progress_at > clock.get('progress_at', 0)):
+        clock['progress_at'] = progress_at
+        clock['deadline'] = max(clock['deadline'], progress_at + RELEASE_WAIT)
+    evidence['release'] = clock
+    return clock != before
+
+
+def note_receipt_wait(evidence):
+    """A connected plugin reported a saved receipt: wait once, until the deadline plus one more period."""
+    clock = release_clock(evidence)
+    if clock is None or 'receipt_wait_until' in clock:
+        return False
+    evidence['release'] = dict(clock, receipt_wait_until=clock['deadline'] + RELEASE_WAIT)
+    return True
+
+
+def retired_message(record):
+    evidence = record.get('evidence') if isinstance(record, dict) else None
+    if isinstance(evidence, dict) and isinstance(evidence.get('automatic_release'), dict):
+        return AUTO_RELEASE_MESSAGE
+    return RETIRE_MESSAGE
+
+
+def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32):
+    """Released attempts from the last day, newest first, as metadata only (no message content)."""
+    out = []
+    for tid, agent, raw in db.execute("SELECT request_id,agent,evidence FROM peer_execution "
+                                      "WHERE execution='retired' ORDER BY created DESC LIMIT 512"):
+        try:
+            evidence = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(evidence, dict):
+            continue
+        automatic = isinstance(evidence.get('automatic_release'), dict)
+        if automatic_only and not automatic:
+            continue
+        decision = evidence.get('automatic_release') if automatic else evidence.get('owner_retirement')
+        decided = decision.get('decided_at') if isinstance(decision, dict) else None
+        if not _hold_timestamp(decided) or decided < now - RELEASED_WINDOW:
+            continue
+        if enrollment is not None and evidence.get('mod_enrollment') != enrollment:
+            continue
+        out.append(dict(transport_id=tid, agent=agent, decided_at=decided, automatic=automatic,
+                        attempt_id=evidence.get('mod_attempt_id')))
+        if len(out) == limit:
+            break
+    return out
+
+
 def is_retired(db, request_id):
     row = get(db, request_id)
     return bool(row and row['execution'] == 'retired')
@@ -148,25 +251,29 @@ def project_terminal(db, request_id, row):
 
 def project_retired(db, request_id, row):
     """Suppress mutable payload state without asserting provider completion."""
-    if not is_retired(db, request_id):
+    record = get(db, request_id)
+    if not record or record['execution'] != 'retired':
         return False
     row.update(state='unknown', reply='', candidate_reply='', final='', final_turn='', tracking_stopped=True,
-               capture_disposition='withheld', error=RETIRE_MESSAGE)
+               capture_disposition='withheld', error=retired_message(record))
     row.pop('settled', None)
     row.pop('execution_outcome', None)
     return True
 
 
-def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offline_owner_decision'):
-    """Owner action; caller holds the service lock and an exclusive transaction.
+def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offline_owner_decision', deadline=None):
+    """Owner action, or Motet's automatic release; caller holds the service lock and an exclusive transaction.
 
     Preserve immutable admission/launch and attempt receipts. No native I/O and
     no completion claim. The explicit reason is a metadata code, never user text.
     """
-    if owner_reason != RETIRE_REASON:
-        raise ValueError('Retirement requires the explicit owner decision code.')
-    if source not in ('offline_owner_decision', 'online_owner_decision'):
-        raise ValueError('Retirement requires a fixed owner decision source.')
+    automatic = source == AUTO_RELEASE_SOURCE
+    if owner_reason != (AUTO_RELEASE_REASON if automatic else RETIRE_REASON):
+        raise ValueError('Retirement requires the explicit decision code.')
+    if source not in ('offline_owner_decision', 'online_owner_decision', AUTO_RELEASE_SOURCE):
+        raise ValueError('Retirement requires a fixed decision source.')
+    if automatic and not _hold_timestamp(deadline):
+        raise ValueError('Automatic release requires its stored deadline.')
     identities = db.execute('SELECT target,created,launched FROM shared_bridge_requests WHERE transport_id=?',
                             (transport_id,)).fetchall()
     legacy = db.execute('SELECT transport_id FROM peer_requests WHERE transport_id=?', (transport_id,)).fetchall()
@@ -181,8 +288,10 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
     if old and (old['agent'] != meta[0] or old['created'] != meta[1]):
         raise ValueError('Retirement identity conflicts with its immutable admission.')
     if old and old['execution'] == 'retired':
-        if old['evidence'].get('owner_retirement', {}).get('reason') != owner_reason:
-            raise ValueError('Retirement conflicts with its original owner decision.')
+        # Either decision already released this attempt; a second one changes nothing.
+        if not (isinstance(old['evidence'].get('owner_retirement'), dict)
+                or isinstance(old['evidence'].get('automatic_release'), dict)):
+            raise ValueError('Retirement conflicts with its original decision.')
         return old
     if old and old['execution'] in TERMINAL:
         raise ValueError('A verified terminal attempt cannot be retired.')
@@ -199,14 +308,23 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
         raise ValueError('A verified terminal attempt cannot be retired.')
     evidence = dict(old['evidence'])
     evidence.pop('hold', None)
-    evidence['owner_retirement'] = dict(reason=owner_reason, decided_at=time.time(),
-                                        source=source, provider_outcome='unknown')
+    if automatic:
+        # Re-checked inside this transaction: an end or a receipt wait recorded first wins.
+        due = release_due(evidence)
+        if old['execution'] not in OPEN or due is None or due != deadline or time.time() < due:
+            raise ValueError('The delivery is no longer due for automatic release.')
+        evidence['automatic_release'] = dict(reason=owner_reason, decided_at=time.time(), deadline=deadline,
+                                             provider_outcome='unknown')
+    else:
+        evidence['owner_retirement'] = dict(reason=owner_reason, decided_at=time.time(),
+                                            source=source, provider_outcome='unknown')
     db.execute("UPDATE peer_execution SET execution='retired',capture='withheld',evidence=? WHERE request_id=?",
                (json.dumps(evidence, sort_keys=True), transport_id))
     if raw:
         project_retired(db, transport_id, row)
         db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), transport_id))
-    record_event(db, transport_id, 'owner_retirement', owner_reason, old['execution'], 'retired')
+    record_event(db, transport_id, 'automatic_release' if automatic else 'owner_retirement', owner_reason,
+                 old['execution'], 'retired')
     return get(db, transport_id)
 
 
@@ -302,6 +420,8 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
             capture = 'captured'
         elif capture != 'captured' and row.get('capture_disposition') == 'unusable':
             capture = 'unusable'
+    progress = row.get('codex_progress_at') if row.get('runtime') == 'codex' and valid_body else None
+    advance_release(evidence, execution, time.time(), progress_at=progress)
     if execution != 'uncertain':
         evidence.pop('hold', None)
     elif (hold_observed and valid_body and row['state'] == 'unknown' and capture != 'captured' and old
@@ -418,6 +538,31 @@ def blockers(db, agent, *, excluding=None):
     return [r for r in rows if r[0] != excluding]
 
 
+def capacity_message(db, request_id, state, now, *, public_id=None, detail=''):
+    """One refusal sentence stating when the earlier delivery can be released. It always ends with the
+    adapter's required "The new request was not accepted." and names only an ID get_reply can read."""
+    tail = ' The new request was not accepted.'
+    named = f' (request {public_id})' if public_id else ''
+    record = get(db, request_id)
+    evidence = record['evidence'] if record else {}
+    launched = isinstance(evidence, dict) and evidence.get('launched') is True
+    if state in OPEN and launched and exact_admission(db, request_id) is None:
+        return "Busy: Motet can't match an earlier message to this chat, so it can't release it by itself." + tail
+    if state == 'uncertain' and launched:
+        clock = release_clock(evidence)
+        due = release_due(evidence) if clock else now + RELEASE_WAIT
+        count = max(1, math.ceil((due - now) / 60))
+        minutes = f'{count} minute' + ('' if count == 1 else 's')
+        if clock and 'receipt_wait_until' in clock and now >= clock['deadline']:
+            return (f'Busy: a reply to an earlier message is still being delivered{named}. '
+                    f'Motet can free it within {minutes}.' + tail)
+        return (f'Busy: an earlier message to this chat is unconfirmed{named}. '
+                f'Motet can free it in about {minutes}.' + tail)
+    if public_id:
+        return f'Busy with request ({public_id})' + (f'. {detail}' if detail else '') + '.' + tail
+    return 'This recipient has an active request.' + tail
+
+
 def capacity_error(db, agent, now, ttl, *, describe_recipient=None):
     # Dispatch deadlines are applied by the worker. Capacity comes only from
     # durable reservations and their verified terminal states for this recipient.
@@ -427,9 +572,8 @@ def capacity_error(db, agent, now, ttl, *, describe_recipient=None):
         tid, state = blocked
         if describe_recipient is not None:
             return describe_recipient(tid, state)
-        if state == 'uncertain':
-            return 'Earlier delivery requires recovery for this recipient (' + tid + '). The new request was not accepted; nothing was resent.'
-        return 'This recipient has an active request (' + tid + '). The new request was not accepted.'
+        # The transport ID is internal: get_reply cannot read it, so the sentence names no ID here.
+        return capacity_message(db, tid, state, now)
     count = db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired') AND created>? LIMIT 4)", (now - ttl,)).fetchone()[0]
     if count >= 4:
         return 'Four peer deliveries from the last 15 minutes are still open. Try again shortly. The new request was not accepted.'

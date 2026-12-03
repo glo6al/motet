@@ -26,7 +26,9 @@ class HeldAdminTests(unittest.TestCase):
     def held(self, body=None):
         status, value = self.http(HELD, json.dumps({} if body is None else body))
         self.assertEqual(status, 200, value)
-        self.assertEqual(set(value), {'items', 'next_cursor', 'checked_at'})
+        self.assertEqual(set(value), {'items', 'next_cursor', 'checked_at', 'released'})
+        if body and 'cursor' in body:
+            self.assertEqual(value['released'], [])  # The box line comes with the first page only.
         self.assertEqual(value['checked_at'], self.clock.return_value)
         return value
 
@@ -134,7 +136,8 @@ class HeldAdminTests(unittest.TestCase):
             db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?', (json.dumps(record['evidence']), self.tid))
         self.clock.return_value = 111.
         first, = self.held()['items']
-        self.assertEqual((first['held_since'], first['notice_due_at']), (110., 410.))
+        # The five-minute bell notice for ordinary holds is gone; the hold releases itself.
+        self.assertEqual((first['held_since'], first['notice_due_at']), (110., None))
         self.clock.return_value = 411.
         self.assertEqual(self.held()['items'], [first])
 

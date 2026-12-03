@@ -290,9 +290,8 @@ export async function main(){
       const content=[{type:'text',text:(error instanceof PeerReplyError||error instanceof MessageLengthError)?error.message:OPERATION_FAILED}];
       if(inboxMethod(params.name)&&typeof params.arguments?.request_id==='string'&&validRequestId(params.arguments.request_id))requestId=params.arguments.request_id;
       if(requestId&&inboxMethod(params.name))content.push({type:'text',text:'Inbox request ID: '+requestId+'. Use get_inbox_reply or list_inbox_requests to check. Keep the original claim token private for claim recovery; never begin or repeat work merely because a response was lost. Nothing was retried.'});
-      else if(requestId)content.push({type:'text',text:'Request ID: '+requestId+(error instanceof PeerReplyError&&error.notAccepted
-        ?'. This attempt was not accepted. No new message was submitted; do not resend automatically.'
-        :'. Acceptance is not confirmed. Use get_reply or list_requests to check; do not resend.')});
+      // A signed refusal before admission means Motet never stored this ID, so get_reply could not find it: give none.
+      else if(requestId&&!(error instanceof PeerReplyError&&error.notAccepted))content.push({type:'text',text:'Request ID: '+requestId+'. Acceptance is not confirmed. Use get_reply or list_requests to check; do not resend.'});
       return {isError:true,content};
     }
   });

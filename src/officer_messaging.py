@@ -27,6 +27,7 @@ from attachments_owner_marker import CLEAR, UNCERTAIN
 import claude_channel
 import claude_mod
 import continued_chats
+import peer_admin
 import peer_bridge
 import peer_inbox
 import peer_lifecycle
@@ -1886,6 +1887,10 @@ class MessagingStore:
                 if row['state'] in ('answered', 'quarantined') or row.get('tracking_stopped'):
                     stopped = True
                     break
+            if peer and row.get('bound_turn') and len(lines) > 1:
+                # New transcript records while the turn is bound are its progress: the release deadline counts
+                # from the last of them, so a healthy long turn keeps its slot.
+                row['codex_progress_at'] = time.time()
             if not unchanged:
                 # Only an unfinished record at the end of the file waits; one cut
                 # short by the read budget is read on the next tick as usual.
@@ -2054,6 +2059,8 @@ class MessagingStore:
                 self.db.rollback()
 
         self.reply_delivery.tick()
+        # After the polls above, so a completion read in this tick wins over an overdue release.
+        peer_admin.release_overdue(self)
 
     def _run(self):
         while not self.stop.is_set():

@@ -376,7 +376,7 @@ class PeerBridge:
                     with self.store.lock:
                         blocked = peer_lifecycle.blockers(self.store.db, ('c:' if p['runtime'] == 'claude' else 'x:') + p['session'])
                     if blocked:
-                        reachable, reason = False, 'An earlier peer execution is active or requires recovery.'
+                        reachable, reason = False, 'An earlier message to this chat is still open.'
                 except Exception:
                     reachable, reason = False, 'The enrolled endpoint is not reachable.'
             result.append({k: p[k] for k in ('id', 'label', 'runtime', 'binding')} | {'receive': bool(p['receive']), 'reachable': reachable, 'reason': reason})
@@ -1060,12 +1060,7 @@ class SharedBridge:
             return None  # A progress failure never invalidates a retained reply.
 
     def _recipient_capacity(self, transport_id, target, state):
-        if state == 'uncertain':
-            message = 'Earlier delivery requires recovery for this recipient'
-            suffix = '. The new request was not accepted; nothing was resent.'
-        else:
-            message = 'This recipient has an active request'
-            suffix = '. The new request was not accepted.'
+        public, detail = None, ''
         try:
             item = self.store.db.execute('''SELECT client_id,target_snapshot,created FROM shared_bridge_requests
                                              WHERE transport_id=? AND target=?''', (transport_id, target)).fetchone()
@@ -1073,20 +1068,19 @@ class SharedBridge:
             if item and valid_request_id(item[0]) and classification == 'clear':
                 admission = peer_lifecycle.exact_admission(self.store.db, transport_id)
                 if admission and admission[0] == target and admission[1] == item[2] and admission[3] == 2:
-                    message = f'{message} ({item[0]})' if state == 'uncertain' else f'Busy with request ({item[0]})'
-                    if state == 'uncertain':
-                        return message + suffix
-                    now = time.time()
-                    expired = now - item[2] > RETENTION
-                    row = json.loads(raw[0]) if raw and not expired else None
-                    if row is not None and not peer_lifecycle.valid_payload(transport_id, row, admission):
-                        return message + suffix
-                    progress = self._public_progress(transport_id, target, json.loads(item[1]), item[2], row, expired, now)
-                    if progress and (detail := peer_progress.busy_detail(progress, now)):
-                        message += '. ' + detail.removesuffix('.')
+                    public = item[0]  # The shared public request ID: get_reply can read it.
+                    if state != 'uncertain':
+                        now = time.time()
+                        expired = now - item[2] > RETENTION
+                        row = json.loads(raw[0]) if raw and not expired else None
+                        if row is None or peer_lifecycle.valid_payload(transport_id, row, admission):
+                            progress = self._public_progress(transport_id, target, json.loads(item[1]), item[2], row, expired, now)
+                            if progress and (found := peer_progress.busy_detail(progress, now)):
+                                detail = found.removesuffix('.')
         except (PeerError, ValueError, TypeError, sqlite3.Error, RecursionError):
             pass  # Optional progress cannot change a capacity denial.
-        return message + suffix
+        return peer_lifecycle.capacity_message(self.store.db, transport_id, state, time.time(),
+                                               public_id=public, detail=detail)
 
     def result(self, request_id, *, duplicate=False, include_reply=True):
         item = self.store.db.execute('SELECT target,target_snapshot,transport_id,created,preview FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()

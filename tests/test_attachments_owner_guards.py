@@ -667,10 +667,15 @@ class MessagingGuardTests(unittest.TestCase):
                     self.assertEqual(db.execute('SELECT CAST(data AS BLOB) FROM requests WHERE id=?', (identity,)).fetchone(), (body,))
                     self.assertEqual(self.store._peer_payload(identity), ('uncertain', None))
                     record = peer_lifecycle.get(db, identity)
-                    self.assertEqual((record['agent'], record['execution'], record['capture'], record['evidence']),
+                    # Apart from the release clock every open delivery now carries.
+                    kept = {key: value for key, value in record['evidence'].items() if key != 'release'}
+                    self.assertEqual((record['agent'], record['execution'], record['capture'], kept),
                                      (target, 'uncertain', 'pending', evidence))
                     self.assertEqual([item[:2] for item in peer_lifecycle.blockers(db, target)], [(identity, 'uncertain')])
-                    self.assertIn(identity, peer_lifecycle.capacity_error(db, target, time.time(), messaging.TTL))
+                    refusal = peer_lifecycle.capacity_error(db, target, time.time(), messaging.TTL)
+                    # The transport ID is internal: get_reply cannot read it, so the refusal names none.
+                    self.assertNotIn(identity, refusal)
+                    self.assertTrue(refusal.endswith('The new request was not accepted.'))
                     result = self.peer_result(version, client, sender)
                     self.assertEqual((result['state'], result['reply']), ('unknown', ''))
                 self.assertIn('Four peer deliveries', peer_lifecycle.capacity_error(db, 'x:' + uid(), time.time(), messaging.TTL))

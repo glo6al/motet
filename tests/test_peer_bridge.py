@@ -405,7 +405,7 @@ class PeerTests(unittest.TestCase):
             self.store._save(row)
         self.store.db.commit()
         for target in targets[:4]:
-            with self.assertRaisesRegex(p.PeerError, 'requires recovery'):
+            with self.assertRaisesRegex(p.PeerError, 'unconfirmed.*The new request was not accepted'):
                 self.send(target=target)
         self.assertEqual(self.send(target=targets[4])['state'], 'sending')
         self.assertEqual(self.send(target=targets[5])['state'], 'sending')

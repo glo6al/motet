@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — Unreleased
+
+- **Stuck deliveries clear themselves.** When Motet can't confirm a bridge message, it releases its hold on that chat by itself 30 minutes after it last saw progress: after the message was sent, after its turn was seen starting, or for a Codex turn after its last transcript write, so a long Codex turn that keeps working keeps its place. Nothing is resent, and a late reply stays in the agent's own chat but is not relayed. Motet's box says when it released a chat. No Terminal command is needed.
+- A refused message now says when the earlier one can be freed, and names only a request ID that `get_reply` can find. The message tool no longer shows the refused message's own ID, which Motet never stored.
+- A hold Motet can't match to one exact request is never released by itself; the bell now names it. The five-minute bell notice for ordinary holds is gone.
+- **Claude plugin 0.6.8.** It tells Motet about replies it has saved but not yet delivered, so Motet waits up to 30 minutes more for them, and it takes new messages again as soon as Motet releases a message it could not confirm, matched to that exact message. Update Motet first, then the plugin, then run `/reload-plugins` in open chats.
+
 ## 0.3.0 — 2026-12-02
 
 - **Motet runs on your own plans.** Motet's answers can run on your Claude or ChatGPT subscription instead of the paid API, with the same source checks and erasure rules as before. Each engine is signed in separately, and Motet offers it only its own read-only tools.

@@ -68,7 +68,7 @@ async function fixture(){
   const result=p.method==='list_inboxes'?{inboxes:[]}:p.method==='list_agents'?{agents:[{...target,native_id:native,capability:'unavailable',reason:'No transport',last_seen:Date.now()/1000,supported_transport:'codex_queue',secret:'SHOULD NOT DISPLAY'}],next_cursor:null,directory:{complete:false,reasons:['Scan bounded'],refreshed_at:Date.now()/1000}}:p.method==='list_requests'?{requests:[{...record,request_id:randomUUID()}],next_cursor:null}:record;
   if(mode==='claude_mod'&&p.method==='list_agents')Object.assign(result.agents[0],{agent_id:'c:'+native,provider:'claude',capability:'reachable',reason:'',supported_transport:'claude_mod'});
   const unsupportedDiscovery=mode==='legacy-discovery'&&p.method==='list_inboxes';
-  const status=unsupportedDiscovery||mode==='message-too-long'?400:mode==='reject409'||mode==='reject-long'||mode==='reject-control'?409:['reject429','not-accepted','busy-progress'].includes(mode)?429:mode==='error500'?500:200;
+  const status=unsupportedDiscovery||mode==='message-too-long'?400:mode==='reject409'||mode==='reject-long'||mode==='reject-control'?409:['reject429','not-accepted','busy-progress'].includes(mode)?429:mode==='error500'?500:mode==='error503'?503:200;
   const reason=unsupportedDiscovery?'Unsupported fixture method.':mode==='message-too-long'?'Message too long for this Claude plugin: 4500 envelope characters; maximum is 4000. Reload the updated Motet plugin or reduce the message. Nothing was sent.':mode==='not-accepted'?'Four peer deliveries are active. The new request was not accepted.':mode==='busy-progress'?busyReason:mode==='reject-long'?'x'.repeat(513):mode==='reject-control'?'Invalid\nreason':status===409?'Answer your incoming peer request first.':status===429?'Peer delivery capacity is full.':'Peer service failed.';
   const body=mode==='huge'?'x'.repeat(65537):JSON.stringify(status===200?{result}:{error:reason}),signature=hmac(credential.secret,['watch-bridge-response-v2',String(credential.port),run,n,String(status),hash(body)]);
   res.writeHead(status,{'Content-Length':Buffer.byteLength(body),'X-Watch-Signature':mode==='altered'?'b'.repeat(64):signature});res.end(body);
@@ -392,8 +392,10 @@ test('explicit signed capacity rejection does not suggest an unconfirmed accepta
   const before=f.seen.length;
   const result=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional status check'}});
   assert.equal(result.isError,true);
-  assert.match(result.content[1].text,/This attempt was not accepted/);
-  assert.doesNotMatch(result.content[1].text,/Acceptance is not confirmed/);
+  assert.match(result.content[0].text,/^Peer request rejected \(429\): .*The new request was not accepted/);
+  // Motet never stored this request ID, so no ID is offered for get_reply.
+  assert.equal(result.content.length,1);
+  assert.doesNotMatch(JSON.stringify(result.content),/Request ID:|Acceptance is not confirmed/);
   assert.equal(f.seen.length-before,2,'one challenge and one RPC, no retry');
   f.setMode('busy-progress');
   assert.ok(Array.from(f.busyReason).length<=200);
@@ -402,11 +404,19 @@ test('explicit signed capacity rejection does not suggest an unconfirmed accepta
   assert.equal(busy.isError,true);
   assert.equal(busy.content[0].text,'Peer request rejected (429): '+f.busyReason);
   assert.match(busy.content[0].text,new RegExp(f.busyRequestId));
-  assert.match(busy.content[1].text,/This attempt was not accepted/);
+  assert.equal(busy.content.length,1);assert.doesNotMatch(JSON.stringify(busy.content),/Request ID:/);
   assert.equal(f.seen.length-busyBefore,2,'a busy result has one transport attempt');
   f.setMode('loss');
   const lost=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional uncertain check'}});
-  assert.match(lost.content[1].text,/Acceptance is not confirmed/);
+  const kept=/^Request ID: [0-9a-f-]{36}\. Acceptance is not confirmed\. Use get_reply or list_requests to check; do not resend\.$/;
+  assert.match(lost.content[1].text,kept);
+  // A server error or a refusal that does not say the request was turned away keeps the ID for get_reply.
+  for(const mode of ['error503','error500','reject429']){
+   f.setMode(mode);
+   const uncertain=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'Fictional '+mode+' check'}});
+   assert.equal(uncertain.isError,true,mode);assert.equal(uncertain.content.length,2,mode);
+   assert.match(uncertain.content[1].text,kept,mode);
+  }
  }finally{if(connected)await client.close();await f.close()}
 });
 
@@ -440,8 +450,8 @@ test('signed old-plugin size rejection is explicit nonacceptance rather than unc
   await client.connect(new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'}));connected=true;f.setMode('message-too-long');
   const response=await client.callTool({name:'send_message',arguments:{agent_id:f.target.agent_id,identity_revision:f.target.identity_revision,text:'A valid message for an older receiving plugin'}});
   assert.equal(response.isError,true);assert.match(response.content[0].text,/Message too long for this Claude plugin/);
-  assert.match(response.content[1].text,/This attempt was not accepted/);
-  assert.doesNotMatch(JSON.stringify(response),/Acceptance is not confirmed/);
+  assert.equal(response.content.length,1);
+  assert.doesNotMatch(JSON.stringify(response),/Request ID:|Acceptance is not confirmed/);
   assert.equal(f.seen.filter(r=>r.path==='/bridge/v2/rpc'&&JSON.parse(r.raw).method==='send_message').length,1);
  }finally{if(connected)await client.close();await f.close()}
 });

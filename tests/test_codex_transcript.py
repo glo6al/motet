@@ -19,6 +19,11 @@ import peer_lifecycle
 import peer_progress
 from peer_recovery import directory_hash
 
+# These tests cover tracking, retention and late-end capture across long gaps with no transcript writes. Since 0.3.1
+# Motet releases such a delivery 30 minutes after its last progress (tests/test_peer_auto_release.py), so they run
+# with that release switched off to keep testing what happens before it.
+WITHOUT_RELEASE = patch.object(peer_admin, 'release_overdue', new=lambda *args, **kwargs: [])
+
 
 class FilenameTests(unittest.TestCase):
     def test_rollout_instance_suffix_is_not_the_thread_identity(self):
@@ -905,6 +910,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reply']), ('answered', 'Fictional late successor answer.'))
         self.assertIsNone(peer_lifecycle.capacity_error(self.store.db, self.row['agent'], time.time(), 900))
 
+    @WITHOUT_RELEASE
     def test_bound_peer_age_does_not_expire_and_late_exact_end_is_captured(self):
         self.retain_previous_worker_binding()
         for elapsed in (m.TTL, m.TTL + 1, 6 * 3600, m.RETENTION - 1):
@@ -920,6 +926,7 @@ class TranscriptTests(unittest.TestCase):
             launch.assert_not_called()
         self.assertEqual(self.public_result(2)['reply'], 'Fictional long-work answer.')
 
+    @WITHOUT_RELEASE
     def test_previous_peer_proof_read_failure_does_not_expire_by_age(self):
         self.retain_previous_worker_binding()
         hidden = self.root / 'temporarily-hidden-long-work'
@@ -945,6 +952,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(saved['state'], 'expired')
         self.assertEqual(saved['error'], m.CODEX_REPLY_EXPIRED)
 
+    @WITHOUT_RELEASE
     def test_peer_retention_prune_holds_bound_attempt_through_late_end(self):
         self.retain_previous_worker_binding()
         cutoff = self.row['created'] + m.RETENTION
@@ -982,8 +990,9 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(execution['evidence']['bound_turn'], 'bound')
         self.assertEqual(execution['evidence']['codex_retention_hold'],
                          'Content retention passed before an end was observed.')
-        self.assertIn('requires recovery', peer_lifecycle.capacity_error(self.store.db, self.row['agent'], time.time(), m.TTL))
+        self.assertIn('unconfirmed', peer_lifecycle.capacity_error(self.store.db, self.row['agent'], time.time(), m.TTL))
 
+    @WITHOUT_RELEASE
     def test_peer_retention_holds_bound_attempt_when_bulk_prunes_invalid_payload(self):
         self.retain_previous_worker_binding()
         self.store.db.execute('UPDATE requests SET data=? WHERE id=?', ('{}', self.rid))
@@ -993,6 +1002,7 @@ class TranscriptTests(unittest.TestCase):
             self.store.tick()
         self.assert_retention_hold()
 
+    @WITHOUT_RELEASE
     def test_peer_retention_repairs_already_absent_bound_payload(self):
         self.retain_previous_worker_binding()
         self.store.db.execute('DELETE FROM requests WHERE id=?', (self.rid,))
@@ -1012,6 +1022,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(self.store.db.execute('SELECT data FROM requests WHERE id=?', (self.rid,)).fetchone(), (marker,))
         self.assertEqual(peer_lifecycle.get(self.store.db, self.rid), before)
 
+    @WITHOUT_RELEASE
     def test_peer_retention_pruned_launched_unbound_attempt_remains_reserved(self):
         self.admit()
         with patch.object(m.time, 'time', return_value=self.row['created'] + m.RETENTION + 1):

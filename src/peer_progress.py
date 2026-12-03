@@ -182,7 +182,11 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
     ended = dates['ended_at']
     reason = None
     if execution == 'retired':
-        phase, summary = 'retired', 'The owner cleared this request. What the recipient did with it is unknown.'
+        phase = 'retired'
+        summary = ('Motet released its reservation for this chat after no confirmation. The recipient may still act '
+                   'on the request; a late reply stays in its chat.'
+                   if isinstance(evidence.get('automatic_release'), dict) else
+                   'The owner cleared this request. What the recipient did with it is unknown.')
     elif execution == 'dropped':
         phase = 'not_sent'
         summary = ('The Claude plugin reported that the request did not start.' if provider == 'claude' and launched is not None
@@ -201,10 +205,8 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
     elif execution == 'uncertain' or row is not None and (row.get('state') in ('unknown', 'expired') or row.get('tracking_stopped')):
         phase = 'held'
         retained_hold = evidence.get('codex_retention_hold') == peer_lifecycle.CODEX_RETENTION_HOLD
-        reason = ('Motet stopped tracking this request at the 24-hour limit before an end was observed. '
-                  'The owner must clear it before the recipient can take another.' if retained_hold else
-                  'Delivery or completion could not be verified. The owner must clear this request '
-                  'before the recipient can take another.')
+        reason = ('Motet stopped tracking this request at the 24-hour limit before an end was observed.'
+                  if retained_hold else 'Delivery or completion could not be verified.')
         summary = reason
     elif execution == 'running':
         phase = 'started'

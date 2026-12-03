@@ -696,7 +696,7 @@ body.stepped #officer:not(.docked){max-height:calc(100dvh - 136px)}body.stepped.
 @media(pointer:coarse),(max-width:580px){#ofTools #nativeCheck,#ofSuggestions summary{min-height:32px}#ofAddress{gap:4px}}
 
 /* Dismissing a strip notice never changes the message's delivery state. */
-#pendingQueueHeading{display:flex;align-items:center;justify-content:space-between;gap:8px}#officer #pendingQueueDismissAll{flex:none;border:0;background:transparent;color:var(--mute);padding:3px 0;font:10px/1.5 system-ui;cursor:pointer}#officer #pendingQueueDismissAll[hidden]{display:none}#officer #pendingQueueDismissAll:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#officer #pendingQueue .pending-dismiss{flex:none;margin-left:auto;align-self:flex-start;min-width:24px;min-height:24px;padding:2px;border:0;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#officer #pendingQueue .pending-dismiss[hidden]{display:none}#officer #pendingQueue .pending-dismiss:hover{color:var(--ink)}#officer #pendingQueue .pending-dismiss:focus-visible{outline:2px solid var(--hl);outline-offset:-2px}@media(pointer:coarse),(max-width:580px){#officer #pendingQueue .pending-dismiss{min-width:32px;min-height:32px}}
+#heldReleases{display:flex;flex-direction:column;gap:2px;margin:0 0 8px;color:var(--mute);font:12px/1.5 system-ui}#heldReleases[hidden]{display:none}#heldReleases .held-release{display:flex;align-items:center;gap:6px;min-width:0}#heldReleases .held-release span{min-width:0;overflow-wrap:anywhere}#heldReleases button{flex:none;margin-left:auto;min-width:24px;min-height:24px;padding:2px;border:0;border-radius:6px;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#heldReleases button:hover,#heldReleases button:focus-visible{outline:none;background:var(--line);color:var(--ink)}#pendingQueueHeading{display:flex;align-items:center;justify-content:space-between;gap:8px}#officer #pendingQueueDismissAll{flex:none;border:0;background:transparent;color:var(--mute);padding:3px 0;font:10px/1.5 system-ui;cursor:pointer}#officer #pendingQueueDismissAll[hidden]{display:none}#officer #pendingQueueDismissAll:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#officer #pendingQueue .pending-dismiss{flex:none;margin-left:auto;align-self:flex-start;min-width:24px;min-height:24px;padding:2px;border:0;background:transparent;color:var(--mute);font:16px/1 system-ui;cursor:pointer}#officer #pendingQueue .pending-dismiss[hidden]{display:none}#officer #pendingQueue .pending-dismiss:hover{color:var(--ink)}#officer #pendingQueue .pending-dismiss:focus-visible{outline:2px solid var(--hl);outline-offset:-2px}@media(pointer:coarse),(max-width:580px){#officer #pendingQueue .pending-dismiss{min-width:32px;min-height:32px}}
 #deckLog{position:fixed;top:8vh;left:50%;transform:translateX(-50%);z-index:40;width:500px;max-width:calc(100vw - 24px);max-height:84vh;max-height:84dvh;overflow:auto;padding:22px 24px;background:var(--panel);color:var(--ink);border:1px solid var(--line);box-shadow:0 8px 40px #0005;font:13px/1.6 system-ui}#deckLog[hidden]{display:none}#deckLog>header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:15px;padding-bottom:6px;background:var(--panel);box-shadow:0 -24px 0 var(--panel)}#deckLog h2{margin:0;font:700 12px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.09em;text-transform:uppercase}#deckLog p{margin:0}#deckLog .memory-intro{max-width:390px;color:var(--mute);font-size:13px;line-height:1.65;margin-bottom:22px}#deckLog .memory-label{display:block;color:var(--mute);font:10px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;margin:0 0 7px}#deckLog .memory-recording{padding-bottom:19px;border-bottom:1px solid var(--line)}#deckLog .memory-status-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}#deckStatus{font-size:12px;line-height:1.5}#deckLog .memory-actions{display:flex;gap:2px;align-items:center;flex-wrap:wrap}#deckLog button,#deckLog summary{cursor:pointer}#deckLog button{font:12px/1.4 system-ui;color:var(--ink);background:transparent;border:1px solid transparent;padding:7px 9px;min-height:32px;max-width:100%}#deckLog button:hover{background:var(--action-hover,var(--hbg))}#deckLog #deckEnable{color:var(--hl);border-color:var(--line)}#deckLog #deckDisable{color:var(--mute)}#deckLog #deckClose{margin-left:auto;padding:5px 0 5px 9px;color:var(--mute);font-size:12px;min-height:30px}#deckLog .memory-retention{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:18px 0 21px}#deckLog .memory-retention label{display:grid;grid-template-columns:minmax(0,1fr) 64px auto;align-items:center;gap:9px;min-width:0}#deckLog .memory-unit{font-size:12px;color:var(--mute)}#deckLog input,#deckLog select{background:var(--mon,var(--panel));color:var(--ink);border:1px solid var(--line);border-radius:0;font:13px/1.5 system-ui;padding:6px 8px;min-height:32px;max-width:100%;min-width:0}#deckLog #deckRetention{width:64px;text-align:center}#deckLog #deckSave{border-color:var(--line);padding-left:13px;padding-right:13px}#deckLog details{border-top:1px solid var(--line);margin:0;padding:14px 0}#deckLog details:last-of-type{padding-bottom:0}#deckLog summary{color:var(--mute);font:11px/1.4 ui-monospace,Menlo,monospace;letter-spacing:.025em;min-height:20px}#deckLog details[open]>summary{color:var(--ink);margin-bottom:14px}#deckLog .memory-hint{color:var(--mute);font-size:12px;line-height:1.65;margin:0 0 18px}#deckLog .memory-scope+ .memory-scope{margin-top:21px;padding-top:19px;border-top:1px solid var(--line)}#deckLog .memory-scope label{display:block;min-width:0}#deckLog .memory-scope select{display:block;width:100%;margin-top:7px}#deckLog .memory-scope-actions{display:flex;align-items:center;gap:3px;margin-top:7px}#deckLog .memory-scope-actions button{padding:6px 8px}#deckLog .memory-scope-actions .memory-delete{margin-left:auto;color:var(--mute);font-size:11px}#deckLog .memory-scope-actions .memory-delete:hover,#deckLog #deckDeleteAll:hover{color:var(--del)}#deckLog .memory-delete-all{border-top:1px solid var(--line);margin-top:20px;padding-top:12px}#deckLog #deckDeleteAll{padding-left:0;color:var(--mute);font-size:12px}#deckLog button:focus-visible,#deckLog input:focus-visible,#deckLog select:focus-visible,#deckLog summary:focus-visible{outline:2px solid var(--hl);outline-offset:2px}#deckLog small{display:block;color:var(--mute)}#deckNotice:not(:empty){border-top:1px solid var(--line);margin-top:16px;padding-top:12px;font-size:12px;color:var(--mute)}#deckCoverage{color:var(--mute);font-size:12px;line-height:1.7;margin-top:12px!important}#deckEvidence{white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0;padding:12px;background:var(--hbg);max-height:45vh;overflow:auto;font-size:14px;line-height:1.65}#deckSourceMeta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;font-size:12px;margin:14px 0}#deckSourceMeta dt{color:var(--mute)}#deckSourceMeta dd{margin:0;overflow-wrap:anywhere}#deckCoverage,#deckNotice,#deckSourceState{overflow-wrap:anywhere}@media(max-width:580px){#deckLog{top:12px;max-height:calc(100dvh - 24px);padding:18px}#deckLog .memory-intro{margin-bottom:19px}#deckLog .memory-status-row{grid-template-columns:1fr;gap:7px}#deckLog .memory-retention{gap:10px}#deckLog .memory-retention label{gap:7px}#deckLog input,#deckLog select{font-size:16px;min-height:40px}#deckLog button{min-height:40px}#deckLog #deckClose{min-height:40px}#deckLog summary{min-height:28px;display:list-item;padding:4px 0}#deckLog .memory-scope-actions{gap:0}#deckLog .memory-scope-actions .memory-delete{font-size:11px}}@media(pointer:coarse){#deckLog button,#deckLog summary{min-height:40px}}
 #ofAddress #recipient{position:relative}#ofModelPicker{position:relative;min-width:0;max-width:52%;margin-left:auto}#officer #ofModelButton{font:12px system-ui;text-transform:none;letter-spacing:0;border:0;background:transparent;color:var(--mute);padding:6px 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:32px}#ofModelMenu{position:absolute;bottom:100%;right:0;width:290px;max-width:calc(100vw - 40px);max-height:300px;overflow:auto;z-index:6;border:1px solid var(--line);background:var(--panel);padding:8px}#ofModelStatus{margin:3px 4px 7px;font:12px/1.5 system-ui;color:var(--mute)}#officer #ofModelOptions button,#officer #ofModelRetry{display:block;width:100%;text-align:left;min-height:40px;padding:8px;font:13px/1.4 system-ui;text-transform:none;letter-spacing:0;white-space:normal;overflow-wrap:anywhere;border:0;background:transparent;color:var(--ink)}#officer #ofModelOptions button:hover,#officer #ofModelRetry:hover{background:var(--action-hover)}#officer #ofModelOptions button[aria-pressed=true]{color:var(--hl)}#ofModelMenu small{display:block;margin:7px 4px 2px;color:var(--mute);font:11px/1.5 system-ui}#ofModelButton:focus-visible,#ofModelMenu button:focus-visible{outline:2px solid var(--hl);outline-offset:2px}@media(pointer:coarse),(max-width:580px){#officer #ofModelButton{min-height:40px}}
 /* Optional native Antigravity connection, using the current WATCH theme. */
@@ -3079,7 +3079,7 @@ html.workspace body #officer #ofLog #ofProgress:not([hidden])::before{content:''
 <div id="deskT" hidden><span class="lbl">Chain of command</span><div id="crumb"></div><div id="deskChainTools"><button type="button" data-drawer="facts" aria-controls="deskFacts" aria-expanded="false">Details</button><span class="theme-choices" role="group" aria-label="Visual theme"><button type="button" data-theme="original" aria-pressed="true">Original</button><button type="button" data-theme="neutral" aria-pressed="false">Neutral</button></span></div></div>
 <div id="deskB" class="hud" hidden><div class="in"><div id="bay"><div id="bayH"><button data-pg="-1" aria-label="Previous panel">‹</button><span id="bayT"></span><button id="bayN" hidden></button><span id="bayD"></span><button data-pg="1" aria-label="Next panel">›</button></div><div id="fleet"></div></div><div id="badge"></div></div></div>
 <div id="empty" hidden></div>
-<span id="officerHome" hidden></span><div id="officer" class="hud fold" role="region" aria-label="Motet"><div class="in"><button id="ofB" aria-expanded="false" aria-controls="ofBody" title="Motet: ask about the stage, in plain English"><span class="lamp"></span><b>Motet</b><i id="ofSt">listening</i><u id="ofLine"></u><s>▴</s></button><div id="ofBody"><div id="ofContext"><div id="ofScope" role="group" aria-label="Motet question scope"><button type="button" data-scope="station" aria-pressed="false">Station</button><button type="button" data-scope="room" aria-pressed="true" aria-label="Whole stage">Stage</button></div><div id="ofTarget"><b id="ofSubject">Whole stage</b></div></div><div id="ofLog" role="log" aria-label="Conversation history"><span id="ofProgress" role="status" hidden>Thinking</span></div><div id="ofTools"><details id="ofSuggestions"><summary>Suggestions ▾</summary><div id="ofQuick"><button data-q="What did I miss?">What did I miss?</button><button data-q="Is anything stuck?">Anything stuck?</button><button data-q="Who is waiting on me?">Who is waiting on me?</button></div></details><div id="nativeCheckArea"><button type="button" id="nativeCheck">Check for questions</button><small id="nativeCheckStatus" role="status" hidden></small></div></div><section id="responseCard" aria-label="Agent request" hidden><header><div><b id="responseTitle"></b><small id="responseAgent"></small></div><button type="button" id="responseToggle" aria-expanded="true" aria-controls="responseBody" aria-label="Collapse request">⌄</button></header><div id="responseBody"><pre id="responseEvidence" tabindex="0" aria-label="Request details"></pre><div id="responseActions"><span id="responseDecisions"><button type="button" class="response-allow" disabled>Allow</button><button type="button" class="response-deny" disabled>Deny</button></span><button type="button" id="responseOpenApp">Answer in app ↗</button><button type="button" id="responseDismiss" hidden>Dismiss notice</button></div><small id="responseNote" role="status"></small></div></section><section id="nativeCard" aria-label="Questions from app" tabindex="0" hidden><header><b>Questions from app</b><button type="button" id="nativeRefresh">Refresh</button></header><p id="nativeStatus" role="status"></p><small id="nativeRequestStatus"></small><div id="nativeQuestions"></div><button type="button" id="nativeOpenApp">Answer in app ↗</button></section><div id="ofAddress"><div id="recipient" role="group" aria-label="Message recipient"><span>TO</span><button type="button" data-recipient="watch" aria-pressed="true">Motet</button><button type="button" data-recipient="agent" aria-pressed="false" aria-expanded="false" aria-controls="cuAgentChoices">Choose agent</button><div id="cuAgentChoices" role="group" aria-label="Choose message recipient agent" hidden></div></div><div id="cuAgentPicker" hidden><button id="cuChooseAgent" type="button" tabindex="-1" aria-hidden="true" hidden>Choose agent</button></div><div id="ofModelPicker"><button id="ofModelButton" type="button" aria-expanded="false" aria-controls="ofModelMenu" aria-label="Motet model">Choose model ▾</button><div id="ofModelMenu" role="group" aria-label="Motet model choices" hidden><div id="ofModelOptions"></div><div id="ofModelFlyout" role="group" aria-label="Model options" hidden></div></div></div></div><div id="ofRow"><div id="ofCompose"><section id="pendingQueue" aria-label="Pending messages" hidden><div id="pendingQueueHeading"><div id="pendingQueueTitle" role="status"></div><button type="button" id="pendingQueueDismissAll" title="Hide these notices; messages are not canceled." hidden>Dismiss all</button></div><div id="pendingQueueList"></div></section><textarea id="ofIn" rows="2" placeholder="Ask about the stage…" autocomplete="off" maxlength="4000"></textarea></div><button id="ofSend">Ask Motet</button></div><div id="sendHint"></div><section id="claudeSetup" aria-label="Claude connection" hidden><p id="claudeConnectNote" role="status"></p><button id="claudeConnect" type="button">Set up Claude</button> <button id="claudeRevoke" type="button" hidden>Disconnect automatic Claude connections</button><code id="claudeConnectCommand" tabindex="0" hidden></code><a id="claudeSetupHelp" href="https://github.com/glo6al/motet/tree/main/integrations/claude-mod#install-once-for-your-user-account" target="_blank" rel="noopener noreferrer">One-time installation instructions ↗</a></section></div></div></div>
+<span id="officerHome" hidden></span><div id="officer" class="hud fold" role="region" aria-label="Motet"><div class="in"><button id="ofB" aria-expanded="false" aria-controls="ofBody" title="Motet: ask about the stage, in plain English"><span class="lamp"></span><b>Motet</b><i id="ofSt">listening</i><u id="ofLine"></u><s>▴</s></button><div id="ofBody"><div id="ofContext"><div id="ofScope" role="group" aria-label="Motet question scope"><button type="button" data-scope="station" aria-pressed="false">Station</button><button type="button" data-scope="room" aria-pressed="true" aria-label="Whole stage">Stage</button></div><div id="ofTarget"><b id="ofSubject">Whole stage</b></div></div><div id="ofLog" role="log" aria-label="Conversation history"><span id="ofProgress" role="status" hidden>Thinking</span></div><div id="ofTools"><details id="ofSuggestions"><summary>Suggestions ▾</summary><div id="ofQuick"><button data-q="What did I miss?">What did I miss?</button><button data-q="Is anything stuck?">Anything stuck?</button><button data-q="Who is waiting on me?">Who is waiting on me?</button></div></details><div id="nativeCheckArea"><button type="button" id="nativeCheck">Check for questions</button><small id="nativeCheckStatus" role="status" hidden></small></div></div><section id="responseCard" aria-label="Agent request" hidden><header><div><b id="responseTitle"></b><small id="responseAgent"></small></div><button type="button" id="responseToggle" aria-expanded="true" aria-controls="responseBody" aria-label="Collapse request">⌄</button></header><div id="responseBody"><pre id="responseEvidence" tabindex="0" aria-label="Request details"></pre><div id="responseActions"><span id="responseDecisions"><button type="button" class="response-allow" disabled>Allow</button><button type="button" class="response-deny" disabled>Deny</button></span><button type="button" id="responseOpenApp">Answer in app ↗</button><button type="button" id="responseDismiss" hidden>Dismiss notice</button></div><small id="responseNote" role="status"></small></div></section><section id="nativeCard" aria-label="Questions from app" tabindex="0" hidden><header><b>Questions from app</b><button type="button" id="nativeRefresh">Refresh</button></header><p id="nativeStatus" role="status"></p><small id="nativeRequestStatus"></small><div id="nativeQuestions"></div><button type="button" id="nativeOpenApp">Answer in app ↗</button></section><div id="ofAddress"><div id="recipient" role="group" aria-label="Message recipient"><span>TO</span><button type="button" data-recipient="watch" aria-pressed="true">Motet</button><button type="button" data-recipient="agent" aria-pressed="false" aria-expanded="false" aria-controls="cuAgentChoices">Choose agent</button><div id="cuAgentChoices" role="group" aria-label="Choose message recipient agent" hidden></div></div><div id="cuAgentPicker" hidden><button id="cuChooseAgent" type="button" tabindex="-1" aria-hidden="true" hidden>Choose agent</button></div><div id="ofModelPicker"><button id="ofModelButton" type="button" aria-expanded="false" aria-controls="ofModelMenu" aria-label="Motet model">Choose model ▾</button><div id="ofModelMenu" role="group" aria-label="Motet model choices" hidden><div id="ofModelOptions"></div><div id="ofModelFlyout" role="group" aria-label="Model options" hidden></div></div></div></div><div id="ofRow"><div id="ofCompose"><section id="heldReleases" aria-label="Released chats" hidden></section><section id="pendingQueue" aria-label="Pending messages" hidden><div id="pendingQueueHeading"><div id="pendingQueueTitle" role="status"></div><button type="button" id="pendingQueueDismissAll" title="Hide these notices; messages are not canceled." hidden>Dismiss all</button></div><div id="pendingQueueList"></div></section><textarea id="ofIn" rows="2" placeholder="Ask about the stage…" autocomplete="off" maxlength="4000"></textarea></div><button id="ofSend">Ask Motet</button></div><div id="sendHint"></div><section id="claudeSetup" aria-label="Claude connection" hidden><p id="claudeConnectNote" role="status"></p><button id="claudeConnect" type="button">Set up Claude</button> <button id="claudeRevoke" type="button" hidden>Disconnect automatic Claude connections</button><code id="claudeConnectCommand" tabindex="0" hidden></code><a id="claudeSetupHelp" href="https://github.com/glo6al/motet/tree/main/integrations/claude-mod#install-once-for-your-user-account" target="_blank" rel="noopener noreferrer">One-time installation instructions ↗</a></section></div></div></div>
 <div id="lock" hidden><div class="workspace-lock-card"><img src="/static/watch-lookout-lockup.svg?v=motet2" alt=""><h1>Motet is locked</h1>This window has no key. Press Unlock and the server will open a new tab in your default browser with the stage unlocked. The key is kept on this computer in <code>~/.live-room/key</code> and is never sent to a window that merely asks for it.<br><button id="unlock">Unlock</button><br><span id="lockMsg"></span></div></div>
 
 <script>
@@ -8555,10 +8555,9 @@ function workspaceHeldChatItem(value){
   const agent=typeof value.agent==='string'&&/^[xc]:/.test(value.agent)&&HELD_CHAT_UUID.test(value.agent.slice(2))?value.agent:null;
   const group=selector?value.group:'unavailable';
   const held_since=Number.isFinite(value.held_since)&&value.held_since>0?value.held_since:null;
-  const notice_due_at=Number.isFinite(value.notice_due_at)&&held_since!==null
-    &&value.notice_due_at>=held_since+300?value.notice_due_at:null;
+  const release_at=Number.isFinite(value.release_at)&&value.release_at>0?value.release_at:null;
   return {
-    id:value.item_id,selector,field,agent,group,held_since,notice_due_at,
+    id:value.item_id,selector,field,agent,group,held_since,release_at,
     episode:typeof value.episode_id==='string'&&HELD_CHAT_UUID.test(value.episode_id)?value.episode_id:null,
     provider:value.provider==='codex'?'Codex':value.provider==='claude'?'Claude':'App unavailable',
     name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'Chat name unavailable',
@@ -8569,7 +8568,7 @@ function workspaceHeldChatItem(value){
 }
 
 function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,changed}){
-  let context=null,items=new Map(),results=new Map(),reading=false,error=false,active=null;
+  let context=null,items=new Map(),results=new Map(),reading=false,error=false,active=null,released=[];
   let checkedAt=null,loadedAt=null;
   const dismissed=new Set(),unconfirmed=new Set(),inFlight=new Set();
   function remember(storage,set,prefix,id,on){
@@ -8584,7 +8583,7 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
     const key=owner();
     if(context?.key===key||!context&&!key)return context;
     context=key?{key}:null;
-    items=new Map();results=new Map();reading=false;error=false;active=null;
+    items=new Map();results=new Map();reading=false;error=false;active=null;released=[];
     checkedAt=null;loadedAt=null;
     changed();
     return context;
@@ -8603,7 +8602,7 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
     if(!ticket||reading||active)return;
     reading=true;changed();
     try{
-      const next=new Map(),selectors=new Map(),cursors=new Set();
+      const next=new Map(),selectors=new Map(),cursors=new Set(),freed=[];
       let cursor=null,checked;
       do{
         const page=await request(ticket.key,'held',cursor===null?{}:{cursor});
@@ -8611,6 +8610,11 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
         if(!Array.isArray(page?.items)||page.items.length>50||!Number.isFinite(page.checked_at)
             ||page.checked_at<=0)throw Error('Invalid hold list');
         checked=page.checked_at;
+        if(cursor===null&&Array.isArray(page.released))for(const value of page.released.slice(0,32)){
+          if(typeof value?.item_id!=='string'||!/^[0-9a-f]{64}$/.test(value.item_id)||!Number.isFinite(value.released_at))continue;
+          freed.push({id:value.item_id,at:value.released_at,
+            name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat'});
+        }
         for(const value of page.items){
           if(value?.group==='open')continue;
           const item=workspaceHeldChatItem(value),target=item.field&&item.field+':'+item.selector[item.field];
@@ -8630,7 +8634,7 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
           cursors.add(cursor);
         }
       }while(cursor!==null);
-      items=next;results=new Map();checkedAt=checked;loadedAt=time();error=false;
+      items=next;results=new Map();released=freed;checkedAt=checked;loadedAt=time();error=false;
     }catch(err){if(current(ticket))error=true}
     finally{if(current(ticket)){reading=false;changed()}}
   }
@@ -8649,7 +8653,7 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
       else if(value.execution==='uncertain'&&value.eligible===true)results.set(item.id,'still');
       else if(value.execution==='uncertain'&&value.eligible===false){
         items.set(item.id,{...item,group:'unavailable',clearable:false,held_since:null,
-          episode:null,notice_due_at:null,reason:HELD_CHAT_UNMATCHED,unavailable:HELD_CHAT_UNMATCHED});
+          episode:null,release_at:null,reason:HELD_CHAT_UNMATCHED,unavailable:HELD_CHAT_UNMATCHED});
       }
       else return;
       remember(pendingStorage,unconfirmed,HELD_CHAT_UNCONFIRMED,item.id,false);
@@ -8683,23 +8687,29 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
       changed();
     }
   }
+  // Ordinary holds release themselves; the bell is only for a hold Motet cannot match to one chat.
   function notices(){
-    const now=serverNow(),seen=new Set(),visible=[];
-    if(now===null||stale())return visible;
+    const visible=[];
+    if(serverNow()===null||stale())return visible;
     for(const item of items.values()){
-      const result=results.get(item.id);
-      if(item.group!=='held'||!item.episode||!item.notice_due_at||now<item.notice_due_at
-          ||(result&&result!=='still')||seen.has(item.episode)
-          ||remembered(storage,dismissed,HELD_CHAT_DISMISSED,item.episode))continue;
-      seen.add(item.episode);visible.push(item);
+      const key='u'+item.id;
+      if(item.group!=='unavailable'||remembered(storage,dismissed,HELD_CHAT_DISMISSED,key))continue;
+      visible.push({...item,noticeKey:key});
     }
     return visible;
   }
-  function dismiss(episode){
-    if(!ownerChanged()||!notices().some(item=>item.episode===episode))return;
-    remember(storage,dismissed,HELD_CHAT_DISMISSED,episode,true);changed();
+  function dismiss(key){
+    if(!ownerChanged()||!notices().some(item=>item.noticeKey===key))return;
+    remember(storage,dismissed,HELD_CHAT_DISMISSED,key,true);changed();
   }
-  return {ownerChanged,refresh,act,mode,notices,dismiss,
+  function releases(){
+    return released.filter(item=>!remembered(storage,dismissed,HELD_CHAT_DISMISSED,'r'+item.id));
+  }
+  function dismissRelease(id){
+    if(!ownerChanged()||!released.some(item=>item.id===id))return;
+    remember(storage,dismissed,HELD_CHAT_DISMISSED,'r'+id,true);changed();
+  }
+  return {ownerChanged,refresh,act,mode,notices,dismiss,releases,dismissRelease,
     snapshot:()=>({items,results,reading,error,active,stale:stale(),now:serverNow(),inFlight})};
 }
 
@@ -8709,7 +8719,7 @@ function workspaceHeldChatsDemo(){
     const id=String(number).padStart(12,'0'),selector='00000000-0000-4000-8000-'+id;
     return {item_id:String(number).padStart(64,'0'),selector:{request_id:selector},
       agent:(provider==='codex'?'x:':'c:')+selector,provider,name,group,clearable:true,
-      held_since:start-360,episode_id:selector,notice_due_at:start-60,
+      held_since:start-360,episode_id:selector,release_at:start+1440,
       reason:'Its turn ran past 15 minutes, so Motet could not confirm it ended.',...extra};
   };
   const rows=[item(1,'Elara','codex','held'),
@@ -8717,7 +8727,8 @@ function workspaceHeldChatsDemo(){
       reason:HELD_CHAT_UNMATCHED,unavailable_reason:HELD_CHAT_UNMATCHED})];
   const retired=new Set();
   return async(_key,action,body)=>{
-    if(action==='held')return {items:rows.filter(row=>!retired.has(row.item_id)),next_cursor:null,checked_at:Date.now()/1000};
+    if(action==='held')return {items:rows.filter(row=>!retired.has(row.item_id)),next_cursor:null,checked_at:Date.now()/1000,
+      released:[{item_id:'9'.repeat(64),provider:'codex',name:'Wren',released_at:start-120}]};
     const row=rows.find(row=>row.selector&&row.selector.request_id===body.request_id);
     if(!row||body.require_hold!==true)throw Error('Demo row unavailable');
     if(action==='inspect'){
@@ -8767,8 +8778,7 @@ function workspaceHeldChatsSettingsPaint(controller){
   for(const [id,old] of existing)if(!wanted.has(id))old.remove();
   for(let position=0;position<rows.length;position++){
     const item=rows[position],action=controller.mode(item),result=view.results.get(item.id),working=view.active?.id===item.id;
-    const holdTime=item.held_since===null||view.now===null?'Hold time unavailable':
-      'On hold '+Math.max(0,Math.floor((view.now-item.held_since)/60))+' min';
+    const holdTime=item.release_at===null?'':'Can free from '+clock(item.release_at);
     const disabled=!!view.active||view.reading||view.stale||view.inFlight.has(item.id);
     const signature=JSON.stringify([item,action,result,working,holdTime,disabled]);
     let row=existing.get(item.id);
@@ -8785,7 +8795,7 @@ function workspaceHeldChatsSettingsPaint(controller){
       const name=wncEl('div','workspace-held-name');
       name.append(wncEl('b','',item.name),wncEl('small','',item.provider));
       const copy=wncEl('span','workspace-held-copy'),detail=wncEl('span','workspace-held-detail');
-      let label=holdTime+' · '+item.reason;
+      let label=(holdTime?holdTime+' · ':'')+item.reason;
       let consequence='Clearing lets new messages through. It does not stop '+item.name+', and a late answer to the earlier message is not shown.';
       let control;
       if(result&&result!=='still'){
@@ -8838,29 +8848,45 @@ function workspaceHeldChatsSettingsPaint(controller){
 function workspaceHeldChatsBellPaint(controller){
   const list=$('#workspaceBellHeld'),notices=controller?.notices()||[];
   if(!list)return 0;
-  const wanted=new Set(notices.map(item=>item.episode));
+  const wanted=new Set(notices.map(item=>item.noticeKey));
   for(const row of [...list.children])if(!wanted.has(row.dataset.heldEpisode))row.remove();
   for(const item of notices){
-    let row=[...list.children].find(node=>node.dataset.heldEpisode===item.episode);
+    let row=[...list.children].find(node=>node.dataset.heldEpisode===item.noticeKey);
     if(row)continue;
     row=wncEl('article','workspace-notification');
-    row.dataset.heldEpisode=item.episode;
+    row.dataset.heldEpisode=item.noticeKey;
     const main=wncEl('button','workspace-notification-main'),dismiss=wncEl('button','workspace-notification-dismiss','×');
     main.type=dismiss.type='button';
     const title=wncEl('span','workspace-notification-title');
-    title.append(wncEl('b','',item.name),wncEl('span','','Chat on hold'),wncEl('time','',clock(item.notice_due_at)));
-    main.append(title,wncEl('span','workspace-notification-detail','On hold 5 min. New messages to it are waiting.'),
-      wncEl('span','workspace-notification-source','Clear it in Settings › Connections'));
+    title.append(wncEl('b','',item.name),wncEl('span','','Chat on hold'));
+    main.append(title,wncEl('span','workspace-notification-detail',"Motet can't match an earlier message to "+item.name+", so it can't release that chat."),
+      wncEl('span','workspace-notification-source','Settings › Connections'));
     main.onclick=()=>workspaceHeldChatsOpen(item.id);
     dismiss.setAttribute('aria-label','Dismiss chat on hold notice');
     dismiss.onclick=()=>{
-      controller.dismiss(item.episode);
+      controller.dismiss(item.noticeKey);
       if(WS.bell.open&&document.activeElement===document.body)
         (list.querySelector('button')||WS.bell.querySelector('[data-close]')).focus({preventScroll:true});
     };
     row.append(workspaceNotificationMark('possible'),main,dismiss);list.append(row);
   }
   return notices.length;
+}
+function workspaceHeldReleasesPaint(controller){
+  const host=$('#heldReleases');
+  if(!host)return;
+  const lines=controller?.releases()||[],wanted=new Set(lines.map(item=>item.id));
+  for(const row of [...host.children])if(!wanted.has(row.dataset.release))row.remove();
+  for(const item of lines){
+    if([...host.children].some(node=>node.dataset.release===item.id))continue;
+    const row=wncEl('div','held-release'),dismiss=wncEl('button','','×');
+    row.dataset.release=item.id;dismiss.type='button';
+    dismiss.setAttribute('aria-label','Dismiss');
+    dismiss.onclick=()=>controller.dismissRelease(item.id);
+    row.append(wncEl('span','','Motet released its reservation for '+item.name+': an earlier message went unconfirmed.'),dismiss);
+    host.append(row);
+  }
+  host.hidden=!lines.length;
 }
 function workspaceHeldChatsInit(){
   const demo=DEMO&&new URLSearchParams(location.search).get('heldChats')==='1';
@@ -8879,6 +8905,7 @@ function workspaceHeldChatsInit(){
     owner:()=>demo?'demo':!locked&&!claiming?KEY:null,request,time:()=>performance.now()/1000,
     storage:demo?null:store,pendingStorage,changed:()=>{
       workspaceHeldChatsSettingsPaint(controller);
+      workspaceHeldReleasesPaint(controller);
       workspaceBellPaint(Date.now()/1000);
     }
   });
@@ -8947,7 +8974,7 @@ function workspaceInit(){
   const menu=document.createElement('dialog');menu.id='workspaceAgentMenu';menu.className='workspace-bell';menu.setAttribute('aria-label','Agent actions');menu.setAttribute('aria-modal','false');
   const stopArea=document.createElement('div');stopArea.id='deskStopArea';stopArea.hidden=true;stopArea.innerHTML='<div class="workspace-menu-divider" aria-hidden="true"></div><button type="button" id="deskStopChat" data-menu-keep>Stop this chat</button><div id="deskStopConfirm" role="group" aria-label="Confirm stopping this chat" hidden></div>';menu.append(stopArea);stopArea.querySelector('#deskStopChat').onclick=()=>{const a=focus&&A[focus];if(!a||!workspaceManagedStopOffered(a))return;MCP.stopConfirm=a.id;workspaceManagedStopMenuPaint(a);stopArea.querySelector('#deskStopConfirm button')?.focus()};
   const backdrop=document.createElement('div');backdrop.id='workspaceDeskBackdrop';document.body.append(backdrop);
-  const controls=document.createElement('dialog');controls.id='workspaceControlsDialog';controls.className='workspace-dialog';controls.setAttribute('aria-label','Settings');controls.innerHTML='<header><h2>Settings</h2><button type="button" data-close aria-label="Close Settings" title="Close Settings">×</button></header><div class="workspace-settings-grid"><nav aria-label="Settings sections"><button type="button" data-settings="general">General</button><button type="button" data-settings="rules">Watch rules</button><button type="button" data-settings="officer">Motet</button><button type="button" data-settings="connections">Connections</button><button type="button" data-settings="alerts">Alerts</button></nav><div id="workspaceControlsBody"><section data-settings-pane="general"><h3>General</h3><div id="workspaceSettingsGeneral"><div class="workspace-setting-row"><div><b>Connection</b></div><p class="workspace-health"></p></div><div class="workspace-setting-row"><div><b>Notify me</b><p id="workspaceNotifyDescription"></p></div><div id="workspaceNotifySlot"></div></div><div class="workspace-setting-row"><div><b>Answer prompts here</b><p id="workspaceAnswerDescription"></p></div><div id="workspaceAnswerSlot"></div></div><div class="workspace-setting-row"><div><label for="workspaceAutoDismiss">Dismiss idle agents automatically</label><p>Only after a recorded turn end; pinned and waiting agents stay.</p></div><select id="workspaceAutoDismiss"><option value="0">Never</option><option value="5">5 min</option><option value="10">10 min</option><option value="30">30 min</option><option value="60">1 hour</option></select></div><div class="workspace-setting-row"><div><b>Theme</b></div><div id="workspaceThemeSlot"></div></div><div class="workspace-setting-row"><div><b>Gestures and keys</b><div id="workspaceHelpDescription"></div></div><div id="workspaceHelpSlot"></div></div></div></section><section data-settings-pane="rules" hidden><h3>Watch rules</h3><p>Rules decide what the stage flags. They never stop an agent.</p><div id="workspaceSettingsRules"></div></section><section data-settings-pane="officer" hidden><h3>Motet</h3><div class="workspace-setting-row"><div><b>Availability</b><p>This is Motet’s reported status, not a connection check.</p></div><span id="workspaceOfficerStatus"></span></div><div class="workspace-setting-row"><div><b>Model</b><p>Applies to the next Motet question.</p></div><div id="workspaceSettingsModel"></div></div><div class="workspace-setting-row"><div><b>Memory</b><p id="workspaceMemoryIntro">Keep saved activity available to Motet. Earlier activity is not imported.</p></div><div id="workspaceSettingsMemory"></div></div><p id="workspaceMemoryState" role="status" hidden></p><button type="button" id="workspaceMemoryRetry" hidden>Retry</button><div id="workspaceMemoryHost"></div></section><section data-settings-pane="connections" hidden><h3>Connections</h3><p id="workspaceConnectionState"></p><div id="workspaceHeldChats"><p id="workspaceHeldStatus" role="status" hidden></p><button type="button" id="workspaceHeldRetry" hidden>Refresh chats</button><section id="workspaceHeldSection" aria-labelledby="workspaceHeldTitle" hidden><h4 id="workspaceHeldTitle">Chats on hold</h4><p>Motet sent these chats a message and could not confirm the reply. New messages to a chat wait until it is cleared.</p><div id="workspaceHeldRows"></div></section></div><div id="workspaceSettingsConnections"></div></section><section data-settings-pane="alerts" hidden><h3>Alerts</h3><p id="workspaceSettingsAlertEmpty">No recent alert.</p><p>Pattern matching can miss things.</p><div id="workspaceSettingsAlerts"></div></section></div></div>';
+  const controls=document.createElement('dialog');controls.id='workspaceControlsDialog';controls.className='workspace-dialog';controls.setAttribute('aria-label','Settings');controls.innerHTML='<header><h2>Settings</h2><button type="button" data-close aria-label="Close Settings" title="Close Settings">×</button></header><div class="workspace-settings-grid"><nav aria-label="Settings sections"><button type="button" data-settings="general">General</button><button type="button" data-settings="rules">Watch rules</button><button type="button" data-settings="officer">Motet</button><button type="button" data-settings="connections">Connections</button><button type="button" data-settings="alerts">Alerts</button></nav><div id="workspaceControlsBody"><section data-settings-pane="general"><h3>General</h3><div id="workspaceSettingsGeneral"><div class="workspace-setting-row"><div><b>Connection</b></div><p class="workspace-health"></p></div><div class="workspace-setting-row"><div><b>Notify me</b><p id="workspaceNotifyDescription"></p></div><div id="workspaceNotifySlot"></div></div><div class="workspace-setting-row"><div><b>Answer prompts here</b><p id="workspaceAnswerDescription"></p></div><div id="workspaceAnswerSlot"></div></div><div class="workspace-setting-row"><div><label for="workspaceAutoDismiss">Dismiss idle agents automatically</label><p>Only after a recorded turn end; pinned and waiting agents stay.</p></div><select id="workspaceAutoDismiss"><option value="0">Never</option><option value="5">5 min</option><option value="10">10 min</option><option value="30">30 min</option><option value="60">1 hour</option></select></div><div class="workspace-setting-row"><div><b>Theme</b></div><div id="workspaceThemeSlot"></div></div><div class="workspace-setting-row"><div><b>Gestures and keys</b><div id="workspaceHelpDescription"></div></div><div id="workspaceHelpSlot"></div></div></div></section><section data-settings-pane="rules" hidden><h3>Watch rules</h3><p>Rules decide what the stage flags. They never stop an agent.</p><div id="workspaceSettingsRules"></div></section><section data-settings-pane="officer" hidden><h3>Motet</h3><div class="workspace-setting-row"><div><b>Availability</b><p>This is Motet’s reported status, not a connection check.</p></div><span id="workspaceOfficerStatus"></span></div><div class="workspace-setting-row"><div><b>Model</b><p>Applies to the next Motet question.</p></div><div id="workspaceSettingsModel"></div></div><div class="workspace-setting-row"><div><b>Memory</b><p id="workspaceMemoryIntro">Keep saved activity available to Motet. Earlier activity is not imported.</p></div><div id="workspaceSettingsMemory"></div></div><p id="workspaceMemoryState" role="status" hidden></p><button type="button" id="workspaceMemoryRetry" hidden>Retry</button><div id="workspaceMemoryHost"></div></section><section data-settings-pane="connections" hidden><h3>Connections</h3><p id="workspaceConnectionState"></p><div id="workspaceHeldChats"><p id="workspaceHeldStatus" role="status" hidden></p><button type="button" id="workspaceHeldRetry" hidden>Refresh chats</button><section id="workspaceHeldSection" aria-labelledby="workspaceHeldTitle" hidden><h4 id="workspaceHeldTitle">Chats on hold</h4><div id="workspaceHeldRows"></div></section></div><div id="workspaceSettingsConnections"></div></section><section data-settings-pane="alerts" hidden><h3>Alerts</h3><p id="workspaceSettingsAlertEmpty">No recent alert.</p><p>Pattern matching can miss things.</p><div id="workspaceSettingsAlerts"></div></section></div></div>';
   const idleSelect=controls.querySelector('#workspaceAutoDismiss');idleSelect.value=String(idleMinutes);idleSelect.onchange=()=>{const n=Number(idleSelect.value);idleMinutes=IDLE_CHOICES.includes(n)?n:0;try{store.setItem('liveRoomAutoDismiss',String(idleMinutes))}catch(err){}};
   const idleChoices=document.createElement('div');idleChoices.id='workspaceIdleChoices';idleChoices.setAttribute('role','group');idleChoices.setAttribute('aria-label','Dismiss idle agents automatically');for(const option of idleSelect.options){const b=document.createElement('button');b.type='button';b.textContent=option.textContent;b.dataset.value=option.value;b.onclick=()=>{idleSelect.value=b.dataset.value;idleSelect.dispatchEvent(new Event('change',{bubbles:true}));paintIdleChoices()};idleChoices.append(b)}const paintIdleChoices=()=>{for(const b of idleChoices.children){b.disabled=idleSelect.disabled;b.setAttribute('aria-pressed',String(b.dataset.value===idleSelect.value))}};idleSelect.addEventListener('change',paintIdleChoices);idleSelect.after(idleChoices);paintIdleChoices();
   const tryLabel=document.createElement('label');tryLabel.className='workspace-watch-try-label';tryLabel.htmlFor='watchTry';tryLabel.textContent='Try one';$('#watchTry').before(tryLabel);

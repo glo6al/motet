@@ -4748,3 +4748,205 @@ test('/watch-status gives the setup guidance at once when nothing is stored, bef
   assert.equal(h.timers.filter(t=>!t.cancelled).length,1);
   assert.equal((await statusOf(h)).error,NO_SIGN_IN_TEXT);
 });
+
+// --- Plugin 0.6.8: release protocol ---
+const R2='88888888-8888-4888-8888-888888888888',A2='99999999-9999-4999-8999-999999999999';
+const R3='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',A3='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const RELEASE_SHARD='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const ownerClaim=(request_id,attempt_id)=>({request_id,attempt_id,native_id:NATIVE,generation:GENERATION,
+  envelope:ENVELOPE.replaceAll(REQUEST,request_id),expires_at:1000});
+const sha=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// A Motet that advertises (or, as 0.3.0 does, omits) release protocol 1. Claims are handed out only to polls that
+// accept; `released` goes out once, on the next poll.
+async function releaseHarness({advertised=true,agree=true,lifecycle=true,fetch,...options}={}){
+  const motet={claims:[],released:[]};
+  const h=await harness({claimed:false,...options,storage:options.storage??new Map([[GLOBAL_KEY,CONFIG]]),fetch:(url,body,init)=>{
+    const custom=fetch?.(url,body,init);if(custom)return custom;
+    if(url.endsWith('/register'))return responseJSON(registered(body,{peer_protocol:1,
+      ...(lifecycle?{supported_lifecycle_protocol:2,lifecycle_protocol:body.lifecycle_protocol===2?2:0}:{}),
+      ...(advertised?{supported_release_protocol:1,release_protocol:agree&&body.release_protocol===1?1:0}:{})}));
+    if(url.endsWith('/poll')){
+      const claim=body.accept?motet.claims.shift()??null:null,released=motet.released;
+      motet.released=[];
+      return responseJSON({version:1,native_id:NATIVE,generation:GENERATION,claim,requests:[],...(advertised?{released}:{})});
+    }
+  }});
+  await h.tick();
+  return Object.assign(h,{motet,polls:()=>h.calls.filter(c=>c.url.endsWith('/poll')).map(c=>c.body)});
+}
+// One tick that must reach a poll; returns that poll's body.
+async function pollOnce(h){
+  const before=h.calls.length;
+  await h.drive(()=>h.calls.slice(before).some(c=>c.url.endsWith('/poll')&&c.settled),'one poll');
+  await yieldWhileHeld();
+  return h.calls.slice(before).filter(c=>c.url.endsWith('/poll')).at(-1).body;
+}
+
+test('release protocol is asked for only once advertised, and only then do polls name pending receipts (0.6.8)',async()=>{
+  for(const [advertised,agree] of [[true,true],[true,false],[false,true]]){
+    const h=await releaseHarness({advertised,agree});
+    await pollOnce(h);await pollOnce(h);
+    const registers=h.calls.filter(c=>c.url.endsWith('/register')).map(c=>c.body);
+    assert.equal(registers.length,2,'the lifecycle upgrade asks again either way');
+    assert.equal(registers[0].release_protocol,undefined);
+    assert.equal(registers[1].release_protocol,advertised?1:undefined);
+    if(!advertised)assert(registers.every(body=>!('release_protocol' in body)));
+    const polls=h.polls();assert(polls.length>=2);
+    for(const poll of polls){
+      if(advertised&&agree)assert.deepEqual(poll.pending_receipts,[]);
+      else assert(!('pending_receipts' in poll));
+    }
+  }
+});
+
+test('pending_receipts names only receipts the plugin will send: not refused, acknowledged, conflicted or unsendable ones (0.6.8)',async()=>{
+  const R4='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',A4='ffffffff-ffff-4fff-8fff-ffffffffffff',A5='12121212-1212-4212-8212-121212121212';
+  const completion={request_id:REQUEST,attempt_id:ATTEMPT,kind:'completed',turn_id:'fictional-turn',outcome:'answered',
+    answer:'WATCH_REPLY '+REQUEST+'\nFictional answer.',event_id:'dddddddd-dddd-4ddd-8ddd-dddddddddddd',occurred_at:90000};
+  const refused={request_id:R2,attempt_id:A2,kind:'unknown'},acked={request_id:R3,attempt_id:A3,kind:'unknown'},later={request_id:R4,attempt_id:A4,kind:'unknown'};
+  const base={envelope_digest:'c'.repeat(64),lifecycle_protocol:2,origin:'owner',generation:GENERATION,attempted:true};
+  const completed={...base,request_id:REQUEST,attempt_id:ATTEMPT,phase:'completed',execution_completed:true,completed:true,capture:'answered',events:[completion]};
+  const shardOf=requests=>({version:3,mode:'derived',native_id:NATIVE,project:'/fictional/project',port:8793,grant_id:ENROLLMENT,enrollment_id:ENROLLMENT,
+    token:'b'.repeat(64),active:true,conflict_ids:[],acknowledged:{},requests});
+  const shard=shardOf({[REQUEST]:completed,
+    [R2]:{...base,request_id:R2,attempt_id:A2,phase:'unknown',events:[refused],rejections:{[sha(refused)]:{count:MAX_RECEIPT_REJECTIONS,retry_at:0}}},
+    [R3]:{...base,request_id:R3,attempt_id:A3,phase:'unknown',events:[acked]},
+    [R4]:{...base,request_id:R4,attempt_id:A4,phase:'unknown',events:[later]}});
+  for(const [id,record] of Object.entries(shard.requests))assert.equal(lifecycleReceipt(record,id),true);
+  const storage=new Map([[GLOBAL_KEY,CONFIG],['watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD,shard]]);
+  let available=false;
+  const h=await releaseHarness({storage,fetch:(url,body)=>url.endsWith('/event')&&(body.kind==='completed'&&!available||body.request_id===R4)?responseJSON({},503):null});
+  const poll=await pollOnce(h);
+  assert(h.calls.some(c=>c.body.kind==='completed'&&c.response?.status===503),'the completion was deferred by a 503');
+  assert(h.calls.some(c=>c.body.kind==='unknown'&&c.body.request_id===R3&&c.response?.ok),'the other receipt was acknowledged');
+  assert(!h.calls.some(c=>c.url.endsWith('/event')&&c.body.request_id===R2),'a receipt refused for good is not sent');
+  assert.deepEqual(poll.pending_receipts,[REQUEST,R4]);
+  available=true;h.setNow(140000);
+  await h.drive(()=>h.calls.some(c=>c.body.kind==='completed'&&c.response?.ok),'completion acknowledged after the deferral');
+  await h.waitAck('completed',{count:2});
+  assert.deepEqual((await pollOnce(h)).pending_receipts,[R4]);
+  // Another copy's record names a different attempt for R4: the plugin holds R4 back as a conflict and no longer
+  // sends its receipt, so Motet is not asked to wait for it.
+  storage.set('watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD.replace(/c/g,'d'),
+    shardOf({[R4]:{...base,request_id:R4,attempt_id:A5,phase:'unknown',events:[{request_id:R4,attempt_id:A5,kind:'unknown'}]}}));
+  h.setNow(200000);
+  const conflicted=await pollOnce(h);
+  assert(h.ownData().conflict_ids.includes(R4));
+  assert(h.ownData().requests[R4].events.length>0,'its receipt is still saved, only held back');
+  assert.deepEqual(conflicted.pending_receipts,[]);
+  assert.equal(h.submissions.length,0);
+  // A connection without lifecycle protocol 2 never sends a saved lifecycle completion, so it is not named either.
+  const old=await releaseHarness({lifecycle:false,storage:new Map([[GLOBAL_KEY,CONFIG],['watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD,shardOf({[REQUEST]:completed})]])});
+  const oldPoll=await pollOnce(old);
+  assert(old.calls.filter(c=>c.url.endsWith('/register')).every(c=>c.body.lifecycle_protocol===undefined));
+  assert(!old.calls.some(c=>c.url.endsWith('/event')&&c.body.kind==='completed'),'the completion is not sent here');
+  assert(old.ownData().requests[REQUEST].events.some(e=>e.kind==='completed'),'it stays saved for a compatible connection');
+  assert.deepEqual(oldPoll.pending_receipts,[]);
+  assert.equal(old.submissions.length,0);
+});
+
+test('a release of the exact current attempt reopens the chat; any other entry changes nothing (0.6.8)',async()=>{
+  const variants=[
+    [{request_id:REQUEST,attempt_id:ATTEMPT}],
+    [{request_id:REQUEST,attempt_id:A2}],
+    [{request_id:R2,attempt_id:ATTEMPT}],
+    [{request_id:REQUEST,attempt_id:ATTEMPT,extra:true}],
+    // Malformed entries are skipped one by one; a valid exact entry beside them still counts.
+    [null,'x',{request_id:7,attempt_id:ATTEMPT},{request_id:REQUEST,attempt_id:ATTEMPT}],
+    [...Array.from({length:32},()=>({request_id:R2,attempt_id:A2})),{request_id:REQUEST,attempt_id:ATTEMPT}],
+    {request_id:REQUEST,attempt_id:ATTEMPT},
+    [[REQUEST,ATTEMPT]],
+  ];
+  for(const [index,released] of variants.entries()){
+    const gate=latch(),matches=index===0||index===4;
+    const h=await releaseHarness({submit:()=>gate.hold()});
+    try{
+      h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+      await pollOnce(h);await h.waitSubmission();
+      assert.equal((await pollOnce(h)).accept,false);
+      h.motet.released=released;
+      await pollOnce(h);
+      const record=h.ownData().requests[REQUEST];
+      assert.equal(record.released,matches?true:undefined,'variant '+index);
+      assert.equal((await statusOf(h)).pending,matches?null:REQUEST,'variant '+index);
+      assert.equal((await pollOnce(h)).accept,matches,'variant '+index);
+      // The envelope went with the flight: the old prompt no longer binds a turn once released.
+      await h.call('turn.start',{text:ENVELOPE,turnId:'late-turn-'+index});
+      if(matches){await yieldWhileHeld();assert(!h.events().some(e=>e.kind==='started'));}
+      else await h.waitForEvent('started');
+      assert.equal(h.submissions.length,1);
+    }finally{gate.release({text:ENVELOPE});}
+  }
+});
+
+test('a late settle of a released submit leaves the next attempt\'s gate, flight and envelope alone (0.6.8 fence)',async()=>{
+  const first=latch(),second=latch();let calls=0;
+  const h=await releaseHarness({submit:()=>++calls===1?first.hold():second.hold()});
+  const SECOND_ENVELOPE=ENVELOPE.replaceAll(REQUEST,R2),SECOND_ANSWER='WATCH_REPLY '+R2+'\nFictional progress.';
+  try{
+    h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+    await pollOnce(h);await h.waitSubmission(1);
+    // Motet releases the attempt whose native submit is still pending; the next poll accepts and takes a new claim.
+    h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+    assert.equal((await pollOnce(h)).accept,false);
+    h.motet.claims.push(ownerClaim(R2,A2));
+    assert.equal((await pollOnce(h)).accept,true);
+    await h.waitSubmission(2);
+    assert.deepEqual(h.submissions[1],{text:SECOND_ENVELOPE,asUser:false});
+    assert.equal((await statusOf(h)).pending,R2);
+    // The released submit settles late. It records its own receipt, against its own request, as before.
+    first.release({text:ENVELOPE});await h.waitSettlement(1);
+    const late=await h.waitForEvent('submitted');
+    assert.equal(late.request_id,REQUEST);assert.equal(late.attempt_id,ATTEMPT);
+    // The new attempt is untouched: still pending in status, polls still refuse new work.
+    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal((await pollOnce(h)).accept,false);
+    // Its envelope is still the one that binds a turn.
+    await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'second-turn'});
+    const started=await h.waitForEvent('started');assert.equal(started.request_id,R2);
+    // Its submission gate still holds: a completion before its submit settles keeps the flight until the settle.
+    await h.call('turn.complete',{turnId:'second-turn',answer:SECOND_ANSWER,isAborted:false,reason:'answer'});
+    await h.waitForEvent('completed');
+    assert.equal((await pollOnce(h)).accept,false,'the late settle must not have retired the new attempt\'s gate');
+    assert.equal((await statusOf(h)).pending,R2);
+    second.release({text:SECOND_ENVELOPE});await h.waitSettlement(2);
+    assert.equal((await pollOnce(h)).accept,true);
+    assert.equal(h.submissions.length,2);
+  }finally{first.release({text:ENVELOPE});second.release({text:SECOND_ENVELOPE});}
+});
+
+test('a released record survives a reconnect and a reload, is never submitted again, and is not reported lost (0.6.8)',async()=>{
+  const gate=latch(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let lost=false;
+  const h=await releaseHarness({storage,submit:()=>gate.hold(),fetch:url=>{if(lost&&url.endsWith('/poll')){lost=false;throw Error('lost poll answer');}}});
+  const lostReports=harness=>harness.events().filter(e=>e.request_id===REQUEST&&e.kind==='unknown');
+  try{
+    h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+    await pollOnce(h);await h.waitSubmission();
+    h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+    await pollOnce(h);
+    const saved=runtimeRows(storage).map(([,value])=>value.requests[REQUEST]).find(Boolean);
+    assert.equal(saved.released,true);assert.equal(saved.phase,'pending');
+    assert.equal(lifecycleReceipt(saved,REQUEST),true);
+    assert.equal(lifecycleReceipt({...saved,released:'yes'},REQUEST),false);
+    assert.equal(receiptRecord({...saved,lifecycle_protocol:undefined,released:1},REQUEST),false);
+    // The same window loses its connection and registers again: the released record is not in flight, so the
+    // reconnect does not report it lost.
+    const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
+    lost=true;await h.tick();
+    assert.equal((await statusOf(h)).connected,false);
+    h.setNow(110000);
+    await h.drive(()=>h.calls.filter(c=>c.url.endsWith('/register')).length>registers&&h.calls.at(-1).settled,'reconnect');
+    await pollOnce(h);
+    assert.deepEqual(lostReports(h),[]);
+    // A reload reads the record back from storage. It is still released, gets no new receipt, and a claim for the
+    // same request is never submitted.
+    const reload=await releaseHarness({storage,submit:()=>{throw Error('a released request must not be submitted again');}});
+    await pollOnce(reload);
+    assert.equal(reload.ownData().requests[REQUEST].released,true);
+    assert.deepEqual(lostReports(reload),[]);
+    reload.motet.claims.push(ownerClaim(REQUEST,A2));
+    await pollOnce(reload);await pollOnce(reload);
+    assert.equal(reload.submissions.length,0);
+    assert.equal(reload.ownData().requests[REQUEST].attempt_id,ATTEMPT);
+  }finally{gate.release({text:ENVELOPE});}
+});

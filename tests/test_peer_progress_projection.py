@@ -1,6 +1,7 @@
 """Public native progress is a read-only projection of exact shared receipts."""
 from datetime import datetime, timezone
 import json
+import re
 import os
 import unittest
 from unittest.mock import patch
@@ -211,8 +212,8 @@ class ProjectionTests(unittest.TestCase):
                               (json.dumps(dict(row, tracking_stopped=True)), row['request_id']))
         progress = self.bridge.result(sent['request_id'])['progress']
         self.assertEqual(progress['phase'], 'held')
-        self.assertEqual(progress['summary'], 'Delivery or completion could not be verified. The owner must clear '
-                         'this request before the recipient can take another.')
+        # Holds release themselves now, so the reason no longer tells the owner to clear it.
+        self.assertEqual(progress['summary'], 'Delivery or completion could not be verified.')
         self.assertEqual(self.bridge._recipient_capacity(row['request_id'], row['agent'], 'running'),
                          f"Busy with request ({sent['request_id']}). The new request was not accepted.")
 
@@ -228,14 +229,14 @@ class ProjectionTests(unittest.TestCase):
             self.assertEqual(self.store.db.total_changes, before)
         self.assertEqual((result['state'], result['reply']), ('expired', ''))
         self.assertEqual(result['progress']['phase'], 'held')
-        held = ('Motet stopped tracking this request at the 24-hour limit before an end was observed. '
-                'The owner must clear it before the recipient can take another.')
+        held = 'Motet stopped tracking this request at the 24-hour limit before an end was observed.'
         self.assertEqual(result['error'], held)
         self.assertEqual(result['progress']['held_reason'], held)
         self.assertEqual(result['progress']['summary'], held)
         self.assertIsNotNone(result['progress']['started_at'])
-        self.assertEqual(busy, f"Earlier delivery requires recovery for this recipient ({sent['request_id']}). "
-                         'The new request was not accepted; nothing was resent.')
+        self.assertRegex(busy, r'^Busy: an earlier message to this chat is unconfirmed \(request '
+                         + re.escape(sent['request_id']) + r'\)\. Motet can free it in about \d+ minutes?\. '
+                         r'The new request was not accepted\.$')
         self.assertLessEqual(len(busy), 200)
 
     def test_busy_names_public_request_and_preserves_not_accepted_suffix(self):

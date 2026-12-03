@@ -17,6 +17,8 @@ export function sessionResponse(value, nativeId) {
     [undefined, 0, 1].includes(value.reply_notice_protocol) &&
     [undefined, 0, 2].includes(value.supported_lifecycle_protocol) &&
     [undefined, 0, 2].includes(value.lifecycle_protocol) &&
+    [undefined, 0, 1].includes(value.supported_release_protocol) &&
+    [undefined, 0, 1].includes(value.release_protocol) &&
     [undefined, 4000, 100000].includes(value.peer_envelope_limit) &&
     [undefined, 100000].includes(value.supported_peer_envelope_limit);
 }
@@ -115,6 +117,7 @@ export function receiptRecord(value,id) {
       !/^[a-f0-9]{64}$/.test(value.envelope_digest) || !['claimed','pending','submitted','started','answered','unknown','dropped'].includes(value.phase) ||
       !Array.isArray(value.events) || value.events.length > 8) return false;
   if (value.completed !== undefined && typeof value.completed !== 'boolean') return false;
+  if (value.released !== undefined && typeof value.released !== 'boolean') return false;
   if (value.rejections !== undefined && !validReceiptRejections(value.rejections)) return false;
   return value.events.every(event => {
     if (!event || event.request_id !== id || event.attempt_id !== value.attempt_id) return false;

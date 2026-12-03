@@ -16,6 +16,11 @@ def uid():
     return str(uuid.uuid4())
 
 
+
+def without_release(evidence):
+    """Evidence apart from the release clock every open delivery now carries."""
+    return {key: value for key, value in evidence.items() if key != 'release'}
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
@@ -124,8 +129,10 @@ class LifecycleTests(unittest.TestCase):
             writes = self.db.total_changes
             for age in (899, 900, 6 * 3600, 86400):
                 with self.subTest(execution=execution, age=age):
-                    self.assertEqual(life.capacity_error(self.db, self.target, self.created + age, 900),
-                                     f'This recipient has an active request ({self.tid}). The new request was not accepted.')
+                    message = life.capacity_error(self.db, self.target, self.created + age, 900)
+                    # The transport ID is internal, so the sentence names none.
+                    self.assertNotIn(self.tid, message)
+                    self.assertEqual(message, 'This recipient has an active request. The new request was not accepted.')
             self.assertEqual(life.get(self.db, self.tid), before)
             self.assertEqual(self.db.total_changes, writes)
 
@@ -190,7 +197,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(life.get(self.db, self.tid)['execution'], 'uncertain')
         blocked = life.capacity_error(self.db, self.target, time.time(), 900)
         self.assertIsNotNone(blocked)
-        self.assertIn('recovery', blocked)
+        self.assertIn('unconfirmed', blocked)
+        self.assertTrue(blocked.endswith('The new request was not accepted.'))
         row.update(execution_outcome='completed', settled=True, capture_disposition='unusable')
         life.reconcile(self.db, row)
         life.migrate(self.db)
@@ -293,7 +301,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertIsNotNone(record)
                 self.assertEqual(record['execution'], 'uncertain')
                 self.assertEqual(record['capture'], 'pending')
-                self.assertEqual(record['evidence'], {'launched': True})
+                self.assertEqual(without_release(record['evidence']), {'launched': True})
                 self.assertEqual(self.db.execute('SELECT request_id FROM peer_execution').fetchall(), [(self.tid,)])
                 self.assertIsNotNone(life.capacity_error(self.db, self.target, time.time(), 900))
         self.db.execute('DELETE FROM peer_execution')
@@ -301,7 +309,7 @@ class LifecycleTests(unittest.TestCase):
         self.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(malformed), self.tid))
         life.migrate(self.db)
         self.assertEqual(life.get(self.db, self.tid)['execution'], 'uncertain')
-        self.assertEqual(life.get(self.db, self.tid)['evidence'], {'launched': True})
+        self.assertEqual(without_release(life.get(self.db, self.tid)['evidence']), {'launched': True})
         # The same typed-proof gate also applies to active save/prune callers.
         self.db.execute('DELETE FROM peer_execution')
         life.reconcile(self.db, dict(baseline, state='answered', reply='Fictional answer', settled='false'))

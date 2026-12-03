@@ -15,8 +15,7 @@ if(process.env.MOTET_HOLD_TEST_MUTATION==='generation'){
   source=source.replace('const current=ticket=>ownerChanged()===ticket','const current=ticket=>true');
 }
 if(process.env.MOTET_HOLD_TEST_MUTATION==='episode'){
-  source=source.replace("item.group!=='held'||!item.episode||!item.notice_due_at||now<item.notice_due_at",
-    "!item.episode||!item.notice_due_at");
+  source=source.replace("if(item.group!=='unavailable'||remembered(","if(remembered(");
 }
 if(process.env.MOTET_HOLD_TEST_MUTATION==='demo-start'){
   source=source.replace("const demo=DEMO&&new URLSearchParams", "const demo=new URLSearchParams");
@@ -176,23 +175,33 @@ test('lock invalidates an in-flight lookup and fences a pending write',async()=>
   assert.equal(t.controller.mode(t.row()),'inspect');
 });
 
-test('bell waits five minutes, excludes open work, and persists only episode dismissal',async()=>{
-  const data=storage(),records=[item(),item(2,{group:'open'}),item(3,{held_since:null})];
+test('the bell names only holds Motet cannot match, and remembers a dismissal',async()=>{
+  const data=storage(),unmatched=item(3,{group:'unavailable',selector:null,agent:null,clearable:false,held_since:null});
+  const records=[item(),item(2,{group:'open'}),unmatched];
   const t=setup(()=>page(records,null,899),{storage:data});
   await t.controller.refresh();
-  assert.equal(t.controller.notices().length,0);
-  t.time(1001);
-  assert.equal(t.controller.notices().map(x=>x.id).join(','),t.row().id);
-  t.controller.dismiss(t.row().episode);
+  // Ordinary holds release themselves, so they never raise a bell notice, however long they wait.
+  assert.equal(t.controller.notices().map(x=>x.id).join(','),unmatched.item_id);
+  t.controller.dismiss(t.controller.notices()[0].noticeKey);
   assert.equal(t.controller.notices().length,0);
   assert.equal(t.controller.snapshot().items.size,2);
   assert.equal(actions(t),'held');
   const reload=setup(()=>page(records),{storage:data});
   await reload.controller.refresh();
   assert.equal(reload.controller.notices().length,0);
-  records[0]=item(1,{episode_id:uuid(99)});
+});
+
+test('Motet releases come with the first page and are dismissed one by one',async()=>{
+  const data=storage(),freed=[{item_id:'9'.repeat(64),provider:'codex',name:'Wren',released_at:950},
+    {item_id:'bad',name:'Ignored',released_at:950}];
+  const t=setup(()=>({...page([item()]),released:freed}),{storage:data});
+  await t.controller.refresh();
+  assert.equal(JSON.stringify(t.controller.releases().map(x=>[x.id,x.name])),JSON.stringify([['9'.repeat(64),'Wren']]));
+  t.controller.dismissRelease('9'.repeat(64));
+  assert.equal(t.controller.releases().length,0);
+  const reload=setup(()=>({...page([item()]),released:freed}),{storage:data});
   await reload.controller.refresh();
-  assert.equal(reload.controller.notices().length,1);
+  assert.equal(reload.controller.releases().length,0);
 });
 
 test('demo clear changes only the disposable fixture',async()=>{
@@ -311,8 +320,8 @@ test('Connections and the bell render chat names literally and keep legacy open 
   const noMatch='Motet could not match this hold to a chat.';
   const retention='The message was kept for a day and no end was seen.';
   const rendered=heldPageDOM('localhost','',[
-    item(1,{name:suspicious,reason:retention,reason_code:'codex_retention'}),
-    item(2,{group:'unavailable',selector:null,agent:null,clearable:false,held_since:null,reason:noMatch,unavailable_reason:noMatch}),
+    item(1,{name:suspicious,reason:retention,reason_code:'codex_retention',release_at:1800}),
+    item(2,{group:'unavailable',name:suspicious,selector:null,agent:null,clearable:false,held_since:null,reason:noMatch,unavailable_reason:noMatch}),
     item(3,{group:'open',name:'Older open chat'})
   ]);
   await rendered.api.workspaceHeldChatsRefresh();
@@ -323,8 +332,9 @@ test('Connections and the bell render chat names literally and keep legacy open 
   assert.equal(held.children[0].children[0].textContent,suspicious);
   assert.equal(held.children[0].children[1].textContent,'Codex');
   assert.ok(held.textContent.includes(retention));
+  assert.match(held.textContent,/Can free from /);
   assert.equal(unavailable.textContent.split(noMatch).length,2,'the reason appears exactly once');
-  assert.match(unavailable.textContent,/Hold time unavailable/);
+  assert.doesNotMatch(unavailable.textContent,/Hold time unavailable|Can free from/);
   assert.match(unavailable.textContent,/Can’t clear here/);
   const title=rendered.bell.children[0].children[1].children[0];
   assert.equal(title.children[0].textContent,suspicious);
@@ -352,7 +362,7 @@ test('a recovered chat disappears after exact inspection with no second Clear or
     const row=view.rows.children[0];
     const clear=row.children.find(child=>child.tagName==='BUTTON');
     assert.equal(clear.textContent,'Clear');
-    assert.equal(view.bell.children.length,1);
+    assert.equal(view.bell.children.length,0);
     await clear.onclick();
     assert.equal(view.section.hidden,true);
     assert.equal(view.rows.children.length,0);
@@ -394,9 +404,9 @@ test('inspection failure allows read-only lookup, and an unverifiable hold canno
   assert.equal(action(),undefined);
   assert.equal(row._heldStatus.textContent,'');
   assert.match(row.textContent,/Can’t clear here/);
-  assert.match(row.textContent,/Hold time unavailable/);
+  assert.doesNotMatch(row.textContent,/Hold time unavailable/);
   assert.equal(row.textContent.split('Motet could not match this hold to a chat.').length,2);
-  assert.equal(view.bell.children.length,0);
+  assert.equal(view.bell.children.length,1,'a hold Motet cannot match gets its bell notice');
   assert.equal(view.pending.getItem('motetHeldChatUnconfirmed:'+held.item_id),undefined);
   await clear.onclick();
   await check.onclick();

@@ -209,6 +209,7 @@ function stop(state) {
   state.peerProtocol = 0;
   state.noticeProtocol = 0;
   state.lifecycleProtocol = 0;
+  state.releaseProtocol = 0;
   state.recoverableTurns = [];
   state.epoch += 1;
 }
@@ -444,7 +445,8 @@ async function recoverReceipts($, state) {
         if (deferral && rejection.count >= MAX_RECEIPT_REJECTIONS) delete deferral.first_deferred_at;
       }
     }
-    if (!current.execution_completed && !current.completed && current !== state.flight && !['dropped','unknown'].includes(record.phase)) {
+    // A record Motet released is no longer in flight anywhere: Motet already settled that attempt.
+    if (!current.execution_completed && !current.completed && !current.released && current !== state.flight && !['dropped','unknown'].includes(record.phase)) {
       const value = {request_id:id,attempt_id:record.attempt_id,kind:'unknown'};
       const hash = await fingerprint(value);
       if (!data.acknowledged[hash] && !current.events.some(item => item.kind === 'unknown')) current.events.push(value);
@@ -531,7 +533,7 @@ async function submitNotice($,state,request,envelope,epoch) {
   try {
     await noticeEvent($,state,request,'dropped');
   }catch{try{await noticeEvent($,state,request,'unknown');}catch{}}
-  finally{state.submitting=false;if(state.flight===request){state.flight=null;state.envelope=null;}}
+  finally{if(state.submittingAttempt===request.attempt_id){state.submitting=false;state.submittingAttempt=null;}if(state.flight===request){state.flight=null;state.envelope=null;}}
 }
 
 // A claim may run only in the folder it was granted for: the folder this chat reported in the poll that carried
@@ -553,7 +555,8 @@ async function submit($, state, request, envelope, epoch, granted = null) {
     if (!state.connected || state.epoch !== epoch || id !== state.data.native_id || !await claimFolderHolds($,state,granted)) {await failRequest($,state,request); return;}
     if (now / 1000 >= request.expires_at) {await event($,state,request,'dropped'); return;}
     await save($,state,()=>{request.attempted = true; request.phase = 'pending';});
-    if (!state.connected || state.epoch !== epoch || await $.session.id() !== state.data.native_id || !await claimFolderHolds($,state,granted)) {await failRequest($,state,request); return;}
+    // A release that arrived meanwhile retired this attempt: its prompt is never handed to the chat after that.
+    if (request.released || !state.connected || state.epoch !== epoch || await $.session.id() !== state.data.native_id || !await claimFolderHolds($,state,granted)) {await failRequest($,state,request); return;}
     state.envelope = envelope;
     const result = await $.prompt.submit({text:envelope,asUser:false});
     if (typeof result?.drop === 'string') {
@@ -564,19 +567,70 @@ async function submit($, state, request, envelope, epoch, granted = null) {
     else await event($,state,request,'submitted');
   } catch {await failRequest($,state,request);}
   finally {
-    state.submitting = false;
+    // Only this attempt's own gate: after Motet released it, a newer attempt may hold the gate, and a late settle
+    // of this one must leave that attempt's gate alone.
+    if (state.submittingAttempt === request.attempt_id) {state.submitting = false; state.submittingAttempt = null;}
     if (state.flight === request && (request.execution_completed || ['answered','dropped'].includes(request.phase) ||
         request.phase === 'unknown' && !(request.origin === 'peer' && request.turn_id))) {state.flight = null; state.envelope = null;}
   }
 }
 
+// Release protocol 1: the requests with a saved receipt Motet has not acknowledged yet and that this plugin will
+// still send, so Motet waits for them before it releases a delivery. Deferred retries count. Not counted, since
+// flush() never sends them on its own: a receipt Motet refused for good, a request held back by a local conflict,
+// and a lifecycle completion on a connection without lifecycle protocol 2. At most 32.
+async function pendingReceiptIds(state) {
+  const ids = [], conflicts = state.data.conflict_ids || [];
+  for (const request of Object.values(state.data.requests)) {
+    if (ids.length >= 32) break;
+    if (typeof request?.request_id !== 'string' || !UUID.test(request.request_id) || ids.includes(request.request_id) ||
+        conflicts.includes(request.request_id) || !Array.isArray(request.events)) continue;
+    for (const value of request.events) {
+      if (value?.kind === 'completed' && state.lifecycleProtocol !== 2) continue;
+      if (Object.keys(request.rejections || {}).length &&
+          request.rejections[await fingerprint(canonicalReceipt(value))]?.count >= MAX_RECEIPT_REJECTIONS) continue;
+      ids.push(request.request_id);
+      break;
+    }
+  }
+  return ids;
+}
+
+function releasedEntries(value) {
+  if (!Array.isArray(value) || value.length > 32) return [];
+  return value.filter(entry => entry && typeof entry === 'object' && !Array.isArray(entry) &&
+    Object.keys(entry).sort().join(',') === 'attempt_id,request_id' &&
+    typeof entry.request_id === 'string' && UUID.test(entry.request_id) &&
+    typeof entry.attempt_id === 'string' && UUID.test(entry.attempt_id));
+}
+
+// Motet released its reservation for the attempt this chat holds (it could not confirm the delivery). Only the
+// exact current attempt is retired: its record is marked released and kept, so it is never submitted again and its
+// saved receipts are still sent; the chat then accepts new requests. Anything else in the list changes nothing.
+async function applyReleases($, state, value) {
+  const request = state.flight, data = state.data;
+  if (!request || request.kind === 'peer_reply_notice' || !data || data.requests[request.request_id] !== request) return;
+  if (!releasedEntries(value).some(entry => entry.request_id === request.request_id && entry.attempt_id === request.attempt_id)) return;
+  request.released = true;
+  state.flight = null; state.envelope = null;
+  if (state.submittingAttempt === request.attempt_id) {state.submitting = false; state.submittingAttempt = null;}
+  await save($,state);
+}
+
 async function poll($, state) {
   const epoch = state.epoch;
   const folder = state.folderProtocol === 1 ? await $.session.cwd() : null;
+  const release = state.releaseProtocol === 1;
+  const pending = release ? await pendingReceiptIds(state) : null;
   const response = await post($,state,'poll',{...identityBody(state),project:state.data.project,
-    ...(typeof folder === 'string' ? {cwd:folder} : {}),accept:!state.receiptOnly && !state.flight && !state.submitting});
+    ...(typeof folder === 'string' ? {cwd:folder} : {}),accept:!state.receiptOnly && !state.flight && !state.submitting,
+    ...(release ? {pending_receipts:pending} : {})});
   if (!sessionResponse({...response,heartbeat_interval_ms:2000,lease_seconds:12},state.data.native_id) || response.generation !== state.generation) throw Error('Invalid Motet poll identity.');
   if (!state.connected || state.epoch !== epoch) return;
+  if (release && state.releaseProtocol === 1) {
+    await applyReleases($,state,response.released);
+    if (!state.connected || state.epoch !== epoch) return;
+  }
   const turns = response.recoverable_turns;
   state.recoverableTurns = Array.isArray(turns) && turns.length <= 32 ? turns : [];
   await completeRecoveredTurns($, state);
@@ -588,7 +642,7 @@ async function poll($, state) {
     const request={kind:'peer_reply_notice',request_id:claim.request_id,public_request_id:claim.public_request_id,attempt_id:claim.attempt_id,expires_at:claim.expires_at,phase:'claimed',events:[],envelope_digest:await fingerprint(claim.envelope)};
     await saveNotices($,state,data=>{data.requests[request.request_id]=request;});
     state.flight=request;
-    state.submitting=true;submitNotice($,state,request,claim.envelope,epoch).catch(()=>{});return;
+    state.submitting=true;state.submittingAttempt=request.attempt_id;submitNotice($,state,request,claim.envelope,epoch).catch(()=>{});return;
   }
   if (state.data.requests[claim.request_id]) {await failRequest($,state,state.data.requests[claim.request_id]); return;}
   const request = {request_id:claim.request_id,attempt_id:claim.attempt_id,expires_at:claim.expires_at,lifecycle_protocol:state.lifecycleProtocol,origin:claim.origin??'owner',
@@ -605,6 +659,7 @@ async function poll($, state) {
   state.flight = request;
   await save($,state,data=>{data.requests[request.request_id] = request;});
   state.submitting = true;
+  state.submittingAttempt = request.attempt_id;
   // The granted folder travels with this one submission and nowhere else, so nothing accumulates per claim.
   submit($,state,request,claim.envelope,epoch,typeof folder === 'string' ? folder : null).catch(()=>{});
 }
@@ -625,6 +680,9 @@ async function activate($, state, response, eligibilityEpoch) {
   // Without it (an older Motet) only the project folder itself may receive.
   state.folderProtocol = response.folder_protocol === 1 ? 1 : 0;
   state.lifecycleProtocol = state.data.mode === 'derived' && response.lifecycle_protocol === 2 ? 2 : 0;
+  // Release protocol 1: polls name the requests with unacknowledged receipts, and Motet may release this chat's
+  // current attempt when it could not confirm the delivery. Only a current derived connection that asked for it.
+  state.releaseProtocol = state.data.mode === 'derived' && response.release_protocol === 1 ? 1 : 0;
   if (response.decision_protocol === 1) learnProtocol(state,state.data.port,1);
   await save($,state,data=>{checkEligibility(state,eligibilityEpoch); data.active = true; data.generation = response.generation; data.peer_protocol = state.peerProtocol;});
   checkEligibility(state,eligibilityEpoch);
@@ -632,7 +690,7 @@ async function activate($, state, response, eligibilityEpoch) {
   if (state.data.mode === 'derived') await recover($,state);
   checkEligibility(state,eligibilityEpoch);
   for (const request of Object.values(state.data.requests)) {
-    if (!state.data.conflict_ids?.includes(request.request_id) && request !== state.flight &&
+    if (!state.data.conflict_ids?.includes(request.request_id) && request !== state.flight && !request.released &&
         !request.execution_completed && !['answered','dropped','unknown'].includes(request.phase)) await event($,state,request,'unknown',{},'reconnect');
   }
   if (!state.submitting && state.flight && (state.flight.execution_completed || ['dropped','answered'].includes(state.flight.phase))) {state.flight = null; state.envelope = null;}
@@ -643,11 +701,11 @@ async function activate($, state, response, eligibilityEpoch) {
 
 async function connectDerived($, state, id, project, config, eligibilityEpoch) {
   state.config = config;
-  async function registration(notices=false,lifecycle=false,largePeer=false){
+  async function registration(notices=false,lifecycle=false,largePeer=false,release=false){
     // Reserve before I/O, including while not connected: lost commits never reuse a tuple's episode.
     if(!Number.isSafeInteger(state.sequence+1))throw Error('Motet connection sequence exhausted.');
     const sequence=++state.sequence;
-    const body={native_id:id,project,client_id:state.clientId,connection_seq:sequence,...state.receiptOnly?{receipt_only:true}:{},peer_protocol:1,...notices?{reply_notice_protocol:1}:{},...lifecycle?{lifecycle_protocol:2}:{},...largePeer?{peer_envelope_limit:100000}:{}};
+    const body={native_id:id,project,client_id:state.clientId,connection_seq:sequence,...state.receiptOnly?{receipt_only:true}:{},peer_protocol:1,...notices?{reply_notice_protocol:1}:{},...lifecycle?{lifecycle_protocol:2}:{},...largePeer?{peer_envelope_limit:100000}:{},...release?{release_protocol:1}:{}};
     const response=await post($,state,'register',body,{port:config.port,token:config.grant});
     checkEligibility(state,eligibilityEpoch);
     if(!sessionResponse(response,id)||response.grant_id!==config.grant_id||!UUID.test(response.enrollment_id)||
@@ -658,7 +716,8 @@ async function connectDerived($, state, id, project, config, eligibilityEpoch) {
     return response;
   }
   let response=await registration();
-  if(response.supported_reply_notice_protocol===1 || response.supported_lifecycle_protocol===2 || response.supported_peer_envelope_limit===100000)response=await registration(response.supported_reply_notice_protocol===1,response.supported_lifecycle_protocol===2,response.supported_peer_envelope_limit===100000);
+  // An older Motet refuses unknown registration fields, so release_protocol is asked for only once advertised.
+  if(response.supported_reply_notice_protocol===1 || response.supported_lifecycle_protocol===2 || response.supported_peer_envelope_limit===100000 || response.supported_release_protocol===1)response=await registration(response.supported_reply_notice_protocol===1,response.supported_lifecycle_protocol===2,response.supported_peer_envelope_limit===100000,response.supported_release_protocol===1);
   if (await $.session.id() !== id || !state.receiptOnly && await sessionProject($) !== project) throw Error('Native conversation changed.');
   checkEligibility(state,eligibilityEpoch);
   const same = state.data?.mode === 'derived' && state.data.native_id === id && state.data.project === project &&
@@ -1870,8 +1929,8 @@ async function resume($, state) {
 
 export function register(on) {
   const state = {clientId:crypto.randomUUID(),sequence:-1,data:null,key:null,config:null,generation:null,connected:false,epoch:0,eligibilityEpoch:0,desktopBinding:null,disconnecting:0,
-    timer:null,peerProtocol:0,lifecycleProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
-    submitting:false,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
+    timer:null,peerProtocol:0,lifecycleProtocol:0,releaseProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
+    submitting:false,submittingAttempt:null,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
     observedCompletions:new Map(),recoverableTurns:[],shardKeys:new Map(),transientReceiptRetries:new WeakMap(),recovering:false,
     rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocols:new Map(),prunedGrants:new Set(),tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
   on('session.start',async($,e,next)=>{

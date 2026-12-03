@@ -248,7 +248,7 @@ def _held_item(store, candidate, now):
     provider = {'x:': 'codex', 'c:': 'claude'}.get(agent[:2], 'unknown') if agent else 'unknown'
     item = dict(item_id=_held_id(version, identifier, transport), selector=selector, agent=agent,
                 provider=provider, name=_display_name(None, provider), created_at=_time(created),
-                held_since=None, episode_id=None, notice_due_at=None, group='unavailable',
+                held_since=None, episode_id=None, notice_due_at=None, release_at=None, group='unavailable',
                 reason_code='unverifiable_record', reason=UNAVAILABLE, clearable=False, unavailable_reason=UNAVAILABLE)
     if not selector or not agent or not item['created_at'] or not _time(launched):
         return item
@@ -284,8 +284,32 @@ def _held_item(store, candidate, now):
         item.update(reason_code='codex_retention', reason='The message was kept for a day and no end was seen.')
     episode = lifecycle.hold_episode(record)
     if episode and episode['since'] >= launched:
-        item.update(held_since=episode['since'], episode_id=episode['episode_id'], notice_due_at=episode['due_at'])
+        item.update(held_since=episode['since'], episode_id=episode['episode_id'])
+    item['release_at'] = lifecycle.release_due(evidence)
     return item
+
+
+def _released_items(db, now):
+    """Motet's automatic releases of the last day, for the line in Motet's box: names and times only."""
+    out = []
+    for item in lifecycle.recent_releases(db, now, automatic_only=True):
+        agent = item['agent']
+        provider = {'x:': 'codex', 'c:': 'claude'}.get(agent[:2], 'unknown') if isinstance(agent, str) else 'unknown'
+        name = None
+        try:
+            shared = db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
+                                (item['transport_id'],)).fetchone()
+            if shared:
+                name = json.loads(shared[0]).get('name')
+            else:
+                legacy = db.execute('''SELECT p.label FROM peer_requests AS r LEFT JOIN peer_principals AS p
+                                       ON p.id=r.target WHERE r.transport_id=?''', (item['transport_id'],)).fetchone()
+                name = legacy[0] if legacy else None
+        except (sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
+            name = None
+        out.append(dict(item_id=_held_id(9, item['transport_id'], item['transport_id']), provider=provider,
+                        name=_display_name(name, provider), released_at=item['decided_at']))
+    return out
 
 
 def held(store, data):
@@ -307,7 +331,8 @@ def held(store, data):
             items.append(item)
             version, rowid = candidate[:2]
             cursor = f'{version}:{rowid}:{item["item_id"]}'
-    return dict(items=items, next_cursor=next_cursor, checked_at=now)
+        released = _released_items(store.db, now) if data.get('cursor') is None else []
+    return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released)
 
 
 def retire(store, data):
@@ -345,6 +370,81 @@ def retire(store, data):
         return dict({selector: data[selector]}, transport_id=tid, agent=meta[0],
                     status='already_retired' if already else 'retired', provider_outcome='unknown',
                     message=lifecycle.RETIRE_MESSAGE)
+
+
+RELEASE_SCAN_INTERVAL = 10
+
+
+def _release_candidates(db):
+    return db.execute("SELECT request_id,execution,evidence FROM peer_execution "
+                      "WHERE execution IN ('submitted','running','uncertain') ORDER BY created").fetchall()
+
+
+def release_overdue(store, now=None):
+    """Motet's automatic release: free each open delivery whose stored deadline has passed.
+
+    Runs at the end of the messaging tick, after the polls. Each release takes the owner retire's path in its
+    own transaction, re-checking the admission, the payload and the stored deadline; anything that fails is
+    left for a later pass. Returns the transport IDs released.
+    """
+    now = time.time() if now is None else now
+    if _time(now) is None or now < getattr(store, '_release_scanned_at', 0) + RELEASE_SCAN_INTERVAL:
+        return []
+    store._release_scanned_at = now
+    released, due = [], []
+    with store.lock:
+        rows = _release_candidates(store.db)
+    for tid, execution, raw in rows:
+        try:
+            evidence = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(evidence, dict) or evidence.get('launched') is not True:
+            continue
+        if lifecycle.release_clock(evidence) is None:
+            # First seen by this version, or written by a path that does not reconcile: start its clock now.
+            try:
+                with peer_bridge.transaction(store.db, store.lock):
+                    record = lifecycle.get(store.db, tid)
+                    if record and record['execution'] in lifecycle.OPEN:
+                        current = dict(record['evidence'])
+                        if lifecycle.advance_release(current, record['execution'], now):
+                            store.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?',
+                                             (json.dumps(current, sort_keys=True), tid))
+            except (sqlite3.Error, ValueError, TypeError, RuntimeError):
+                pass
+            continue
+        when = lifecycle.release_due(evidence)
+        if when is not None and now >= when:
+            due.append((tid, when))
+    for tid, when in due:
+        try:
+            if _automatic_retire(store, tid, when):
+                released.append(tid)
+        except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError, RecursionError):
+            continue  # Unmatched or changed records stay; the owner keeps Settings and the CLI.
+    return released
+
+
+def _automatic_retire(store, tid, when):
+    with peer_bridge.transaction(store.db, store.lock):
+        db = store.db
+        tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
+        if meta[2] is None or not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured':
+            return False
+        row = _payload(tid, raw, meta, revision) if raw else None
+        if row is not None:
+            lifecycle.reconcile(db, row, meta)
+            record = lifecycle.get(db, tid)
+        evidence = record['evidence'] if record else None
+        if (not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured'
+                or not isinstance(evidence, dict) or evidence.get('launched') is not True
+                or (row is not None and not _payload_agrees(row, record['execution'], evidence))
+                or lifecycle.release_due(evidence) != when):
+            return False
+        lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
+                         source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
+        return True
 
 
 def handle_http(handler, store, owner_key, port):

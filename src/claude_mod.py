@@ -315,6 +315,8 @@ class ClaudeMod:
                            ('reply_notice_protocol', 'INTEGER NOT NULL DEFAULT 0'),
                            ('lifecycle_protocol', 'INTEGER NOT NULL DEFAULT 0'),
                            ('peer_envelope_limit', 'INTEGER NOT NULL DEFAULT 4000'),
+                           # Release protocol 1: polls report saved receipts; answers list released attempts.
+                           ('release_protocol', 'INTEGER NOT NULL DEFAULT 0'),
                            # Connected for an earlier folder's retained outcomes only: never given a claim.
                            ('receipt_only', 'INTEGER NOT NULL DEFAULT 0'),
                            # The owner decision this connection was made under (claude_mod_decisions.latest_seq).
@@ -432,13 +434,14 @@ class ClaudeMod:
                       reply_notice_protocol=entry['reply_notice_protocol'], supported_reply_notice_protocol=1,
                       lifecycle_protocol=entry['lifecycle_protocol'], supported_lifecycle_protocol=2,
                       peer_envelope_limit=entry['peer_envelope_limit'], supported_peer_envelope_limit=100000,
-                      folder_protocol=1, decision_protocol=1)
+                      folder_protocol=1, decision_protocol=1,
+                      release_protocol=entry['release_protocol'], supported_release_protocol=1)
         if entry['grant_id']:
             result.update(grant_id=entry['grant_id'], client_id=entry['client_id'], connection_seq=entry['connection_seq'])
         return result
 
     def get(self, eid):
-        fields = ('id', 'agent', 'project', 'generation', 'last_seen', 'active', 'grant_id', 'client_id', 'connection_seq', 'peer_protocol', 'reply_notice_protocol', 'lifecycle_protocol', 'peer_envelope_limit', 'receipt_only', 'decision_seq')
+        fields = ('id', 'agent', 'project', 'generation', 'last_seen', 'active', 'grant_id', 'client_id', 'connection_seq', 'peer_protocol', 'reply_notice_protocol', 'lifecycle_protocol', 'peer_envelope_limit', 'receipt_only', 'decision_seq', 'release_protocol')
         row = self.db.execute('SELECT '+','.join(fields)+' FROM claude_mod_enrollments WHERE id=?', (eid,)).fetchone()
         return dict(zip(fields, row)) if row else None
 
@@ -660,7 +663,9 @@ class ClaudeMod:
 
     def registration_access(self, data, token):
         fields = ('native_id', 'project', 'client_id', 'connection_seq')
-        schema(data, fields + tuple(k for k in ('peer_protocol', 'reply_notice_protocol', 'lifecycle_protocol', 'peer_envelope_limit', 'receipt_only') if isinstance(data, dict) and k in data))
+        schema(data, fields + tuple(k for k in ('peer_protocol', 'reply_notice_protocol', 'lifecycle_protocol', 'peer_envelope_limit', 'receipt_only', 'release_protocol') if isinstance(data, dict) and k in data))
+        if type(data.get('release_protocol', 0)) is not int or data.get('release_protocol', 0) not in (0, 1):
+            raise ModError(400, 'Unsupported Claude release protocol.')
         if data.get('receipt_only', True) is not True:
             raise ModError(400, 'Invalid Claude receipt-only registration.')
         if type(data.get('reply_notice_protocol', 0)) is not int or data.get('reply_notice_protocol', 0) not in (0, 1):
@@ -759,20 +764,20 @@ class ClaudeMod:
                 raise ModError(409, 'This registration episode is stale.', 'stale_connection')
             if not same_client and entry['generation']:
                 raise ModError(409, 'Another Claude host currently owns this chat connection.', 'host_conflict')
-            if same_client and seq == entry['connection_seq'] and (protocol != entry['peer_protocol'] or data.get('reply_notice_protocol', 0) != entry['reply_notice_protocol'] or data.get('lifecycle_protocol', 0) != entry['lifecycle_protocol'] or data.get('peer_envelope_limit', 4000) != entry['peer_envelope_limit']):
+            if same_client and seq == entry['connection_seq'] and (protocol != entry['peer_protocol'] or data.get('reply_notice_protocol', 0) != entry['reply_notice_protocol'] or data.get('lifecycle_protocol', 0) != entry['lifecycle_protocol'] or data.get('peer_envelope_limit', 4000) != entry['peer_envelope_limit'] or data.get('release_protocol', 0) != entry['release_protocol']):
                 raise ModError(409, 'This registration episode has a different peer protocol.', 'stale_connection')
             if not (same_client and seq == entry['connection_seq'] and entry['generation']):
                 self.uncertain(entry['id'], 'Claude reconnected after an earlier claim. Delivery remains unknown; it will not resubmit.')
-                self.db.execute('UPDATE claude_mod_enrollments SET generation=?,client_id=?,connection_seq=?,last_seen=?,peer_protocol=?,reply_notice_protocol=?,lifecycle_protocol=?,peer_envelope_limit=? WHERE id=?',
-                                (str(uuid.uuid4()), data['client_id'], seq, time.time(), protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), entry['id']))
+                self.db.execute('UPDATE claude_mod_enrollments SET generation=?,client_id=?,connection_seq=?,last_seen=?,peer_protocol=?,reply_notice_protocol=?,lifecycle_protocol=?,peer_envelope_limit=?,release_protocol=? WHERE id=?',
+                                (str(uuid.uuid4()), data['client_id'], seq, time.time(), protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0), entry['id']))
         else:
             if self.db.execute('SELECT COUNT(*) FROM claude_mod_enrollments WHERE active=1').fetchone()[0] >= MAX_ENROLLMENTS:
                 raise ModError(429, 'Too many active Claude connections.', 'connection_limit')
             eid = str(uuid.uuid4())
             self.db.execute('''INSERT INTO claude_mod_enrollments
-                (id,token_hash,agent,project,generation,last_seen,active,grant_id,client_id,connection_seq,peer_protocol,reply_notice_protocol,lifecycle_protocol,peer_envelope_limit)
-                VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?)''', (eid, digest(service_token), aid, data['project'], str(uuid.uuid4()),
-                                               time.time(), gid, data['client_id'], seq, protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000)))
+                (id,token_hash,agent,project,generation,last_seen,active,grant_id,client_id,connection_seq,peer_protocol,reply_notice_protocol,lifecycle_protocol,peer_envelope_limit,release_protocol)
+                VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)''', (eid, digest(service_token), aid, data['project'], str(uuid.uuid4()),
+                                               time.time(), gid, data['client_id'], seq, protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0)))
             entry = self.get(eid)
         self._receipt_only(entry['id'], receipts)
         self.db.execute('UPDATE claude_mod_enrollments SET decision_seq=? WHERE id=?', (decision, entry['id']))
@@ -943,12 +948,18 @@ class ClaudeMod:
     def validate_poll(self, entry, data):
         # Folder protocol 1: a poll may report the chat's current folder ('cwd'); an older plugin sends none.
         schema(data, self.fields(entry, ('generation', 'native_id', 'project', 'accept')
-                                 + (('cwd',) if isinstance(data, dict) and 'cwd' in data else ())))
+                                 + (('cwd',) if isinstance(data, dict) and 'cwd' in data else ())
+                                 + (('pending_receipts',) if entry['release_protocol'] == 1 else ())))
         self.native(entry, data)
         if data['project'] != entry['project'] or type(data['accept']) is not bool:
             raise ModError(409, 'The enrolled Claude project does not match.')
         if 'cwd' in data and not project_text(data['cwd']):
             raise ModError(400, 'Invalid Claude working folder.')
+        if entry['release_protocol'] == 1:
+            pending = data['pending_receipts']
+            if (not isinstance(pending, list) or len(pending) > 32 or len(set(map(str, pending))) != len(pending)
+                    or not all(ident(value) for value in pending)):
+                raise ModError(400, 'Invalid Claude pending receipts.')
 
     def attachment_entry(self, agent, item):
         """Current derived owner enrollment, without maintenance or discovery."""
@@ -1098,6 +1109,8 @@ class ClaudeMod:
     def poll(self, entry, data, agents, prepared, notice_proofs=None, observed=None):
         self.validate_poll(entry, data)
         self.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?', (time.time(), entry['id']))
+        if entry['release_protocol'] == 1:
+            self.note_pending_receipts(entry, data['pending_receipts'])
         rows = self.rows()
         busy = any(not peer_lifecycle.is_terminal(self.db, r['request_id']) and r.get('mod_enrollment') == entry['id'] and r.get('launched') and not r.get('settled') and r['state'] in ('queued', 'awaiting_reply') for r in rows)
         busy = busy or any(state != 'reserved' for _, state, _ in peer_lifecycle.blockers(self.db, entry['agent']))
@@ -1136,7 +1149,28 @@ class ClaudeMod:
                     claim['origin'] = 'peer'
                     peer_progress.observe(self.store, row, 'claim_issued')
                 break
-        return dict(version=1, native_id=entry['agent'][2:], generation=entry['generation'], peer_protocol=entry['peer_protocol'], reply_notice_protocol=entry['reply_notice_protocol'], lifecycle_protocol=entry['lifecycle_protocol'], supported_lifecycle_protocol=2, peer_envelope_limit=entry['peer_envelope_limit'], supported_peer_envelope_limit=100000, claim=claim, requests=self.statuses(entry), recoverable_turns=self.recoverable_turns(entry))
+        result = dict(version=1, native_id=entry['agent'][2:], generation=entry['generation'], peer_protocol=entry['peer_protocol'], reply_notice_protocol=entry['reply_notice_protocol'], lifecycle_protocol=entry['lifecycle_protocol'], supported_lifecycle_protocol=2, peer_envelope_limit=entry['peer_envelope_limit'], supported_peer_envelope_limit=100000, claim=claim, requests=self.statuses(entry), recoverable_turns=self.recoverable_turns(entry))
+        if entry['release_protocol'] == 1:
+            result['released'] = self.released(entry)
+        return result
+
+    def note_pending_receipts(self, entry, pending):
+        """A connected plugin still holds saved receipts for these requests: the release waits for them, once."""
+        for request_id in pending:
+            record = peer_lifecycle.get(self.db, request_id)
+            if (not record or record['agent'] != entry['agent'] or record['execution'] not in peer_lifecycle.OPEN
+                    or record['evidence'].get('mod_enrollment') != entry['id']):
+                continue
+            evidence = dict(record['evidence'])
+            if peer_lifecycle.note_receipt_wait(evidence):
+                self.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?',
+                                (json.dumps(evidence, sort_keys=True), request_id))
+
+    def released(self, entry):
+        """Attempts released for this enrollment in the last day, so its plugin can reopen its own gate."""
+        return [dict(request_id=item['transport_id'], attempt_id=item['attempt_id'])
+                for item in peer_lifecycle.recent_releases(self.db, time.time(), enrollment=entry['id'])
+                if ident(item['attempt_id']) and item['agent'] == entry['agent']]
 
     def event(self, entry, data):
         self.native(entry, data)
@@ -1197,7 +1231,7 @@ class ClaudeMod:
             peer_lifecycle.record_event(self.db, row['request_id'], 'retired_late_event', kind,
                                         'retired', 'retired')
             return dict(request_id=row['request_id'], state='unknown', turn_id=row.get('mod_turn', ''),
-                        retired=True, message=peer_lifecycle.RETIRE_MESSAGE)
+                        retired=True, message=peer_lifecycle.retired_message(lifecycle))
         if lifecycle and lifecycle['execution'] == 'dropped':
             if kind in ('started', 'answered', 'completed'):
                 raise ReceiptError(409, 'Claude execution contradicts a verified dropped submission.')
