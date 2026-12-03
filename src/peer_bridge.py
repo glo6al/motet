@@ -24,6 +24,7 @@ import private_storage
 
 RETENTION = 86400
 TTL = 900
+QUIET_TAIL = 65536          # the most bytes read back from a rollout's end to find its last record
 DB_TIMEOUT = 0.25
 MAX_PEER_TEXT = 16000
 MAX_PEER_ENVELOPE = 100000  # Both Unicode codepoints and UTF-8 bytes.
@@ -930,16 +931,67 @@ class SharedBridge:
             raise PeerError(409, 'Source chat metadata is unavailable.')
         return self.directory.resolve(agent_id, revision, require_reachable=False)
 
-    def _resolve(self, agent_id, revision):
+    def _resolve(self, agent_id, revision, *, quiet=False):
+        """A reachable chat, or, with `quiet`, a Codex chat refused only by the outside-room fallback whose freshly
+        pinned rollout proves it has been quiet: its message is queued for the owner to open (codex_quiet)."""
         if self.directory is None:
             raise PeerError(503, 'The chat directory is unavailable.')
         try:
             target = self.directory.resolve(agent_id, revision)
         except Exception as error:
-            raise PeerError(getattr(error, 'status', 409), 'The selected chat is unavailable or changed. List agents again.') from None
+            # Only a Codex chat refused this way is looked at again, for the quiet path alone; anything that
+            # isn't quiet-eligible keeps today's refusal exactly.
+            refusal = PeerError(getattr(error, 'status', 409), 'The selected chat is unavailable or changed. List agents again.')
+            if quiet:
+                try:
+                    relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
+                except Exception:
+                    relaxed = None
+                if (relaxed is not None and relaxed.get('provider') == 'codex' and relaxed.get('capability') == 'unverified'
+                        and relaxed.get('outside_room') is True):
+                    evidence = self._quiet_evidence(relaxed)
+                    if evidence is not None:
+                        return dict(relaxed, codex_quiet=evidence)
+            raise refusal from None
         if target.get('capability') != 'reachable':
             raise PeerError(409, 'The selected chat does not have verified transport readiness.')
         return target
+
+    def _quiet_evidence(self, target):
+        """Positive evidence that a Codex chat is quiet, or None. Discovery must be complete, and the freshly pinned,
+        unarchived rollout must end in a complete record with a timestamp; that record and the file itself must both
+        be older than the room's quiet window. Anything missing, partial or unreadable is None (refused)."""
+        quiet = getattr(self.store, 'room_quiet', None)
+        try:
+            if type(quiet) not in (int, float) or quiet <= 0 or self.directory.status().get('complete') is not True:
+                return None
+            identity, now = target['identity'], time.time()
+            _, source, st, _ = codex_transcript.open_pinned(self.store.sessions_dir, identity['path'],
+                                                            target['native_id'], target['project'])
+            with source:
+                if ((st.st_ino, st.st_dev) != (identity['inode'], identity['device']) or not st.st_size
+                        or st.st_mtime > now - quiet):
+                    return None
+                start = max(0, st.st_size - QUIET_TAIL)
+                source.seek(start)
+                tail = source.read(st.st_size - start)
+            if not tail.endswith(b'\n'):
+                return None                                    # a record still being written
+            lines = tail[:-1].split(b'\n')
+            if start and len(lines) < 2:
+                return None                                    # the last record is longer than the read-back
+            record = json.loads(lines[-1])
+            stamp = record.get('timestamp') if isinstance(record, dict) else None
+            if not isinstance(stamp, str) or not 0 < len(stamp) <= 64:
+                return None
+            from datetime import datetime
+            when = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+            if not when <= now - quiet:
+                return None
+            return dict(last_record_at=when, checked_at=now)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
+                codex_transcript.Unavailable):
+            return None
 
     def _preflight(self, target):
         ready = self.store.available if self.store.codex_available is None else self.store.codex_available
@@ -1004,7 +1056,7 @@ class SharedBridge:
                 entry = self.store.mods.get(active[0]) if active else None
                 if not self.store.mods.peer_ready(entry):
                     raise PeerError(409, 'Connect the official Motet plugin with agent receiving enabled. Legacy channel peer delivery is blocked: native conversation identity can change while connected.')
-        target = self._resolve(agent_id, identity_revision)
+        target = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
         transport = self._preflight(target)
         now, tid = time.time(), str(uuid.uuid4())
         envelope = shared_envelope(tid, declared_sender, text, target['provider'], transport.get('transport'))
@@ -1017,8 +1069,11 @@ class SharedBridge:
                    state='sending', reply='', error='', created=now, launched=False, target_identity=target['identity'],
                    target_project=target['project'], identity_revision=identity_revision,
                    envelope=envelope, **transport)
+        if 'codex_quiet' in target:
+            row['codex_quiet'] = target['codex_quiet']    # queued for the owner to open: see peer_admin.waiting
         # Fresh pinned lookup outside SQLite transaction; authorization repeats it.
-        if self._resolve(agent_id, identity_revision)['identity'] != target['identity']:
+        again = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
+        if again['identity'] != target['identity'] or ('codex_quiet' in again) != ('codex_quiet' in target):
             raise PeerError(409, 'The selected chat changed before reservation.')
         with transaction(self.store.db, self.store.lock):
             db = self.store.db
@@ -1226,7 +1281,8 @@ class SharedBridge:
             credential = service_credential(self.store.db, item[0])
         if time.time() >= meta['created'] + TTL:
             raise PeerError(409, 'Shared request expired before launch.')
-        target = self._resolve(row['agent'], row['identity_revision'])
+        # The same quiet check as admission: a chat that became active since then is simply reachable.
+        target = self._resolve(row['agent'], row['identity_revision'], quiet=isinstance(row.get('codex_quiet'), dict))
         if target['identity'] != row['target_identity'] or target['project'] != row['target_project']:
             raise PeerError(409, 'The selected chat identity changed.')
         current = self._preflight(target)

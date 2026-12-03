@@ -7545,6 +7545,19 @@ def codex_outside_room_reason():
             'once it is active again.' % span)
 
 
+def codex_desktop_running():
+    """Whether the Codex desktop app is running now (macOS process list; False when it can't be read)."""
+    if sys.platform != 'darwin':
+        return False
+    try:
+        # macOS excludes ancestors by default; WATCH may be launched by Codex.
+        proc = subprocess.run(['/usr/bin/pgrep', '-a', '-f', r'^/Applications/(ChatGPT|Codex)\.app/Contents/MacOS/'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def shared_directory_snapshot(store):
     """Read readiness facts without holding SQLite's lock or exposing transcript text."""
     import claude_channel
@@ -7552,19 +7565,14 @@ def shared_directory_snapshot(store):
     with LOCK:
         active = {aid: dict(agent) for aid, agent in AGENTS.items()}
     ready = (store.available if store.codex_available is None else store.codex_available) and not store.worker_failed
-    desktop = False
-    if ready and sys.platform == 'darwin':
-        try:
-            # macOS excludes ancestors by default; WATCH may be launched by Codex.
-            proc = subprocess.run(['/usr/bin/pgrep', '-a', '-f', r'^/Applications/(ChatGPT|Codex)\.app/Contents/MacOS/'],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
-            desktop = proc.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            pass
+    desktop = ready and codex_desktop_running()
     # The fallback covers Codex chats the room is not following. With the desktop app and queue ready, that is a
     # chat whose log has gone quiet (it left the room) or one not found yet, so say that, not a transport fault.
+    # `outside_room` marks only this fallback, and only once the scan is ready, so the bridge's quiet check (a message
+    # queued for the owner to open) can never apply to any other refusal.
     result = {'__codex_transport__': {'capability': 'unavailable', 'reason': 'Codex desktop and verified queue transport are required.'}
-              if not ready or not desktop else {'capability': 'unverified', 'reason': codex_outside_room_reason()}}
+              if not ready or not desktop else dict({'capability': 'unverified', 'reason': codex_outside_room_reason()},
+                                                    **({'outside_room': True} if SCAN['ready'] else {}))}
     for aid, agent in active.items():
         if (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not decision_parent(agent)
                 and not agent.get('observed') and not agent.get('stale')):
@@ -8149,6 +8157,9 @@ def start_messaging():
         store = MessagingStore(os.path.join(HOME, '.live-room'), os.path.join(HOME, '.codex', 'sessions'),
                                managed=CLAUDE_MANAGED)
         store.history_observer = officer_history_outcome
+        # A message queued for a quiet Codex chat (peer_admin.open_waiting): the room's quiet window, a direct check
+        # that Codex is running, and the stage's own opener, used only on the owner's click.
+        store.room_quiet, store.codex_app_running, store.codex_open = ROOM_QUIET, codex_desktop_running, launch
         configure_shared_directory(store, HOME)
         start_native_attachment_maintenance(store, ATTACHMENTS)
         store.start()

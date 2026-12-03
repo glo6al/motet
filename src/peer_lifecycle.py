@@ -25,6 +25,10 @@ AUTO_RELEASE_MESSAGE = ('Motet released its reservation for this chat after no c
 _RELEASE_VERSION = 1
 RELEASED_WINDOW = 86400
 DROP_MESSAGE = 'The native input was dropped before it started. Nothing was resubmitted.'
+# A message queued for a quiet Codex chat waits for the owner to open the chat or dismiss it (never auto-released).
+DISMISS_SOURCE = 'owner_dismissed_waiting'
+DISMISS_MESSAGE = ('The owner dismissed this message before the chat was opened. Codex may still hold it; '
+                   'nothing was resent.')
 CODEX_RETENTION_HOLD = 'Content retention passed before an end was observed.'
 HOLD_NOTICE_DELAY = 300
 _HOLD_VERSION = 1
@@ -177,7 +181,25 @@ def retired_message(record):
     evidence = record.get('evidence') if isinstance(record, dict) else None
     if isinstance(evidence, dict) and isinstance(evidence.get('automatic_release'), dict):
         return AUTO_RELEASE_MESSAGE
+    owner = evidence.get('owner_retirement') if isinstance(evidence, dict) else None
+    if isinstance(owner, dict) and owner.get('source') == DISMISS_SOURCE:
+        return DISMISS_MESSAGE
     return RETIRE_MESSAGE
+
+
+def waiting_for_owner(row, execution, capture, evidence):
+    """The one test for a message queued for a quiet Codex chat that waits for the owner to open the chat: admitted
+    with the quiet evidence, accepted by Codex (durable accepted_at), launched, and with no start, capture or
+    tracking stop seen. The box notice, the sender's wording, Open, Dismiss and the release skip all use it."""
+    progress = evidence.get('progress') if isinstance(evidence, dict) else None
+    return (isinstance(row, dict) and row.get('origin') == 'peer' and row.get('bridge_version') == 2
+            and isinstance(row.get('agent'), str) and row['agent'].startswith('x:')
+            and isinstance(row.get('codex_quiet'), dict) and row.get('state') == 'queued'
+            and row.get('launched') is True and not row.get('bound_turn') and not row.get('tracking_stopped')
+            and not row.get('settled') and not row.get('execution_outcome')
+            and execution == 'submitted' and capture == 'pending' and evidence.get('launched') is True
+            and not evidence.get('bound_turn') and isinstance(progress, dict)
+            and _hold_timestamp(progress.get('accepted_at')))
 
 
 def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32):
@@ -270,7 +292,7 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
     automatic = source == AUTO_RELEASE_SOURCE
     if owner_reason != (AUTO_RELEASE_REASON if automatic else RETIRE_REASON):
         raise ValueError('Retirement requires the explicit decision code.')
-    if source not in ('offline_owner_decision', 'online_owner_decision', AUTO_RELEASE_SOURCE):
+    if source not in ('offline_owner_decision', 'online_owner_decision', DISMISS_SOURCE, AUTO_RELEASE_SOURCE):
         raise ValueError('Retirement requires a fixed decision source.')
     if automatic and not _hold_timestamp(deadline):
         raise ValueError('Automatic release requires its stored deadline.')

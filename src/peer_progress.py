@@ -180,12 +180,15 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
         dates['last_checked_at'] = None
     started = dates['started_at']
     ended = dates['ended_at']
-    reason = None
+    reason, waiting = None, False
     if execution == 'retired':
         phase = 'retired'
+        dismissed = (isinstance(evidence.get('owner_retirement'), dict)
+                     and evidence['owner_retirement'].get('source') == peer_lifecycle.DISMISS_SOURCE)
         summary = ('Motet released its reservation for this chat after no confirmation. The recipient may still act '
                    'on the request; a late reply stays in its chat.'
                    if isinstance(evidence.get('automatic_release'), dict) else
+                   peer_lifecycle.DISMISS_MESSAGE if dismissed else
                    'The owner cleared this request. What the recipient did with it is unknown.')
     elif execution == 'dropped':
         phase = 'not_sent'
@@ -216,6 +219,11 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
     elif execution == 'submitted' and dates['accepted_at'] is not None:
         phase = 'accepted'
         summary = f'Accepted by the app at {_when(dates["accepted_at"], now)}. Start not observed.'
+        if peer_lifecycle.waiting_for_owner(row, execution, capture, evidence):
+            waiting = True
+            name = target.get('name')
+            name = name.strip()[:120] if isinstance(name, str) and name.strip() else 'this chat'
+            summary = f"Codex accepted the message for {name}. Motet hasn't seen it start."
     elif execution == 'submitted' and provider == 'claude' and (row is not None or dates['claim_issued_at'] is not None):
         keys = _binding_fields(agent, 'claim_issued', evidence)
         receipt = row if row is not None else evidence
@@ -233,7 +241,7 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
         phase, summary = 'waiting_dispatch', 'Waiting to be sent.'
     else:
         phase, summary = 'unavailable', 'Sent. Not confirmed as accepted by the app.'
-    if phase in ('started', 'accepted', 'claim_issued') and _timestamp(now) and now - created > 900:
+    if phase in ('started', 'accepted', 'claim_issued') and not waiting and _timestamp(now) and now - created > 900:
         summary += ' If that turn has stopped, the owner can clear this request.'
     return {'version': _VERSION, 'provider': provider, 'phase': phase,
             **{key: _iso(value) for key, value in dates.items()}, 'summary': summary, 'held_reason': reason}

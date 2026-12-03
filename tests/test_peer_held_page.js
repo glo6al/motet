@@ -204,6 +204,28 @@ test('Motet releases come with the first page and are dismissed one by one',asyn
   assert.equal(reload.controller.releases().length,0);
 });
 
+test('a waiting message comes with the first page; Open and Dismiss go to their own routes',async()=>{
+  const id='a'.repeat(64),waiting=[{item_id:id,provider:'codex',name:'Cedar',accepted_at:950},
+    {item_id:'bad',name:'Ignored',accepted_at:950},{item_id:'b'.repeat(64),name:'NoTime'}];
+  let answer={status:'not_opened',message:"Cedar has already started on it, so it wasn't opened."};
+  const t=setup((action)=>action==='held'?{...page([]),waiting}:answer);
+  await t.controller.refresh();
+  assert.deepEqual(JSON.parse(JSON.stringify(t.controller.waitingLines())),[{id,name:'Cedar',note:'',busy:false}]);
+  await t.controller.actWaiting(id,'open');
+  assert.equal(actions(t),'held,open-waiting,held');
+  assert.deepEqual(JSON.parse(JSON.stringify(t.calls[1].body)),{item_id:id});
+  assert.equal(t.controller.waitingLines()[0].note,"Cedar has already started on it, so it wasn't opened.");
+  answer={status:'dismissed',message:''};
+  await t.controller.actWaiting(id,'dismiss');
+  assert.equal(t.calls[3].action,'dismiss-waiting');
+  assert.equal(t.controller.waitingLines()[0].note,'');
+  await t.controller.actWaiting(id,'resend');
+  await t.controller.actWaiting('c'.repeat(64),'open');
+  assert.equal(t.calls.length,5,'only listed messages and the two actions reach Motet');
+  t.key('another-owner');
+  assert.equal(t.controller.waitingLines().length,0,'a different owner key starts empty');
+});
+
 test('demo clear changes only the disposable fixture',async()=>{
   const request=workspaceHeldChatsDemo();
   const t=setup((action,body,key)=>request(key,action,body));
@@ -254,6 +276,12 @@ function heldPageDOM(hostname,search,records=[],key='fictional-owner',answers={}
       this.parentElement=null;
     }
     contains(node){return node===this||this.children.some(child=>child.contains(node))}
+    querySelectorAll(tag){
+      const out=[];
+      for(const child of this.children){if(child.tagName===tag.toUpperCase())out.push(child);out.push(...child.querySelectorAll(tag))}
+      return out;
+    }
+    querySelector(tag){return this.querySelectorAll(tag)[0]||null}
     setAttribute(key,value){this.attributes.set(key,value)}
     get textContent(){return this.text+this.children.map(child=>child.textContent).join('')}
     set textContent(value){this.text=String(value);for(const child of [...this.children])child.remove()}
@@ -268,6 +296,7 @@ function heldPageDOM(hostname,search,records=[],key='fictional-owner',answers={}
   node('workspaceHeldStatus','p',host);node('workspaceHeldRetry','button',host);
   const section=node('workspaceHeldSection','section',host);section.hidden=true;
   const rows=node('workspaceHeldRows','div',section),bell=node('workspaceBellHeld','div',body);
+  const box=node('heldReleases','section',body);box.hidden=true;
   body.append(pane);
   const document={body,activeElement:body,hidden:false,createElement:tag=>new Element(tag),addEventListener(){}};
   const context={document,URLSearchParams,location:{hostname,search},locked:false,claiming:false,KEY:key,
@@ -284,7 +313,7 @@ function heldPageDOM(hostname,search,records=[],key='fictional-owner',answers={}
   const api=vm.runInNewContext(declarations+'\n'+source+'\n({workspaceHeldChatsInit,workspaceHeldChatsRefresh,workspaceHeldChatsBellPaint,workspaceHeldChatsOwnerChanged})',context);
   context.workspaceBellPaint=()=>api.workspaceHeldChatsBellPaint(api.workspaceHeldChatsOwnerChanged.controller);
   api.workspaceHeldChatsInit();
-  return {api,calls,timers,markup,section,rows,bell,pending:context.sessionStorage};
+  return {api,calls,timers,markup,section,rows,bell,box,pending:context.sessionStorage};
 }
 
 test('start-up requires demo opt-in and uses only localhost for authenticated reads',async()=>{
@@ -416,4 +445,25 @@ test('inspection failure allows read-only lookup, and an unverifiable hold canno
   for(const call of view.calls.slice(2)){
     assert.deepEqual(JSON.parse(call.options.body),{...held.selector,require_hold:true});
   }
+});
+
+test("Motet's box shows a waiting message by name, literally, with Open and Dismiss",async()=>{
+  const suspicious='<img src=x onerror=alert(1)>',id='d'.repeat(64);
+  const view=heldPageDOM('localhost','',[],undefined,{
+    '/bridge-admin/v1/held':()=>({ok:true,json:async()=>({...page([]),waiting:[{item_id:id,provider:'codex',name:suspicious,accepted_at:950}]})}),
+    '/bridge-admin/v1/open-waiting':()=>({ok:true,json:async()=>({status:'not_opened',message:"Codex isn't running, so it wasn't opened."})})
+  });
+  await view.api.workspaceHeldChatsRefresh();
+  assert.equal(view.box.hidden,false);
+  const [line]=view.box.children;
+  assert.equal(line.dataset.waiting,id);
+  assert.equal(line.querySelector('span').textContent,suspicious+' has a message waiting');
+  assert.deepEqual(line.querySelectorAll('button').map(button=>button.textContent),['Open','Dismiss']);
+  assert.equal(view.markup.length,0,'the name is never parsed as markup');
+  await line.querySelectorAll('button')[0].onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(view.calls.map(call=>call.url).slice(1,2),['/bridge-admin/v1/open-waiting']);
+  assert.deepEqual(JSON.parse(view.calls[1].options.body),{item_id:id});
+  assert.equal(view.box.children[0].querySelector('span').textContent,
+    suspicious+" has a message waiting. Codex isn't running, so it wasn't opened.");
 });

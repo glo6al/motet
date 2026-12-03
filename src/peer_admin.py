@@ -331,8 +331,11 @@ def held(store, data):
             items.append(item)
             version, rowid = candidate[:2]
             cursor = f'{version}:{rowid}:{item["item_id"]}'
-        released = _released_items(store.db, now) if data.get('cursor') is None else []
-    return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released)
+        first = data.get('cursor') is None
+        released = _released_items(store.db, now) if first else []
+        waiting = [dict(item_id=w['item_id'], provider='codex', name=w['name'], accepted_at=w['accepted_at'])
+                   for w in _waiting(store)] if first else []
+    return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released, waiting=waiting)
 
 
 def retire(store, data):
@@ -370,6 +373,109 @@ def retire(store, data):
         return dict({selector: data[selector]}, transport_id=tid, agent=meta[0],
                     status='already_retired' if already else 'retired', provider_outcome='unknown',
                     message=lifecycle.retired_message(lifecycle.get(db, tid)))
+
+
+WAITING_LIMIT = 32
+WAITING_READ = 1024 * 1024
+_NOT_WAITING = 'This message is no longer waiting.'
+
+
+def _waiting(store):
+    """Messages queued for quiet Codex chats that wait for the owner to open the chat. Caller holds store.lock."""
+    out = []
+    for (tid,) in store.db.execute("SELECT request_id FROM peer_execution WHERE execution='submitted' "
+                                   "AND agent GLOB 'x:*' ORDER BY created LIMIT 512").fetchall():
+        try:
+            tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
+            row = _payload(tid, raw, meta, revision) if raw else None
+            if (meta[2] is None or meta[3] != 2 or row is None
+                    or not lifecycle.waiting_for_owner(row, record['execution'], record['capture'], record['evidence'])):
+                continue
+            snapshot = store.db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
+                                        (tid,)).fetchone()
+            name = json.loads(snapshot[0]).get('name') if snapshot else None
+        except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            continue
+        out.append(dict(item_id=_held_id(10, tid, tid), transport_id=tid, agent=meta[0], meta=meta, row=row,
+                        name=_display_name(name, 'codex'),
+                        accepted_at=record['evidence']['progress']['accepted_at']))
+        if len(out) == WAITING_LIMIT:
+            break
+    return out
+
+
+def _waiting_item(store, data):
+    if set(data) != {'item_id'} or not isinstance(data['item_id'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['item_id']):
+        raise peer_bridge.PeerError(400, 'Expected one waiting message identifier.')
+    return next((item for item in _waiting(store) if item['item_id'] == data['item_id']), None)
+
+
+def _caught_up(store, row, name):
+    """None when the worker has read everything in the chat's log; otherwise why Open must not switch Codex now.
+    Read only: the worker alone writes transcript progress back."""
+    if row.get('codex_tracking') or row.get('codex_tail_wait') or row.get('codex_discard_record'):
+        return f"Motet can't check {name}'s log right now, so it wasn't opened."
+    try:
+        import codex_transcript
+        _, source, st, _ = codex_transcript.open_pinned(store.sessions_dir, row['path'], row['agent'][2:],
+                                                        row['target_project'])
+        with source:
+            if (st.st_ino, st.st_dev) != (row['inode'], row['device']) or st.st_size < row['cursor']:
+                return f'{name} changed, so it wasn\'t opened.'
+            unread = st.st_size - row['cursor']
+            if unread > WAITING_READ:
+                return f"Motet can't check {name}'s log right now, so it wasn't opened."
+            source.seek(row['cursor'])
+            data = source.read(unread)
+    except Exception:
+        return f'{name} changed or was archived, so it wasn\'t opened.'
+    if b'\n' in data:
+        return f'{name} has already started on it, so it wasn\'t opened.'   # any unread record: started or active
+    if data:
+        return f"Motet can't check {name}'s log right now, so it wasn't opened."   # a record still being written
+    return None
+
+
+def open_waiting(store, data):
+    """The owner's Open: one foreground open of the exact chat, after every check, under the store lock."""
+    with store.lock:
+        item = _waiting_item(store, data)
+        if item is None:
+            return dict(status='not_opened', message=_NOT_WAITING)
+        name, row = item['name'], item['row']
+        refusal = _caught_up(store, row, name)
+        if refusal:
+            return dict(status='not_opened', message=refusal)
+        running = getattr(store, 'codex_app_running', None)
+        launch = getattr(store, 'codex_open', None)
+        try:
+            ready = callable(running) and running() is True
+        except Exception:
+            ready = False
+        if not ready or not callable(launch):
+            return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
+        with peer_bridge.transaction(store.db):
+            lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
+                                   'submitted', 'submitted')
+        try:
+            launch('codex://threads/' + row['agent'][2:])
+        except Exception:
+            return dict(status='not_opened', message=f"Motet couldn't open {name} in Codex.")
+        return dict(status='opened', message='')
+
+
+def dismiss_waiting(store, data):
+    """The owner's Dismiss: the owner retire for this one waiting message. Nothing is resent."""
+    with peer_bridge.transaction(store.db, store.lock):
+        item = _waiting_item(store, data)
+        if item is None:
+            return dict(status='not_dismissed', message=_NOT_WAITING)
+        try:
+            lifecycle.retire(store.db, item['transport_id'], lifecycle.RETIRE_REASON, expected_agent=item['agent'],
+                             source=lifecycle.DISMISS_SOURCE)
+        except ValueError:
+            raise peer_bridge.PeerError(409, 'Retirement conflicts with execution evidence.') from None
+    return dict(status='dismissed', message='')
 
 
 RELEASE_SCAN_INTERVAL = 10
@@ -469,6 +575,8 @@ def _automatic_retire_in_transaction(store, tid, when):
             or (row is not None and not _payload_agrees(row, record['execution'], evidence))
             or lifecycle.release_due(evidence) != when):
         raise _NotReleased()
+    if lifecycle.waiting_for_owner(row, record['execution'], record['capture'], evidence):
+        raise _NotReleased()      # the owner's decision: a waiting message waits for Open or Dismiss
     lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
                      source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
     return True
@@ -497,7 +605,8 @@ def handle_http(handler, store, owner_key, port):
         return reply(403, {'error': 'Owner authentication is required.'})
     try:
         parsed = urllib.parse.urlsplit(handler.path)
-        operations = {'/bridge-admin/v1/inspect': inspect, '/bridge-admin/v1/retire': retire, '/bridge-admin/v1/held': held}
+        operations = {'/bridge-admin/v1/inspect': inspect, '/bridge-admin/v1/retire': retire, '/bridge-admin/v1/held': held,
+                      '/bridge-admin/v1/open-waiting': open_waiting, '/bridge-admin/v1/dismiss-waiting': dismiss_waiting}
         if (handler.command != 'POST' or handler.path not in operations
                 or parsed.query or parsed.fragment or parsed.scheme or parsed.netloc):
             raise peer_bridge.PeerError(400, 'Invalid owner bridge route.')

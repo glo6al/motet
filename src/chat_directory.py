@@ -652,6 +652,11 @@ class ChatDirectory:
                          'identity_revision': _hash([provider, ident, project, title, identity] + ([transport] if mod_transport else []))}
             base_cache = s['base_cache'] = (base_key, base)
         result = dict(base_cache[1], capability=capability, reason=reason)
+        # Codex's outside-room fallback, untouched by any downgrade above: the bridge may queue a message for the owner
+        # to open (codex_quiet), after its own fresh check of the chat's age. Not published (not in PUBLIC).
+        if (provider == 'codex' and aid not in live and facts.get('outside_room') is True
+                and capability == 'unverified' and reason == facts.get('reason')):
+            result['outside_room'] = True
         if _timestamp(s['last_seen']):
             result['last_seen'] = s['last_seen']
         return result
