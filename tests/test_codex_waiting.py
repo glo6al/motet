@@ -456,6 +456,26 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'dismissed')
         self.assertEqual(self.opened, [])
 
+    def test_a_change_during_the_running_check_is_seen_before_the_open(self):
+        _, row, _ = self.queued()
+        def running_then_written():
+            self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-late-turn'})
+            return True
+        self.store.codex_app_running = running_then_written
+        self.assertEqual(self.open()['message'], "Cedar has already started on it, so it wasn't opened.")
+        self.assertEqual(self.opened, [])
+
+    def test_a_failed_open_records_no_open(self):
+        _, row, _ = self.queued()
+        def broken(url):
+            raise OSError('no app opens that link')
+        self.store.codex_open = broken
+        self.assertEqual(self.open(), {'status': 'not_opened', 'message': "Motet couldn't open Cedar in Codex."})
+        events = self.store.db.execute('SELECT kind FROM peer_execution_events WHERE request_id=?',
+                                       (row['request_id'],)).fetchall()
+        self.assertNotIn(('owner_opened',), events)
+        self.assertEqual(len(self.waiting()), 1)                  # still waiting, still the owner's
+
     def test_open_refuses_a_replaced_or_archived_rollout(self):
         _, row, _ = self.queued()
         copy = row['path'] + '.copy'

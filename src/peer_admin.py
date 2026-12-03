@@ -500,17 +500,18 @@ def open_waiting(store, data):
         launch = getattr(store, 'codex_open', None)
         if not callable(running) or not callable(launch):
             return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
-        # The last checks sit right next to the open: the same bounded read on a fresh pin (identity, archive, nothing
-        # new, a partial record meaning "can't check"), then that Codex is running.
-        refusal = _caught_up(store, row, name)
-        if refusal:
-            return dict(status='not_opened', message=refusal)
+        # The last checks sit right next to the open: that Codex is running, then the same bounded read on a fresh
+        # pin (identity, archive, nothing new, a partial record meaning "can't check"), so a change during the
+        # running check is still seen.
         try:
             ready = running() is True
         except Exception:
             ready = False
         if not ready:
             return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
+        refusal = _caught_up(store, row, name)
+        if refusal:
+            return dict(status='not_opened', message=refusal)
         try:
             launch('codex://threads/' + row['agent'][2:])
         except Exception:
