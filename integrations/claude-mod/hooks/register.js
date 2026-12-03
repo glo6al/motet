@@ -351,6 +351,9 @@ async function flush($, state, retryRequest = null) {
             state.transientReceiptRetries.delete(value);
           }
         });
+        // An acknowledged receipt settles its attempt if that attempt ended, including when the write that recorded
+        // the end failed and only this retry delivered it.
+        settleAttempt(state, request);
       }
     }
   } finally {state.flushing = false;}
@@ -980,7 +983,10 @@ async function supervisor($, state) {
     }
     // Never re-read the folder here: the chat may have moved while the request was in flight, and the refusal
     // belongs to the folder the attempt was made from.
-    if (error.code === 'identity_rejected' && attempt !== null) state.rejectedIdentity = attempt;
+    // A refusal of a receipt-only connection belongs to that earlier folder's context, never to the project folder:
+    // the context is set aside below and the project connection is not held back by it.
+    const receiptRefusal = state.receiptOnly && ['receipt_context_missing','identity_rejected'].includes(error.code);
+    if (error.code === 'identity_rejected' && attempt !== null && !receiptRefusal) state.rejectedIdentity = attempt;
     if (error.code === 'decision_superseded' && UUID.test(decidedFor ?? '')) {
       state.serverOptedOut.add(decidedFor);
       state.decisionReads.delete(decidedFor);
@@ -988,9 +994,10 @@ async function supervisor($, state) {
       state.error = OTHER_WINDOW;
       return;
     }
-    if (error.code === 'receipt_context_missing' && state.receiptOnly) {
-      // Motet holds no connection for that earlier folder any more. Stop asking for it; its records stay stored
-      // for recovery, and the chat moves to its project folder on the next attempt.
+    if (receiptRefusal) {
+      // Motet no longer takes receipts for that earlier folder (another connection of this chat is active, or the
+      // folder is no longer one it accepts). Stop asking for it; its records stay stored for recovery, and the chat
+      // moves to its project folder on the next attempt.
       if (state.receiptKey) state.abandonedReceipts.add(state.receiptKey);
       state.receiptOnly = false; state.receiptKey = null;
       if (state.data?.mode === 'derived') {state.data = null; state.key = null;}

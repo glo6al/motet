@@ -5097,40 +5097,97 @@ test('a completion reported after a reconnect ends its attempt\'s gate while its
   }finally{first.release({text:ENVELOPE});second.release({text:SECOND_ENVELOPE});}
 });
 
-test('a pending submit reconnects its own enrollment before an earlier folder\'s receipts, then reports them (0.6.8 round 3)',async()=>{
-  const gate=latch(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let lose=false;
-  const h=await releaseHarness({storage,submit:()=>gate.hold(),fetch:url=>{
-    if(lose&&url.endsWith('/poll')){lose=false;throw Error('lost poll answer');}
-  }});
+for(const refusal of ['receipt_context_missing','identity_rejected']){
+  test(`a pending submit reconnects its own enrollment before an earlier folder's receipts; a refusal of those receipts never holds back the project folder (${refusal}, 0.6.8 round 4)`,async()=>{
+    // Motet keeps one active enrollment per chat. Once this chat's project folder holds it, a receipt-only
+    // connection for the earlier folder is refused: no earlier connection holds it, or (the folder is now a link)
+    // the folder is not one Motet accepts.
+    const gate=latch(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let lose=false,active='/fictional/project';
+    const h=await releaseHarness({storage,submit:()=>gate.hold(),fetch:(url,body)=>{
+      if(lose&&url.endsWith('/poll')){lose=false;throw Error('lost poll answer');}
+      if(!url.endsWith('/register'))return null;
+      if(body.receipt_only&&body.project!==active)return responseJSON(refusal==='identity_rejected'?
+        {error:'The Claude project is not canonical.',error_code:'identity_rejected'}:
+        {error:'No earlier Motet connection of this chat holds that folder.',error_code:'receipt_context_missing'},409);
+      active=body.project;return null;
+    }});
+    try{
+      h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+      await pollOnce(h);await h.waitSubmission();
+      // Another copy of this chat left an unreported receipt from a subfolder of the project.
+      const earlier={request_id:R3,attempt_id:A3,kind:'unknown'};
+      const record={envelope_digest:'c'.repeat(64),lifecycle_protocol:2,origin:'owner',generation:GENERATION,attempted:true,
+        request_id:R3,attempt_id:A3,phase:'unknown',events:[earlier]};
+      assert.equal(lifecycleReceipt(record,R3),true);
+      const shardKey='watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD;
+      const shard={version:3,mode:'derived',native_id:NATIVE,project:'/fictional/project/sub',port:8793,grant_id:ENROLLMENT,
+        enrollment_id:ENROLLMENT,token:'b'.repeat(64),active:true,conflict_ids:[],acknowledged:{},requests:{[R3]:record}};
+      storage.set(shardKey,shard);
+      const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
+      lose=true;await h.tick();
+      assert.equal((await statusOf(h)).connected,false);
+      h.setNow(110000);
+      await h.drive(async()=>(await statusOf(h)).connected,'reconnect on the pending submit\'s own enrollment');
+      const again=h.calls.filter(c=>c.url.endsWith('/register')).slice(registers).map(c=>c.body);
+      assert(again.length>=1);
+      assert(again.every(body=>body.project==='/fictional/project'&&!body.receipt_only),'no receipt-only connection while the submit is pending');
+      const waiting=await pollOnce(h);
+      assert.equal(waiting.accept,false);assert(Array.isArray(waiting.pending_receipts));
+      // Motet releases the pending attempt on this connection. The earlier folder's receipts are then tried once;
+      // Motet refuses them, and the chat comes straight back to its project folder and accepts.
+      h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+      await pollOnce(h);
+      assert.equal(h.ownData().requests[REQUEST].released,true);
+      let now=110000;
+      for(let i=0;i<12&&!h.calls.some(c=>c.url.endsWith('/register')&&c.body.receipt_only&&c.settled);i++){now+=60000;h.setNow(now);await h.tick();await new Promise(r=>setImmediate(r));}
+      const tried=h.calls.filter(c=>c.url.endsWith('/register')&&c.body.receipt_only);
+      assert.equal(tried.length,1,'the earlier folder is tried once');
+      assert.equal(tried[0].body.project,'/fictional/project/sub');
+      for(let i=0;i<12&&!(h.calls.filter(c=>c.url.endsWith('/poll')).at(-1)?.body.accept===true&&(await statusOf(h)).connected);i++){
+        now+=60000;h.setNow(now);await h.tick();await new Promise(r=>setImmediate(r));
+      }
+      const last=h.calls.filter(c=>c.url.endsWith('/poll')).at(-1).body;
+      assert.equal(last.project,'/fictional/project');
+      assert.equal(last.accept,true,'the refusal must not hold back the project folder');
+      assert.equal(h.calls.filter(c=>c.url.endsWith('/register')&&c.body.receipt_only).length,1,'no storm of receipt-only attempts');
+      // The earlier receipt is never reported under another connection, and stays stored for recovery.
+      assert(!h.events().some(e=>e.request_id===R3));
+      assert.deepEqual(storage.get(shardKey),shard);
+      assert.equal(h.submissions.length,1);
+    }finally{gate.release({text:ENVELOPE});}
+  });
+}
+
+test('a completion whose save failed once settles its attempt when the retried receipt is acknowledged; a newer attempt is untouched (0.6.8 round 4)',async()=>{
+  const first=latch(),second=latch();let calls=0,failOnce=true,deferStarted=true;
+  const h=await releaseHarness({submit:()=>++calls===1?first.hold():second.hold(),
+    // The write that records the completion fails once, as a full or busy disk might.
+    storeSet:(key,value)=>{if(failOnce&&value?.requests?.[REQUEST]?.execution_completed){failOnce=false;throw Error('disk');}},
+    // Motet is briefly unable to take this attempt's started receipt, so that receipt is acknowledged later.
+    fetch:(url,body)=>url.endsWith('/event')&&body.kind==='started'&&body.request_id===REQUEST&&deferStarted?responseJSON({error:'Busy.'},503):null});
   try{
     h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
-    await pollOnce(h);await h.waitSubmission();
-    // Another copy of this chat left an unreported receipt from a subfolder of the project.
-    const earlier={request_id:R3,attempt_id:A3,kind:'unknown'};
-    const record={envelope_digest:'c'.repeat(64),lifecycle_protocol:2,origin:'owner',generation:GENERATION,attempted:true,
-      request_id:R3,attempt_id:A3,phase:'unknown',events:[earlier]};
-    assert.equal(lifecycleReceipt(record,R3),true);
-    storage.set('watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD,{version:3,mode:'derived',native_id:NATIVE,project:'/fictional/project/sub',
-      port:8793,grant_id:ENROLLMENT,enrollment_id:ENROLLMENT,token:'b'.repeat(64),active:true,conflict_ids:[],acknowledged:{},requests:{[R3]:record}});
-    const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
-    lose=true;await h.tick();
-    assert.equal((await statusOf(h)).connected,false);
-    h.setNow(110000);
-    await h.drive(async()=>(await statusOf(h)).connected,'reconnect on the pending submit\'s own enrollment');
-    const again=h.calls.filter(c=>c.url.endsWith('/register')).slice(registers).map(c=>c.body);
-    assert(again.length>=1);
-    assert(again.every(body=>body.project==='/fictional/project'&&!body.receipt_only),'no receipt-only connection while the submit is pending');
-    const waiting=await pollOnce(h);
-    assert.equal(waiting.accept,false);assert(Array.isArray(waiting.pending_receipts));
-    assert(!h.events().some(e=>e.request_id===R3),'the earlier folder\'s receipt waits');
-    // Motet releases the pending attempt on this connection. Then the earlier folder's receipt is reported, and the
-    // chat comes back to its project folder and accepts.
-    h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
-    await pollOnce(h);
-    assert.equal(h.ownData().requests[REQUEST].released,true);
-    await h.drive(()=>h.calls.some(c=>c.url.endsWith('/event')&&c.body.request_id===R3&&c.response?.ok),'earlier folder receipt reported');
-    assert(h.calls.some(c=>c.url.endsWith('/register')&&c.body.receipt_only&&c.body.project==='/fictional/project/sub'));
-    await h.drive(()=>h.calls.filter(c=>c.url.endsWith('/poll')).at(-1)?.body.accept===true&&h.calls.filter(c=>c.url.endsWith('/poll')).at(-1).body.project==='/fictional/project','back in the project folder, accepting');
-    assert.equal(h.submissions.length,1);
-  }finally{gate.release({text:ENVELOPE});}
+    await pollOnce(h);await h.waitSubmission(1);
+    await h.call('turn.start',{text:ENVELOPE,turnId:'first-turn'});
+    await h.waitCall('/event',b=>b.kind==='started',{settled:true});
+    await h.call('turn.complete',{turnId:'first-turn',answer:ANSWER,isAborted:false,reason:'answer'});
+    assert.equal(failOnce,false,'the completion write failed');
+    // A later pass retries the receipt; once Motet acknowledges it, the attempt is settled and the chat accepts.
+    await h.drive(()=>h.calls.some(c=>c.url.endsWith('/event')&&c.body.kind==='completed'&&c.response?.ok),'completion receipt retried');
+    await h.waitAck('completed');
+    assert.equal((await statusOf(h)).pending,null);
+    h.motet.claims.push(ownerClaim(R2,A2));
+    assert.equal((await pollOnce(h)).accept,true);
+    await h.waitSubmission(2);
+    // The first attempt's deferred receipt is acknowledged now. That settles nothing of the newer attempt.
+    deferStarted=false;h.setNow(200000);
+    await h.drive(()=>h.calls.some(c=>c.url.endsWith('/event')&&c.body.kind==='started'&&c.body.request_id===REQUEST&&c.response?.ok),'started receipt retried');
+    await h.waitAck('started');
+    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal((await pollOnce(h)).accept,false);
+    first.release({text:ENVELOPE});await h.waitSettlement(1);
+    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal((await pollOnce(h)).accept,false);
+    assert.equal(h.submissions.length,2);
+  }finally{first.release({text:ENVELOPE});second.release({text:ENVELOPE.replaceAll(REQUEST,R2)});}
 });
