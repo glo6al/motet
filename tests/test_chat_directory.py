@@ -331,6 +331,54 @@ class DirectoryTests(unittest.TestCase):
         self.assertFalse(result['directory']['complete'])
         self.assertTrue(all(e['capability']=='unavailable' for e in result['agents']))
 
+    def test_claude_name_filter_completes_without_codex_metadata(self):
+        self.codex_chat(name='Vega')
+        with open(self.index, 'a', encoding='utf-8') as source:
+            source.write('invalid title index record\n')
+        first, _ = self.claude_chat(name='Vega')
+        second, _ = self.claude_chat(name='Vega')
+        directory = self.directory(max_files=1)
+
+        self.assertFalse(directory.list_agents(query='Vega', provider='claude')['directory']['complete'])
+        for _ in range(8):
+            directory.refresh(force=True)
+        result = directory.list_agents(query='Vega', provider='claude')
+        self.assertTrue(result['directory']['complete'], result['directory'])
+        self.assertEqual(result['directory']['reasons'], [])
+        self.assertEqual({row['agent_id'] for row in result['agents']}, {first, second})
+        self.assertTrue(all(row['capability'] == 'unavailable' for row in result['agents']))
+        self.assertFalse(directory.list_agents(query='Vega')['directory']['complete'])
+
+    def test_claude_name_filter_waits_for_unreadable_claude_metadata(self):
+        self.claude_chat(name='Vega')
+        _, incomplete = self.claude_chat(name='Vega')
+        with open(incomplete, 'a', encoding='utf-8') as source:
+            source.write('{"type":"custom-title"')
+        directory = self.directory()
+        result = directory.list_agents(query='Vega', provider='claude')
+        self.assertFalse(result['directory']['complete'])
+        self.assertTrue(result['directory']['reasons'])
+
+    def test_claude_name_filter_waits_for_an_empty_or_unplaced_possible_match(self):
+        self.claude_chat(name='Vega')
+        ident = uid()
+        path = os.path.join(self.claude, 'project-key', ident + '.jsonl')
+        with open(path, 'w', encoding='utf-8'):
+            pass
+        directory = self.directory()
+        self.assertFalse(directory.list_agents(query='Vega', provider='claude')['directory']['complete'])
+        self.assertFalse(directory.list_agents(query='Vega')['directory']['complete'])
+
+        self.append(path, {'type': 'custom-title', 'customTitle': 'Vega', 'sessionId': ident})
+        directory.refresh(force=True)
+        self.assertFalse(directory.list_agents(query='Vega', provider='claude')['directory']['complete'])
+
+        self.append(path, {'type': 'user', 'cwd': self.root, 'sessionId': ident})
+        directory.refresh(force=True)
+        result = directory.list_agents(query='Vega', provider='claude')
+        self.assertTrue(result['directory']['complete'])
+        self.assertEqual(len(result['agents']), 2)
+
     def test_native_pointer_change_during_publication_fails_closed(self):
         aid, path = self.codex_chat()
         self.native_pointer(aid,path)
@@ -1033,6 +1081,125 @@ class RoundTwoDirectoryTests(unittest.TestCase):
         self.assertEqual(selected['capability'], 'unavailable')
         with self.assertRaises(d.DirectoryError):
             directory.resolve(aid, selected['identity_revision'])
+
+
+class PinnedClaudeTests(unittest.TestCase):
+    setUp = DirectoryTests.setUp
+    tearDown = DirectoryTests.tearDown
+    append = DirectoryTests.append
+    claude_chat = DirectoryTests.claude_chat
+    directory = DirectoryTests.directory
+    complete = DirectoryTests.complete
+
+    def selected(self):
+        aid, path = self.claude_chat()
+        self.live[aid] = dict(capability='reachable', reason='', supported_transport='claude_mod',
+                              mod_enrollment=uid(), project=self.root)
+        warm = self.directory()
+        selected = next(row for row in self.complete(warm)['agents'] if row['agent_id'] == aid)
+        return aid, path, selected['identity_revision']
+
+    def covered(self, directory):
+        for _ in range(200):
+            directory._advance_claude_coverage()
+            if directory._claude_covered: return
+        self.fail('fictional filename coverage did not complete')
+
+    def test_cold_exact_pin_needs_no_broad_publication_or_codex_title(self):
+        aid,path,revision = self.selected()
+        directory = self.directory()
+        self.covered(directory)
+        self.assertFalse(directory._entries)
+        with patch.object(directory,'_read_index',side_effect=AssertionError('Codex titles read')), \
+                patch.object(directory,'refresh',side_effect=AssertionError('broad discovery called')):
+            target = directory.resolve(aid,revision)
+            self.assertEqual(target['identity']['path'],path)
+            self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
+        self.live[aid]['capability']='unavailable'
+        with self.assertRaisesRegex(d.DirectoryError,'Not connected yet. Retry the same selection.'):
+            directory.resolve(aid,revision)
+        self.assertEqual(directory.resolve(aid,revision,False)['identity_revision'],revision)
+
+    def test_pin_rejects_duplicate_replacement_and_changed_enrollment(self):
+        aid,path,revision = self.selected()
+        directory = self.directory();self.covered(directory)
+        directory.resolve(aid,revision)
+        self.live[aid]['mod_enrollment']=uid()
+        with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+        other=os.path.join(self.claude,'other-project');os.makedirs(other)
+        duplicate=os.path.join(other,aid[2:]+'.jsonl')
+        with open(path,'rb') as src,open(duplicate,'wb') as dst:dst.write(src.read())
+        self.covered(directory)
+        with self.assertRaisesRegex(d.DirectoryError,'ambiguous'):directory.resolve(aid,revision)
+        os.unlink(duplicate);self.covered(directory)
+        replacement=path+'.new'
+        with open(path,'rb') as src,open(replacement,'wb') as dst:dst.write(src.read())
+        os.replace(replacement,path)
+        with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+
+    def test_all_sibling_heads_must_be_read_and_changed_head_is_rechecked(self):
+        aid,path,revision = self.selected()
+        directory=self.directory();self.covered(directory)
+        self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+        # A new same-folder transcript is checked even before the next filename coverage pass.
+        sibling=uid();other=os.path.join(os.path.dirname(path),sibling+'.jsonl')
+        with open(other,'w') as f:f.write('{"unfinished":')
+        with self.assertRaisesRegex(d.DirectoryError,'heads are not yet verified'):directory.resolve(aid,revision)
+        with open(other,'w') as f:f.write(json.dumps({'type':'user','sessionId':sibling,'message':{'content':'Ordinary'}})+'\n')
+        self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
+        with open(other,'w') as f:
+            f.write(json.dumps({'type':'system','subtype':'compact_boundary','parentUuid':None,'sessionId':sibling,'uuid':uid()})+'\n')
+            f.write(json.dumps({'type':'user','sessionId':sibling,'isCompactSummary':True,
+                               'message':{'content':'read the full transcript at: '+path}})+'\n')
+        with self.assertRaisesRegex(d.DirectoryError,'continued'):directory.resolve(aid,revision)
+
+    def test_head_work_progresses_across_calls_and_final_rechecks_reuse_versions(self):
+        aid,path,revision=self.selected()
+        for n in range(9):self.claude_chat(name='Sibling '+str(n))
+        directory=self.directory(max_files=2,max_scan_seconds=1)
+        self.covered(directory)
+        waited=0
+        for _ in range(20):
+            try:
+                target=directory.resolve(aid,revision)
+                break
+            except d.DirectoryError:
+                waited+=1
+        else:self.fail('bounded sibling head work did not progress')
+        self.assertGreater(waited,0)
+        self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
+
+    def test_sibling_changed_during_head_read_cannot_pass_final_inventory(self):
+        aid,path,revision=self.selected()
+        sibling,other=self.claude_chat(name='Sibling')
+        directory=self.directory();self.covered(directory)
+        advance=d.continued_chats.Continuations.advance
+        def change(heads, filename, native, budget, more):
+            remaining=advance(heads,filename,native,budget,more)
+            with open(other,'w') as f:f.write('{"incomplete":')
+            return remaining
+        with patch.object(d.continued_chats.Continuations,'advance',change):
+            with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+        with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+
+
+class PinnedClaudePeerTests(unittest.TestCase):
+    def test_offline_derived_selection_keeps_retry_identity_without_accepting_send(self):
+        from test_claude_peer_backend import ClaudePeerBackendTests
+        import peer_bridge
+        fixture=ClaudePeerBackendTests();fixture.setUp()
+        try:
+            fixture.setup_global();target=fixture.target()
+            with fixture.store.lock,fixture.store.db:
+                fixture.store.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0')
+            with self.assertRaisesRegex(peer_bridge.PeerError,'Not connected yet. Retry the same selection.'):
+                fixture.store.shared.send(fixture.credential,target['agent_id'],target['identity_revision'],'Fictional question',uid())
+            self.assertEqual(fixture.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0],0)
+            # An altered revision is not granted the retry promise for a verified pin.
+            with self.assertRaises(peer_bridge.PeerError) as refused:
+                fixture.store.shared.send(fixture.credential,target['agent_id'],'0'*64,'Fictional question',uid())
+            self.assertNotIn('Retry the same selection',str(refused.exception))
+        finally:fixture.tearDown()
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {register} from '../hooks/register.js';
 import {TRANSITIONS, MAX_RECEIPT_REJECTIONS, matchingPrompt, matchingAnswer, pairing, validClaim, validNoticeClaim, replyNoticeText, lifecycleReceipt, receiptRecord} from '../hooks/protocol.js';
 
@@ -33,17 +34,18 @@ function observationBus(summary=()=> ''){
   return {wait,notify(){for(const check of [...listeners])check();},get pending(){return listeners.size;}};
 }
 
-async function harness({storage=new Map(), claimed=true, submit, fetch, nativeId=NATIVE, project='/fictional/project', storeSet, startup={surface:'desktop',isInteractive:true}, surfaces=['desktop'], surfaceRead, root, platform='macos', folderProtocol=true, start=true, commandRegister}={}) {
+async function harness({storage=new Map(), claimed=true, submit, fetch, nativeId=NATIVE, project='/fictional/project', storeSet, startup={surface:'desktop',isInteractive:true}, surfaces=['desktop'], surfaceRead, root, platform='macos', folderProtocol=true, start=true, commandRegister, hostState}={}) {
   const hooks=new Map(),timers=[],registeredCommands=[],calls=[],submissions=[],settlements=[],passed=[],stores=[];
   const bus=observationBus(()=>JSON.stringify({calls:calls.length,submissions:submissions.length,stores:stores.length}));
   let failIdentity=false,failSurfaces=false,roster=surfaces;
   let native=nativeId,cwd=project,now=100000,failStore=false,generation=GENERATION,rootDir=root;
   const claim={request_id:REQUEST,attempt_id:ATTEMPT,native_id:nativeId,generation:GENERATION,envelope:ENVELOPE,expires_at:1000};
   const response=()=>({version:1,native_id:native,generation,heartbeat_interval_ms:2000,lease_seconds:12,...(folderProtocol?{folder_protocol:1}:{})});
-  const $={session:{id:async()=>{if(failIdentity)throw Error('identity unavailable');return native;},cwd:async()=>cwd,...(root===undefined?{}:{root:async()=>{if(rootDir instanceof Error)throw rootDir;return rootDir;}}),...(platform===null?{}:{info:async()=>({platform})}),surfaces:async()=>{if(failSurfaces)throw Error('private surface read failure /fictional/private');return surfaceRead?surfaceRead():roster;}},command:{register:async spec=>{if(commandRegister)await commandRegister(spec);registeredCommands.push(spec.name);bus.notify();}},
+  const dispatch=fn=>hostState?hostState.dispatch(fn):fn();
+  const $={...(hostState?{state:hostState.api}:{}),session:{id:async()=>{if(failIdentity)throw Error('identity unavailable');return native;},cwd:async()=>cwd,...(root===undefined?{}:{root:async()=>{if(rootDir instanceof Error)throw rootDir;return rootDir;}}),...(platform===null?{}:{info:async()=>({platform})}),surfaces:async()=>{if(failSurfaces)throw Error('private surface read failure /fictional/private');return surfaceRead?surfaceRead():roster;}},command:{register:async spec=>{if(commandRegister)await commandRegister(spec);registeredCommands.push(spec.name);bus.notify();}},
     store:{get:async key=>storage.has(key)?copy(storage.get(key)):undefined,keys:async()=>[...storage.keys()],delete:async key=>{storage.delete(key);bus.notify();},
       set:async(key,value)=>{if(failStore)throw Error('disk');if(storeSet)await storeSet(key,copy(value));storage.set(key,copy(value));stores.push({key,value:copy(value)});bus.notify();}},
-    clock:{now:async()=>now,every:(delay,fn)=>{const timer={delay,fn,cancelled:false,cancel(){this.cancelled=true;}};timers.push(timer);bus.notify();return timer;}},
+    clock:{now:async()=>now,every:(delay,fn)=>{const timer={delay,fn:()=>dispatch(fn),cancelled:false,cancel(){this.cancelled=true;}};timers.push(timer);bus.notify();return timer;}},
     prompt:{submit:async value=>{
       submissions.push(value);bus.notify();
       try{const result=submit?await submit(value):{text:value.text};settlements.push({value,result});bus.notify();return result;}
@@ -66,7 +68,7 @@ async function harness({storage=new Map(), claimed=true, submit, fetch, nativeId
       }catch(error){call.failed=true;throw error;}finally{call.settled=true;bus.notify();}
     }}};
   register((name,handler)=>{hooks.set(name,handler);return {catch(){}};});
-  async function call(name,value){const handler=hooks.get(name);return bounded(handler?handler($,value,async forwarded=>{passed.push({name,value:forwarded});return {};}):{},'hook '+name);}
+  async function call(name,value){const handler=hooks.get(name);return bounded(dispatch(()=>handler?handler($,value,async forwarded=>{passed.push({name,value:forwarded});return {};}):{}),'hook '+name);}
   const command=(command,args='',origin={kind:'composer'})=>call('command.run',{command,args,origin});
   const waitCall=(path,predicate=()=>true,{since=0,count=1,settled=false}={})=>bus.wait(()=>{
     const matches=calls.slice(since).filter(c=>c.url.endsWith(path)&&(!settled||c.settled)&&predicate(c.body,c));
@@ -5195,4 +5197,141 @@ test('a completion whose save failed once settles its attempt when the retried r
     assert.equal((await pollOnce(h)).accept,false);
     assert.equal(h.submissions.length,2);
   }finally{first.release({text:ENVELOPE});second.release({text:ENVELOPE.replaceAll(REQUEST,R2)});}
+});
+
+// The actual host contract reads one snapshot per dispatch, and CAS applies against
+// the current version. A different process gets a different session-state object.
+function desktopHostState({value,version=0,beforeSet,beforeGet}={}) {
+  const dispatches=new AsyncLocalStorage(),writes=[];let reads=0;
+  const snapshot=()=>({value:value===undefined?undefined:copy(value),version});
+  return {writes,get value(){return value},get version(){return version},get reads(){return reads},
+    dispatch:fn=>dispatches.run(snapshot(),fn),
+    api:{get:async ref=>{assert.deepEqual(ref,{plugin:'watch-owner',key:'desktopBinding'});reads++;if(beforeGet)await beforeGet();return dispatches.getStore();},
+      set:async(ref,next,options)=>{
+        assert.deepEqual(ref,{plugin:'watch-owner',key:'desktopBinding'});assert(Number.isSafeInteger(options?.ifVersion));
+        if(beforeSet)await beforeSet(next,options);
+        const isSet=version===options.ifVersion;if(isSet){value=copy(next);version++;}writes.push({value:copy(next),ifVersion:options.ifVersion,isSet,version});return {isSet,version};
+      }}
+  };
+}
+const desktopProof=()=>({version:1,native_id:NATIVE,project:'/fictional/project',port:CONFIG.port,grant_id:CONFIG.grant_id});
+const backgroundStart={surface:null,isInteractive:false};
+const desktopStatus=async h=>JSON.parse((await h.command('watch-status')).text);
+const desktopHarness=options=>harness({storage:new Map([[GLOBAL_KEY,CONFIG]]),claimed:false,fetch:globalFetch,startup:backgroundStart,...options});
+
+test('0.6.9 same host session restores a verified normal Desktop registration after a background start',async()=>{
+  const hostState=desktopHostState(),storage=new Map([[GLOBAL_KEY,CONFIG]]);
+  const first=await desktopHarness({hostState,storage});await first.tick();
+  assert.deepEqual(hostState.value,desktopProof());assert.equal((await desktopStatus(first)).desktop_binding_source,'observed');
+  const readCount=hostState.reads;await first.tick();await first.tick();assert.equal(hostState.reads,readCount,'established binding adds no heartbeat state reads');
+  first.timers.at(-1).cancel();
+  const reload=await desktopHarness({hostState,storage,surfaces:[]});
+  assert.equal((await desktopStatus(reload)).desktop_binding_source,'none','status is not a registration');
+  await reload.tick();assert.equal(reload.calls.filter(c=>c.url.endsWith('/register')).length,1);
+  assert.equal((await desktopStatus(reload)).desktop_binding_source,'restored');
+  assert.equal(reload.timers.filter(t=>!t.cancelled).length,1);assert.equal(reload.submissions.length,0);
+  reload.setSurfaces(['desktop']);await reload.command('watch-status');
+  assert.equal((await desktopStatus(reload)).desktop_binding_source,'restored','later diagnostic Desktop observation does not rewrite registration provenance');
+  assert(!JSON.stringify(hostState.value).includes(CONFIG.grant));assert.deepEqual(Object.keys(hostState.value).sort(),['grant_id','native_id','port','project','version']);
+});
+
+test('0.6.9 the same transcript in a separate headless host cannot inherit Desktop proof or register',async()=>{
+  const storage=new Map([[GLOBAL_KEY,CONFIG]]),first=await desktopHarness({storage,hostState:desktopHostState()});await first.tick();
+  const headless=await desktopHarness({storage,hostState:desktopHostState(),surfaces:[]});await headless.tick();await headless.tick();
+  assert.equal(headless.calls.filter(c=>c.url.endsWith('/register')).length,0);assert.equal((await desktopStatus(headless)).desktop_binding_source,'none');
+});
+
+test('0.6.9 missing, unreadable or malformed host proof and unreadable rosters keep background eligibility closed',async()=>{
+  for(const variant of ['absent','read-fails','extra-secret','bad-version','bad-roster']){
+    const hostState=desktopHostState({value:variant==='absent'?undefined:variant==='extra-secret'?{...desktopProof(),token:'fictional-forbidden'}:variant==='bad-version'?{...desktopProof(),version:2}:desktopProof(),beforeGet:variant==='read-fails'?()=>{throw Error('unavailable')}:undefined});
+    const h=await desktopHarness({hostState,surfaces:variant==='bad-roster'?{}:[]});await h.tick();
+    assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,0,variant);assert.equal((await desktopStatus(h)).desktop_binding_source,'none');
+  }
+});
+
+test('0.6.9 identity, project, grant and port mismatches cannot restore a saved Desktop binding',async()=>{
+  for(const edit of [v=>v.native_id=ATTEMPT,v=>v.project='/fictional/elsewhere',v=>v.grant_id=ATTEMPT,v=>v.port=17873]){
+    const value=desktopProof();edit(value);const hostState=desktopHostState({value,version:1}),h=await desktopHarness({hostState,surfaces:[]});await h.tick();await yieldWhileHeld();await h.tick();
+    assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,0);assert.equal(hostState.value,null);
+  }
+});
+
+test('0.6.9 real end and transition tombstone proof; a same-session reload start alone preserves it',async()=>{
+  for(const event of ['end','clear','resume']){
+    const hostState=desktopHostState(),storage=new Map([[GLOBAL_KEY,CONFIG]]),h=await desktopHarness({hostState,storage});await h.tick();
+    if(event==='end')await h.call('session.end',{reason:'exit'});else await h.command(event);
+    await yieldWhileHeld();assert.equal(hostState.value,null,event);
+    const replacement=await desktopHarness({hostState,storage,surfaces:[]});await replacement.tick();assert.equal(replacement.calls.filter(c=>c.url.endsWith('/register')).length,0,event);
+  }
+});
+
+test('0.6.9 delayed publication loses CAS after a later lifecycle invalidation',async()=>{
+  const held=latch();let hold=true;
+  const hostState=desktopHostState({beforeSet:(value)=>{if(value&&hold){hold=false;return held.hold();}}}),h=await desktopHarness({hostState});
+  const tick=h.tick();await held.entered;await h.call('session.end',{reason:'exit'});await yieldWhileHeld();assert.equal(hostState.value,null);
+  held.release();await tick;assert.equal(hostState.value,null);assert(hostState.writes.some(w=>w.value&&!w.isSet),'old publication cannot resurrect ended proof');
+});
+
+test('0.6.9 invalidation uses CAS result versions when its dispatch snapshot predates a publication',async()=>{
+  const held=latch();let holding=true;
+  const hostState=desktopHostState({beforeSet:value=>{if(value===null&&holding){holding=false;return held.hold();}}});
+  const h=await desktopHarness({hostState});const clearing=h.command('clear');await held.entered;
+  // A second callback's normal observation publishes while the invalidation write waits.
+  const second=await desktopHarness({hostState});await second.tick();assert.deepEqual(hostState.value,desktopProof());
+  held.release();await clearing;assert.equal(hostState.value,null);assert(hostState.writes.some(w=>w.value===null&&!w.isSet));
+});
+
+test('0.6.9 opted-out chat clears its proof and never registers from restored evidence',async()=>{
+  const hostState=desktopHostState({value:desktopProof(),version:1}),storage=new Map([[GLOBAL_KEY,CONFIG],['watch-owner-preferences-v1:'+NATIVE,{version:1,disconnected:true}]]);
+  const h=await desktopHarness({hostState,storage,surfaces:[]});await h.tick();await yieldWhileHeld();
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,0);assert.equal(hostState.value,null);
+});
+
+test('0.6.9 a changed grant invalidates an in-memory restored binding even if host state becomes unreadable',async()=>{
+  let unreadable=false;const hostState=desktopHostState({value:desktopProof(),version:1,beforeGet:()=>{if(unreadable)throw Error('unavailable')}}),h=await desktopHarness({hostState,surfaces:[]});
+  await h.tick();const before=h.calls.filter(c=>c.url.endsWith('/register')).length;
+  unreadable=true;h.storage.set(GLOBAL_KEY,{...CONFIG,grant_id:ATTEMPT,grant:'c'.repeat(64)});await h.tick();await yieldWhileHeld();await h.tick();
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,before);
+});
+
+test('0.6.9 manual pairing and interactive-only automatic admission do not mint Desktop proof',async()=>{
+  for(const manual of [false,true]){
+    const hostState=desktopHostState(),h=await harness({hostState,claimed:false,storage:manual?new Map():new Map([[GLOBAL_KEY,CONFIG]]),startup:{surface:'terminal',isInteractive:true},surfaces:[],fetch:globalFetch});
+    if(manual)await h.enroll();else await h.tick();
+    assert.equal(hostState.value??null,null);assert.equal((await desktopStatus(h)).desktop_binding_source,'none');
+  }
+});
+
+test('0.6.9 receipt-only registration retains old outcomes without minting proof or accepting new work',async()=>{
+  const storage=await bufferedChildReply(),hostState=desktopHostState();
+  const h=await desktopHarness({hostState,storage,root:'/fictional/project',fetch:(url,body)=>{
+    if(url.endsWith('/event'))throw Error('receipt transport unavailable');return globalFetch(url,body);
+  }});
+  await h.tick();assert(h.calls.some(c=>c.url.endsWith('/register')&&c.body.receipt_only===true));
+  assert.equal(hostState.value,undefined);assert.equal((await desktopStatus(h)).desktop_binding_source,'none');
+  await h.tick();assert(h.calls.filter(c=>c.url.endsWith('/poll')).every(c=>c.body.accept===false));assert.equal(h.submissions.length,0);
+});
+
+test('0.6.9 a failed tombstone blocks the surviving runtime; an ended host has separate state',async()=>{
+  let fail=false;const hostState=desktopHostState({beforeSet:value=>{if(fail&&value===null)throw Error('host unavailable')}}),storage=new Map([[GLOBAL_KEY,CONFIG]]),h=await desktopHarness({hostState,storage});await h.tick();
+  fail=true;await h.command('clear');h.setSurfaces([]);await h.call('session.start',backgroundStart);const before=h.calls.length;await h.tick();assert.equal(h.calls.length,before);
+  // This models the required host boundary, not proof of actual Desktop behavior.
+  // Same-host state retained after a failed end cannot be distinguished from reload
+  // by this API; live acceptance must verify ended-session state isolation.
+  const newHost=await desktopHarness({hostState:desktopHostState(),storage,surfaces:[]});await newHost.tick();assert.equal(newHost.calls.filter(c=>c.url.endsWith('/register')).length,0);
+});
+
+test('0.6.9 host reads held across end cannot register stale restored proof',async()=>{
+  const held=latch();let first=true;const hostState=desktopHostState({value:desktopProof(),version:1,beforeGet:()=>{if(first){first=false;return held.hold()}}}),h=await desktopHarness({hostState,surfaces:[]});
+  const tick=h.tick();await held.entered;await h.call('session.end',{reason:'exit'});held.release();await tick;
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,0);assert.equal(hostState.value,null);
+});
+
+test('0.6.9 restored eligibility retains restart backoff and newest registration provenance',async()=>{
+  let available=false;const hostState=desktopHostState({value:desktopProof(),version:1}),h=await desktopHarness({hostState,surfaces:[],fetch:(url,body)=>{
+    if(url.endsWith('/register')&&!available)throw Error('Motet restarting');return globalFetch(url,body);
+  }});
+  await h.tick();assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,1);const reads=hostState.reads;
+  await h.tick();assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,1);assert.equal(hostState.reads,reads);
+  assert.equal((await desktopStatus(h)).desktop_binding_source,'none');available=true;h.setNow(102000);await h.tick();assert.equal((await desktopStatus(h)).desktop_binding_source,'restored');
 });

@@ -701,6 +701,7 @@ async function activate($, state, response, eligibilityEpoch) {
   if (response.decision_protocol === 1) learnProtocol(state,state.data.port,1);
   await save($,state,data=>{checkEligibility(state,eligibilityEpoch); data.active = true; data.generation = response.generation; data.peer_protocol = state.peerProtocol;});
   checkEligibility(state,eligibilityEpoch);
+  state.desktopRegistrationSource = 'none';
   state.connected = true; state.error = ''; state.failures = 0; state.retryAt = 0;
   if (state.data.mode === 'derived') await recover($,state);
   checkEligibility(state,eligibilityEpoch);
@@ -792,13 +793,62 @@ function endLifecycle(state, reason) {
   if (armedInTransition) {state.timer.cancel(); state.timer = null; state.resumed = false;}
 }
 
-// Desktop evidence belongs only to this loaded runtime's exact native identity.
-function invalidateEligibility(state) {
+// This slot belongs to the host session, never the cross-session store. It contains no
+// sign-in token, connection generation, delivery or native submission state.
+function desktopScope(id, project, config) {
+  return config && UUID.test(id) && typeof project === 'string' ?
+    {version:1,native_id:id,project,port:config.port,grant_id:config.grant_id} : null;
+}
+function sameDesktopScope(a,b) {
+  return !!a && !!b && Object.keys(a).length === 5 && a.version === 1 &&
+    a.native_id === b.native_id && a.project === b.project && a.port === b.port && a.grant_id === b.grant_id;
+}
+async function readDesktopState($) {
+  try {
+    const read = await $.state.get({plugin:'watch-owner',key:'desktopBinding'});
+    return read && Number.isSafeInteger(read.version) && read.version >= 0 ? read : null;
+  } catch {return null;} // Older hosts and unreadable state keep the original eligibility rules.
+}
+async function clearDesktopState($) {
+  try {
+    const read = await readDesktopState($);
+    if (!read) return;
+    let version = read.version;
+    // A dispatch's reads are snapshots. A missed CAS supplies the newer version;
+    // never assume another get in this callback would see the intervening write.
+    for (let i=0;i<3;i++) {
+      const result = await $.state.set({plugin:'watch-owner',key:'desktopBinding'},null,{ifVersion:version});
+      if (result.isSet) return;
+      if (!Number.isSafeInteger(result.version) || result.version <= version) return;
+      version = result.version;
+    }
+  } catch { /* Local restoration stays blocked even when cleanup fails. */ }
+}
+function invalidateEligibility(state,$,preserveSaved=false) {
   state.desktopBinding = null;
+  state.desktopSavedScope = null;
   state.observedCompletions.clear();
   state.recoverableTurns = [];
   state.eligibilityEpoch += 1;
+  if (!preserveSaved) invalidateDesktopState($,state);
   return state.eligibilityEpoch;
+}
+function invalidateDesktopState($,state) {
+  state.desktopRestoreBlocked = true;
+  const cleanup = clearDesktopState($);
+  state.desktopCleanup = cleanup;
+  cleanup.finally(()=>{if(state.desktopCleanup===cleanup)state.desktopCleanup=null;});
+}
+async function rememberDesktop($,state,read,scope,epoch) {
+  if (!read || !scope || state.desktopBinding?.source !== 'observed' ||
+      !state.connected || state.receiptOnly || state.data?.mode !== 'derived') return;
+  checkEligibility(state,epoch);
+  if (sameDesktopScope(read.value,scope)) {state.desktopSavedScope=scope; return;}
+  try {
+    const result = await $.state.set({plugin:'watch-owner',key:'desktopBinding'},scope,{ifVersion:read.version});
+    checkEligibility(state,epoch);
+    if (result.isSet) {state.desktopRestoreBlocked = false; state.desktopSavedScope=scope;}
+  } catch { /* Persistence is optional; current observed Desktop remains eligible. */ }
 }
 
 function checkEligibility(state, expected) {
@@ -815,6 +865,7 @@ async function readSurfaces($, state, eligibilityEpoch) {
 
 async function supervisor($, state) {
   if (state.supervising || state.connecting || state.networkBusy || state.flushing || state.disconnecting) return;
+  if (state.desktopCleanup) return;
   state.supervising = true;
   // using: the sign-in the request that may fail is made with ('grant' or 'manual'), so a refusal marks only that one.
   let now = 0, eligibilityEpoch = state.eligibilityEpoch, attempt = null, decidedFor = null, using = null;
@@ -825,18 +876,27 @@ async function supervisor($, state) {
     checkEligibility(state,eligibilityEpoch);
     if (state.desktopBinding && (state.desktopBinding.native_id !== id || state.desktopBinding.project !== project)) {
       // Refresh only at our synchronous invalidation, never after awaited cleanup.
-      eligibilityEpoch = invalidateEligibility(state);
+      eligibilityEpoch = invalidateEligibility(state,$);
     }
     const raw = await $.store.get(GLOBAL_KEY);
     checkEligibility(state,eligibilityEpoch);
     const config = await currentGrant($,state,raw);
     checkEligibility(state,eligibilityEpoch);
+    const scope = desktopScope(id,project,config);
+    if (state.desktopBinding?.scope && !sameDesktopScope(state.desktopBinding.scope,scope)) {
+      eligibilityEpoch = invalidateEligibility(state,$);
+    }
+    const desktopRead = sameDesktopScope(state.desktopSavedScope,scope) ? null : await readDesktopState($);
+    checkEligibility(state,eligibilityEpoch);
+    if (desktopRead?.value && !sameDesktopScope(desktopRead.value,scope)) {
+      eligibilityEpoch = invalidateEligibility(state,$);
+    }
     const preference = UUID.test(id) ? await currentPreference($,state,id) : null;
     checkEligibility(state,eligibilityEpoch);
     const changed = state.data && (id !== state.data.native_id || project !== state.data.project && !state.receiptOnly ||
       (state.data.mode === 'derived' && configurationId(config) !== configurationId(state.config)));
     if (changed || preference?.disconnected === true || !UUID.test(id)) {
-      if (preference?.disconnected === true || !UUID.test(id)) eligibilityEpoch = invalidateEligibility(state);
+      if (preference?.disconnected === true || !UUID.test(id)) eligibilityEpoch = invalidateEligibility(state,$);
       suspend($,state);
       if (state.submitting) return;
       if (state.flight) await failRequest($,state,state.flight);
@@ -860,13 +920,17 @@ async function supervisor($, state) {
     const currentId = await $.session.id(), currentProject = await sessionProject($);
     checkEligibility(state,eligibilityEpoch);
     if (currentId !== id || currentProject !== project) {
-      invalidateEligibility(state);
+      invalidateEligibility(state,$);
       suspend($,state);
       return;
     }
     if (project === null) return;                     // outside its own project: nothing connects until it returns
     if (surfaces === null) return;
-    if (surfaces.includes('desktop') && UUID.test(id)) state.desktopBinding = {native_id:id,project};
+    if (surfaces.includes('desktop') && UUID.test(id)) state.desktopBinding = {native_id:id,project,source:'observed',scope};
+    else if (!state.desktopBinding && !state.desktopRestoreBlocked && sameDesktopScope(desktopRead?.value,scope)) {
+      state.desktopBinding = {native_id:id,project,source:'restored',scope};
+      state.desktopSavedScope = scope;
+    }
     if (!state.interactive && !(state.desktopBinding?.native_id === id && state.desktopBinding.project === project)) return;
     if (state.connected && state.receiptOnly && !state.flushing && !state.recovering &&
         (state.data.mode === 'derived' ? await earlierReceipts($,state,id,project,state.config) !== state.data.project
@@ -925,6 +989,10 @@ async function supervisor($, state) {
         checkEligibility(state,eligibilityEpoch);
         using = 'grant';
         await connectDerived($,state,id,earlier ?? project,config,eligibilityEpoch);
+        if (!state.receiptOnly) {
+          state.desktopRegistrationSource = state.desktopBinding?.source ?? 'none';
+          await rememberDesktop($,state,desktopRead,scope,eligibilityEpoch);
+        }
         // Another copy's grant worked where the shared one was refused: share it, so the other chats use it too.
         if (configurationId(config) !== configurationId(raw)) await $.store.set(GLOBAL_KEY,config).catch(() => {});
         pruneOlderGrants($,state,config,id).catch(() => {});
@@ -945,6 +1013,7 @@ async function supervisor($, state) {
       }
       return;
     }
+    await rememberDesktop($,state,desktopRead,scope,eligibilityEpoch);
     using = state.data.mode === 'derived' ? 'grant' : 'manual';
     if (state.data.mode === 'derived' && now >= state.recoverAt) {
       await recover($,state);if(state.noticeProtocol===1)await recoverNotices($,state); state.recoverAt = now + 10000;
@@ -961,6 +1030,7 @@ async function supervisor($, state) {
     // pairing's own credential for a manual one (set aside for owner decisions too, and no longer chosen to connect).
     let refused = false;
     if (error.status === 403 && using === 'grant' && state.config) {
+      invalidateEligibility(state,$);
       state.rejectedGrants.add(configurationId(state.config));
       forgetGrant($,state.config).catch(() => {});
       refused = true;
@@ -977,6 +1047,7 @@ async function supervisor($, state) {
     const receiptRefusal = state.receiptOnly && ['receipt_context_missing','identity_rejected'].includes(error.code);
     if (error.code === 'identity_rejected' && attempt !== null && !receiptRefusal) state.rejectedIdentity = attempt;
     if (error.code === 'decision_superseded' && UUID.test(decidedFor ?? '')) {
+      invalidateEligibility(state,$);
       state.serverOptedOut.add(decidedFor);
       state.decisionReads.delete(decidedFor);
       recordSuperseded(state,decidedFor);
@@ -1787,7 +1858,7 @@ async function explicitDisconnect($, state) {
   // saw complete and the recovery proofs Motet last sent.
   const binding = state.desktopBinding, completions = [...state.observedCompletions], turns = state.recoverableTurns;
   state.disconnecting += 1;
-  const epoch = invalidateEligibility(state);
+  const epoch = invalidateEligibility(state,$,true);
   // The connection stops here at once, before the command waits for its place: no claim is taken meanwhile. Its place
   // at Motet is unchanged, and if a newer command means this one changes nothing, the next heartbeat connects again.
   suspend($,state);
@@ -1795,6 +1866,7 @@ async function explicitDisconnect($, state) {
   try {
     // Its place in the owner's order at Motet, the command's first step, on this copy's reservation chain.
     const early = await queueReservation(state,() => reserveEarly($,state,decision));
+    invalidateDesktopState($,state);
     if (early?.seq) state.runningReservations.set(decision, null);
     id = await $.session.id();
     if (overtaken(state,decision,id)) return result = false;
@@ -1955,13 +2027,13 @@ async function resume($, state) {
 }
 
 export function register(on) {
-  const state = {clientId:crypto.randomUUID(),sequence:-1,data:null,key:null,config:null,generation:null,connected:false,epoch:0,eligibilityEpoch:0,desktopBinding:null,disconnecting:0,
+  const state = {clientId:crypto.randomUUID(),sequence:-1,data:null,key:null,config:null,generation:null,connected:false,epoch:0,eligibilityEpoch:0,desktopBinding:null,desktopSavedScope:null,desktopCleanup:null,desktopRestoreBlocked:false,desktopRegistrationSource:'none',disconnecting:0,
     timer:null,peerProtocol:0,lifecycleProtocol:0,releaseProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
     submitting:false,submittingAttempt:null,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
     observedCompletions:new Map(),recoverableTurns:[],shardKeys:new Map(),transientReceiptRetries:new WeakMap(),recovering:false,
     rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocols:new Map(),prunedGrants:new Set(),tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
   on('session.start',async($,e,next)=>{
-    invalidateEligibility(state);
+    invalidateEligibility(state,$,true);
     state.lifecycle += 1;
     const lifecycle = state.lifecycle;
     state.ended = false;
@@ -1988,7 +2060,7 @@ export function register(on) {
     return next(e);
   });
   on('command.run',async($,e,next)=>{
-    if (TRANSITIONS.has(e.command)) {discardPendingResume(state); invalidateEligibility(state); suspend($,state); return next(e);}
+    if (TRANSITIONS.has(e.command)) {discardPendingResume(state); invalidateEligibility(state,$); suspend($,state); await state.desktopCleanup; return next(e);}
     resume($,state).catch(()=>{});
     const owner = ['composer','bridge'].includes(e.origin?.kind);
     if (e.command === 'watch-status') {
@@ -2021,7 +2093,7 @@ export function register(on) {
     let id = null, changed = false;
     // A session.end, transition or opt-out that comes while this command waits on Motet changes this epoch, and
     // activation then refuses: an owner connect never connects a chat that has ended or changed conversation.
-    const eligibilityEpoch = invalidateEligibility(state);
+    const eligibilityEpoch = invalidateEligibility(state,$,true);
     try {
       // Its place in the owner's order at Motet, taken before anything else this command waits on (its chat, the
       // folder, Motet's setup answer, the pairing). If the command then fails, Motet has only the reserved ticket.
@@ -2029,6 +2101,7 @@ export function register(on) {
       // replaces them all (savePreference).
       const snapshot = pendingSnapshot($);
       const early = await queueReservation(state,() => reserveEarly($,state,decision));
+      invalidateDesktopState($,state);
       if (early?.seq) state.runningReservations.set(decision, null);
       id = await $.session.id();
       if (overtaken(state,decision,id)) return {text:SUPERSEDED};
@@ -2264,5 +2337,5 @@ export function register(on) {
     return next(e);
   });
   on('session.attach',async($,e,next)=>{resume($,state).catch(()=>{}); return next(e);});
-  on('session.end',async($,e,next)=>{endLifecycle(state,e.reason); invalidateEligibility(state); suspend($,state); return next(e);});
+  on('session.end',async($,e,next)=>{endLifecycle(state,e.reason); invalidateEligibility(state,$); suspend($,state); await state.desktopCleanup; return next(e);});
 }

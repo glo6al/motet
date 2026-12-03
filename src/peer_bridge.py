@@ -20,6 +20,7 @@ import uuid
 
 import claude_channel
 import codex_transcript
+import continued_chats
 import private_storage
 
 RETENTION = 86400
@@ -939,6 +940,8 @@ class SharedBridge:
         try:
             target = self.directory.resolve(agent_id, revision)
         except Exception as error:
+            if agent_id.startswith('c:') and str(error) in ('Not connected yet. Retry the same selection.', continued_chats.CONTINUED):
+                raise PeerError(409, str(error)) from None
             # Only a Codex chat refused this way is looked at again, for the quiet path alone; anything that
             # isn't quiet-eligible keeps today's refusal exactly.
             refusal = PeerError(getattr(error, 'status', 409), 'The selected chat is unavailable or changed. List agents again.')
@@ -1056,8 +1059,20 @@ class SharedBridge:
             with self.store.lock:
                 active = self.store.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent_id,)).fetchone()
                 entry = self.store.mods.get(active[0]) if active else None
-                if not self.store.mods.peer_ready(entry):
-                    raise PeerError(409, 'Connect the official Motet plugin with agent receiving enabled. Legacy channel peer delivery is blocked: native conversation identity can change while connected.')
+                ready = self.store.mods.peer_ready(entry)
+                consent = (self.store.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
+                           (entry['grant_id'],)).fetchone() if entry and entry['grant_id'] else None)
+                known = bool(entry and entry['peer_protocol'] == 1 and consent and consent[0] == 1)
+            if not ready:
+                if known and self.directory is not None:
+                    try:
+                        pinned = self.directory.resolve(agent_id, identity_revision, require_reachable=False)
+                    except Exception:
+                        pinned = None
+                    if (pinned and pinned.get('supported_transport') == 'claude_mod'
+                            and pinned['identity'].get('mod_enrollment') == entry['id'] and pinned['project'] == entry['project']):
+                        raise PeerError(409, 'Not connected yet. Retry the same selection.')
+                raise PeerError(409, 'Connect the official Motet plugin with agent receiving enabled. Legacy channel peer delivery is blocked: native conversation identity can change while connected.')
         target = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
         transport = self._preflight(target)
         now, tid = time.time(), str(uuid.uuid4())

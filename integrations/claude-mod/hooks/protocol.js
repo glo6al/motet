@@ -97,6 +97,7 @@ export function publicStatus(state, owner, now) {
     timer_resumed:state.resumed === true,
     timer_ticks:Number.isSafeInteger(state.timerTicks) && state.timerTicks >= 0 ? state.timerTicks : 0,
     current_surfaces:surfaceRoster(state.currentSurfaces),
+    desktop_binding_source:['observed','restored'].includes(state.desktopRegistrationSource) ? state.desktopRegistrationSource : 'none',
     deferred_receipts:owner ? deferredReceiptStatus(state,now,conflicts) : null,
     receipt_recovery:owner && (conflicts.length || held.length) ? {
       conflict_count:conflicts.length, conflicts:conflicts.slice(0,32),

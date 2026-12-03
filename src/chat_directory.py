@@ -242,9 +242,15 @@ class ChatDirectory:
         self._claude_walk = None
         self._claude_paths, self._claude_next, self._claude_selected = {}, {}, {}
         self._claude_canonical = {}
+        self._claude_pinned_passes = {}
+        self._claude_pinned_lock = threading.Lock()
         self._claude_errors = set()
         self._claude_covered = False
         self._walk_errors = set()
+        self._claude_name_errors = set()
+        self._claude_pass_dirty = False
+        self._claude_complete = False
+        self._claude_reasons = []
         self._seen = set()
         self._pending = None
         self._complete = False
@@ -253,6 +259,7 @@ class ChatDirectory:
         self._last_attempt = None
         self._reasons = ['Metadata discovery is still in progress; retry later without polling.']
         self._published_status = {'complete': False, 'reasons': list(self._reasons), 'refreshed_at': self._refreshed}
+        self._published_claude_status = dict(self._published_status)
 
     @staticmethod
     def _policy(policy):
@@ -287,7 +294,8 @@ class ChatDirectory:
         return self._provider_paths()
 
     def _provider_paths(self, providers=None, errors=None, include_old=False):
-        errors = self._walk_errors if errors is None else errors
+        broad = errors is None
+        errors = self._walk_errors if broad else errors
         for provider, root in (('codex', self.codex_sessions), ('claude', self.claude_root)):
             if provider not in self.policy['providers'] or providers is not None and provider not in providers:
                 continue
@@ -312,7 +320,10 @@ class ChatDirectory:
                             yield candidate
                 except OSError:
                     if os.path.lexists(folder):
-                        errors.add('Some metadata directories could not be read.')
+                        reason = 'Some metadata directories could not be read.'
+                        errors.add(reason)
+                        if broad and provider == 'claude':
+                            self._claude_name_errors.add(reason)
 
     def _advance_claude_coverage(self):
         """Bounded filename coverage, independent of transcript/title parsing."""
@@ -520,7 +531,10 @@ class ChatDirectory:
         except OSError:
             states.pop(path, None)
             if os.path.lexists(path):
-                self._walk_errors.add('Some chat metadata files could not be read safely.')
+                reason = 'Some chat metadata files could not be read safely.'
+                self._walk_errors.add(reason)
+                if provider == 'claude' and states is self._files:
+                    self._claude_name_errors.add(reason)
             return budget, True
         try:
             if provider == 'codex':
@@ -734,6 +748,11 @@ class ChatDirectory:
             self._entries = entries
             self._continued = continued
             self._published_status = {'complete': self._complete, 'reasons': list(self._reasons), 'refreshed_at': self._refreshed}
+            self._published_claude_status = {
+                'complete': self._claude_complete,
+                'reasons': list(self._claude_reasons),
+                'refreshed_at': self._refreshed,
+            }
 
     @staticmethod
     def _fingerprint(state):
@@ -758,8 +777,10 @@ class ChatDirectory:
             if self._walk is None:
                 self._walk, self._seen = self._paths(), set()
                 self._walk_errors = set()
+                self._claude_name_errors = set()
                 self._walk_count = 0
                 self._pass_dirty = False
+                self._claude_pass_dirty = False
                 self._pass_index_generation = self._index_generation
             self._pass_dirty |= self._index_generation != self._completed_index_generation
             finished = False
@@ -776,7 +797,9 @@ class ChatDirectory:
                         self._walk = None
                         break
                     if self._walk_count > self.max_entries * 4:
-                        self._scan_errors.add('Directory traversal limit reached; narrow the eligibility policy.')
+                        reason = 'Directory traversal limit reached; narrow the eligibility policy.'
+                        self._scan_errors.add(reason)
+                        self._claude_name_errors.add(reason)
                         self._walk.close()
                         self._walk = None
                         break
@@ -786,7 +809,9 @@ class ChatDirectory:
                 provider, path, ident = self._pending
                 self._seen.add(path)
                 if len(self._seen) > self.max_entries:
-                    self._scan_errors.add('Directory entry limit reached; narrow the eligibility policy.')
+                    reason = 'Directory entry limit reached; narrow the eligibility policy.'
+                    self._scan_errors.add(reason)
+                    self._claude_name_errors.add(reason)
                     self._walk.close()
                     self._walk = None
                     self._pending = None
@@ -799,7 +824,10 @@ class ChatDirectory:
                     # The new file's own head says which transcript it continues; read within the same budget.
                     budget = self.continuations.advance(path, ident, budget, lambda: time.monotonic() < deadline)
                 after = self._files.get(path)
-                self._pass_dirty |= fingerprint != self._fingerprint(after) or not done
+                dirty = fingerprint != self._fingerprint(after) or not done
+                self._pass_dirty |= dirty
+                if provider == 'claude':
+                    self._claude_pass_dirty |= dirty
                 if path in self._files:
                     self._files[path].update(provider=provider, ident=ident)
                 if done:
@@ -837,7 +865,12 @@ class ChatDirectory:
                 reasons.append('Some chat metadata is still incomplete; retry later without polling.')
             if confirmation_pending:
                 reasons.append('Chat titles changed during discovery; a confirmation pass is pending. Retry later without polling.')
+            self._update_claude_completeness(finished)
             safe = index_done and metadata_complete and not self._scan_errors and not self._walk_errors
+            if 'claude' in self.policy['providers'] and not self._claude_complete:
+                safe = False
+                if not reasons:
+                    reasons.extend(self._claude_reasons)
             self._complete = safe and not confirmation_pending and (finished or self._complete and not self._pass_dirty)
             if self._complete:
                 reasons = []
@@ -848,6 +881,30 @@ class ChatDirectory:
             self._reasons, self._refreshed = reasons, now
             self._publish(self._live())
             return self.status()
+
+    def _update_claude_completeness(self, finished):
+        # Name matching needs every Claude candidate, including unavailable ones.
+        # The Codex title index and Codex parser errors cannot affect that set.
+        reasons = sorted(self._claude_name_errors)
+        for state in self._files.values():
+            if state.get('provider') != 'claude':
+                continue
+            if state['uncertain'] or not state['done'] or state['pending'] or state['skip'] or state.get('partial'):
+                reasons.append('Some Claude metadata is incomplete or unverifiable; name uniqueness cannot be confirmed.')
+                break
+            if not state['invalid']:
+                metadata = state['meta']
+                project = metadata.get('project')
+                # A named chat with no usable project cannot be placed in or out
+                # of this search. A fully read, untitled history has no name match.
+                if state['size'] == 0 or (_text(metadata.get('name'), MAX_TITLE)
+                        and (not _text(project, 4096) or not os.path.isabs(project))):
+                    reasons.append('Some Claude chats cannot yet be placed in a name search.')
+                    break
+        if not finished and (not self._claude_complete or self._claude_pass_dirty):
+            reasons.append('Claude metadata discovery is still in progress; retry later without polling.')
+        self._claude_complete = not reasons
+        self._claude_reasons = reasons
 
     def status(self):
         with self.lock:
@@ -872,7 +929,8 @@ class ChatDirectory:
         self.refresh()
         with self.lock:
             snapshot = list(self._entries.values())
-            directory_status = copy.deepcopy(self._published_status)
+            status = self._published_claude_status if provider == 'claude' else self._published_status
+            directory_status = copy.deepcopy(status)
         entries = [e for e in snapshot if (not query or query.casefold() in e['name'].casefold())
                    and (not provider or e['provider'] == provider) and (not project_id or e['project_id'] == project_id)]
         entries.sort(key=lambda e: (e['name'].casefold(), e['provider'], e['project_id'], e['agent_id']))
@@ -902,11 +960,107 @@ class ChatDirectory:
         next_cursor = base64.urlsafe_b64encode(json.dumps([signature, end], separators=(',', ':')).encode()).decode().rstrip('=') if end < len(entries) else None
         return {'agents': page, 'next_cursor': next_cursor, 'directory': directory_status}
 
+    def _claude_folder_heads(self, path, ident):
+        """Reuse bounded head parsing, but check every sibling's current file version before trusting it."""
+        if not self._claude_pinned_lock.acquire(blocking=False):
+            raise DirectoryError(409, 'Claude continuation verification is busy. Retry the same selection.')
+        try:
+            folder = os.path.dirname(path)
+            deadline = time.monotonic() + self.max_scan_seconds
+            def siblings():
+                found = {}
+                try:
+                    with os.scandir(folder) as items:
+                        for count, item in enumerate(items, 1):
+                            if count > self.max_entries or time.monotonic() >= deadline:
+                                raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
+                            if item.path == path or not item.name.endswith('.jsonl') or not _uuid(item.name[:-6]):
+                                continue
+                            if _link(item) or not item.is_file(follow_symlinks=False):
+                                raise DirectoryError(409, 'A Claude continuation head is unreadable.')
+                            st = item.stat(follow_symlinks=False)
+                            found[item.path] = (item.name[:-6], (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                except OSError:
+                    raise DirectoryError(409, 'The selected Claude folder is unreadable.') from None
+                return found
+            with self.lock:
+                if not self._claude_covered or self._claude_errors:
+                    raise DirectoryError(409, 'Claude filename coverage is incomplete.')
+            paths = siblings()
+            if len(paths) > self.max_entries:
+                raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification limit.')
+            # This is a disposable performance cache, not saved proof or admission authority.
+            if len(self._claude_pinned_passes) + sum(p not in self._claude_pinned_passes for p in paths) > self.max_entries:
+                self._claude_pinned_passes.clear()
+            budget, reads, pending = self.max_bytes, 0, False
+            for sibling, (native, observed) in sorted(paths.items()):
+                if time.monotonic() >= deadline:
+                    raise DirectoryError(409, 'Selected chat folder could not be verified within the continuation work limit.')
+                try:
+                    fd, st = _open(self.claude_root, sibling)
+                    os.close(fd)
+                except OSError:
+                    self._claude_pinned_passes.pop(sibling, None)
+                    raise DirectoryError(409, 'A Claude continuation head is unreadable.') from None
+                version = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                if version != observed:
+                    self._claude_pinned_passes.pop(sibling, None)
+                    raise DirectoryError(409, 'A Claude continuation head changed during verification.')
+                cached = self._claude_pinned_passes.get(sibling)
+                if cached is None or cached[0] != version:
+                    cached = (version, continued_chats.Continuations(lambda p: _open(self.claude_root, p)))
+                    self._claude_pinned_passes[sibling] = cached
+                heads = cached[1]
+                state = heads.state(sibling)
+                if state is None or state[0] == 'pending':
+                    if reads < self.max_files and budget > 0:
+                        budget = heads.advance(sibling, native, budget, lambda: time.monotonic() < deadline)
+                        reads += 1
+                    state = heads.state(sibling)
+                if state is None or state[0] == 'pending':
+                    pending = True
+                elif state[0] == 'linked' and state[1] == ident:
+                    raise DirectoryError(409, continued_chats.CONTINUED)
+            current = siblings()
+            if current != paths or pending:
+                raise DirectoryError(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
+        finally:
+            self._claude_pinned_lock.release()
+
+    def _resolve_claude(self, agent_id, identity_revision, require_reachable):
+        # Filename coverage and a selected read, independent of broad publication and the Codex title index.
+        try:
+            proof = self.claude_metadata(agent_id, None)
+        except DirectoryError as error:
+            raise DirectoryError(error.status, 'Selected chat is unavailable: ' + str(error)) from None
+        path = proof['identity']['path']
+        self._claude_folder_heads(path, agent_id[2:])
+        with self.lock:
+            if agent_id in self._continued:
+                raise DirectoryError(409, continued_chats.CONTINUED)
+        proof = self.claude_metadata(agent_id, proof['project'])
+        with self._file_lock(path):
+            state = self._claude_selected.get(path)
+            fresh = self._entry('claude', path, agent_id[2:], state, self._live(), fresh_project=True) if state else None
+            if not fresh or fresh['identity_revision'] != identity_revision or not self.claude_proof_current(proof):
+                raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
+            if require_reachable and fresh['capability'] != 'reachable':
+                reason = ('Not connected yet. Retry the same selection.' if fresh['supported_transport'] == 'claude_mod'
+                          else 'Selected chat is ' + fresh['capability'] + ': ' + fresh['reason'])
+                raise DirectoryError(409, reason)
+            with self.lock:
+                old = self._entries.get(agent_id)
+                if old and old['identity_revision'] == identity_revision:
+                    fresh['project_label'] = old['project_label']
+            return copy.deepcopy(fresh)
+
     def resolve(self, agent_id, identity_revision, require_reachable=True):
-        """Freshly validate one pinned path; never enumerate directories here."""
+        """Freshly validate a pin; Claude also verifies only its own folder's continuation heads."""
         if (not isinstance(agent_id, str) or agent_id[:2] not in ('x:', 'c:') or not _uuid(agent_id[2:])
                 or not isinstance(identity_revision, str) or len(identity_revision) != 64):
             raise DirectoryError(400, 'Invalid selected chat identity.')
+        if agent_id.startswith('c:'):
+            return self._resolve_claude(agent_id, identity_revision, require_reachable)
         with self.lock:
             if agent_id in self._continued:
                 raise DirectoryError(409, continued_chats.CONTINUED)
