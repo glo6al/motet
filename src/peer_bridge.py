@@ -1141,7 +1141,7 @@ class SharedBridge:
             pass  # Optional progress cannot change a capacity denial.
         import peer_admin  # Here only: peer_admin imports this module.
         releasable = state != 'uncertain' or peer_admin.release_eligible(self.store, transport_id)
-        held = state == 'uncertain' and peer_admin.held_for_owner_now(self.store, transport_id)
+        held = state in ('submitted', 'uncertain') and peer_admin.held_for_owner_now(self.store, transport_id)
         return peer_lifecycle.capacity_message(self.store.db, transport_id, state, time.time(),
                                                public_id=public, detail=detail, releasable=releasable, held=held)
 

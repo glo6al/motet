@@ -121,7 +121,8 @@ class WaitingTests(unittest.TestCase):
         # Another sender meanwhile gets today's busy refusal, naming the waiting request.
         busy = self.refused_after_admission()
         self.assertEqual(busy.status, 429)
-        self.assertIn('(' + cid + ')', str(busy))
+        self.assertEqual(str(busy), f"Busy: an earlier message (request {cid}) is waiting; the owner can dismiss it in "
+                                    "Motet, or it's freed 24 hours after Codex accepted it. The new request was not accepted.")
         # When Codex runs it (after the owner opens the chat), it is tracked and answered as usual.
         self.answer(row, 'Fictional answer from Cedar.')
         self.tick()
