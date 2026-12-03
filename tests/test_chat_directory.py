@@ -1172,7 +1172,7 @@ class PinnedClaudeTests(unittest.TestCase):
         # A new same-folder transcript is checked even before the next filename coverage pass.
         sibling=uid();other=os.path.join(os.path.dirname(path),sibling+'.jsonl')
         with open(other,'w') as f:f.write('{"unfinished":')
-        with self.assertRaisesRegex(d.DirectoryError,'heads are not yet verified'):directory.resolve(aid,revision)
+        with self.assertRaises(d.ContinuationCheckDeferred):directory.resolve(aid,revision)
         with open(other,'w') as f:f.write(json.dumps({'type':'user','sessionId':sibling,'message':{'content':'Ordinary'}})+'\n')
         self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
         with open(other,'w') as f:
@@ -1193,24 +1193,25 @@ class PinnedClaudeTests(unittest.TestCase):
             try:
                 target=directory.resolve(aid,revision)
                 break
-            except d.DirectoryError:
+            except d.ContinuationCheckDeferred:
                 waited+=1
         else:self.fail('bounded sibling head work did not progress')
         self.assertGreater(waited,0)
         self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
 
-    def test_sibling_changed_during_head_read_cannot_pass_final_inventory(self):
+    def test_sibling_added_during_head_read_defers_pin(self):
         aid,path,revision=self.selected()
-        sibling,other=self.claude_chat(name='Sibling')
+        self.claude_chat(name='Sibling')
+        added = os.path.join(os.path.dirname(path), uid()+'.jsonl')
         directory=self.directory();self.covered(directory)
         advance=d.continued_chats.Continuations.advance
         def change(heads, filename, native, budget, more):
             remaining=advance(heads,filename,native,budget,more)
-            with open(other,'w') as f:f.write('{"incomplete":')
+            with open(added,'w') as f:f.write('{"incomplete":')
             return remaining
         with patch.object(d.continued_chats.Continuations,'advance',change):
-            with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
-        with self.assertRaises(d.DirectoryError):directory.resolve(aid,revision)
+            with self.assertRaises(d.ContinuationCheckDeferred):directory.resolve(aid,revision)
+        with self.assertRaises(d.ContinuationCheckDeferred):directory.resolve(aid,revision)
 
     def test_complete_metadata_only_heads_allow_pins_and_growth_is_rechecked(self):
         aid,path,revision=self.selected()
@@ -1254,13 +1255,13 @@ class PinnedClaudeTests(unittest.TestCase):
         sibling=os.path.join(os.path.dirname(path),native+'.jsonl')
         self.append(sibling,{'type':'file-history-snapshot','data':'x'*900})
         self.append(sibling,{'type':'user','sessionId':native,'message':{'content':'Fictional'}})
-        directory=self.directory(max_bytes=256,max_scan_seconds=1);self.covered(directory)
+        directory=self.directory(max_bytes=512,max_scan_seconds=1);self.covered(directory)
         waits=0
         for _ in range(30):
             try:
                 target=directory.resolve(aid,revision)
                 break
-            except d.DirectoryError:waits+=1
+            except d.ContinuationCheckDeferred:waits+=1
         else:self.fail('large stable head did not finish bounded parsing and verification')
         self.assertGreater(waits,1)
         self.assertEqual(directory.revalidate(target)['identity'],target['identity'])

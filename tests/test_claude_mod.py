@@ -888,9 +888,10 @@ class ClaudeModTests(unittest.TestCase):
         import chat_directory
 
         tid, request_id, client = self.shared_progress_request()
+        later, _ = self.request()
         directory = self.store.shared.directory
         scandir = os.scandir
-        folder = str(self.base/'claude'/'fictional')
+        folder = os.path.join(directory.claude_root, 'fictional')
         with patch.object(chat_directory, 'time', wraps=time) as clock:
             started = time.monotonic()
             clock.monotonic.return_value = started
@@ -906,6 +907,7 @@ class ClaudeModTests(unittest.TestCase):
         self.assertEqual(status, 200, poll)
         self.assertIsNone(poll['claim'])
         self.assertEqual(self.store.shared.result(request_id)['state'], 'sending')
+        self.assertEqual(self.row(later['request_id'])['state'], 'sending')
         self.assertEqual(peer_lifecycle.get(self.store.db, tid)['execution'], 'reserved')
         self.assertIsNone(self.store.db.execute('SELECT launched FROM shared_bridge_requests WHERE transport_id=?',
                                                (tid,)).fetchone()[0])

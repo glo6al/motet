@@ -1132,7 +1132,7 @@ class ClaudeMod:
                     continue
                 if self.peer_row(row):
                     if row['request_id'] not in prepared:
-                        continue  # No decision for this reservation on this poll.
+                        break  # Keep later requests behind the unverified reservation for this enrollment.
                     evidence = prepared[row['request_id']]
                     try:
                         if evidence is None:

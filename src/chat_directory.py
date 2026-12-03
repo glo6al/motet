@@ -42,7 +42,7 @@ class DirectoryError(Exception):
 
 
 class ContinuationCheckDeferred(DirectoryError):
-    """The continuation check ran out of time without deciding the pin."""
+    """The current pass could not decide the pin and may be retried."""
 
 
 def _uuid(value):
@@ -1048,7 +1048,7 @@ class ChatDirectory:
                     checks.append((sibling, heads, state, proof))
             current = siblings()
             if {p:v[:2] for p,v in current.items()} != {p:v[:2] for p,v in paths.items()}:
-                raise DirectoryError(409, 'Claude continuation heads changed. Retry the same selection.')
+                raise ContinuationCheckDeferred(409, 'Claude continuation heads changed. Retry the same selection.')
             linked = False
             for sibling, heads, state, proof in checks:
                 check_time()
@@ -1068,8 +1068,7 @@ class ChatDirectory:
                     if state[0] == 'linked' and state[1] == ident:
                         linked = True
             if pending:
-                check_time()
-                raise DirectoryError(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
+                raise ContinuationCheckDeferred(409, 'Claude continuation heads are not yet verified. Retry the same selection.')
             if linked:
                 raise DirectoryError(409, continued_chats.CONTINUED)
         finally:
