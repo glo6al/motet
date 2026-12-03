@@ -27,6 +27,8 @@ RELEASED_WINDOW = 86400
 DROP_MESSAGE = 'The native input was dropped before it started. Nothing was resubmitted.'
 # A message queued for a quiet Codex chat waits for the owner to open the chat or dismiss it (never auto-released).
 DISMISS_SOURCE = 'owner_dismissed_waiting'
+WAIT_LIMIT = 86400
+WAIT_RELEASE_REASON = 'waiting_message_not_opened_in_a_day'
 DISMISS_MESSAGE = ('The owner dismissed this message before the chat was opened. Codex may still hold it; '
                    'nothing was resent.')
 CODEX_RETENTION_HOLD = 'Content retention passed before an end was observed.'
@@ -188,24 +190,32 @@ def retired_message(record):
 
 
 def held_for_owner(row, execution, capture, evidence):
-    """A message queued for a quiet Codex chat that Codex accepted and that has not been seen to start, even if Motet
-    has since lost track of the chat's log (archived, replaced): it stays the owner's to dismiss, is never released
-    automatically and keeps the chat reserved, because Codex may still hold it. Open needs waiting_for_owner too."""
+    """A message queued for a quiet Codex chat that Codex accepted and that has not been seen to start. It is judged
+    from the durable record, so it holds after the payload row is pruned too, and after an Open that started nothing.
+    It stays the owner's to dismiss and keeps the chat reserved until WAIT_LIMIT after acceptance (held_until),
+    because Codex may still hold it. A payload row, when there is one, must agree. Open needs waiting_for_owner."""
     progress = evidence.get('progress') if isinstance(evidence, dict) else None
-    return (isinstance(row, dict) and row.get('origin') == 'peer' and row.get('bridge_version') == 2
-            and isinstance(row.get('agent'), str) and row['agent'].startswith('x:')
-            and isinstance(row.get('codex_quiet'), dict) and row.get('launched') is True
-            and not row.get('bound_turn') and not row.get('settled') and not row.get('execution_outcome')
-            and execution in ('submitted', 'uncertain') and capture != 'captured'
-            and evidence.get('launched') is True and not evidence.get('bound_turn')
+    if not (isinstance(evidence, dict) and evidence.get('codex_quiet') is True and evidence.get('launched') is True
+            and not evidence.get('bound_turn') and execution in ('submitted', 'uncertain') and capture != 'captured'
             and isinstance(progress, dict) and _hold_timestamp(progress.get('accepted_at'))
-            and progress.get('started_at') is None)
+            and progress.get('started_at') is None):
+        return False
+    return row is None or (
+        isinstance(row, dict) and row.get('origin') == 'peer' and row.get('bridge_version') == 2
+        and isinstance(row.get('agent'), str) and row['agent'].startswith('x:')
+        and isinstance(row.get('codex_quiet'), dict) and row.get('launched') is True
+        and not row.get('bound_turn') and not row.get('settled') and not row.get('execution_outcome'))
+
+
+def held_until(evidence):
+    """When a held message is freed if the owner never clicked: a day after Codex accepted it (the owner's decision)."""
+    return evidence['progress']['accepted_at'] + WAIT_LIMIT
 
 
 def waiting_for_owner(row, execution, capture, evidence):
-    """The one test for a held message whose chat Motet still follows, so the owner may open it: still queued, the
-    log still tracked. The box notice's Open, the sender's wording and Open's own check all use it."""
-    return (held_for_owner(row, execution, capture, evidence) and row.get('state') == 'queued'
+    """A held message whose chat Motet still follows, so the owner may open it: its row is kept, still queued, the
+    log still tracked. Only Open uses it; the notice, the sender's wording, Dismiss and the release use the hold."""
+    return (row is not None and held_for_owner(row, execution, capture, evidence) and row.get('state') == 'queued'
             and not row.get('tracking_stopped') and execution == 'submitted' and capture == 'pending')
 
 
@@ -229,10 +239,8 @@ def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32)
             continue
         if enrollment is not None and evidence.get('mod_enrollment') != enrollment:
             continue
-        progress = evidence.get('progress')
-        # A message that waited for the owner to open a quiet chat and never started (freed after a day).
-        waited = (evidence.get('codex_quiet') is True and not evidence.get('bound_turn')
-                  and isinstance(progress, dict) and progress.get('started_at') is None)
+        # A message that waited a day for the owner to open its quiet chat: the release recorded that reason.
+        waited = automatic and decision.get('reason') == WAIT_RELEASE_REASON
         out.append(dict(transport_id=tid, agent=agent, decided_at=decided, automatic=automatic,
                         attempt_id=evidence.get('mod_attempt_id'), waited=waited))
         if len(out) == limit:
@@ -301,7 +309,7 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
     no completion claim. The explicit reason is a metadata code, never user text.
     """
     automatic = source == AUTO_RELEASE_SOURCE
-    if owner_reason != (AUTO_RELEASE_REASON if automatic else RETIRE_REASON):
+    if owner_reason not in ((AUTO_RELEASE_REASON, WAIT_RELEASE_REASON) if automatic else (RETIRE_REASON,)):
         raise ValueError('Retirement requires the explicit decision code.')
     if source not in ('offline_owner_decision', 'online_owner_decision', DISMISS_SOURCE, AUTO_RELEASE_SOURCE):
         raise ValueError('Retirement requires a fixed decision source.')

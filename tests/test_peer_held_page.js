@@ -482,8 +482,14 @@ test("Motet's box shows a waiting message by name, literally, with Open and Dism
     'Motet freed the message waiting for Wren after 24 hours; it hadn\u2019t started.×');
   assert.equal(view.box.children.find(row=>row.dataset.release==='1'.repeat(64)).textContent,
     'Motet released its reservation for Aster: an earlier message went unconfirmed.×');
-  for(const rule of ['#heldReleases .held-waiting button{','#heldReleases .held-waiting button[hidden]{display:none}'])
-    assert(html.includes(rule),'the waiting line keeps its own button style: '+rule);
+  // Open and Dismiss are small text buttons pushed right together: Open takes the line's auto margin, Dismiss sits
+  // next to it, and a hidden Open leaves no gap.
+  for(const rule of ['#heldReleases button{flex:none;margin-left:auto;',
+    '#heldReleases .held-waiting button{min-width:0;padding:2px 6px;font:12px/1.5 system-ui}',
+    '#heldReleases .held-waiting .held-dismiss{margin-left:0}',
+    '#heldReleases .held-waiting button[hidden]{display:none}'])
+    assert(html.includes(rule),'the waiting line keeps its button spacing: '+rule);
+  assert.deepEqual(JSON.parse(JSON.stringify(line.querySelectorAll('button').map(button=>button.className))),['held-open','held-dismiss']);
   assert.equal(line.querySelector('span').textContent,suspicious+' has a message waiting');
   assert.deepEqual(line.querySelectorAll('button').map(button=>button.textContent),['Open','Dismiss']);
   assert.equal(view.markup.length,0,'the name is never parsed as markup');

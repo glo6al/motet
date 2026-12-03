@@ -205,6 +205,12 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
             summary += ' Reply unavailable.'
         elif capture == 'pending':
             summary += ' Reply not verified yet.'
+    elif peer_lifecycle.held_for_owner(row, execution, capture, evidence):
+        # Queued for a quiet Codex chat and accepted, waiting for the owner, even if Motet lost track of its log.
+        phase, waiting = 'accepted', True
+        name = target.get('name')
+        name = name.strip()[:120] if isinstance(name, str) and name.strip() else 'this chat'
+        summary = f"Codex accepted the message for {name}. Motet hasn't seen it start."
     elif execution == 'uncertain' or row is not None and (row.get('state') in ('unknown', 'expired') or row.get('tracking_stopped')):
         phase = 'held'
         retained_hold = evidence.get('codex_retention_hold') == peer_lifecycle.CODEX_RETENTION_HOLD
@@ -219,11 +225,6 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
     elif execution == 'submitted' and dates['accepted_at'] is not None:
         phase = 'accepted'
         summary = f'Accepted by the app at {_when(dates["accepted_at"], now)}. Start not observed.'
-        if peer_lifecycle.waiting_for_owner(row, execution, capture, evidence):
-            waiting = True
-            name = target.get('name')
-            name = name.strip()[:120] if isinstance(name, str) and name.strip() else 'this chat'
-            summary = f"Codex accepted the message for {name}. Motet hasn't seen it start."
     elif execution == 'submitted' and provider == 'claude' and (row is not None or dates['claim_issued_at'] is not None):
         keys = _binding_fields(agent, 'claim_issued', evidence)
         receipt = row if row is not None else evidence

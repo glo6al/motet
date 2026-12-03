@@ -401,8 +401,8 @@ def _waiting(store, after=None, limit=None):
     for tid, created in store.db.execute(query, params).fetchall():
         try:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
-            row = _payload(tid, raw, meta, revision) if raw else None
-            if (meta[2] is None or meta[3] != 2 or row is None
+            row = _payload(tid, raw, meta, revision) if raw else None     # None once the payload is pruned
+            if (meta[2] is None or meta[3] != 2
                     or not lifecycle.held_for_owner(row, record['execution'], record['capture'], record['evidence'])):
                 continue
             snapshot = store.db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
@@ -498,26 +498,29 @@ def open_waiting(store, data):
             return dict(status='not_opened', message=refusal)
         running = getattr(store, 'codex_app_running', None)
         launch = getattr(store, 'codex_open', None)
+        if not callable(running) or not callable(launch):
+            return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
+        # The last checks sit right next to the open: the same bounded read on a fresh pin (identity, archive, nothing
+        # new, a partial record meaning "can't check"), then that Codex is running.
+        refusal = _caught_up(store, row, name)
+        if refusal:
+            return dict(status='not_opened', message=refusal)
         try:
-            ready = callable(running) and running() is True
+            ready = running() is True
         except Exception:
             ready = False
-        if not ready or not callable(launch):
+        if not ready:
             return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
-        # Right before the open: the same log, nothing new in it.
-        pinned = _pinned_log(store, row)
-        if pinned is None:
-            return dict(status='not_opened', message=f"{name} changed or was archived, so it wasn't opened.")
-        pinned[0].close()
-        if pinned[1].st_size != row['cursor']:
-            return dict(status='not_opened', message=f"{name} has already started on it, so it wasn't opened.")
-        with peer_bridge.transaction(store.db):
-            lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
-                                   'submitted', 'submitted')
         try:
             launch('codex://threads/' + row['agent'][2:])
         except Exception:
             return dict(status='not_opened', message=f"Motet couldn't open {name} in Codex.")
+        try:
+            with peer_bridge.transaction(store.db):
+                lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
+                                       'submitted', 'submitted')
+        except (sqlite3.Error, RuntimeError, ValueError):
+            pass      # the journal line is only a record; the open has already happened
         return dict(status='opened', message='')
 
 
@@ -634,10 +637,15 @@ def _automatic_retire_in_transaction(store, tid, when):
             or (row is not None and not _payload_agrees(row, record['execution'], evidence))
             or lifecycle.release_due(evidence) != when):
         raise _NotReleased()
+    reason = lifecycle.AUTO_RELEASE_REASON
     if lifecycle.held_for_owner(row, record['execution'], record['capture'], evidence):
-        raise _NotReleased()      # the owner's decision: a waiting message waits for Open or Dismiss
-    lifecycle.retire(db, tid, lifecycle.AUTO_RELEASE_REASON, expected_agent=meta[0],
-                     source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
+        # The owner's decisions: a waiting message waits for Open or Dismiss, and is freed a day after Codex accepted
+        # it, judged from the durable record (it holds after its payload is pruned, and after an Open that started
+        # nothing).
+        if time.time() < lifecycle.held_until(evidence):
+            raise _NotReleased()
+        reason = lifecycle.WAIT_RELEASE_REASON
+    lifecycle.retire(db, tid, reason, expected_agent=meta[0], source=lifecycle.AUTO_RELEASE_SOURCE, deadline=when)
     return True
 
 

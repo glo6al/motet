@@ -242,6 +242,8 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(record['execution'], 'uncertain')
         [item] = self.waiting()
         self.assertEqual((item['name'], item['can_open']), ('Cedar', False))
+        self.assertEqual(self.store.shared.result(cid)['progress']['summary'],
+                         "Codex accepted the message for Cedar. Motet hasn't seen it start.")
         self.assertEqual(self.open()['message'], "Motet lost track of Cedar's log, so it can't open it. You can dismiss the message.")
         self.assertEqual(self.opened, [])
         later = life.release_due(record['evidence']) + 3600
@@ -272,6 +274,10 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual((len(more['waiting']), more['next_cursor']), (1, None))
         listed = [item['name'] for item in first['waiting'] + more['waiting']]
         self.assertEqual(sorted(listed), sorted(chat['name'] for chat in chats))
+        with self.serve() as post:
+            self.assertEqual(post('waiting', {'cursor': first['waiting_next_cursor']}, key='wrong')[0], 403)
+            status, page = post('waiting', {'cursor': first['waiting_next_cursor']})
+            self.assertEqual((status, page), (200, more))
         last = more['waiting'][0]
         self.assertEqual(admin.open_waiting(self.store, {'item_id': last['item_id']})['status'], 'opened')
         self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': last['item_id']})['status'], 'dismissed')
@@ -311,6 +317,56 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual((line['name'], line['waited']), ('Cedar', True))
         self.assertEqual(self.store.shared.result(cid)['progress']['summary'], life.AUTO_RELEASE_MESSAGE)
         self.assertEqual(self.opened, [])
+
+    def release_at(self, when):
+        self.store._release_scanned_at = 0
+        with patch('time.time', return_value=when):
+            self.tick()
+            return admin.held(self.store, {})
+
+    def accepted_late(self):
+        # Sent now, accepted ten minutes later: the day is counted from the acceptance, not the admission.
+        sent = time.time()
+        with patch('time.time', return_value=sent):
+            cid, row = self.admitted()
+        with patch('time.time', return_value=sent + 600):
+            self.tick()
+        record = life.get(self.store.db, row['request_id'])
+        accepted = record['evidence']['progress']['accepted_at']
+        self.assertAlmostEqual(accepted, sent + 600, delta=5)
+        return cid, row, accepted
+
+    def assert_freed_a_day_after_acceptance(self, cid, row, accepted):
+        box = self.release_at(accepted + 86400 - 60)        # its payload is already pruned by now
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone())
+        self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'submitted')
+        [item] = box['waiting']                                # still listed, with Dismiss only
+        self.assertEqual((item['name'], item['can_open']), ('Cedar', False))
+        box = self.release_at(accepted + 86400 + 60)
+        record = life.get(self.store.db, row['request_id'])
+        self.assertEqual(record['execution'], 'retired')
+        self.assertEqual(record['evidence']['automatic_release']['reason'], life.WAIT_RELEASE_REASON)
+        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [('Cedar', True)])
+        self.assertEqual(box['waiting'], [])
+
+    def test_the_day_is_counted_from_codex_accepting_it(self):
+        self.assert_freed_a_day_after_acceptance(*self.accepted_late())
+
+    def test_an_open_that_started_nothing_keeps_it_held_for_the_day(self):
+        cid, row, accepted = self.accepted_late()
+        with patch('time.time', return_value=accepted + 60):
+            self.assertEqual(self.open()['status'], 'opened')
+        self.assert_freed_a_day_after_acceptance(cid, row, accepted)
+
+    def test_a_queue_timeout_is_released_at_30_minutes_with_the_ordinary_line(self):
+        cid, row = self.admitted()
+        self.tick(subprocess.TimeoutExpired('codex', 10))
+        due = life.release_due(life.get(self.store.db, row['request_id'])['evidence'])
+        box = self.release_at(due + 30)
+        record = life.get(self.store.db, row['request_id'])
+        self.assertEqual(record['evidence']['automatic_release']['reason'], life.AUTO_RELEASE_REASON)
+        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [('Cedar', False)])
+        self.assertEqual(box['waiting'], [])
 
     # -- Open --------------------------------------------------------------------------------------------------------
 
@@ -369,14 +425,25 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(self.open()['message'], "Motet can't check Cedar's log right now, so it wasn't opened.")
         self.assertEqual(self.opened, [])
 
-    def test_the_log_is_checked_again_right_before_the_open(self):
-        _, row, _ = self.queued()
-        def running_then_written():
-            self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-late-turn'})
-            return True
-        self.store.codex_app_running = running_then_written
-        self.assertEqual(self.open()['message'], "Cedar has already started on it, so it wasn't opened.")
-        self.assertEqual(self.opened, [])
+    def test_the_log_is_read_again_right_before_the_open(self):
+        for write, said in ((b'{"type": "event_msg", "payload": {"type": "task_started"}}\n',
+                             "Cedar has already started on it, so it wasn't opened."),
+                            (b'{"type": "event_msg"', "Motet can't check Cedar's log right now, so it wasn't opened.")):
+            with self.subTest(said):
+                self.tearDown(); self.setUp()
+                _, row, _ = self.queued()
+                real, calls = admin._caught_up, []
+                def written_after_the_first_check(store, current, name):
+                    result = real(store, current, name)
+                    calls.append(result)
+                    if len(calls) == 1:
+                        with open(current['path'], 'ab') as f:
+                            f.write(write)
+                    return result
+                with patch.object(admin, '_caught_up', side_effect=written_after_the_first_check):
+                    self.assertEqual(self.open()['message'], said)
+                self.assertEqual((len(calls), calls[0]), (2, None))
+                self.assertEqual(self.opened, [])
 
     def test_a_log_moved_away_keeps_the_notice_and_open_refuses(self):
         _, row, _ = self.queued()
@@ -436,6 +503,29 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'not_dismissed')
         self.assertEqual(self.opened, [])
         self.send(self.cedar)                             # the chat is free for the next message
+
+    def serve(self):
+        test = self
+        class Serving:
+            def __enter__(self):
+                self.old = server.MESSAGING, server.KEY, server.PORT
+                server.MESSAGING, server.KEY = test.store, 'fictional-owner-key'
+                self.httpd = server.Server(('127.0.0.1', 0), server.H)
+                server.PORT = self.httpd.server_port
+                self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True); self.thread.start()
+                port = self.httpd.server_port
+                def post(route, body, key='fictional-owner-key'):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                    conn.request('POST', '/bridge-admin/v1/' + route, json.dumps(body),
+                                 {'X-Live-Room-Key': key, 'Content-Type': 'application/json'})
+                    response = conn.getresponse(); value = json.loads(response.read()); status = response.status
+                    conn.close()
+                    return status, value
+                return post
+            def __exit__(self, *exc):
+                self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
+                server.MESSAGING, server.KEY, server.PORT = self.old
+        return Serving()
 
     def test_the_registered_routes_need_the_owner_and_do_the_work(self):
         cid, row, _ = self.queued()
