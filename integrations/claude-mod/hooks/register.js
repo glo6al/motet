@@ -833,21 +833,30 @@ function invalidateEligibility(state,$,preserveSaved=false) {
   if (!preserveSaved) invalidateDesktopState($,state);
   return state.eligibilityEpoch;
 }
+// A new sign-in invalidates saved authorization, not a Desktop observation made
+// in this still-running host. Restored evidence cannot cross that boundary.
+function rescopeDesktopEligibility(state,$,scope) {
+  const observed = state.desktopBinding?.source === 'observed' ? state.desktopBinding : null;
+  const epoch = invalidateEligibility(state,$);
+  if (observed) state.desktopBinding = {...observed,scope};
+  return epoch;
+}
 function invalidateDesktopState($,state) {
   state.desktopRestoreBlocked = true;
+  if (state.desktopCleanup) return;
   const cleanup = clearDesktopState($);
   state.desktopCleanup = cleanup;
   cleanup.finally(()=>{if(state.desktopCleanup===cleanup)state.desktopCleanup=null;});
 }
 async function rememberDesktop($,state,read,scope,epoch) {
-  if (!read || !scope || state.desktopBinding?.source !== 'observed' ||
+  if (state.desktopCleanup || !read || !scope || state.desktopBinding?.source !== 'observed' ||
       !state.connected || state.receiptOnly || state.data?.mode !== 'derived') return;
   checkEligibility(state,epoch);
   if (sameDesktopScope(read.value,scope)) {state.desktopSavedScope=scope; return;}
   try {
     const result = await $.state.set({plugin:'watch-owner',key:'desktopBinding'},scope,{ifVersion:read.version});
     checkEligibility(state,epoch);
-    if (result.isSet) {state.desktopRestoreBlocked = false; state.desktopSavedScope=scope;}
+    if (result.isSet && !state.desktopCleanup) {state.desktopRestoreBlocked = false; state.desktopSavedScope=scope;}
   } catch { /* Persistence is optional; current observed Desktop remains eligible. */ }
 }
 
@@ -868,6 +877,7 @@ async function supervisor($, state) {
   if (state.desktopCleanup) return;
   state.supervising = true;
   // using: the sign-in the request that may fail is made with ('grant' or 'manual'), so a refusal marks only that one.
+  const desktopReadEpoch = state.eligibilityEpoch;
   let now = 0, eligibilityEpoch = state.eligibilityEpoch, attempt = null, decidedFor = null, using = null;
   try {
     now = await $.clock.now();
@@ -884,12 +894,12 @@ async function supervisor($, state) {
     checkEligibility(state,eligibilityEpoch);
     const scope = desktopScope(id,project,config);
     if (state.desktopBinding?.scope && !sameDesktopScope(state.desktopBinding.scope,scope)) {
-      eligibilityEpoch = invalidateEligibility(state,$);
+      eligibilityEpoch = rescopeDesktopEligibility(state,$,scope);
     }
     const desktopRead = sameDesktopScope(state.desktopSavedScope,scope) ? null : await readDesktopState($);
     checkEligibility(state,eligibilityEpoch);
     if (desktopRead?.value && !sameDesktopScope(desktopRead.value,scope)) {
-      eligibilityEpoch = invalidateEligibility(state,$);
+      eligibilityEpoch = rescopeDesktopEligibility(state,$,scope);
     }
     const preference = UUID.test(id) ? await currentPreference($,state,id) : null;
     checkEligibility(state,eligibilityEpoch);
@@ -991,7 +1001,7 @@ async function supervisor($, state) {
         await connectDerived($,state,id,earlier ?? project,config,eligibilityEpoch);
         if (!state.receiptOnly) {
           state.desktopRegistrationSource = state.desktopBinding?.source ?? 'none';
-          await rememberDesktop($,state,desktopRead,scope,eligibilityEpoch);
+          await rememberDesktop($,state,desktopReadEpoch===eligibilityEpoch?desktopRead:null,scope,eligibilityEpoch);
         }
         // Another copy's grant worked where the shared one was refused: share it, so the other chats use it too.
         if (configurationId(config) !== configurationId(raw)) await $.store.set(GLOBAL_KEY,config).catch(() => {});
@@ -1013,7 +1023,7 @@ async function supervisor($, state) {
       }
       return;
     }
-    await rememberDesktop($,state,desktopRead,scope,eligibilityEpoch);
+    await rememberDesktop($,state,desktopReadEpoch===eligibilityEpoch?desktopRead:null,scope,eligibilityEpoch);
     using = state.data.mode === 'derived' ? 'grant' : 'manual';
     if (state.data.mode === 'derived' && now >= state.recoverAt) {
       await recover($,state);if(state.noticeProtocol===1)await recoverNotices($,state); state.recoverAt = now + 10000;
@@ -1030,7 +1040,7 @@ async function supervisor($, state) {
     // pairing's own credential for a manual one (set aside for owner decisions too, and no longer chosen to connect).
     let refused = false;
     if (error.status === 403 && using === 'grant' && state.config) {
-      invalidateEligibility(state,$);
+      rescopeDesktopEligibility(state,$,null);
       state.rejectedGrants.add(configurationId(state.config));
       forgetGrant($,state.config).catch(() => {});
       refused = true;
@@ -2093,7 +2103,9 @@ export function register(on) {
     let id = null, changed = false;
     // A session.end, transition or opt-out that comes while this command waits on Motet changes this epoch, and
     // activation then refuses: an owner connect never connects a chat that has ended or changed conversation.
+    const setupBinding = e.command === 'watch-setup' && state.desktopBinding?.source === 'observed' ? state.desktopBinding : null;
     const eligibilityEpoch = invalidateEligibility(state,$,true);
+    if (setupBinding) state.desktopBinding = setupBinding;
     try {
       // Its place in the owner's order at Motet, taken before anything else this command waits on (its chat, the
       // folder, Motet's setup answer, the pairing). If the command then fails, Motet has only the reserved ticket.

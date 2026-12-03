@@ -5335,3 +5335,78 @@ test('0.6.9 restored eligibility retains restart backoff and newest registration
   await h.tick();assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,1);assert.equal(hostState.reads,reads);
   assert.equal((await desktopStatus(h)).desktop_binding_source,'none');available=true;h.setNow(102000);await h.tick();assert.equal((await desktopStatus(h)).desktop_binding_source,'restored');
 });
+
+async function preservedObservedProof({refuse=false}={}) {
+  let refused=false;
+  const hostState=desktopHostState(),storage=new Map([[GLOBAL_KEY,CONFIG]]),next={...CONFIG,grant_id:ATTEMPT,grant:'c'.repeat(64)};
+  const h=await desktopHarness({hostState,storage,fetch:(url,body)=>{
+    if(refused&&url.endsWith('/poll'))return responseJSON({error_code:'access_denied'},403);
+    return url.endsWith('/register')?responseJSON(registered(body,{grant_id:storage.get(GLOBAL_KEY)?.grant_id||CONFIG.grant_id})):null;
+  }});
+  await h.tick();h.setSurfaces([]);
+  if(refuse){refused=true;await h.tick();await yieldWhileHeld();assert.equal(hostState.value,null,'403 clears saved proof');refused=false;}
+  storage.set(GLOBAL_KEY,next);h.setNow(200000);await h.tick();await yieldWhileHeld();await h.tick();
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,2,'observed background chat reconnects under the new grant');
+  assert.deepEqual(hostState.value,{...desktopProof(),grant_id:ATTEMPT});assert.equal((await desktopStatus(h)).desktop_binding_source,'observed');
+}
+test('R1 grant replacement preserves observed Desktop eligibility and republishes only the new scope',()=>preservedObservedProof());
+test('R1 403 clears saved proof while observed Desktop reconnects without being shown again',()=>preservedObservedProof({refuse:true}));
+async function cleanupPublicationProof() {
+  const held=latch();let hold=false;
+  const hostState=desktopHostState({beforeSet:value=>{if(value===null&&hold){hold=false;return held.hold()}}}),storage=new Map([[GLOBAL_KEY,CONFIG]]),h=await desktopHarness({hostState,storage,fetch:(url,body)=>url.endsWith('/register')?responseJSON(registered(body,{grant_id:storage.get(GLOBAL_KEY).grant_id})):null});
+  await h.tick();h.setSurfaces([]);hold=true;storage.set(GLOBAL_KEY,{...CONFIG,grant_id:ATTEMPT,grant:'c'.repeat(64)});
+  const tick=h.tick();await held.entered;
+  try {await tick;assert.equal(hostState.writes.filter(w=>w.value&&w.isSet).length,1,'no fresh publication while cleanup is held');assert.equal(hostState.writes.filter(w=>w.value===null).length,0,'overlapping invalidations share the held cleanup');}
+  finally {held.release();await yieldWhileHeld();}
+  await h.tick();
+  assert.deepEqual(hostState.value,{...desktopProof(),grant_id:ATTEMPT},'next dispatch rereads and persists the fresh scope');
+}
+test('R1 cleanup cannot erase a fresh proof permanently; next dispatch republishes after cleanup',()=>cleanupPublicationProof());
+async function decisionRefusalProof() {
+  let refuse=false;const hostState=desktopHostState(),h=await desktopHarness({hostState,fetch:(url,body)=>refuse&&url.endsWith('/poll')?responseJSON({error_code:'decision_superseded'},409):globalFetch(url,body)});
+  await h.tick();refuse=true;await h.tick();await yieldWhileHeld();assert.equal(hostState.value,null,'server opt-out tombstones restore proof');
+}
+test('R1 decision_superseded removes saved Desktop proof',()=>decisionRefusalProof());
+async function endCleanupProof({gate=false}={}) {
+  const held=latch();let hold=false;const hostState=desktopHostState({beforeSet:value=>{if(value===null&&hold){hold=false;return held.hold()}}}),h=await desktopHarness({hostState});await h.tick();hold=true;
+  let finished=false;const end=h.call('session.end',{reason:'exit'}).then(()=>{finished=true});await held.entered;await yieldWhileHeld();
+  try {
+    if(gate){let identityReads=0;const id=h.$.session.id;h.$.session.id=async()=>{identityReads++;return id()};await h.tick();assert.equal(identityReads,0,'supervisor does no identity or connection work while cleanup waits');}
+    else{await yieldWhileHeld();assert.equal(finished,false,'end waits before forwarding to the host');assert(!h.passed.some(p=>p.name==='session.end'));}
+  }finally{held.release();await end;}
+  assert.equal(hostState.value,null);
+}
+test('R1 session end waits for its tombstone before forwarding',()=>endCleanupProof());
+test('R1 pending cleanup gates supervisor work',()=>endCleanupProof({gate:true}));
+async function commandCleanupProof(command='watch-disconnect') {
+  const hostState=desktopHostState(),h=await desktopHarness({hostState});await h.tick();await h.command(command);await yieldWhileHeld();assert.equal(hostState.value,null,command+' removes saved proof');
+}
+test('R1 owner disconnect and reconnect clear saved Desktop proof',async()=>{
+  for(const command of ['watch-disconnect','watch-connect'])await commandCleanupProof(command);
+});
+async function connectedReceiptsProof() {
+  const storage=await bufferedChildReply(),hostState=desktopHostState(),h=await desktopHarness({hostState,storage,root:'/fictional/project',fetch:(url,body)=>{
+    if(url.endsWith('/event'))return responseJSON({error:'receipts still waiting'},503);return globalFetch(url,body);
+  }});
+  await h.tick();assert(h.calls.some(c=>c.url.endsWith('/register')&&c.body.receipt_only));await yieldWhileHeld();assert.equal((await desktopStatus(h)).connected,true,'receipt deferral keeps the connection live');await h.tick();assert.equal(hostState.value,undefined,'connected receipt-only heartbeat cannot save normal eligibility');
+}
+test('R1 connected receipt-only path cannot mint Desktop proof',()=>connectedReceiptsProof());
+
+
+test('R1 explicit setup preserves an observed background chat while replacing saved authorization',async()=>{
+  const next={...CONFIG,grant_id:ATTEMPT,grant:'c'.repeat(64)},storage=new Map([[GLOBAL_KEY,CONFIG]]),hostState=desktopHostState();
+  const h=await desktopHarness({hostState,storage,fetch:(url,body)=>url.endsWith('/setup')?responseJSON(next):url.endsWith('/register')?responseJSON(registered(body,{grant_id:storage.get(GLOBAL_KEY).grant_id})):null});
+  await h.tick();h.setSurfaces([]);
+  assert.match((await h.command('watch-setup',CONFIG.port+':fictional_setup_code_1234')).text,/authorized/);
+  await yieldWhileHeld();await h.tick();await yieldWhileHeld();await h.tick();
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,2);assert.equal((await desktopStatus(h)).desktop_binding_source,'observed');
+  assert.deepEqual(hostState.value,{...desktopProof(),grant_id:ATTEMPT});
+});
+
+test('R1 a 403 cannot preserve restored Desktop eligibility across a new grant',async()=>{
+  let refuse=false;const hostState=desktopHostState({value:desktopProof(),version:1}),storage=new Map([[GLOBAL_KEY,CONFIG]]);
+  const h=await desktopHarness({hostState,storage,surfaces:[],fetch:(url,body)=>refuse&&url.endsWith('/poll')?responseJSON({error_code:'access_denied'},403):globalFetch(url,body)});
+  await h.tick();refuse=true;await h.tick();await yieldWhileHeld();assert.equal(hostState.value,null);
+  storage.set(GLOBAL_KEY,{...CONFIG,grant_id:ATTEMPT,grant:'c'.repeat(64)});h.setNow(200000);await h.tick();await yieldWhileHeld();await h.tick();
+  assert.equal(h.calls.filter(c=>c.url.endsWith('/register')).length,1,'restored evidence never authorizes another grant');
+});
