@@ -60,6 +60,9 @@ async function run(){let count=0;async function test(name,fn){await fn();count++
   h.activate('more');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Sonnet 5.5','GPT-6.1 Terra']);
   await h.activate('codex:gpt-6.2-sol');assert.equal(h.node('#ofModelButton').textContent,"GPT-6.2-Sol can’t run");
   h.reopen();h.activate('more');await h.activate('retry:codex');assert.equal(h.node('#ofModelButton').textContent,'GPT-6.2-Sol High','the chosen effort carries over when the model offers it');
+  h.activate('effort');await h.activate('effort:ultra');assert.equal(h.node('#ofModelButton').textContent,'GPT-6.2-Sol Ultra');
+  h.reopen();await h.activate('claude:claude-fable-5-2');assert.equal(h.node('#ofModelButton').textContent,'Fable 5.2 Low','a plan switch to a model without the chosen effort falls back to that model\u2019s default');
+  h.reopen();
   h.activate('api');assert.deepEqual(h.node('#ofModelFlyout').querySelectorAll('button').map(b=>b.textContent),['Automatic by job','Claude Haiku 5.5','Claude Sonnet 5.5','Claude Opus 5.5']);
   await h.activate('api:claude-sonnet-5-5');assert.equal(h.node('#ofModelButton').textContent,'Claude Sonnet 5.5');h.reopen();assert(h.find('effort').disabled);
   h.node('#ofModelButton').onclick();h.node('#ofModelButton').onclick();assert.equal(h.node('#ofModelButton').textContent,'Claude Sonnet 5.5');

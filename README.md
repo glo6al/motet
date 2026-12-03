@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/workspace-room.png" width="1000" alt="The Motet stage in Workspace with 22 fictional agents. Large front monitors and smaller child monitors form several rows on a light floor, with project names below and edge stations partly outside the view. The sidebar groups agents by project. Motet's question box sits at the bottom with three suggested questions above it, and shows the model Motet is set to, a made-up sample name.">
+  <img src="docs/media/workspace-room.png" width="1000" alt="The Motet stage in Workspace with 22 fictional agents. Large front monitors and smaller child monitors form several rows on a light floor, with project names below and edge stations partly outside the view. The sidebar groups agents by project. Motet's question box sits at the bottom with three suggested questions above it, and shows the model Motet is set to, Opus 5.5 at Medium effort.">
 </p>
 
 You have several agents playing at once: Claude Code on one part, Codex on another, Cursor on a third. Each is good alone, but nobody is keeping them together. You find out an agent stopped to ask a question twenty minutes after it asked.
@@ -36,7 +36,7 @@ Motet is an agent of its own. It follows what each of your agents records, so yo
 
 Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. Motet can message, steer or stop an agent while you have a Claude or ChatGPT plan selected. These requests need your Anthropic API key.
 
-<p align="center"><img src="docs/media/workspace-motet.png" width="1000" alt="Motet's desk in Workspace. Asked Who is waiting on me?, Motet answers with a short list: Ada wants permission to update the pricing snapshots, and Esme probably asked a question. Under the answer are a link to two pieces of recorded evidence and the note Scripted demo answer, no live agents contacted. Above the question box the model list is open: four made-up sample models with one ticked and two marked as unable to run right now, then Effort, More models and API. A panel on the right names the selected model and lists Watch, Actions, Evidence and Memory."></p>
+<p align="center"><img src="docs/media/workspace-motet.png" width="1000" alt="Motet's desk in Workspace. Asked Who is waiting on me?, Motet answers with a short list: Ada wants permission to update the pricing snapshots, and Esme probably asked a question. Under the answer are a link to two pieces of recorded evidence and the note Scripted demo answer, no live agents contacted. Above the question box the model list is open: Opus 5.5, ticked, then Fable 5.2, then GPT-6.2-Sol and GPT-6.2-Astra, both marked as unable to run right now, then Effort, More models and API. A panel on the right names the selected model and lists Watch, Actions, Evidence and Memory."></p>
 <p align="center"><sub><b>Motet's desk.</b> Ask about the stage and read the answer with the recorded evidence behind it. In the demo the answers are scripted and say so.</sub></p>
 
 ## The bridge
