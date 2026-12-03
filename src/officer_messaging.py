@@ -43,6 +43,7 @@ MAX_RECORDS, MAX_PENDING, MAX_READ = 256, 8, 2_000_000
 # must be parsed, not treated as transcript gaps.
 MAX_LINE = codex_transcript.MAX_RECORD
 TTL, RETENTION = 900, 86400
+INVALID_TURN = object()  # unreadable turn metadata on a Codex record
 CODEX_REPLY_EXPIRED = 'No matching reply yet. The question may still be queued; Motet will not resend.'
 CODEX_PREVIOUS_SOURCE_UNAVAILABLE = 'The original Codex transcript is temporarily unavailable. Motet will check it again.'
 CODEX_NEEDS_MAC = 'Messaging Codex needs the Codex desktop app on a Mac for now.'
@@ -1692,13 +1693,36 @@ class MessagingStore:
                    error=peer_lifecycle.withheld_message(gap=gap_seen, interrupted=interrupted))
 
     @staticmethod
-    def _codex_record_turn(row, event):
-        """The turn a Codex record belongs to: its own turn_id, else the turn in progress when it was read."""
+    def _codex_explicit_turn(payload):
+        """The turn a Codex record names itself, at the top level or in its nested message metadata.
+
+        None when it names none; INVALID_TURN when that metadata is opaque, malformed or contradictory.
+        """
+        nested = payload.get('internal_chat_message_metadata_passthrough')
+        if nested is not None and not isinstance(nested, dict):
+            return INVALID_TURN
+        explicit = []
+        for source in (payload, nested or {}):
+            if 'turn_id' in source:
+                value = source['turn_id']
+                if not isinstance(value, str) or not value or len(value) > 128:
+                    return INVALID_TURN
+                explicit.append(value)
+        if len(set(explicit)) > 1:
+            return INVALID_TURN
+        return explicit[0] if explicit else None
+
+    @classmethod
+    def _codex_record_turn(cls, row, event):
+        """The turn a Codex record belongs to: the turn it names itself, else the turn in progress when it was read.
+
+        A record whose turn metadata is unreadable belongs to no known turn.
+        """
         payload = event.get('payload')
-        explicit = payload.get('turn_id') if isinstance(payload, dict) else None
-        if isinstance(explicit, str) and explicit:
-            return explicit
-        return row.get('current_turn') or None
+        explicit = cls._codex_explicit_turn(payload) if isinstance(payload, dict) else None
+        if explicit is INVALID_TURN:
+            return None
+        return explicit or row.get('current_turn') or None
 
     def _consume(self, row, data):
         p = data.get('payload')
@@ -1745,25 +1769,12 @@ class MessagingStore:
             matches_envelope = text == outgoing or (row.get('origin') == 'peer' and text == outgoing + '\n')
             # A delayed response_item can belong to an older turn even while a
             # newer task is current. Explicit message metadata is authoritative.
-            nested = p.get('internal_chat_message_metadata_passthrough')
-            if nested is not None and not isinstance(nested, dict):
+            explicit = self._codex_explicit_turn(p)
+            if explicit is INVALID_TURN:
                 if row.get('origin') == 'peer':
                     self._codex_gap(row)
                 return
-            explicit = []
-            for source in (p, nested or {}):
-                if 'turn_id' in source:
-                    value = source['turn_id']
-                    if not isinstance(value, str) or not value or len(value) > 128:
-                        if row.get('origin') == 'peer':
-                            self._codex_gap(row)
-                        return
-                    explicit.append(value)
-            if len(set(explicit)) > 1:
-                if row.get('origin') == 'peer':
-                    self._codex_gap(row)
-                return
-            turn = explicit[0] if explicit else row['current_turn']
+            turn = explicit or row['current_turn']
             if row.get('origin') == 'peer' and p.get('role') == 'user' and not matches_envelope:
                 if turn and turn == row.get('bound_turn'):
                     row['peer_mixed_input'] = True

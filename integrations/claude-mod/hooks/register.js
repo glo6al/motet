@@ -244,6 +244,20 @@ function isUsableCompletion(value) {
   return value.kind === 'completed' && value.outcome === 'answered' && matchingAnswer(value.answer, value.request_id);
 }
 
+// The submitting gate and the flight belong to one attempt. They end here when that attempt ends, by any route (a
+// completion, answer or drop recorded, Motet's release, a failure), and the gate also when the attempt's own native
+// submit settles. Checked by attempt, so a newer attempt's gate, flight and envelope are never touched.
+function attemptEnded(request) {
+  return request.kind === 'peer_reply_notice' || request.released === true || request.execution_completed === true ||
+    ['answered','dropped'].includes(request.phase) || request.phase === 'unknown' && !(request.origin === 'peer' && request.turn_id);
+}
+
+function settleAttempt(state, request, submitSettled = false) {
+  const ended = attemptEnded(request);
+  if ((ended || submitSettled) && state.submittingAttempt === request.attempt_id) {state.submitting = false; state.submittingAttempt = null;}
+  if (ended && state.flight === request) {state.flight = null; state.envelope = null;}
+}
+
 async function event($, state, request, kind, extras = {}, reason = '') {
   const data = state.data, at = await $.clock.now();
   if (state.data !== data || data.requests[request.request_id] !== request) throw Error('Motet receipt identity changed.');
@@ -261,6 +275,7 @@ async function event($, state, request, kind, extras = {}, reason = '') {
     const value = {request_id:request.request_id,attempt_id:request.attempt_id,kind,...extras};
     if (!request.events.some(item => JSON.stringify(item) === JSON.stringify(value))) request.events.push(value);
   });
+  settleAttempt(state, request);
   if (state.data === data) flush($, state).catch(() => {state.error = 'Motet event delivery interrupted; retained receipts will be retried without resubmitting.';});
 }
 
@@ -533,7 +548,7 @@ async function submitNotice($,state,request,envelope,epoch) {
   try {
     await noticeEvent($,state,request,'dropped');
   }catch{try{await noticeEvent($,state,request,'unknown');}catch{}}
-  finally{if(state.submittingAttempt===request.attempt_id){state.submitting=false;state.submittingAttempt=null;}if(state.flight===request){state.flight=null;state.envelope=null;}}
+  finally{settleAttempt(state,request,true);}
 }
 
 // A claim may run only in the folder it was granted for: the folder this chat reported in the poll that carried
@@ -570,13 +585,7 @@ async function submit($, state, request, envelope, epoch, granted = null) {
     }
     else await event($,state,request,'submitted');
   } catch {await failRequest($,state,request);}
-  finally {
-    // Only this attempt's own gate: after Motet released it, a newer attempt may hold the gate, and a late settle
-    // of this one must leave that attempt's gate alone.
-    if (state.submittingAttempt === request.attempt_id) {state.submitting = false; state.submittingAttempt = null;}
-    if (state.flight === request && (request.execution_completed || ['answered','dropped'].includes(request.phase) ||
-        request.phase === 'unknown' && !(request.origin === 'peer' && request.turn_id))) {state.flight = null; state.envelope = null;}
-  }
+  finally {settleAttempt(state, request, true);}
 }
 
 // Release protocol 1: the requests with a saved receipt Motet has not acknowledged yet and that this plugin will
@@ -616,8 +625,7 @@ async function applyReleases($, state, value) {
   if (!request || request.kind === 'peer_reply_notice' || !data || data.requests[request.request_id] !== request) return;
   if (!releasedEntries(value).some(entry => entry.request_id === request.request_id && entry.attempt_id === request.attempt_id)) return;
   request.released = true;
-  state.flight = null; state.envelope = null;
-  if (state.submittingAttempt === request.attempt_id) {state.submitting = false; state.submittingAttempt = null;}
+  settleAttempt(state, request);
   await save($,state);
 }
 
@@ -697,7 +705,7 @@ async function activate($, state, response, eligibilityEpoch) {
     if (!state.data.conflict_ids?.includes(request.request_id) && request !== state.flight && !request.released &&
         !request.execution_completed && !['answered','dropped','unknown'].includes(request.phase)) await event($,state,request,'unknown',{},'reconnect');
   }
-  if (!state.submitting && state.flight && (state.flight.execution_completed || ['dropped','answered'].includes(state.flight.phase))) {state.flight = null; state.envelope = null;}
+  if (state.flight) settleAttempt(state, state.flight);
   state.recoverAt = (await $.clock.now()) + 10000;
   await flush($,state);
   if(state.noticeProtocol===1)await recoverNotices($,state);
@@ -868,6 +876,16 @@ async function supervisor($, state) {
       else state.data = {...data, project};
       return;
     }
+    if (state.connected && state.earlierDeferred && !state.submitting && !state.flight && !state.flushing && !state.recovering) {
+      // The attempt that reconnected ahead of an earlier folder's receipts has ended: report those receipts now.
+      state.earlierDeferred = false;
+      if (!state.receiptOnly && state.data.mode === 'derived' && await earlierReceipts($,state,id,project,state.config) !== null) {
+        checkEligibility(state,eligibilityEpoch);
+        suspend($,state);
+        return;
+      }
+      checkEligibility(state,eligibilityEpoch);
+    }
     if (now < state.retryAt) return;
     // Motet refused this chat because its owner opted it out in another window or copy: wait for /watch-connect, or
     // until Motet shows a newer reconnect from another window.
@@ -899,11 +917,14 @@ async function supervisor($, state) {
       if (state.data?.mode === 'derived' || (!state.data && config)) {
         if (!config || state.rejectedGrants.has(configurationId(config))) {await noteNoSignIn($,state,id); return;}
         if (state.rejectedIdentity === await refusalKey($,state,id,project,config)) return;
-        // Report an earlier folder's retained outcomes first (receipts only, no claims); then move.
-        const earlier = await earlierReceipts($,state,id,project,config);
+        // Report an earlier folder's retained outcomes first (receipts only, no claims); then move. A pending
+        // submission instead reconnects its own enrollment first, so its polls carry its receipts and Motet's release;
+        // the earlier folder's receipts wait until that attempt ends.
+        state.earlierDeferred ||= state.submitting;
+        const earlier = state.submitting ? null : await earlierReceipts($,state,id,project,config);
         checkEligibility(state,eligibilityEpoch);
         // While a submission is pending the connection never moves to another folder or receipt context.
-        if (state.submitting && (earlier !== null || state.receiptOnly || state.data?.project !== project)) return;
+        if (state.submitting && (state.receiptOnly || state.data?.project !== project)) return;
         state.receiptOnly = earlier !== null;
         state.receiptKey = earlier === null ? null : receiptContext('derived', earlier, config.grant_id);
         if (state.data && state.data.project !== (earlier ?? project)) {state.data = null; state.key = null;}
@@ -1940,7 +1961,7 @@ async function resume($, state) {
 export function register(on) {
   const state = {clientId:crypto.randomUUID(),sequence:-1,data:null,key:null,config:null,generation:null,connected:false,epoch:0,eligibilityEpoch:0,desktopBinding:null,disconnecting:0,
     timer:null,peerProtocol:0,lifecycleProtocol:0,releaseProtocol:0,folderProtocol:0,receiptOnly:false,receiptKey:null,abandonedReceipts:new Set(),bound:new Map(),noticeProtocol:0,noticeData:null,noticeKey:null,noticeFlushing:false,writes:Promise.resolve(),network:Promise.resolve(),networkBusy:false,flushing:false,supervising:false,
-    submitting:false,submittingAttempt:null,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
+    submitting:false,submittingAttempt:null,earlierDeferred:false,flight:null,envelope:null,error:'',connecting:false,interactive:false,failures:0,retryAt:0,recoverAt:0,
     observedCompletions:new Map(),recoverableTurns:[],shardKeys:new Map(),transientReceiptRetries:new WeakMap(),recovering:false,
     rejectedGrants:new Set(),rejectedDecisionTokens:new Set(),runningReservations:new Map(),yieldedOptOuts:new Map(),rejectedIdentity:'',decision:0,appliedDecisions:new Map(),ownDecisions:new Map(),decisionProtocols:new Map(),prunedGrants:new Set(),tickets:new Map(),ticketPorts:new Map(),serverOptedOut:new Set(),pendingRetryAt:0,reservationChain:Promise.resolve(),savedGrant:null,pendingOptOuts:new Map(),decisionReads:new Map(),ownCommands:new Map(),preferenceWrites:Promise.resolve(),lifecycle:0,transitionLifecycle:null,resumedLifecycle:null,ended:false,resuming:false,resumed:false,startSeen:false,startupInteractive:null,startupSurface:null,timerTicks:0,currentSurfaces:null};
   on('session.start',async($,e,next)=>{
@@ -2235,7 +2256,7 @@ export function register(on) {
         } else if (outcome === 'answered') await event($,state,request,'answered',{turn_id:e.turnId,answer:e.answer});
         else {await event($,state,request,'unknown'); await save($,state,()=>{request.execution_completed=true;request.capture=outcome;});}
         state.bound.delete(e.turnId);
-        if (!state.submitting && state.flight === request) {state.flight = null; state.envelope = null;}
+        settleAttempt(state, request);
       } else if (!bound && UUID.test(native) && typeof project === 'string' && project) {
         const occurred_at = await $.clock.now();
         if (state.eligibilityEpoch !== eligibility) return next(e);

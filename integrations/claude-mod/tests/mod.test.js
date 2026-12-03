@@ -4904,11 +4904,10 @@ test('a late settle of a released submit leaves the next attempt\'s gate, flight
     // Its envelope is still the one that binds a turn.
     await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'second-turn'});
     const started=await h.waitForEvent('started');assert.equal(started.request_id,R2);
-    // Its submission gate still holds: a completion before its submit settles keeps the flight until the settle.
+    // Its completion ends that attempt, and its gate with it, even before its own submit settles.
     await h.call('turn.complete',{turnId:'second-turn',answer:SECOND_ANSWER,isAborted:false,reason:'answer'});
     await h.waitForEvent('completed');
-    assert.equal((await pollOnce(h)).accept,false,'the late settle must not have retired the new attempt\'s gate');
-    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal((await pollOnce(h)).accept,true);
     second.release({text:SECOND_ENVELOPE});await h.waitSettlement(2);
     assert.equal((await pollOnce(h)).accept,true);
     assert.equal(h.submissions.length,2);
@@ -4992,9 +4991,10 @@ test('a pending submit reconnects on the same enrollment after a lost connection
       assert.equal((await pollOnce(h)).accept,false);
       await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'second-turn'});
       assert.equal((await h.waitForEvent('started')).request_id,R2);
+      // Its completion ends that attempt, and its gate with it, even before its own submit settles.
       await h.call('turn.complete',{turnId:'second-turn',answer:SECOND_ANSWER,isAborted:false,reason:'answer'});
       await h.waitForEvent('completed');
-      assert.equal((await pollOnce(h)).accept,false,'the late settle must not have retired the new attempt\'s gate');
+      assert.equal((await pollOnce(h)).accept,true);
       second.release({text:SECOND_ENVELOPE});await h.waitSettlement(2);
       assert.equal((await pollOnce(h)).accept,true);
       assert.equal(h.submissions.length,2);
@@ -5035,4 +5035,102 @@ test('a release during the last identity check before submit stops the old attem
     assert.equal(h.events().filter(e=>e.kind==='started').length,1);
     assert.equal((await statusOf(h)).pending,R2);
   }finally{held.release();gate.release({text:SECOND_ENVELOPE});}
+});
+
+test('a completion reported after a reconnect ends its attempt\'s gate while its submit is pending; the old settle leaves the next gate alone (0.6.8 round 3)',async()=>{
+  const first=latch(),second=latch();let calls=0,lose=false,otherEnrollment=false;
+  const SECOND_ENVELOPE=ENVELOPE.replaceAll(REQUEST,R2),SECOND_ANSWER='WATCH_REPLY '+R2+'\nFictional progress.';
+  const h=await releaseHarness({submit:()=>++calls===1?first.hold():second.hold(),fetch:(url,body)=>{
+    if(lose&&url.endsWith('/poll')){lose=false;throw Error('lost poll answer');}
+    // A Motet that lost this chat's enrollment registers it under another one.
+    if(otherEnrollment&&url.endsWith('/register'))return responseJSON(registered(body,{enrollment_id:A3,token:'c'.repeat(64),peer_protocol:1,
+      supported_lifecycle_protocol:2,lifecycle_protocol:body.lifecycle_protocol===2?2:0,supported_release_protocol:1,release_protocol:body.release_protocol===1?1:0}));
+  }});
+  try{
+    h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+    await pollOnce(h);await h.waitSubmission(1);
+    await h.call('turn.start',{text:ENVELOPE,turnId:'first-turn'});
+    assert.equal((await h.waitForEvent('started')).request_id,REQUEST);
+    // The connection is lost and comes back on the same enrollment; the native submit is still pending.
+    lose=true;await h.drive(async()=>!(await statusOf(h)).connected,'connection lost');
+    h.setNow(110000);
+    await h.drive(async()=>(await statusOf(h)).connected,'reconnect while the submit is pending');
+    assert.equal(h.ownData().enrollment_id,ENROLLMENT);
+    assert.equal((await pollOnce(h)).accept,false);
+    // The turn completes and the completion is reported: that ends the attempt, so the chat accepts new work at
+    // once, without waiting for the native submit or for a release Motet will never send.
+    await h.call('turn.complete',{turnId:'first-turn',answer:ANSWER,isAborted:false,reason:'answer'});
+    const completed=await h.waitForEvent('completed');
+    assert.equal(completed.request_id,REQUEST);
+    assert.equal((await statusOf(h)).pending,null);
+    h.motet.claims.push(ownerClaim(R2,A2));
+    assert.equal((await pollOnce(h)).accept,true);
+    await h.waitSubmission(2);
+    assert.deepEqual(h.submissions[1],{text:SECOND_ENVELOPE,asUser:false});
+    // The old submit settles late. The new attempt keeps its gate, flight and envelope.
+    const events=h.events().length;
+    first.release({text:ENVELOPE});await h.waitSettlement(1);
+    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal((await pollOnce(h)).accept,false,'the old settle must not have ended the new attempt\'s gate');
+    assert(!h.events().slice(events).some(e=>e.request_id===R2),'nothing is reported for the new attempt');
+    // The new attempt's own gate still holds: while its submit is pending the chat takes no other enrollment, which
+    // would set that attempt aside.
+    const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
+    otherEnrollment=true;lose=true;await h.drive(async()=>!(await statusOf(h)).connected,'connection lost again');
+    for(let i=1;i<=4;i++){h.setNow(110000+i*60000);await h.tick();await new Promise(resolve=>setImmediate(resolve));}
+    assert(h.calls.filter(c=>c.url.endsWith('/register')).length>registers,'it tried to register again');
+    assert.equal((await statusOf(h)).connected,false,'the old settle must not have ended the new attempt\'s gate');
+    assert.equal((await statusOf(h)).pending,R2);
+    assert.equal(h.ownData().enrollment_id,ENROLLMENT);
+    otherEnrollment=false;h.setNow(500000);
+    await h.drive(async()=>(await statusOf(h)).connected,'reconnect on the same enrollment');
+    assert.equal((await statusOf(h)).pending,R2);
+    await h.call('turn.start',{text:SECOND_ENVELOPE,turnId:'second-turn'});
+    const started=await h.waitForEvent('started',{count:2});
+    assert.equal(started.request_id,R2);assert.equal(started.turn_id,'second-turn');
+    await h.call('turn.complete',{turnId:'second-turn',answer:SECOND_ANSWER,isAborted:false,reason:'answer'});
+    await h.waitForEvent('completed',{count:2});
+    assert.equal((await pollOnce(h)).accept,true);
+    second.release({text:SECOND_ENVELOPE});await h.waitSettlement(2);
+    assert.equal((await pollOnce(h)).accept,true);
+    assert.equal(h.submissions.length,2);
+  }finally{first.release({text:ENVELOPE});second.release({text:SECOND_ENVELOPE});}
+});
+
+test('a pending submit reconnects its own enrollment before an earlier folder\'s receipts, then reports them (0.6.8 round 3)',async()=>{
+  const gate=latch(),storage=new Map([[GLOBAL_KEY,CONFIG]]);let lose=false;
+  const h=await releaseHarness({storage,submit:()=>gate.hold(),fetch:url=>{
+    if(lose&&url.endsWith('/poll')){lose=false;throw Error('lost poll answer');}
+  }});
+  try{
+    h.motet.claims.push(ownerClaim(REQUEST,ATTEMPT));
+    await pollOnce(h);await h.waitSubmission();
+    // Another copy of this chat left an unreported receipt from a subfolder of the project.
+    const earlier={request_id:R3,attempt_id:A3,kind:'unknown'};
+    const record={envelope_digest:'c'.repeat(64),lifecycle_protocol:2,origin:'owner',generation:GENERATION,attempted:true,
+      request_id:R3,attempt_id:A3,phase:'unknown',events:[earlier]};
+    assert.equal(lifecycleReceipt(record,R3),true);
+    storage.set('watch-owner-runtime-v3:'+NATIVE+':'+RELEASE_SHARD,{version:3,mode:'derived',native_id:NATIVE,project:'/fictional/project/sub',
+      port:8793,grant_id:ENROLLMENT,enrollment_id:ENROLLMENT,token:'b'.repeat(64),active:true,conflict_ids:[],acknowledged:{},requests:{[R3]:record}});
+    const registers=h.calls.filter(c=>c.url.endsWith('/register')).length;
+    lose=true;await h.tick();
+    assert.equal((await statusOf(h)).connected,false);
+    h.setNow(110000);
+    await h.drive(async()=>(await statusOf(h)).connected,'reconnect on the pending submit\'s own enrollment');
+    const again=h.calls.filter(c=>c.url.endsWith('/register')).slice(registers).map(c=>c.body);
+    assert(again.length>=1);
+    assert(again.every(body=>body.project==='/fictional/project'&&!body.receipt_only),'no receipt-only connection while the submit is pending');
+    const waiting=await pollOnce(h);
+    assert.equal(waiting.accept,false);assert(Array.isArray(waiting.pending_receipts));
+    assert(!h.events().some(e=>e.request_id===R3),'the earlier folder\'s receipt waits');
+    // Motet releases the pending attempt on this connection. Then the earlier folder's receipt is reported, and the
+    // chat comes back to its project folder and accepts.
+    h.motet.released=[{request_id:REQUEST,attempt_id:ATTEMPT}];
+    await pollOnce(h);
+    assert.equal(h.ownData().requests[REQUEST].released,true);
+    await h.drive(()=>h.calls.some(c=>c.url.endsWith('/event')&&c.body.request_id===R3&&c.response?.ok),'earlier folder receipt reported');
+    assert(h.calls.some(c=>c.url.endsWith('/register')&&c.body.receipt_only&&c.body.project==='/fictional/project/sub'));
+    await h.drive(()=>h.calls.filter(c=>c.url.endsWith('/poll')).at(-1)?.body.accept===true&&h.calls.filter(c=>c.url.endsWith('/poll')).at(-1).body.project==='/fictional/project','back in the project folder, accepting');
+    assert.equal(h.submissions.length,1);
+  }finally{gate.release({text:ENVELOPE});}
 });
