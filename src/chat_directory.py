@@ -1204,9 +1204,9 @@ class ChatDirectory:
                     continue
                 if advanced:
                     try:
-                        fd, _ = open_sibling(sibling)
+                        fd, st = open_sibling(sibling)
                         try:
-                            stamp = continued_chats.file_stamp(os.fstat(fd))
+                            stamp = continued_chats.file_stamp(st)
                         finally:
                             os.close(fd)
                     except OSError:
@@ -1254,7 +1254,9 @@ class ChatDirectory:
                 try:
                     fd, st = open_sibling(sibling)
                     try:
-                        final_stamp = continued_chats.file_stamp(os.fstat(fd))
+                        # The safe opener just read this descriptor's full
+                        # stamp; another fstat here repeats that same check.
+                        final_stamp = continued_chats.file_stamp(st)
                     finally:
                         os.close(fd)
                 except FileNotFoundError:

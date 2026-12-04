@@ -137,6 +137,50 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(counts['bytes'], 0)
             self.assertEqual(counts['opens'], 2 * len(paths), 'Two relative descriptor opens per warm sibling')
 
+    def test_warm_sibling_opens_each_take_one_fresh_gate_stat(self):
+        aid, target, revision = self.selected()
+        paths = [self.sibling(target, '%08x-0000-4000-8000-%012x' % (n, n)) for n in range(1, 12)]
+        directory = self.directory(); self.complete(directory)
+        wanted, active, records = set(paths), {}, []
+        safe_open, fstat, close = d.private_storage.NoLinkFolder.open, d.os.fstat, d.os.close
+
+        def counted_open(held, name, *args, **kwargs):
+            # Register only after the safe open's own kind/link checks. This
+            # excludes their internal POSIX fstat and any folder/target stats.
+            fd = safe_open(held, name, *args, **kwargs)
+            if os.path.join(held.path, name) in wanted:
+                self.assertNotIn(fd, active)
+                record = {'name': name, 'stats': 0, 'closed': False}
+                records.append(record)
+                active[fd] = record
+            return fd
+
+        def counted_stat(fd):
+            if fd in active:
+                active[fd]['stats'] += 1
+            # Do not stat again merely to identify the descriptor: registration
+            # above provides that identity without adding native calls.
+            return fstat(fd)
+
+        def counted_close(fd):
+            record = active.pop(fd, None)
+            if record is not None:
+                record['closed'] = True
+            return close(fd)
+
+        with patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False), \
+                patch.object(d.time, 'monotonic', return_value=0):
+            # Complete the individual verifies before counting the warm path.
+            self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+            with patch.object(d.private_storage.NoLinkFolder, 'open', counted_open), \
+                    patch.object(d.os, 'fstat', counted_stat), patch.object(d.os, 'close', counted_close):
+                self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+        self.assertFalse(active, 'A registered sibling descriptor escaped the check')
+        self.assertEqual(len(records), 2 * len(paths), 'Two relative opens per warm sibling')
+        self.assertEqual([record['stats'] for record in records], [1] * (2 * len(paths)),
+                         'Each freshly opened sibling needs one gate stat, without duplicate queries')
+        self.assertTrue(all(record['closed'] for record in records))
+
     def inventory_replacement(self, new_inode):
         aid, target, revision = self.selected()
         native = '30000000-0000-4000-8000-000000000003'
