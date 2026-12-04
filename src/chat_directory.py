@@ -5,13 +5,13 @@ Refreshes advance an incremental scan outside the messaging store's lock.
 Transport readiness is supplied by the caller and never inferred from log age.
 """
 import base64
-from contextlib import nullcontext
 import copy
 import hashlib
 import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -1050,6 +1050,12 @@ class ChatDirectory:
 
         if not self._claude_pinned_lock.acquire(timeout=self.max_scan_seconds):
             refuse('lock_timeout')
+        held, opened_heads = None, set()
+        active = False
+
+        def cold_open(filename):
+            return _open(self.claude_root, filename)
+
         try:
             folder = os.path.dirname(path)
             deadline = time.monotonic() + self.max_scan_seconds
@@ -1058,32 +1064,75 @@ class ChatDirectory:
                 if time.monotonic() >= deadline:
                     refuse('deadline')
 
-            def siblings():
+            try:
+                if (os.path.commonpath((self.claude_root, folder)) != self.claude_root
+                        or os.path.abspath(folder) != folder):
+                    refuse('head_unknown', False)
+                held = private_storage.open_folder(folder, listing=True)
+            except FileNotFoundError:
+                refuse('inventory_changed')
+            except (OSError, ValueError):
+                refuse('head_unknown', False)
+            try:
+                folder_info = held.stat()
+            except OSError:
+                refuse('head_unknown', False)
+            folder_identity = folder_info.st_dev, folder_info.st_ino
+            active = True
+            filesystem_policy = {}
+
+            def open_sibling(filename):
+                # Open children through the working folder hold, never walking
+                # their ancestors. Cached parsers are bound only to this hold.
+                name = os.path.basename(filename)
+                if (not active or os.path.dirname(filename) != folder
+                        or not name.endswith('.jsonl') or not _uuid(name[:-6])):
+                    raise OSError('Continuation check folder is unavailable')
+                fd = held.open(name, single_link=True)
+                try:
+                    return fd, os.fstat(fd)
+                except BaseException:
+                    os.close(fd)
+                    raise
+
+            def new_heads():
+                heads = continued_chats.Continuations(open_sibling)
+                opened_heads.add(heads)
+                return heads
+
+            def siblings(fresh=False):
                 found = {}
                 try:
-                    hold = private_storage.open_folder(folder) if private_storage.WIN else nullcontext()
-                    with hold as held, os.scandir(folder) as items:
-                        for count, item in enumerate(items, 1):
+                    # Both names and file proofs are bound to the same held
+                    # folder, even while another process renames its path.
+                    with held.iter_names() as names:
+                        for count, name in enumerate(names, 1):
                             check_time()
                             if count > self.max_entries:
                                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
-                            if item.path == path or not item.name.endswith('.jsonl') or not _uuid(item.name[:-6]):
+                            filename = os.path.join(folder, name)
+                            if filename == path or not name.endswith('.jsonl') or not _uuid(name[:-6]):
                                 continue
                             try:
-                                if _link(item) or not item.is_file(follow_symlinks=False):
-                                    found[item.path] = (item.name[:-6], None)
-                                    continue
-                                if held is None:
-                                    st = item.stat(follow_symlinks=False)
-                                else:
-                                    fd = held.open(item.name, single_link=True)
+                                if fresh:
+                                    fd, st = open_sibling(filename)
                                     try:
-                                        st = os.fstat(fd)
+                                        if st.st_dev not in filesystem_policy:
+                                            filesystem_policy[st.st_dev] = continuation_storage.supports_stamp_reuse(fd)
                                     finally:
                                         os.close(fd)
-                                found[item.path] = (item.name[:-6], continued_chats.file_stamp(st))
+                                else:
+                                    # Only names here: the final descriptor pass
+                                    # below obtains authoritative identity/stamp.
+                                    found[filename] = (name[:-6], None)
+                                    continue
+                                stamp = (continued_chats.file_stamp(st)
+                                         if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 else None)
+                                found[filename] = (name[:-6], stamp)
                             except OSError:
-                                found[item.path] = (item.name[:-6], None)
+                                found[filename] = (name[:-6], None)
+                except FileNotFoundError:
+                    refuse('inventory_changed')
                 except OSError:
                     refuse('head_unknown', False)
                 return found
@@ -1093,7 +1142,7 @@ class ChatDirectory:
                     if self._claude_errors:
                         raise DirectoryError(409, "Motet couldn't verify the selected chat's identity, so nothing was sent.")
                     raise DirectoryError(409, DISCOVERY_PENDING)
-            paths = siblings()
+            paths = siblings(fresh=True)
             if len(self._claude_pinned_passes) + sum(p not in self._claude_pinned_passes for p in paths) > self.max_entries:
                 self._claude_pinned_passes.clear()
             budget, reads, pending, unknown = self.max_bytes, 0, None, False
@@ -1105,31 +1154,23 @@ class ChatDirectory:
                 identity = inventory_stamp[:2] if inventory_stamp else None
                 if cached is None or cached['identity'] != identity:
                     cached = dict(identity=identity,
-                                  heads=continued_chats.Continuations(lambda p: _open(self.claude_root, p)),
+                                  heads=new_heads(),
                                   parsed_stamp=None, borrowed_generation=None, rejected_generation=None,
                                   borrowed_proof=None, rejected_proof=None)
                     self._claude_pinned_passes[sibling] = cached
                 heads = cached['heads']
-                try:
-                    fd, st = _open(self.claude_root, sibling)
-                    try:
-                        reusable = continuation_storage.supports_stamp_reuse(fd)
-                        stamp = continued_chats.file_stamp(os.fstat(fd))
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    # A failed safe open has no current negative proof. Keep an
-                    # explicit unknown head rather than silently dropping it.
+                heads._open = open_sibling
+                opened_heads.add(heads)
+                stamp = inventory_stamp
+                if stamp is None:
                     heads.mark_unknown(sibling)
                     unknown = True
                     continue
-                if inventory_stamp is None or stamp[:2] != identity:
-                    pending = 'inventory_changed'
-                    continue
+                reusable = filesystem_policy.get(stamp[0], False)
                 snapshot = heads.snapshot(sibling)
                 if (snapshot and snapshot.result == 'unknown'
                         and (snapshot.reason == 'unreadable' or cached['parsed_stamp'] != stamp)):
-                    heads = cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                    heads = cached['heads'] = new_heads()
                     snapshot = None
                 if snapshot is None:
                     borrowed = self.continuations.snapshot(sibling)
@@ -1144,7 +1185,7 @@ class ChatDirectory:
                 # Pending parsing cannot mix file versions, even when growth is
                 # ordinary; stable work still advances across bounded calls.
                 if proof is None and cached['parsed_stamp'] is not None and cached['parsed_stamp'] != stamp:
-                    heads = cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                    heads = cached['heads'] = new_heads()
                 state = heads.state(sibling)
                 advanced = False
                 if (state is None or state[0] == 'pending' or proof and proof[3] and proof[1] != stamp[2]):
@@ -1163,7 +1204,7 @@ class ChatDirectory:
                     continue
                 if advanced:
                     try:
-                        fd, _ = _open(self.claude_root, sibling)
+                        fd, _ = open_sibling(sibling)
                         try:
                             stamp = continued_chats.file_stamp(os.fstat(fd))
                         finally:
@@ -1174,7 +1215,8 @@ class ChatDirectory:
                         continue
                 if proof[0] != stamp[:2]:
                     valid = False
-                elif reusable and (heads.clean_stamp(sibling) == stamp or heads.verified_stamp(sibling, proof) == stamp):
+                elif (heads.verified_stamp(sibling, proof) == stamp
+                      or reusable and heads.clean_stamp(sibling) == stamp):
                     valid = True
                 else:
                     budget, valid = heads.verify(sibling, proof, budget,
@@ -1187,7 +1229,7 @@ class ChatDirectory:
                     else:
                         cached['rejected_generation'] = cached['borrowed_generation']
                         cached['rejected_proof'] = cached['borrowed_proof']
-                        cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                        cached['heads'] = new_heads()
                         cached['parsed_stamp'] = stamp
                         pending = 'verify_changed'
                 elif valid is None:
@@ -1202,24 +1244,47 @@ class ChatDirectory:
                     else:
                         checks.append((sibling, verified, state))
             current = siblings()
-            if ({p: (v[0], v[1][:2] if v[1] else None) for p, v in current.items()} !=
-                    {p: (v[0], v[1][:2] if v[1] else None) for p, v in paths.items()}):
+            if ({p: v[0] for p, v in current.items()} != {p: v[0] for p, v in paths.items()}):
                 refuse('inventory_changed')
-            for sibling, stamp, state in checks:
+            proved = {sibling: (stamp, state) for sibling, stamp, state in checks}
+            # Exactly one final relative descriptor per sibling, including those
+            # pending or unknown. Names/stat caches cannot grant admission.
+            for sibling in current:
                 check_time()
                 try:
-                    fd, st = _open(self.claude_root, sibling)
+                    fd, st = open_sibling(sibling)
                     try:
                         final_stamp = continued_chats.file_stamp(os.fstat(fd))
                     finally:
                         os.close(fd)
+                except FileNotFoundError:
+                    pending = 'inventory_changed'
+                    continue
                 except OSError:
                     unknown = True
                     continue
-                if final_stamp != stamp or current[sibling][1] != stamp:
+                initial = paths[sibling][1]
+                if initial is None or final_stamp[:2] != initial[:2]:
+                    pending = 'inventory_changed'
+                    continue
+                if sibling not in proved:
+                    continue
+                stamp, state = proved[sibling]
+                if final_stamp != stamp:
                     pending = 'verify_changed'
                 elif state[0] == 'linked' and state[1] == ident:
                     linked = True
+            # The held descriptor survives a POSIX rename. Recheck its original
+            # no-link path once, not once per sibling, before trusting that work.
+            try:
+                with private_storage.open_folder(folder) as current_folder:
+                    final_folder = current_folder.stat()
+                    if (final_folder.st_dev, final_folder.st_ino) != folder_identity:
+                        refuse('inventory_changed')
+            except FileNotFoundError:
+                refuse('inventory_changed')
+            except OSError:
+                refuse('head_unknown', False)
             if linked:
                 error = DirectoryError(409, continued_chats.CONTINUED)
                 error.reason_code = 'continued'
@@ -1229,7 +1294,14 @@ class ChatDirectory:
             if pending:
                 refuse(pending)
         finally:
-            self._claude_pinned_lock.release()
+            active = False
+            try:
+                for heads in opened_heads:
+                    heads._open = cold_open
+                if held is not None:
+                    held.close()
+            finally:
+                self._claude_pinned_lock.release()
 
     def _resolve_claude(self, agent_id, identity_revision, require_reachable):
         # Filename coverage and a selected read, independent of broad publication and the Codex title index.

@@ -23,6 +23,8 @@ AFTER_BOUNDARY = 16                    # attachment records the app writes betwe
 REFERENCE = 'read the full transcript at: '
 CONTINUED = 'This chat has continued in a newer transcript. Nothing was sent.'
 CONVERSATION = ('user', 'assistant', 'system', 'attachment')   # conversation records, with or without a uuid
+_HEAD_METADATA = ('custom-title', 'ai-title', 'session-owner', 'queue-operation', 'progress',
+                  'agent-name', 'file-history-snapshot')
 _UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 # Through the predecessor's file name (its session ID), so a folder name with spaces is read whole.
 _PATH = re.compile(r'([^\n]*?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl)(?=\s|$)')
@@ -110,29 +112,37 @@ def _classify(head, record, ident, folder):
     if not isinstance(record, dict):
         head.unknown('malformed')
         return
+    kind = record.get('type')
+    # These bookkeeping records stay nondecisive between a boundary and its
+    # summary too. Their session IDs are not conversation identity evidence.
+    if kind not in CONVERSATION and ('uuid' not in record or kind in _HEAD_METADATA):
+        return
+    # Before the first actual conversation, attachments and app bookkeeping can
+    # carry UUIDs or another session's ID. Neither is a conversation decision.
+    # Skipping remains bounded; a later real compaction boundary must be read.
+    if head.phase == 'start' and kind not in ('user', 'assistant', 'system'):
+        return
     if record.get('isSidechain') is True:
         head.result = 'none'
         return
     if record.get('sessionId') is not None and record.get('sessionId') != ident:
         head.unknown('identity')
         return
-    if 'uuid' not in record and record.get('type') not in CONVERSATION:
-        return                                         # the app's state, snapshot and queue records
-    if record.get('type') not in CONVERSATION:
+    if kind not in CONVERSATION:
         head.unknown('unsupported')
         return
     if head.phase == 'start':
-        if (record.get('type') == 'system' and record.get('subtype') == 'compact_boundary'
+        if (kind == 'system' and record.get('subtype') == 'compact_boundary'
                 and record.get('parentUuid') is None and record.get('sessionId') == ident
                 and isinstance(record.get('uuid'), str)):
             head.phase, head.boundary = 'boundary', record['uuid']
         else:
             head.result = 'none'                        # an ordinary chat: its first conversation record
         return
-    if record.get('type') == 'user' and record.get('isCompactSummary') is True and record.get('sessionId') == ident:
+    if kind == 'user' and record.get('isCompactSummary') is True and record.get('sessionId') == ident:
         predecessor = summary_reference(record, folder, ident)
         head.result, head.predecessor = ('linked', predecessor) if predecessor else ('none', None)
-    elif record.get('type') == 'attachment' and head.after < AFTER_BOUNDARY:
+    elif kind == 'attachment' and head.after < AFTER_BOUNDARY:
         head.after += 1
     else:
         head.result = 'none'

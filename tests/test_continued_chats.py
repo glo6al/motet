@@ -268,8 +268,9 @@ class HeadTests(unittest.TestCase):
                 self.assertEqual(heads.snapshot(path).reason, reason)
                 self.assertIsNone(heads.proof(path))
 
-    def test_uuid_record_with_unsupported_shape_is_unknown(self):
-        path = self.write(NEW, [{'type': 'unrecognized', 'uuid': str(uuid.uuid4()), 'sessionId': NEW}])
+    def test_uuid_record_with_unsupported_shape_after_boundary_is_unknown(self):
+        path = self.write(NEW, [boundary(NEW),
+                                {'type': 'unrecognized', 'uuid': str(uuid.uuid4()), 'sessionId': NEW}])
         self.heads.advance(path, NEW, 4096)
         self.assertEqual(self.heads.state(path)[0], 'unknown')
         self.assertEqual(self.heads.snapshot(path).reason, 'unsupported')
@@ -369,6 +370,59 @@ class HeadTests(unittest.TestCase):
         self.assertTrue(valid)
         self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.stat(path)))
 
+    def test_preconversation_metadata_with_uuid_or_foreign_session_waits_for_real_message(self):
+        examples = [attachment(NEW),
+                    {'type': 'progress', 'uuid': str(uuid.uuid4()), 'parentUuid': None,
+                     'data': {'type': 'hook_progress', 'hookEvent': 'SessionStart'}},
+                    {'type': 'queue-operation', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER},
+                    {'type': 'ai-title', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER},
+                    {'type': 'custom-title', 'customTitle': 'Fictional Spruce', 'sessionId': OTHER},
+                    {'type': 'session-owner', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER},
+                    {'type': 'derived-from', 'v': 1, 'sessionId': NEW,
+                     'sessions': [{'type': 'claude_code_session', 'id': OLD, 'via': 'launch'}]}]
+        for record in examples:
+            with self.subTest(record_type=record['type']):
+                prefix = line(record)
+                path = self.write(NEW, [prefix, *ordinary(NEW)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, len(prefix))
+                self.assertEqual(heads.state(path)[0], 'pending', 'metadata must not decide none or unknown')
+                heads.advance(path, NEW, 4096)
+                self.assertEqual(heads.state(path)[0], 'none')
+
+    def test_metadata_including_derived_from_does_not_hide_later_compaction_boundary(self):
+        examples = [attachment(NEW),
+                    {'type': 'custom-title', 'customTitle': 'Fictional Spruce', 'sessionId': OTHER},
+                    {'type': 'derived-from', 'v': 1, 'sessionId': NEW,
+                     'sessions': [{'type': 'claude_code_session', 'id': OLD, 'via': 'launch'}]}]
+        for record in examples:
+            with self.subTest(record_type=record['type']):
+                path = self.write(NEW, [record, boundary(NEW), summary(NEW, self.folder, OLD)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                self.assertEqual(heads.state(path)[:2], ('linked', OLD))
+
+    def test_metadata_between_boundary_and_summary_keeps_continuation_visible(self):
+        examples = [{'type': 'custom-title', 'customTitle': 'Fictional Spruce', 'sessionId': OTHER},
+                    {'type': 'app-state', 'sessionId': OTHER}]
+        examples.extend({'type': kind, 'uuid': str(uuid.uuid4()), 'sessionId': OTHER}
+                        for kind in ('custom-title', 'ai-title', 'session-owner', 'queue-operation',
+                                     'progress', 'agent-name', 'file-history-snapshot'))
+        for record in examples:
+            with self.subTest(record_type=record['type'], with_uuid='uuid' in record):
+                path = self.write(NEW, [boundary(NEW), record, summary(NEW, self.folder, OLD)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                self.assertEqual(heads.state(path)[:2], ('linked', OLD))
+
+    def test_foreign_identity_on_real_conversation_still_fails_closed(self):
+        path = self.write(NEW, [{'type': 'user', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER,
+                                'message': {'content': 'Fictional ordinary message.'}}])
+        self.heads.advance(path, NEW, 4096)
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertEqual(self.heads.snapshot(path).reason, 'identity')
+        self.assertIsNone(self.heads.proof(path))
+
     def test_chains_competing_successors_and_unselectable_newest(self):
         everything = lambda aid: True
         self.assertEqual(cc.resolve_chains({NEW: OLD, NEWER: NEW}, everything),
@@ -451,6 +505,22 @@ class DirectoryTests(unittest.TestCase):
             d.refresh(force=True)
         self.assertEqual(self.listed(d), ['c:' + NEW])
         self.assertEqual(d.continuations_published(), {'c:' + OLD: 'c:' + NEW})
+
+    def test_metadata_prefix_does_not_hide_new_successor_from_pinned_gate(self):
+        self.chat(OLD, ordinary(OLD))
+        examples = [attachment(NEW),
+                    {'type': 'custom-title', 'customTitle': 'Fictional Spruce', 'sessionId': OTHER},
+                    {'type': 'derived-from', 'v': 1, 'sessionId': NEW,
+                     'sessions': [{'type': 'claude_code_session', 'id': OLD, 'via': 'launch'}]}]
+        for record in examples:
+            with self.subTest(record_type=record['type']):
+                directory = self.directory()
+                selected = next(row for row in directory.list_agents()['agents'] if row['agent_id'] == 'c:' + OLD)
+                path = self.chat(NEW, [record, *continuation(NEW, self.folder, OLD)])
+                self.assertEqual(directory.continuations_published(), {})
+                with self.assertRaisesRegex(chat_directory.DirectoryError, 'continued'):
+                    directory.resolve('c:' + OLD, selected['identity_revision'], False)
+                os.unlink(path)
 
     def test_competing_successors_leave_every_file_listed(self):
         self.chat(OLD, ordinary(OLD))

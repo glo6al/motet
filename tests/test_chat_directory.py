@@ -1402,7 +1402,7 @@ class PinnedClaudeTests(unittest.TestCase):
         self.assertEqual(selected['capability'], 'reachable')
         # Append during inventory, after the first selected metadata read. No
         # parser implementation is patched, so warming/reusing proofs can fix it.
-        scandir, read = d.os.scandir, d.os.read
+        scan_names, read = d.private_storage.NoLinkFolder.iter_names, d.os.read
         sibling_tokens = {(os.stat(p).st_dev, os.stat(p).st_ino) for p in paths[1:]}
         appended, head_bytes = [], [0]
 
@@ -1414,13 +1414,13 @@ class PinnedClaudeTests(unittest.TestCase):
             return raw
 
         @contextmanager
-        def append_target(directory_path):
-            with scandir(directory_path) as items:
-                if os.fspath(directory_path) == folder and not appended:
+        def append_target(held):
+            with scan_names(held) as names:
+                if held.path == folder and not appended:
                     self.append(paths[0], {'type': 'assistant', 'sessionId': natives[0],
                                            'message': {'content': 'Fictional active work.'}})
                     appended.append(True)
-                yield items
+                yield names
 
         fd = os.open(paths[1], os.O_RDONLY)
         try:
@@ -1428,7 +1428,7 @@ class PinnedClaudeTests(unittest.TestCase):
         finally:
             os.close(fd)
         with patch.object(d.time, 'monotonic', return_value=0), \
-                patch.object(d.os, 'scandir', append_target), \
+                patch.object(d.private_storage.NoLinkFolder, 'iter_names', append_target), \
                 patch.object(d.os, 'read', counted_head_read):
             if not reusable:
                 # The actual detector decides which platform contract applies.

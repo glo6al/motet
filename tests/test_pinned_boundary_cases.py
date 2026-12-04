@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -99,7 +100,7 @@ class BoundaryTests(unittest.TestCase):
         directory.continuations.retain(set())
         tokens = {(os.stat(path).st_dev, os.stat(path).st_ino) for path in paths}
         wanted, counts = set(paths), {'bytes': 0, 'opens': 0}
-        read, safe_open = d.os.read, d._open
+        read, safe_open = d.os.read, d.private_storage.NoLinkFolder.open
 
         def counted_read(fd, amount):
             info = os.fstat(fd)
@@ -108,12 +109,13 @@ class BoundaryTests(unittest.TestCase):
                 counts['bytes'] += len(raw)
             return raw
 
-        def counted_open(root, path):
-            if path in wanted:
+        def counted_open(held, name, *args, **kwargs):
+            if os.path.join(held.path, name) in wanted:
                 counts['opens'] += 1
-            return safe_open(root, path)
+            return safe_open(held, name, *args, **kwargs)
 
-        with patch.object(d.os, 'read', counted_read), patch.object(d, '_open', counted_open), \
+        with patch.object(d.os, 'read', counted_read), \
+                patch.object(d.private_storage.NoLinkFolder, 'open', counted_open), \
                 patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=True), \
                 patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.ContinuationCheckDeferred):
@@ -133,8 +135,7 @@ class BoundaryTests(unittest.TestCase):
             counts.update(bytes=0, opens=0)
             self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
             self.assertEqual(counts['bytes'], 0)
-            self.assertGreaterEqual(counts['opens'], len(paths))
-            self.assertLessEqual(counts['opens'], 3 * len(paths))
+            self.assertEqual(counts['opens'], 2 * len(paths), 'Two relative descriptor opens per warm sibling')
 
     def inventory_replacement(self, new_inode):
         aid, target, revision = self.selected()
@@ -144,11 +145,11 @@ class BoundaryTests(unittest.TestCase):
         before = os.stat(sibling)
         raw = self.successor_bytes(sibling, native, target, before.st_size)
         directory = self.directory(); self.covered(directory)
-        scandir, calls, changed = d.os.scandir, [0], []
+        iter_names, calls, changed = d.private_storage.NoLinkFolder.iter_names, [0], []
 
         @contextmanager
-        def inventory(folder):
-            if os.fspath(folder) == os.path.dirname(target):
+        def inventory(held):
+            if held.path == os.path.dirname(target):
                 calls[0] += 1
                 if calls[0] == 2:
                     if new_inode:
@@ -165,10 +166,10 @@ class BoundaryTests(unittest.TestCase):
                     else:
                         self.assertEqual(after.st_ino, before.st_ino)
                     changed.append(True)
-            with scandir(folder) as items:
-                yield items
+            with iter_names(held) as names:
+                yield names
 
-        with patch.object(d.os, 'scandir', inventory), \
+        with patch.object(d.private_storage.NoLinkFolder, 'iter_names', inventory), \
                 patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False), \
                 patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.ContinuationCheckDeferred) as caught:
@@ -200,7 +201,7 @@ class BoundaryTests(unittest.TestCase):
         os.utime(sibling, ns=(old.st_atime_ns, old.st_mtime_ns + 1000000))
         new = os.stat(sibling)
         self.assertNotEqual((new.st_dev, new.st_ino), (old.st_dev, old.st_ino))
-        fstat, scandir, observed = d.os.fstat, d.os.scandir, []
+        fstat, observed = d.os.fstat, []
 
         def recycled(info):
             if (info.st_dev, info.st_ino) != (new.st_dev, new.st_ino):
@@ -211,19 +212,9 @@ class BoundaryTests(unittest.TestCase):
             observed.append(d.continued_chats.file_stamp(result))
             return result
 
-        @contextmanager
-        def inventory(folder):
-            with scandir(folder) as entries:
-                def wrapped(entry):
-                    return SimpleNamespace(name=entry.name, path=entry.path,
-                                           is_symlink=entry.is_symlink, is_file=entry.is_file,
-                                           stat=lambda **kwargs: recycled(entry.stat(**kwargs)))
-                yield map(wrapped, entries)
-
-        # Both descriptor stats and inventory report the recycled token while
-        # preserving the replacement's actual size and changed full timestamps.
+        # Both inventories now get their authority from descriptor stats; bare
+        # names do not need a separate DirEntry stat alias.
         with patch.object(d.os, 'fstat', side_effect=lambda fd: recycled(fstat(fd))), \
-                patch.object(d.os, 'scandir', inventory), \
                 patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=True), \
                 patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.ContinuationCheckDeferred) as caught:
@@ -268,6 +259,84 @@ class BoundaryTests(unittest.TestCase):
         self.assertGreaterEqual(len(publications), 2)
         self.assertEqual(outcomes[0], 'verify_changed')
         self.assertEqual(outcomes[-1], 'continued')
+
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX folder rename ABA; Windows holds prevent the swap')
+    def test_descriptor_inventory_cannot_hide_a_successor_during_folder_path_aba(self):
+        aid, target, revision = self.selected()
+        sibling = self.sibling(target, '60000000-0000-4000-8000-000000000006')
+        directory = self.directory(); self.complete(directory)
+        folder, backup = os.path.dirname(target), os.path.dirname(target) + '.held'
+        old = os.stat(folder)
+        scandir, calls, restored = d.os.scandir, [], []
+        native = '90000000-0000-4000-8000-000000000009'
+
+        def is_selected_folder(value):
+            if type(value) is int:
+                info = os.fstat(value)
+                return (info.st_dev, info.st_ino) == (old.st_dev, old.st_ino)
+            return os.fspath(value) == folder
+
+        def restore():
+            if os.path.isdir(backup):
+                shutil.rmtree(folder)
+                os.rename(backup, folder)
+
+        @contextmanager
+        def confuse_path_names(value):
+            selected = is_selected_folder(value)
+            if selected:
+                calls.append(True)
+                if len(calls) == 1:
+                    os.rename(folder, backup)
+                    os.mkdir(folder)
+                    for original in (target, sibling):
+                        name = os.path.basename(original)
+                        shutil.copyfile(os.path.join(backup, name), os.path.join(folder, name))
+                    Path(backup, native + '.jsonl').write_bytes(
+                        self.successor_bytes('', native, target))
+            try:
+                with scandir(value) as entries:
+                    yield entries
+            finally:
+                if selected and len(calls) == 2:
+                    restore()
+                    restored.append(True)
+
+        try:
+            with patch.object(d.os, 'scandir', confuse_path_names), \
+                    patch.object(d.time, 'monotonic', return_value=0):
+                with self.assertRaises(d.DirectoryError) as caught:
+                    directory.resolve(aid, revision)
+            self.assertEqual(calls, [True, True])
+            self.assertEqual(restored, [True], 'Restore must precede final folder-path check')
+            self.assertEqual(caught.exception.reason_code, 'continued')
+        finally:
+            restore()
+
+    def test_cached_head_openers_do_not_keep_a_closed_folder_hold(self):
+        aid, target, revision = self.selected()
+        sibling = self.sibling(target, '70000000-0000-4000-8000-000000000007')
+        directory = self.directory(); self.complete(directory)
+        seed, callbacks = d.continued_chats.Continuations.seed, []
+
+        def observe_seed(heads, filename, snapshot):
+            if filename == sibling:
+                callbacks.append(heads._open)
+            return seed(heads, filename, snapshot)
+
+        with patch.object(d.continued_chats.Continuations, 'seed', observe_seed):
+            self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+        self.assertTrue(callbacks)
+        with self.assertRaises(OSError):
+            callbacks[0](sibling)
+        cached = directory._claude_pinned_passes[sibling]['heads']
+        self.assertNotEqual(cached._open, callbacks[0])
+        with patch.object(d, '_open', wraps=d._open) as cold:
+            fd, _ = cached._open(sibling)
+            os.close(fd)
+        cold.assert_called_once_with(self.claude, sibling)
+        self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
 
 
 if __name__ == '__main__':

@@ -1029,18 +1029,23 @@ def _win_root_verified(handle, root):
         raise _refuse('unavailable', 'folder')
 
 
-def _win_list(handle):
-    """The names in the folder this handle is open on, read through the handle (FILE_FULL_DIR_INFO records)."""
+def _win_iter_names(handle):
+    """Stream a held directory's names one bounded native buffer at a time."""
     kernel = _win_api()[1]
-    names, info_class, size = [], 15, 65536            # FileFullDirectoryRestartInfo, then FileFullDirectoryInfo
-    buffer = (ctypes.c_ulonglong * (size // 8))()       # the records need 8-byte alignment
+    info_class, size = 15, 65536           # FileFullDirectoryRestartInfo, then FileFullDirectoryInfo
+    buffer = (ctypes.c_ulonglong * (size // 8))()
     while True:
         if not kernel.GetFileInformationByHandleEx(handle, info_class, buffer, size):
-            if ctypes.get_last_error() == 18:          # ERROR_NO_MORE_FILES
-                return names
+            if ctypes.get_last_error() == 18:
+                return
             raise _unavailable('folder')
         info_class = 14
-        names.extend(_full_dir_names(bytes(buffer)))
+        yield from _full_dir_names(bytes(buffer))
+
+
+def _win_list(handle):
+    """All names for existing callers; streaming callers use ``_win_iter_names``."""
+    return list(_win_iter_names(handle))
 
 
 def _full_dir_names(raw):
@@ -1190,6 +1195,26 @@ class NoLinkFolder:
         if not self._listing:
             raise _refuse('unavailable', 'folder')
         return _win_list(self._handles[-1])
+
+    @contextmanager
+    def iter_names(self):
+        """Yield a bounded-stream iterator of names bound to this held folder.
+
+        Keep the folder open for the context's lifetime. The iterator is closed
+        on early exit; listing never resolves the folder's path a second time.
+        """
+        self._held()
+        if self._windows:
+            if not self._listing:
+                raise _refuse('unavailable', 'folder')
+            names = _win_iter_names(self._handles[-1])
+            try:
+                yield names
+            finally:
+                names.close()
+        else:
+            with os.scandir(self._fd) as entries:
+                yield (entry.name for entry in entries)
 
     def open(self, name, directory=False, single_link=False, private=False, subject=None, deny_writers=False):
         """A read-only descriptor for the child ``name``: a regular file (with one name only, if ``single_link``),

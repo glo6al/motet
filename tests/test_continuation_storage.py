@@ -89,8 +89,8 @@ class StoragePolicyTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'native Darwin filesystem check')
     def test_real_local_apfs_fixture_is_enabled_and_rewrite_changes_stamp(self):
-        # The explicit dir keeps this test's only file inside the test checkout.
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+        # Use the system temp directory, including for read-only checkouts.
+        with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'fictional-head.jsonl'
             with path.open('w+b') as source:
                 source.write(b'{"fictional":"one"}\n'); source.flush()

@@ -886,24 +886,30 @@ class ClaudeModTests(unittest.TestCase):
 
     def test_shared_mod_rechecks_pin_after_continuation_check_times_out(self):
         import chat_directory
+        from contextlib import contextmanager
 
         tid, request_id, client = self.shared_progress_request()
         later, _ = self.request()
         directory = self.store.shared.directory
-        scandir = os.scandir
+        iter_names = chat_directory.private_storage.NoLinkFolder.iter_names
+        delayed = []
         folder = os.path.join(directory.claude_root, 'fictional')
         with patch.object(chat_directory, 'time', wraps=time) as clock:
             started = time.monotonic()
             clock.monotonic.return_value = started
 
-            def delayed_inventory(path):
-                if path == folder and directory._claude_pinned_lock.locked():
+            @contextmanager
+            def delayed_inventory(held):
+                if held.path == folder and directory._claude_pinned_lock.locked():
+                    delayed.append(True)
                     clock.monotonic.return_value = started + directory.max_scan_seconds + 1
-                return scandir(path)
+                with iter_names(held) as names:
+                    yield names
 
-            with patch.object(chat_directory.os, 'scandir', side_effect=delayed_inventory):
+            with patch.object(chat_directory.private_storage.NoLinkFolder, 'iter_names', delayed_inventory):
                 status, poll = self.global_poll(client)
 
+        self.assertTrue(delayed, 'The held-folder inventory timeout hook must fire')
         self.assertEqual(status, 200, poll)
         self.assertIsNone(poll['claim'])
         self.assertEqual(self.store.shared.result(request_id)['state'], 'sending')

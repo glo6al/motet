@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -2408,6 +2409,134 @@ def windows_handle_check(path):
         ps.windows_handle_security(handle)
     finally:
         ps._win_close(handle)
+
+
+
+class FolderNameStreams(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX rename; Windows holds prevent this swap')
+    def test_stream_lists_held_directory_after_its_path_is_replaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = os.path.realpath(temporary)
+            folder, moved = os.path.join(root, 'working'), os.path.join(root, 'held')
+            os.mkdir(folder)
+            with open(os.path.join(folder, 'original.jsonl'), 'w') as output:
+                output.write('fictional')
+            with ps.open_folder(folder, listing=True) as held:
+                os.rename(folder, moved)
+                os.mkdir(folder)
+                with open(os.path.join(folder, 'replacement.jsonl'), 'w') as output:
+                    output.write('fictional')
+                with held.iter_names() as names:
+                    self.assertEqual(list(names), ['original.jsonl'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX scandir descriptor lifetime')
+    def test_stream_closes_on_break_and_exception_without_closing_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = os.path.realpath(temporary)
+            for name in ('first', 'second'):
+                with open(os.path.join(folder, name), 'w') as output:
+                    output.write('fictional')
+            scandir, closed = ps.os.scandir, []
+
+            @contextmanager
+            def observe(value):
+                self.assertIsInstance(value, int, 'Enumeration must use a descriptor, never the mutable path')
+                with scandir(value) as items:
+                    try:
+                        yield items
+                    finally:
+                        closed.append(value)
+
+            with ps.open_folder(folder, listing=True) as held, patch.object(ps.os, 'scandir', observe):
+                with held.iter_names() as names:
+                    self.assertIn(next(names), ('first', 'second'))
+                self.assertEqual(len(closed), 1)
+                self.assertEqual(list(names), [], 'Iterator escaped its context with work still active')
+                with self.assertRaisesRegex(RuntimeError, 'fixture exit'):
+                    with held.iter_names() as names:
+                        next(names)
+                        raise RuntimeError('fixture exit')
+                self.assertEqual(len(closed), 2)
+                self.assertEqual(held.stat().st_ino, os.stat(folder).st_ino)
+                fd = held.open('first')
+                os.close(fd)
+
+    def test_windows_stream_is_lazy_and_closed_on_early_exit(self):
+        events = []
+
+        def native(handle):
+            events.append(('start', handle))
+            try:
+                yield 'first'
+                events.append(('second', handle))
+                yield 'second'
+            finally:
+                events.append(('closed', handle))
+
+        held = ps.NoLinkFolder('C:\\fictional', True, handles=[271], listing=True)
+        with patch.object(ps, '_win_iter_names', native):
+            with held.iter_names() as names:
+                self.assertEqual(events, [], 'Entering the context must not eagerly enumerate pages')
+                self.assertEqual(next(names), 'first')
+            self.assertEqual(events, [('start', 271), ('closed', 271)])
+            self.assertEqual(list(names), [])
+        self.assertFalse(held.closed)
+        held._listing = False
+        with self.assertRaises(ps.PrivateStorageError):
+            with held.iter_names():
+                self.fail('Traversal-only hold must not enumerate')
+
+    def test_windows_native_pages_are_bounded_lazy_and_restart_on_each_stream(self):
+        calls, pages = [], [full_dir_record('first', last=True), full_dir_record('second', last=True)]
+
+        def query(handle, info_class, output, size):
+            calls.append((handle, info_class, size))
+            index = len(calls) - 1
+            if index >= len(pages):
+                return False
+            self.assertEqual(size, 65536)
+            ctypes.memset(output, 0, size)
+            ctypes.memmove(output, pages[index], len(pages[index]))
+            return True
+
+        kernel = SimpleNamespace(GetFileInformationByHandleEx=query)
+        with patch.object(ps, '_win_api', return_value=(None, kernel)), \
+                patch.object(ps.ctypes, 'get_last_error', return_value=18, create=True):
+            names = ps._win_iter_names(271)
+            self.assertEqual(calls, [])
+            self.assertEqual(next(names), 'first')
+            self.assertEqual(calls, [(271, 15, 65536)])
+            names.close()
+            self.assertEqual(len(calls), 1, 'Closing must not fetch another page')
+            calls.clear()
+            self.assertEqual(list(ps._win_iter_names(271)), ['first', 'second'])
+            self.assertEqual([row[1] for row in calls], [15, 14, 14])
+            calls.clear()
+            self.assertEqual(ps._win_list(271), ['first', 'second'], 'Existing list API must remain compatible')
+            self.assertEqual(calls[0][1], 15)
+
+    def test_windows_native_stream_refuses_malformed_pages_and_non_eof_errors(self):
+        malformed = bytearray(full_dir_record('first', last=True))
+        malformed[60:64] = (65536).to_bytes(4, 'little')
+        calls = []
+
+        def bad_page(handle, info_class, output, size):
+            calls.append(True)
+            ctypes.memset(output, 0, size)
+            ctypes.memmove(output, bytes(malformed), len(malformed))
+            return True
+
+        kernel = SimpleNamespace(GetFileInformationByHandleEx=bad_page)
+        with patch.object(ps, '_win_api', return_value=(None, kernel)):
+            with self.assertRaises(ps.PrivateStorageError):
+                list(ps._win_iter_names(271))
+        self.assertEqual(calls, [True])
+        kernel.GetFileInformationByHandleEx = lambda *args: False
+        with patch.object(ps, '_win_api', return_value=(None, kernel)), \
+                patch.object(ps.ctypes, 'get_last_error', return_value=5, create=True):
+            with self.assertRaises(ps.PrivateStorageError):
+                list(ps._win_iter_names(271))
+
 
 
 

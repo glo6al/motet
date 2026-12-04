@@ -1,7 +1,8 @@
 """Descriptor-bound policy for reusing an unchanged continuation-head stamp.
 
-Only local APFS on macOS is enabled. Other filesystems/platforms must freshly
-verify the prefix within the existing bounds. This policy never makes a head
+Only local APFS on macOS may reuse discovery stamps without hashing the prefix.
+Other filesystems first verify each prefix within the existing bounds, retaining
+the legacy cache of completed private verifications at an unchanged file stamp. This policy never makes a head
 clean: its parser/verification still has to prove one version across every byte.
 No mount enumeration, path lookup, subprocess or import-time I/O is performed.
 """
