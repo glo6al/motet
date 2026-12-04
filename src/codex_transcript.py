@@ -46,8 +46,18 @@ def context_parts(kinds, content_metadata):
     """Every part is a known context kind with exactly its expected provenance."""
     return (type(kinds) is list and type(content_metadata) is list and bool(kinds)
             and len(kinds) == len(content_metadata)
-            and all(type(kind) is str and kind in CONTEXT_KINDS and detail == {'provenance': CONTEXT_KINDS[kind]}
+            and all(type(kind) is str and kind in CONTEXT_KINDS
+                    and _exactly(detail, {'provenance': CONTEXT_KINDS[kind]})
                     for kind, detail in zip(kinds, content_metadata)))
+
+
+def _exactly(value, expected):
+    """Equal with the same types throughout, so 0 never stands in for False."""
+    if type(value) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return set(value) == set(expected) and all(_exactly(value[k], expected[k]) for k in expected)
+    return value == expected
 
 
 def _history_only(metadata):

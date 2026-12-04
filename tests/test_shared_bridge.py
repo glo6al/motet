@@ -209,7 +209,39 @@ class SharedTests(unittest.TestCase):
         result = self.answered_with(paginated)
         self.assertEqual((result['reply'], result['error']), ('Answer.', ''))
 
-    def test_anything_short_of_codexs_exact_context_note_still_withholds(self):
+    def test_a_real_note_then_typing_in_the_same_turn_still_withholds(self):
+        rid = uid()
+        self.send(rid=rid)
+        self.tick()
+        row = self.row(rid)
+        turn = uid()
+        self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': turn})
+        with open(row['path'], 'ab') as f:
+            f.write(json.dumps(self.context_note(turn)).encode() + b'\n')
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user', 'content': [{'text': row['envelope']}]})
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user',
+                                                   'content': [{'text': 'Fictional words typed during the turn.'}]})
+        self.append(row['path'], 'event_msg', {'type': 'task_complete', 'turn_id': turn,
+                                               'last_agent_message': 'WATCH_REPLY ' + row['request_id'] + '\nAnswer.'})
+        for _ in range(3):
+            self.tick()
+        result = self.bridge.result(rid)
+        self.assertEqual(result['reply'], '')
+        self.assertIn('withheld', result['error'].lower())
+
+    def test_codexs_agents_md_note_also_keeps_the_reply(self):
+        def agents_md(turn):
+            record = self.context_note(turn)
+            nested = record['payload']['internal_chat_message_metadata_passthrough']
+            record['payload']['content'] = [{'type': 'input_text', 'text': '# Fictional project instructions'}]
+            nested.update(content_item_kinds=['agents_md.instructions'],
+                          content_item_metadata=[{'provenance': {'type': 'agents_md'}}])
+            return record
+        result = self.answered_with(agents_md)
+        self.assertEqual((result['reply'], result['error']), ('Answer.', ''))
+
+    def near_miss_notes(self):
+        """Records that look like Codex's note but aren't exactly it. Each must still withhold the reply."""
         def changed(edit):
             def make(turn):
                 record = self.context_note(turn)
@@ -232,15 +264,29 @@ class SharedTests(unittest.TestCase):
             'a second, typed part': changed(lambda r, p, n: (p['content'].append(typed),
                                                              n['content_item_kinds'].append('user.text'),
                                                              n['content_item_metadata'].append({'provenance': {'type': 'user'}}))),
+            'zero standing in for false': changed(lambda r, p, n: n.update(
+                content_item_metadata=[{'provenance': {'type': 'harness', 'hook': 0}}])),
             'mismatched lengths': changed(lambda r, p, n: n['content_item_metadata'].append(
                 {'provenance': {'type': 'harness', 'hook': False}})),
             'an empty note': changed(lambda r, p, n: p.update(content=[{'type': 'input_text', 'text': ''}])),
         }
+        return cases
+
+    def check_withheld(self, cases):
         for label, make in cases.items():
             with self.subTest(label):
                 result = self.answered_with(make)
                 self.assertEqual(result['reply'], '')
                 self.assertIn('withheld', result['error'].lower())
+
+    # Split in two so each test stays under the shared send-rate limit.
+    def test_near_miss_notes_still_withhold_part_1(self):
+        self.check_withheld(dict(list(self.near_miss_notes().items())[:6]))
+
+    def test_near_miss_notes_still_withhold_part_2(self):
+        rest = dict(list(self.near_miss_notes().items())[6:])
+        self.assertEqual(len(rest), 5)
+        self.check_withheld(rest)
 
     def test_shared_clients_cross_project_reply_and_private_owner_view(self):
         result = self.send(sender='An unverified name')
