@@ -128,6 +128,46 @@ class KeyTests(Fixture, unittest.TestCase):
         self.assertEqual((directory / 'header').read_text(), 'X-Live-Room-Key: ' + hook.decode() + '\n')
         self.assertFalse(list(directory.glob('.motet-*-*')))
 
+    def test_windows_upgrade_accepts_old_inherited_page_pass(self):
+        directory = Path(server.key_directory())
+        original = b'fictional-old-page-pass-0123456789\n'
+        fd, temporary = tempfile.mkstemp(dir=str(directory))
+        with os.fdopen(fd, 'wb') as stream: stream.write(original)
+        os.replace(temporary, directory / 'key')
+        real = server.private_storage.open_private_file
+        def checked(path, **kwargs):
+            self.assertNotEqual(Path(path).name, 'key', 'Old Windows page pass must not need a private access list')
+            return real(path, **kwargs)
+        load = server.load_key
+        def windows_load():
+            with patch.object(server, 'WIN', True): return load()
+        with patch.object(server, 'load_key', windows_load), patch.object(server.private_storage, 'open_private_file', checked):
+            listener, lock = server.prepare_server()
+            listener.server_close(); server.private_storage.close_lock(lock)
+        self.assertEqual((directory / 'key').read_bytes(), original)
+        self.assertEqual(server.KEY, original.decode().strip())
+
+    def test_cleanup_keeps_self_init_folder_and_unrelated_files(self):
+        directory = Path(server.key_directory())
+        leftover = directory / '.motet-self-init-abc123'; leftover.mkdir()
+        (leftover / 'keep').write_text('fictional unfinished init')
+        unrelated = directory / '.motet-other-temp'; unrelated.write_text('keep')
+        matching_folder = directory / '.motet-header-folder'; matching_folder.mkdir()
+        for prefix in ('.motet-key-', '.motet-hook-key-', '.motet-header-'):
+            (directory / (prefix + 'stale')).write_text('partial')
+        server.load_key()
+        self.assertEqual((leftover / 'keep').read_text(), 'fictional unfinished init')
+        self.assertEqual(unrelated.read_text(), 'keep')
+        self.assertTrue(matching_folder.is_dir())
+        for prefix in ('.motet-key-', '.motet-hook-key-', '.motet-header-'):
+            self.assertFalse((directory / (prefix + 'stale')).exists())
+
+    def test_startup_refusals_have_plain_messages(self):
+        for error in (OSError('Another Motet is running'), OSError('Port is busy'), ValueError('Invalid page pass')):
+            with self.subTest(error=str(error)), patch.object(server, 'prepare_server', side_effect=error):
+                with self.assertRaises(SystemExit) as refusal: server.start_server()
+                self.assertIn(str(error), str(refusal.exception))
+
     def test_private_creators_are_used_for_every_published_file(self):
         real = server.private_storage.create_private_temp
         with patch.object(server.private_storage, 'create_private_temp', wraps=real) as create:
@@ -149,7 +189,7 @@ class KeyTests(Fixture, unittest.TestCase):
             busy.bind(('127.0.0.1', 0)); busy.listen()
             with patch.object(server, 'PORT', busy.getsockname()[1]):
                 with patch.object(server, 'load_key', wraps=server.load_key) as load:
-                    with self.assertRaises(OSError): server.prepare_server()
+                    with self.assertRaisesRegex(OSError, 'Port .* is unavailable'): server.prepare_server()
                     load.assert_not_called()
         self.assertEqual(self.files(), before)
 
@@ -158,7 +198,7 @@ class KeyTests(Fixture, unittest.TestCase):
         try:
             before = self.files()
             with patch.object(server, 'load_key', wraps=server.load_key) as load:
-                with self.assertRaises(OSError): server.prepare_server()
+                with self.assertRaisesRegex(OSError, 'Another Motet is running'): server.prepare_server()
                 load.assert_not_called()
             self.assertEqual(self.files(), before)
         finally:
@@ -218,6 +258,7 @@ class HookHTTPTests(Fixture, unittest.TestCase):
                 continue
             for old in (True, False):
                 with self.subTest(form=form, old=old):
+                    server.HOOKED.clear(); server.AGENTS.clear()
                     header.write_bytes(('X-Live-Room-Key: ' + self.room + '\n').encode() if old else published)
                     env = {**os.environ, 'HOME': str(self.home), 'USERPROFILE': str(self.home)}
                     def command(mode):

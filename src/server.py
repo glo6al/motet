@@ -386,19 +386,41 @@ def load_key():
     """Load stable page and hook passes and publish the hooks' private header.
 
     Only lstat proving a name absent permits creation. Existing unreadable,
-    nonprivate or malformed keys abort without repairing or replacing them.
+    malformed passes abort without replacing them. POSIX passes and the Windows
+    hook pass also need private permissions; the old Windows page pass does not.
     Production calls this only after taking motet.lock and binding its listener.
     """
     global HOOK_KEY
     directory = key_directory()
 
     def read(name):
+        import stat
         path = os.path.join(directory, name)
         try:
-            os.lstat(path)
+            before = os.lstat(path)
         except FileNotFoundError:
             return None
-        fd, info = private_storage.open_private_file(path, single_link=True)
+        if WIN and name == 'key':
+            # Older Windows page passes inherit the folder's access list.
+            # Keep that rule; only newly created files need a private access list.
+            def regular(info):
+                return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and not getattr(info, 'st_file_attributes', 0) & 0x400)
+            if not regular(before):
+                raise OSError('The page pass is not a regular file with one name')
+            fd = os.open(path, os.O_RDONLY | BINARY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                info = os.fstat(fd)
+                after = os.lstat(path)
+                if (not regular(info) or not regular(after)
+                        or (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)
+                        or (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino)):
+                    raise OSError('The page pass changed while opening it')
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            fd, info = private_storage.open_private_file(path, single_link=True)
         try:
             raw = os.read(fd, 401)
             value = raw.decode('ascii').strip()
@@ -431,8 +453,14 @@ def load_key():
 
     # Validate every existing key before publishing anything at all.
     room, hook = read('key'), read('hook-key')
-    for temporary in glob.glob(os.path.join(directory, '.motet-*-*')):
-        os.unlink(temporary)
+    import stat
+    for prefix in ('.motet-key-', '.motet-hook-key-', '.motet-header-'):
+        for temporary in glob.glob(os.path.join(directory, prefix + '*')):
+            try:
+                if stat.S_ISREG(os.lstat(temporary).st_mode):
+                    os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     if room is None:
         room = secrets.token_urlsafe(32)
         publish('key', room)
@@ -458,7 +486,12 @@ def prepare_server():
     try:
         if not private_storage.try_lock(lock):
             raise OSError('Another Motet is running; stop it before starting this build')
-        listener = Server(('127.0.0.1', PORT), H)
+        try:
+            listener = Server(('127.0.0.1', PORT), H)
+        except OSError:
+            raise OSError('Port %d is unavailable. Another Motet may be running. '
+                          'Windows can hold a port for a minute or two after a stop; '
+                          'try again shortly, or set PORT.' % PORT) from None
         KEY = load_key()
         return listener, lock
     except BaseException:
@@ -466,6 +499,13 @@ def prepare_server():
             listener.server_close()
         private_storage.close_lock(lock)
         raise
+
+
+def start_server():
+    try:
+        return prepare_server()
+    except (OSError, ValueError) as error:
+        raise SystemExit('Motet could not start: %s' % error) from None
 
 
 HOOK_KEY = ''                  # set only while publishing startup keys
@@ -8247,7 +8287,7 @@ def start_new_chat():
 
 
 if __name__ == '__main__':
-    srv, motet_lock = prepare_server()
+    srv, motet_lock = start_server()
     from dictation_proxy import from_environment as dictation_from_environment
     DICTATION_PROXY = dictation_from_environment(HOME, PORT)
     CLAUDE_MANAGED, CLAUDE_MANAGED_FAILED = start_managed_claude()
