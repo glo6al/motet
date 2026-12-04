@@ -1391,14 +1391,24 @@ class PinnedClaudeTests(unittest.TestCase):
         self.live[aid] = dict(capability='reachable', reason='', supported_transport='claude_mod',
                               mod_enrollment=uid(), project=self.root)
         directory = self.directory()  # production defaults: 2 MiB and 50 ms
+        self.assertEqual(directory.max_bytes, 2 * mib)
+        self.assertEqual(directory.max_scan_seconds, .05)
         listed = self.complete(directory, maximum=1000)
         self.assertTrue(listed['directory']['complete'])
         selected = next(row for row in listed['agents'] if row['agent_id'] == aid)
         self.assertEqual(selected['capability'], 'reachable')
         # Append during inventory, after the first selected metadata read. No
         # parser implementation is patched, so warming/reusing proofs can fix it.
-        scandir = d.os.scandir
-        appended = []
+        scandir, read = d.os.scandir, d.os.read
+        sibling_tokens = {(os.stat(p).st_dev, os.stat(p).st_ino) for p in paths[1:]}
+        appended, head_bytes = [], [0]
+
+        def counted_head_read(fd, amount):
+            current = os.fstat(fd)
+            raw = read(fd, amount)
+            if (current.st_dev, current.st_ino) in sibling_tokens:
+                head_bytes[0] += len(raw)
+            return raw
 
         @contextmanager
         def append_target(directory_path):
@@ -1410,12 +1420,94 @@ class PinnedClaudeTests(unittest.TestCase):
                 yield items
 
         with patch.object(d.time, 'monotonic', return_value=0), \
-                patch.object(d.os, 'scandir', append_target):
+                patch.object(d.os, 'scandir', append_target), \
+                patch.object(d.os, 'read', counted_head_read):
             target = directory.resolve(aid, selected['identity_revision'])
+        # The implementation must scope the first-success optimization to its
+        # supported filesystem policy; other platforms get a fallback contract.
+        # Raising or ignoring the byte budget cannot satisfy this contract.
+        self.assertLessEqual(head_bytes[0], directory.max_bytes)
         self.assertEqual(appended, [True])
         self.assertEqual(target['agent_id'], aid)
         self.assertEqual(target['identity_revision'], selected['identity_revision'])
         self.assertEqual(target['identity']['path'], paths[0])
+
+    def test_same_size_rewrite_between_discovery_head_passes_never_admits_pin(self):
+        """A final-chunk stamp cannot vouch for earlier buffered head bytes (r1 H1)."""
+        aid, path, revision = self.selected()
+        native = '50000000-0000-4000-8000-000000000005'
+        sibling = os.path.join(os.path.dirname(path), native + '.jsonl')
+        boundary = dict(type='user', subtype='compact_boundary', parentUuid=None,
+                        sessionId=native, uuid='60000000-0000-4000-8000-000000000006')
+
+        def first_record(kind):
+            record = dict(boundary, type=kind, padding='')
+            # Equal byte lengths, including when user becomes system.
+            record['padding'] = 'x' * (3 * 1024 * 1024 - len(json.dumps(record).encode()) - 1)
+            return (json.dumps(record) + '\n').encode()
+
+        original, replacement = first_record('user'), first_record('system')
+        self.assertEqual(len(original), len(replacement))
+        with open(sibling, 'wb') as source:
+            source.write(original)
+            source.write((json.dumps({'type': 'user', 'sessionId': native, 'cwd': self.root,
+                                      'isCompactSummary': True,
+                                      'message': {'content': 'read the full transcript at: ' + path}}) + '\n').encode())
+        before = os.stat(sibling)
+        directory = self.directory()
+        advance = directory.continuations.advance
+        rewrites = []
+
+        def rewrite_after_partial(filename, ident, budget, more):
+            remaining = advance(filename, ident, budget, more)
+            if filename == sibling and not rewrites and directory.continuations.proof(filename) is None:
+                self.assertGreater(budget - remaining, 0, 'Old head bytes must precede the rewrite')
+                with open(sibling, 'r+b') as source:
+                    source.write(replacement)
+                after = os.stat(sibling)
+                self.assertEqual((after.st_dev, after.st_ino, after.st_size),
+                                 (before.st_dev, before.st_ino, before.st_size))
+                rewrites.append(True)
+            return remaining
+
+        with patch.object(directory.continuations, 'advance', rewrite_after_partial):
+            self.complete(directory, maximum=1000)
+        self.assertEqual(rewrites, [True])
+        # On dev, the discovery parser can still classify the mixed head as none;
+        # its private pin parser defers/rechecks instead. Reusing that dirty none
+        # as a clean stamp in the proposed fix would incorrectly allow this send.
+        with patch.object(d.time, 'monotonic', return_value=0):
+            with self.assertRaises(d.DirectoryError):
+                directory.resolve(aid, revision)
+
+    def test_growing_large_sibling_defers_until_its_version_stabilizes(self):
+        """Document the accepted active-sibling limit, distinct from a slow start (r1 M2/M4)."""
+        aid, path, revision = self.selected()
+        native = '70000000-0000-4000-8000-000000000007'
+        sibling = os.path.join(os.path.dirname(path), native + '.jsonl')
+        self.append(sibling, {'type': 'file-history-snapshot', 'data': 'x' * (3 * 1024 * 1024)})
+        self.append(sibling, {'type': 'user', 'sessionId': native, 'cwd': self.root,
+                              'message': {'content': 'Fictional opening.'}})
+        directory = self.directory()
+        self.complete(directory, maximum=1000)
+        with patch.object(d.time, 'monotonic', return_value=0):
+            for _ in range(3):
+                self.append(sibling, {'type': 'assistant', 'sessionId': native,
+                                      'message': {'content': 'Fictional active sibling.'}})
+                with self.assertRaises(d.ContinuationCheckDeferred):
+                    directory.resolve(aid, revision)
+            # This bounded diagnostic has no sleeps or transport retries. Once
+            # the sibling is stable, parser/verification work must still progress.
+            for _ in range(12):
+                try:
+                    target = directory.resolve(aid, revision)
+                    break
+                except d.ContinuationCheckDeferred:
+                    pass
+            else:
+                self.fail('Stable sibling did not make bounded progress')
+        self.assertEqual(target['agent_id'], aid)
+        self.assertEqual(target['identity_revision'], revision)
 
     def test_final_proof_and_published_continuation_are_mandatory(self):
         aid,path,revision=self.selected();directory=self.directory();self.covered(directory)
