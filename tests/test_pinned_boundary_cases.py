@@ -314,6 +314,44 @@ class BoundaryTests(unittest.TestCase):
         finally:
             restore()
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX folder replacement; Windows holds prevent the swap')
+    def test_folder_replaced_after_final_inventory_with_moved_target_and_successor(self):
+        aid, target, revision = self.selected()
+        self.sibling(target, '60000000-0000-4000-8000-000000000006')
+        directory = self.directory(); self.complete(directory)
+        folder, backup = os.path.dirname(target), os.path.dirname(target) + '.held'
+        target_info = os.stat(target)
+        target_identity = target_info.st_dev, target_info.st_ino
+        native = '90000000-0000-4000-8000-000000000009'
+        iter_names, passes, replaced = d.private_storage.NoLinkFolder.iter_names, [], []
+
+        @contextmanager
+        def inventory(held):
+            with iter_names(held) as names:
+                yield names
+            if held.path == folder:
+                passes.append(True)
+                if len(passes) == 2:
+                    # Keep the replacement in place through the final path
+                    # check. The held inventory cannot see its successor.
+                    os.rename(folder, backup)
+                    os.mkdir(folder)
+                    os.rename(os.path.join(backup, os.path.basename(target)), target)
+                    Path(folder, native + '.jsonl').write_bytes(
+                        self.successor_bytes('', native, target))
+                    replaced.append(True)
+
+        with patch.object(d.private_storage.NoLinkFolder, 'iter_names', inventory), \
+                patch.object(d.time, 'monotonic', return_value=0):
+            with self.assertRaises(d.ContinuationCheckDeferred) as caught:
+                directory.resolve(aid, revision)
+        self.assertEqual(passes, [True, True])
+        self.assertEqual(replaced, [True])
+        current = os.stat(target)
+        self.assertEqual((current.st_dev, current.st_ino), target_identity)
+        self.assertTrue(Path(folder, native + '.jsonl').is_file())
+        self.assertEqual(caught.exception.reason_code, 'inventory_changed')
+
     def test_cached_head_openers_do_not_keep_a_closed_folder_hold(self):
         aid, target, revision = self.selected()
         sibling = self.sibling(target, '70000000-0000-4000-8000-000000000007')
