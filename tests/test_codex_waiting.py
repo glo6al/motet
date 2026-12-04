@@ -192,10 +192,25 @@ class WaitingTests(unittest.TestCase):
         os.utime(recently_written['identity']['path'], None)      # an old record, but the file was just written
         self.assertEqual(self.refused(recently_written).status, 409)
         self.directory.status = lambda: {'complete': False}
-        self.assertEqual(self.refused(self.cedar).status, 409)
+        warming = self.refused(self.cedar)
+        self.assertEqual((warming.status, str(warming)), (409, 'Motet is still finding chats, so nothing was sent to '
+                                                               'Cedar. Retry the same selection in a few minutes.'))
         self.store.room_quiet = None
         self.directory.status = lambda: {'complete': True}
-        self.assertEqual(self.refused(self.cedar).status, 409)
+        unwarmed = self.refused(self.cedar)
+        self.assertEqual((unwarmed.status, str(unwarmed)),
+                         (409, 'The selected chat is unavailable or changed. List agents again.'))
+
+    def test_a_codex_chat_not_found_yet_while_discovery_runs_says_so_without_a_name(self):
+        def missing(ident, revision, require_reachable=True):
+            raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
+        self.directory.resolve = missing
+        self.directory.status = lambda: {'complete': False}
+        refusal = self.refused()
+        self.assertEqual((refusal.status, str(refusal)), (409, 'Motet is still finding chats, so nothing was sent to '
+                                                               'the selected chat. Retry the same selection in a few minutes.'))
+        self.directory.status = lambda: (_ for _ in ()).throw(RuntimeError('fictional status failure'))
+        self.assertEqual(str(self.refused()), 'The selected chat is unavailable or changed. List agents again.')
 
     def test_dispatch_repeats_the_quiet_check(self):
         cid, row = self.admitted()

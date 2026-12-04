@@ -948,7 +948,9 @@ class SharedBridge:
                 raise PeerError(error.status, str(error)) from None
             # Only a Codex chat refused this way is looked at again, for the quiet path alone; anything that
             # isn't quiet-eligible keeps today's refusal exactly.
-            refusal = PeerError(getattr(error, 'status', 409), 'The selected chat is unavailable or changed. List agents again.')
+            status = getattr(error, 'status', 409)
+            refusal = PeerError(status, 'The selected chat is unavailable or changed. List agents again.')
+            relaxed = None
             if quiet:
                 try:
                     relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
@@ -961,10 +963,23 @@ class SharedBridge:
                     evidence = self._quiet_evidence(relaxed)
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
+            if agent_id.startswith('x:') and self._discovery_incomplete():
+                # Until discovery completes (for example, minutes after a restart) a Codex chat can't be proven
+                # quiet or current: name that cause instead of the generic sentence. Nothing else changes.
+                name = relaxed.get('name') if isinstance(relaxed, dict) else None
+                subject = name if isinstance(name, str) and name else 'the selected chat'
+                refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}. '
+                                            'Retry the same selection in a few minutes.')
             raise refusal from None
         if target.get('capability') != 'reachable':
             raise PeerError(409, 'The selected chat does not have verified transport readiness.')
         return target
+
+    def _discovery_incomplete(self):
+        try:
+            return self.directory.status().get('complete') is not True
+        except Exception:
+            return False
 
     def _quiet_evidence(self, target):
         """Positive evidence that a Codex chat is quiet, or None. Discovery must be complete, and the freshly pinned,
