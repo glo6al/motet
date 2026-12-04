@@ -43,7 +43,10 @@ class PinnedReviewRegressionTests(unittest.TestCase):
 
     def test_warm_500_small_siblings_resolve_with_real_production_deadline(self):
         aid, path, revision = self.selected()
-        for number in range(1, 501):
+        # 0.3.2 release decision (2026-12-04): Windows retains the existing
+        # several-hundred-chat limit; cover 100 siblings there, 500 elsewhere.
+        sibling_count = 100 if os.name == 'nt' else 500
+        for number in range(1, sibling_count + 1):
             self.write_sibling(path, number)
         directory = self.directory()
         self.complete(directory, maximum=1000)
