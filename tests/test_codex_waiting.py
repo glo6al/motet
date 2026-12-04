@@ -191,20 +191,34 @@ class WaitingTests(unittest.TestCase):
         recently_written = self.quiet_target('Touched')
         os.utime(recently_written['identity']['path'], None)      # an old record, but the file was just written
         self.assertEqual(self.refused(recently_written).status, 409)
-        self.directory.status = lambda: {'complete': False}
+        self.directory.status = lambda: {'complete': False, 'reasons': [d._WALK_PENDING]}
         warming = self.refused(self.cedar)
-        self.assertEqual((warming.status, str(warming)), (409, 'Motet is still finding chats, so nothing was sent to '
-                                                               'Cedar. Retry the same selection in a few minutes.'))
+        self.assertEqual((warming.status, str(warming)), (409, 'Motet is still finding chats, so nothing was sent to Cedar.'))
         self.store.room_quiet = None
         self.directory.status = lambda: {'complete': True}
         unwarmed = self.refused(self.cedar)
         self.assertEqual((unwarmed.status, str(unwarmed)),
                          (409, 'The selected chat is unavailable or changed. List agents again.'))
 
-    def test_retry_advice_only_while_the_same_quiet_selection_still_matches(self):
+    def test_still_finding_chats_only_while_discovery_works_and_the_same_quiet_selection_matches(self):
         generic = 'The selected chat is unavailable or changed. List agents again.'
-        self.directory.status = lambda: {'complete': False}
-        # A stale selection (for example, a replaced log) keeps "List agents again", even while discovery runs.
+        working = {'complete': False, 'reasons': [d._WALK_PENDING]}
+        # A discovery gap that waiting won't close keeps the generic sentence.
+        self.directory.status = lambda: {'complete': False, 'reasons': ['Some chat metadata could not be verified.']}
+        self.assertEqual(str(self.refused()), generic)
+        self.directory.status = lambda: {'complete': False, 'reasons': []}
+        self.assertEqual(str(self.refused()), generic)
+        # A status that can't be read keeps the generic sentence, whichever read fails.
+        reads = iter([working])
+        def flaky():
+            try:
+                return next(reads)
+            except StopIteration:
+                raise RuntimeError('fictional status failure') from None
+        self.directory.status = flaky
+        self.assertEqual(str(self.refused()), generic)
+        self.directory.status = lambda: working
+        # A stale selection (for example, a replaced log) keeps "List agents again", even while discovery works.
         strict = self.resolve_like_the_directory
         def changed(ident, revision, require_reachable=True):
             raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
@@ -214,9 +228,8 @@ class WaitingTests(unittest.TestCase):
         # A name that can't be sent as text is left out.
         odd = dict(self.quiet_target('Odd'), name='Odd\ud800')
         self.directory.targets[odd['agent_id']] = odd
-        self.assertEqual(str(self.refused(odd)), 'Motet is still finding chats, so nothing was sent to the selected '
-                                                 'chat. Retry the same selection in a few minutes.')
-        # After admission (the worker's re-check) the sentence never advises a retry: the request is already stored.
+        self.assertEqual(str(self.refused(odd)), 'Motet is still finding chats, so nothing was sent to the selected chat.')
+        # The worker's re-check after admission keeps the generic sentence: the request is already stored.
         with self.assertRaises(p.PeerError) as caught:
             self.store.shared._resolve(self.cedar['agent_id'], self.cedar['identity_revision'], quiet=True)
         self.assertEqual(str(caught.exception), generic)

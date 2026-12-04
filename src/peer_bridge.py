@@ -963,25 +963,28 @@ class SharedBridge:
                     evidence = self._quiet_evidence(relaxed)
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
-                    if admission and self._discovery_incomplete():
-                        # The same selection still matches, and only incomplete discovery (for example, minutes
-                        # after a restart) stops the quiet proof: retrying it later is true advice. Wording only.
+                    if admission and self._discovery_in_progress():
+                        # The same selection still matches and discovery is still working (for example, minutes
+                        # after a restart): state that fact, as for Claude chats. Wording only; no retry promise.
                         name = relaxed.get('name')
                         try:
                             safe = isinstance(name, str) and name and bool(name.encode('utf-8'))
                         except UnicodeError:
                             safe = False
                         subject = name if safe else 'the selected chat'
-                        refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}. '
-                                                    'Retry the same selection in a few minutes.')
+                        refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}.')
             raise refusal from None
         if target.get('capability') != 'reachable':
             raise PeerError(409, 'The selected chat does not have verified transport readiness.')
         return target
 
-    def _discovery_incomplete(self):
+    def _discovery_in_progress(self):
+        """Discovery is incomplete only because it is still working: the directory's own test, never a gap."""
+        import chat_directory
         try:
-            return self.directory.status().get('complete') is not True
+            status = self.directory.status()
+            return (status.get('complete') is not True
+                    and chat_directory.name_discovery_refusal(status) == chat_directory.DISCOVERY_PENDING)
         except Exception:
             return False
 
