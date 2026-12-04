@@ -201,16 +201,25 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual((unwarmed.status, str(unwarmed)),
                          (409, 'The selected chat is unavailable or changed. List agents again.'))
 
-    def test_a_codex_chat_not_found_yet_while_discovery_runs_says_so_without_a_name(self):
-        def missing(ident, revision, require_reachable=True):
-            raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
-        self.directory.resolve = missing
+    def test_retry_advice_only_while_the_same_quiet_selection_still_matches(self):
+        generic = 'The selected chat is unavailable or changed. List agents again.'
         self.directory.status = lambda: {'complete': False}
-        refusal = self.refused()
-        self.assertEqual((refusal.status, str(refusal)), (409, 'Motet is still finding chats, so nothing was sent to '
-                                                               'the selected chat. Retry the same selection in a few minutes.'))
-        self.directory.status = lambda: (_ for _ in ()).throw(RuntimeError('fictional status failure'))
-        self.assertEqual(str(self.refused()), 'The selected chat is unavailable or changed. List agents again.')
+        # A stale selection (for example, a replaced log) keeps "List agents again", even while discovery runs.
+        strict = self.resolve_like_the_directory
+        def changed(ident, revision, require_reachable=True):
+            raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
+        self.directory.resolve = changed
+        self.assertEqual(str(self.refused()), generic)
+        self.directory.resolve = strict
+        # A name that can't be sent as text is left out.
+        odd = dict(self.quiet_target('Odd'), name='Odd\ud800')
+        self.directory.targets[odd['agent_id']] = odd
+        self.assertEqual(str(self.refused(odd)), 'Motet is still finding chats, so nothing was sent to the selected '
+                                                 'chat. Retry the same selection in a few minutes.')
+        # After admission (the worker's re-check) the sentence never advises a retry: the request is already stored.
+        with self.assertRaises(p.PeerError) as caught:
+            self.store.shared._resolve(self.cedar['agent_id'], self.cedar['identity_revision'], quiet=True)
+        self.assertEqual(str(caught.exception), generic)
 
     def test_dispatch_repeats_the_quiet_check(self):
         cid, row = self.admitted()

@@ -932,9 +932,10 @@ class SharedBridge:
             raise PeerError(409, 'Source chat metadata is unavailable.')
         return self.directory.resolve(agent_id, revision, require_reachable=False)
 
-    def _resolve(self, agent_id, revision, *, quiet=False):
+    def _resolve(self, agent_id, revision, *, quiet=False, admission=False):
         """A reachable chat, or, with `quiet`, a Codex chat refused only by the outside-room fallback whose freshly
-        pinned rollout proves it has been quiet: its message is queued for the owner to open (codex_quiet)."""
+        pinned rollout proves it has been quiet: its message is queued for the owner to open (codex_quiet).
+        `admission` marks a new send, before anything is stored, the only place a retry advice is true."""
         from chat_directory import ContinuationCheckDeferred
         if self.directory is None:
             raise PeerError(503, 'The chat directory is unavailable.')
@@ -950,7 +951,6 @@ class SharedBridge:
             # isn't quiet-eligible keeps today's refusal exactly.
             status = getattr(error, 'status', 409)
             refusal = PeerError(status, 'The selected chat is unavailable or changed. List agents again.')
-            relaxed = None
             if quiet:
                 try:
                     relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
@@ -963,13 +963,17 @@ class SharedBridge:
                     evidence = self._quiet_evidence(relaxed)
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
-            if agent_id.startswith('x:') and self._discovery_incomplete():
-                # Until discovery completes (for example, minutes after a restart) a Codex chat can't be proven
-                # quiet or current: name that cause instead of the generic sentence. Nothing else changes.
-                name = relaxed.get('name') if isinstance(relaxed, dict) else None
-                subject = name if isinstance(name, str) and name else 'the selected chat'
-                refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}. '
-                                            'Retry the same selection in a few minutes.')
+                    if admission and self._discovery_incomplete():
+                        # The same selection still matches, and only incomplete discovery (for example, minutes
+                        # after a restart) stops the quiet proof: retrying it later is true advice. Wording only.
+                        name = relaxed.get('name')
+                        try:
+                            safe = isinstance(name, str) and name and bool(name.encode('utf-8'))
+                        except UnicodeError:
+                            safe = False
+                        subject = name if safe else 'the selected chat'
+                        refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}. '
+                                                    'Retry the same selection in a few minutes.')
             raise refusal from None
         if target.get('capability') != 'reachable':
             raise PeerError(409, 'The selected chat does not have verified transport readiness.')
@@ -1103,7 +1107,7 @@ class SharedBridge:
                     raise PeerError(409, pinned['reason'].rstrip('.') + ', so nothing was sent.')
                 if cause:
                     raise PeerError(409, claude_mod.readiness_refusal(cause, pinned['name']))
-        target = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
+        target = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'), admission=True)
         transport = self._preflight(target)
         now, tid = time.time(), str(uuid.uuid4())
         envelope = shared_envelope(tid, declared_sender, text, target['provider'], transport.get('transport'))
@@ -1119,7 +1123,7 @@ class SharedBridge:
         if 'codex_quiet' in target:
             row['codex_quiet'] = target['codex_quiet']    # The worker repeats quiet-chat admission before dispatch.
         # Fresh pinned lookup outside SQLite transaction; authorization repeats it.
-        again = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
+        again = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'), admission=True)
         if again['identity'] != target['identity'] or ('codex_quiet' in again) != ('codex_quiet' in target):
             raise PeerError(409, 'The selected chat changed before reservation.')
         with transaction(self.store.db, self.store.lock):
