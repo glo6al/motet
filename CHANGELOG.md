@@ -1,11 +1,15 @@
 # Changelog
 
-## 0.3.1 — Unreleased
+## 0.3.1 — 2026-12-04
 
 - **Stuck deliveries clear themselves.** When Motet can't confirm a bridge message, it releases its hold on that chat by itself 30 minutes after it last saw progress: after the message was sent, after its turn was seen starting, or for a Codex turn after its last transcript write, so a long Codex turn that keeps working keeps its place. Nothing is resent, and a late reply stays in the agent's own chat but is not relayed. Motet's box says when it released a chat. No Terminal command is needed.
 - A refused message now says when the earlier one can be freed, and names only a request ID that `get_reply` can find. The message tool no longer shows the refused message's own ID, which Motet never stored.
 - A hold Motet can't match to one exact request is never released by itself; the bell now names it. The five-minute bell notice for ordinary holds is gone.
-- **Claude plugin 0.6.8.** It tells Motet about replies it has saved but not yet delivered, so Motet waits up to 30 minutes more for them, and it takes new messages again as soon as Motet releases a message it could not confirm, matched to that exact message. Update Motet first, then the plugin, then run `/reload-plugins` in open chats.
+- **Chats reconnect by themselves.** After a Motet restart or `/reload-plugins`, a Claude chat that was connected reconnects without needing a new turn, even while it's in the background. `/watch-status` says whether the connection was seen, restored or not found.
+- **A message waiting for a Codex chat.** Codex holds a message for a chat it hasn't loaded since it started until that chat is opened. Motet now accepts such a message and, a minute after Codex accepts it, its box shows "‹Name› has a message waiting" with **Open** and **Dismiss**. Open brings Codex forward on that chat, which runs the message once; Dismiss frees the chat for other senders, and nothing is resent. Motet never opens a chat by itself. An unopened message is freed 24 hours after Codex accepted it. After Dismiss or that release, Codex still holds the message and runs it if the chat is opened later.
+- **Plain refusals.** When a message can't be sent, the sender sees one sentence with the real cause, such as "Larch isn't connected to Motet, so nothing was sent and you can retry the same selection later." or that Motet is still finding chats, and only a request ID that `get_reply` can find.
+- **Claude plugin 0.6.9.** It tells Motet about replies it has saved but not yet delivered, so Motet waits up to 30 minutes more for them, and it takes new messages again as soon as Motet releases a message it could not confirm, matched to that exact message. It also restores its connection after a restart or reload. Update Motet first, then the plugin, then run `/reload-plugins` in open chats.
+- Known limit: with a long chat history, Motet can take several minutes after a restart to find every chat. Until then, a message to a quiet Codex chat is refused with "Motet is still finding chats", and can be retried.
 
 ## 0.3.0 — 2026-12-02
 
