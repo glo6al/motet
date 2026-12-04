@@ -208,7 +208,9 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(str(self.refused()), generic)
         self.directory.status = lambda: {'complete': False, 'reasons': []}
         self.assertEqual(str(self.refused()), generic)
-        # A status that can't be read keeps the generic sentence, whichever read fails.
+        self.directory.status = lambda: {'complete': False, 'reasons': [d._WALK_PENDING, 'Some chat metadata could not be verified.']}
+        self.assertEqual(str(self.refused()), generic)           # a gap during active discovery: still generic
+        # A status that can't be read for this decision keeps the generic sentence.
         reads = iter([working])
         def flaky():
             try:
