@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — 2026-12-04
+
+- **Agents can no longer act as you through Motet.** Motet's agent hooks now have their own pass, which works only for reporting what they are doing and for passing permission prompts to you; it cannot answer them. They no longer carry the key your Motet page uses. Sending, steering, approving, stopping, deleting and changing settings in Motet now need your page or your own command-line tools.
+  - Installed hooks keep working, with no reinstall, and open tabs don't need unlocking again.
+  - Agent-to-agent messages keep their own separate credentials and work as before.
+  - Programs running as your own user account could still read Motet's key files directly. This change stops the routine path, not deliberate misuse.
+- **If Motet is already running or its port is busy, it says so plainly,** instead of showing a raw error.
+- **Messages to Claude chats with long histories get through again.** In 0.3.1, a message to a Claude chat whose project folder held large transcripts could be refused with "Motet is still finding chats" even after Motet had finished finding chats. Motet now reuses what it has already verified about neighbouring transcripts instead of re-reading them before every send. It still never delivers to a chat that has moved on to a newer conversation, a namesake or a replaced transcript. If a neighbouring chat's history really can't be read, the message is refused and says so.
+- Known limit: on Windows, a project folder with several hundred Claude chats may still sometimes get "Motet is still finding chats", as in 0.3.1. Folders of everyday size aren't affected. Mac and Linux handle large folders.
+
 ## 0.3.1 — 2026-12-04
 
 - **Stuck deliveries clear themselves.** When Motet can't confirm a bridge message, it releases its hold on that chat by itself 30 minutes after it last saw progress: after the message was sent, after its turn was seen starting, or for a Codex turn after its last transcript write, so a long Codex turn that keeps working keeps its place. Nothing is resent, and a late reply stays in the agent's own chat but is not relayed. Motet's box says when it released a chat. No Terminal command is needed.
