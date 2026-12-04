@@ -33,7 +33,9 @@ import errno
 import os
 import secrets
 import stat
+import sys
 import tempfile
+from typing import NamedTuple
 
 WIN = os.name == 'nt'
 REPARSE_POINT = 0x400          # FILE_ATTRIBUTE_REPARSE_POINT: links, junctions, mount points, and other reparse data
@@ -1131,6 +1133,121 @@ def _win_open_checked(parent, name, directory, subject, single_link=False, priva
     return _win_checked(handle, directory, subject, single_link, private)
 
 
+class _OpenStat(NamedTuple):
+    """The descriptor fields needed by a continuation proof, without float times."""
+    st_mode: int
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    st_ctime_ns: int
+    st_nlink: int
+
+
+class _WinBasicInfo(ctypes.Structure):
+    _fields_ = [('creation', ctypes.c_int64), ('access', ctypes.c_int64),
+                ('write', ctypes.c_int64), ('change', ctypes.c_int64),
+                ('attributes', ctypes.c_uint32)]
+
+
+class _WinFileIdInfo(ctypes.Structure):
+    _fields_ = [('volume', ctypes.c_uint64), ('identifier', ctypes.c_ubyte * 16)]
+
+
+def _windows_fstat_schema():
+    """Only reuse records for runtime layouts checked against CPython sources.
+
+    See Python/fileutils.c, _Py_fstat_noraise and _Py_attribute_data_to_stat,
+    in CPython 3.9–3.15. Unknown implementations/versions use their own fstat.
+    """
+    if sys.implementation.name != 'cpython' or sys.version_info[0] != 3:
+        return None
+    minor = sys.version_info[1]
+    if 9 <= minor <= 11:
+        return 'legacy'
+    if 12 <= minor <= 15:
+        return 'extended'
+    return None
+
+
+def _win_stat_record(info, basic=None, file_id=None):
+    """Convert already-read Win32 records to CPython's descriptor stat fields.
+
+    Descriptor ctime is ChangeTime on CPython 3.12+, unlike its path-stat
+    compatibility value. Preserve the full 64-bit volume and 128-bit file ID.
+    The caller selects the verified runtime layout; this does no I/O.
+    """
+    if (basic is None) != (file_id is None):
+        raise ValueError('incomplete Windows descriptor stat records')
+    mode = stat.S_IFREG | (0o444 if info.attributes & 1 else 0o666)
+    if info.attributes & DIRECTORY:
+        mode = stat.S_IFDIR | 0o111 | (mode & 0o777)
+    inode = (int(info.index_high) << 32) | int(info.index_low)
+    volume = int(info.volume)
+    epoch = 116444736000000000
+    if basic is not None:
+        volume = int(file_id.volume)
+        inode = int.from_bytes(bytes(file_id.identifier), 'little') or inode
+        written, changed = int(basic.write), int(basic.change)
+    else:
+        written = ctypes.c_int64((int(info.written.high) << 32) | int(info.written.low)).value
+        changed = ctypes.c_int64((int(info.created.high) << 32) | int(info.created.low)).value
+    size = ctypes.c_int64((int(info.size_high) << 32) | int(info.size_low)).value
+    return _OpenStat(mode, volume, inode, size, (written - epoch) * 100,
+                     (changed - epoch) * 100, ctypes.c_int32(info.links).value)
+
+
+def _win_collect_stat(fd, handle, info):
+    """Reuse the checked handle's information without repeating GFIHB/type.
+
+    On any optional-query failure, defer to this runtime's fstat, including
+    its version-specific FileIdInfo fallback/error behavior. Never truncate a
+    modern identity to the older schema to avoid a query.
+    """
+    schema = _windows_fstat_schema()
+    if schema == 'legacy':
+        return _win_stat_record(info)
+    if schema == 'extended':
+        kernel = _win_api()[1]
+        basic, file_id = _WinBasicInfo(), _WinFileIdInfo()
+        try:
+            if (kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)) and
+                    kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(file_id), ctypes.sizeof(file_id))):
+                return _win_stat_record(info, basic, file_id)
+        except (AttributeError, OSError):
+            pass
+    return os.fstat(fd)
+
+
+def _win_open_stat(parent, name, single_link=False):
+    """Open a regular, nonprivate child and retain its checked stat records."""
+    try:
+        handle = _win_child(parent, name, _GENERIC_READ, _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE, False)
+    except OSError as error:
+        status = getattr(error, 'ntstatus', 0)
+        if status in _NT_NOT_FOUND or status == _NT_DELETE_PENDING:
+            raise _missing('file') from None
+        raise _refuse('not_regular' if status in _NT_WRONG_TYPE else 'open', 'file') from None
+    fd = None
+    try:
+        kernel, w, SA, FILEINFO = _win_api()[1:5]
+        info = FILEINFO()
+        if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise _unavailable()
+        _win_kind((info.attributes, info.links, kernel.GetFileType(handle)), False, 'file', single_link)
+        transferred, handle = handle, None
+        # _win_fd takes ownership, including closing the handle on failure.
+        fd = _win_fd(transferred, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        result = _win_collect_stat(fd, transferred, info)
+        return fd, result
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        elif handle is not None:
+            _win_close(handle)
+        raise
+
+
 def _posix_kind(info, directory, subject, single_link=False, private=False):
     if private:
         posix_verdict(info, directory, single_link, subject)
@@ -1239,6 +1356,29 @@ class NoLinkFolder:
             os.close(fd)
             raise
         return fd
+
+    def open_stat(self, name, single_link=False):
+        """Return a regular nonprivate child's read-only descriptor and stat.
+
+        The opened file is checked without following links, through this held
+        folder. No owner, mode or DACL privacy requirement is added. Windows
+        reuses the records from that check while retaining fstat's full stamp.
+        The caller owns and closes the returned descriptor.
+        """
+        self._held()
+        if not _plain_name(name, self._windows):
+            raise _refuse('unavailable', 'file')
+        if self._windows:
+            return _win_open_stat(self._handles[-1], name, single_link)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | _CLOEXEC | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=self._fd)
+        try:
+            info = os.fstat(fd)
+            _posix_kind(info, False, 'file', single_link)
+            return fd, info
+        except BaseException:
+            os.close(fd)
+            raise
 
     def folder(self, name, private=False, listing=False, writable=False, alone=False):
         """The child folder ``name``, held like this one; close it before this one. ``listing`` lets ``names()`` list

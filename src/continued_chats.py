@@ -287,14 +287,20 @@ class Continuations:
             self._verified.pop(path, None)
 
     def proof(self, path):
-        snapshot = self.snapshot(path)
-        if snapshot is None or snapshot.result == 'unknown':
-            return None
-        return snapshot.token, snapshot.offset, snapshot.digest, snapshot.eof
+        """Read immutable proof fields without allocating a full head snapshot."""
+        with self._lock:
+            head = self._heads.get(path)
+            if head is None or head.result in ('pending', 'unknown'):
+                return None
+            return head.token, head.offset, head.digest_bytes(), head.eof
 
     def clean_stamp(self, path):
-        snapshot = self.snapshot(path)
-        return snapshot.clean_stamp if snapshot else None
+        """Read only the cached provenance stamp, including a decided unknown head."""
+        with self._lock:
+            head = self._heads.get(path)
+            if head is None or head.result == 'pending' or head.dirty:
+                return None
+            return head.first_stamp
 
     def verified_stamp(self, path, proof):
         with self._lock:

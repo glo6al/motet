@@ -1080,20 +1080,17 @@ class ChatDirectory:
             folder_identity = folder_info.st_dev, folder_info.st_ino
             active = True
             filesystem_policy = {}
+            parsed_names, validated_paths = {}, {}
 
             def open_sibling(filename):
                 # Open children through the working folder hold, never walking
                 # their ancestors. Cached parsers are bound only to this hold.
-                name = os.path.basename(filename)
-                if (not active or os.path.dirname(filename) != folder
-                        or not name.endswith('.jsonl') or not _uuid(name[:-6])):
+                # Only names already validated in this held inventory may be
+                # opened. Reuse that decision instead of reparsing each ID.
+                name = validated_paths.get(filename) if active else None
+                if name is None:
                     raise OSError('Continuation check folder is unavailable')
-                fd = held.open(name, single_link=True)
-                try:
-                    return fd, os.fstat(fd)
-                except BaseException:
-                    os.close(fd)
-                    raise
+                return held.open_stat(name, single_link=True)
 
             def new_heads():
                 heads = continued_chats.Continuations(open_sibling)
@@ -1110,8 +1107,18 @@ class ChatDirectory:
                             check_time()
                             if count > self.max_entries:
                                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
-                            filename = os.path.join(folder, name)
-                            if filename == path or not name.endswith('.jsonl') or not _uuid(name[:-6]):
+                            if name not in parsed_names:
+                                native = name[:-6] if name.endswith('.jsonl') else None
+                                item = ((os.path.join(folder, name), native)
+                                        if native is not None and _uuid(native) else None)
+                                parsed_names[name] = item
+                                if item is not None:
+                                    validated_paths[item[0]] = name
+                            item = parsed_names[name]
+                            if item is None:
+                                continue
+                            filename, native = item
+                            if filename == path:
                                 continue
                             try:
                                 if fresh:
@@ -1124,13 +1131,13 @@ class ChatDirectory:
                                 else:
                                     # Only names here: the final descriptor pass
                                     # below obtains authoritative identity/stamp.
-                                    found[filename] = (name[:-6], None)
+                                    found[filename] = (native, None)
                                     continue
                                 stamp = (continued_chats.file_stamp(st)
                                          if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 else None)
-                                found[filename] = (name[:-6], stamp)
+                                found[filename] = (native, stamp)
                             except OSError:
-                                found[filename] = (name[:-6], None)
+                                found[filename] = (native, None)
                 except FileNotFoundError:
                     refuse('inventory_changed')
                 except OSError:

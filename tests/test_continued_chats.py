@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A continued Claude chat is one chat. Fictional transcripts only."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -206,6 +207,62 @@ class HeadTests(unittest.TestCase):
         self.assertEqual(private.proof(path), self.heads.proof(path))
         private.retain(set())
         self.assertEqual(self.heads.snapshot(path), snapshot)
+
+    def test_direct_proof_and_stamp_views_stay_immutable_across_state_changes(self):
+        missing = os.path.join(self.folder, OTHER + '.jsonl')
+        self.assertIsNone(self.heads.proof(missing))
+        self.assertIsNone(self.heads.clean_stamp(missing))
+        records = [{'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)]
+        path = self.write(NEW, records)
+        self.heads.advance(path, NEW, 64)
+        self.assertIsNone(self.heads.proof(path))
+        self.assertIsNone(self.heads.clean_stamp(path))
+        self.heads.advance(path, NEW, 4096)
+        snapshot = self.heads.snapshot(path)
+        info = os.stat(path)
+        prefix = b''.join(line(record) for record in records[:-1])
+        expected = ((info.st_dev, info.st_ino), len(prefix), hashlib.sha256(prefix).digest(), False)
+        stamp = cc.file_stamp(info)
+        with patch.object(self.heads, 'snapshot', side_effect=AssertionError('Full snapshot allocation')):
+            proof = self.heads.proof(path)
+            self.assertEqual(proof, expected)
+            self.assertEqual(self.heads.clean_stamp(path), stamp)
+            self.assertIsInstance(proof[2], bytes)
+            with self.assertRaises(TypeError):
+                proof[1] = 0
+            self.heads.mark_unknown(path)
+            self.assertIsNone(self.heads.proof(path))
+            self.assertIsNone(self.heads.clean_stamp(path))
+            self.write(NEW, ordinary(NEW))
+            self.heads.advance(path, NEW, 4096)
+            self.assertNotEqual(self.heads.proof(path), proof)
+            self.assertEqual(proof, expected, 'a previously returned digest must not change with parser state')
+        private = cc.Continuations(opener)
+        with patch.object(private, 'snapshot', side_effect=AssertionError('Full snapshot allocation')):
+            self.assertTrue(private.seed(path, snapshot))
+            self.assertEqual(private.proof(path), expected)
+            self.assertEqual(private.clean_stamp(path), stamp)
+            self.assertTrue(private.seed(path, snapshot._replace(clean_stamp=None)))
+            self.assertEqual(private.proof(path), expected)
+            self.assertIsNone(private.clean_stamp(path))
+            private.mark_unknown(path)
+            self.assertIsNone(private.proof(path))
+            self.assertIsNone(private.clean_stamp(path))
+        self.assertEqual(proof, expected)
+
+    def test_direct_accessors_preserve_decided_unknown_stamp_without_snapshot_copy(self):
+        path = self.write(NEW, [b'{invalid JSON}\n'])
+        self.heads.advance(path, NEW, 4096)
+        snapshot = self.heads.snapshot(path)
+        self.assertEqual(snapshot.result, 'unknown')
+        stamp = cc.file_stamp(os.stat(path))
+        self.assertEqual(snapshot.clean_stamp, stamp)
+        with patch.object(self.heads, 'snapshot', side_effect=AssertionError('Full snapshot allocation')):
+            self.assertIsNone(self.heads.proof(path))
+            self.assertEqual(self.heads.clean_stamp(path), stamp)
+            self.heads.seed(path, snapshot._replace(clean_stamp=None))
+            self.assertIsNone(self.heads.proof(path))
+            self.assertIsNone(self.heads.clean_stamp(path))
 
     def test_rewritten_earlier_bytes_make_provenance_dirty_and_verification_fails(self):
         path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])

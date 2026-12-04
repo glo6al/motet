@@ -100,7 +100,7 @@ class BoundaryTests(unittest.TestCase):
         directory.continuations.retain(set())
         tokens = {(os.stat(path).st_dev, os.stat(path).st_ino) for path in paths}
         wanted, counts = set(paths), {'bytes': 0, 'opens': 0}
-        read, safe_open = d.os.read, d.private_storage.NoLinkFolder.open
+        read, safe_open = d.os.read, d.private_storage.NoLinkFolder.open_stat
 
         def counted_read(fd, amount):
             info = os.fstat(fd)
@@ -115,7 +115,7 @@ class BoundaryTests(unittest.TestCase):
             return safe_open(held, name, *args, **kwargs)
 
         with patch.object(d.os, 'read', counted_read), \
-                patch.object(d.private_storage.NoLinkFolder, 'open', counted_open), \
+                patch.object(d.private_storage.NoLinkFolder, 'open_stat', counted_open), \
                 patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=True), \
                 patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.ContinuationCheckDeferred):
@@ -137,23 +137,23 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(counts['bytes'], 0)
             self.assertEqual(counts['opens'], 2 * len(paths), 'Two relative descriptor opens per warm sibling')
 
-    def test_warm_sibling_opens_each_take_one_fresh_gate_stat(self):
+    def test_warm_sibling_opens_use_checked_metadata_without_restat(self):
         aid, target, revision = self.selected()
         paths = [self.sibling(target, '%08x-0000-4000-8000-%012x' % (n, n)) for n in range(1, 12)]
         directory = self.directory(); self.complete(directory)
         wanted, active, records = set(paths), {}, []
-        safe_open, fstat, close = d.private_storage.NoLinkFolder.open, d.os.fstat, d.os.close
+        safe_open, fstat, close = d.private_storage.NoLinkFolder.open_stat, d.os.fstat, d.os.close
 
         def counted_open(held, name, *args, **kwargs):
-            # Register only after the safe open's own kind/link checks. This
-            # excludes their internal POSIX fstat and any folder/target stats.
-            fd = safe_open(held, name, *args, **kwargs)
+            # Register after the safe open checked and returned its metadata.
+            # A second gate query would repeat that same observation.
+            fd, info = safe_open(held, name, *args, **kwargs)
             if os.path.join(held.path, name) in wanted:
                 self.assertNotIn(fd, active)
                 record = {'name': name, 'stats': 0, 'closed': False}
                 records.append(record)
                 active[fd] = record
-            return fd
+            return fd, info
 
         def counted_stat(fd):
             if fd in active:
@@ -172,14 +172,32 @@ class BoundaryTests(unittest.TestCase):
                 patch.object(d.time, 'monotonic', return_value=0):
             # Complete the individual verifies before counting the warm path.
             self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
-            with patch.object(d.private_storage.NoLinkFolder, 'open', counted_open), \
+            with patch.object(d.private_storage.NoLinkFolder, 'open_stat', counted_open), \
                     patch.object(d.os, 'fstat', counted_stat), patch.object(d.os, 'close', counted_close):
                 self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
         self.assertFalse(active, 'A registered sibling descriptor escaped the check')
         self.assertEqual(len(records), 2 * len(paths), 'Two relative opens per warm sibling')
-        self.assertEqual([record['stats'] for record in records], [1] * (2 * len(paths)),
-                         'Each freshly opened sibling needs one gate stat, without duplicate queries')
+        self.assertEqual([record['stats'] for record in records], [0] * (2 * len(paths)),
+                         'Use the fresh checked metadata without duplicate gate queries')
         self.assertTrue(all(record['closed'] for record in records))
+
+    def test_warm_inventory_parses_each_id_name_once(self):
+        aid, target, revision = self.selected()
+        paths = [self.sibling(target, '%08x-0000-4000-8000-%012x' % (n, n)) for n in range(1, 12)]
+        directory = self.directory(); self.complete(directory)
+        check_id, checked = d._uuid, []
+
+        def counted(value):
+            checked.append(value)
+            return check_id(value)
+
+        with patch.object(d.time, 'monotonic', return_value=0):
+            self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+            with patch.object(d, '_uuid', counted):
+                directory._claude_folder_heads(target, aid[2:])
+        for filename in [target] + paths:
+            native = os.path.basename(filename)[:-6]
+            self.assertEqual(checked.count(native), 1, 'Reuse the checked name across both inventories and opens')
 
     def inventory_replacement(self, new_inode):
         aid, target, revision = self.selected()
@@ -405,6 +423,11 @@ class BoundaryTests(unittest.TestCase):
         def observe_seed(heads, filename, snapshot):
             if filename == sibling:
                 callbacks.append(heads._open)
+                unlisted = os.path.join(os.path.dirname(sibling), '90000000-0000-4000-8000-000000000009.jsonl')
+                with patch.object(d.private_storage.NoLinkFolder, 'open_stat',
+                                  side_effect=AssertionError('Unlisted path reached the held folder')):
+                    with self.assertRaises(OSError):
+                        heads._open(unlisted)
             return seed(heads, filename, snapshot)
 
         with patch.object(d.continued_chats.Continuations, 'seed', observe_seed):

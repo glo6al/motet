@@ -2540,5 +2540,357 @@ class FolderNameStreams(unittest.TestCase):
 
 
 
+class OpenStat(unittest.TestCase):
+    @staticmethod
+    def fields(info):
+        return (info.st_mode, info.st_nlink, info.st_dev, info.st_ino,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX descriptor/query count')
+    def test_posix_open_stat_checks_and_returns_one_descriptor_stat(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = os.path.join(temporary, 'fictional.jsonl')
+            with open(path, 'wb') as source:
+                source.write(b'fictional')
+            with ps.open_folder(os.path.realpath(temporary)) as held:
+                fstat = os.fstat
+                with patch.object(ps.os, 'fstat', wraps=fstat) as counted:
+                    fd, info = held.open_stat('fictional.jsonl', single_link=True)
+                try:
+                    self.assertEqual(counted.call_count, 1, 'Safety check and returned metadata share one fstat')
+                    self.assertEqual(self.fields(info), self.fields(fstat(fd)))
+                    self.assertEqual(os.read(fd, 20), b'fictional')
+                finally:
+                    os.close(fd)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX nonblocking/no-follow kind checks')
+    def test_posix_open_stat_refuses_links_multiple_names_and_wrong_kinds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = os.path.realpath(temporary)
+            path = os.path.join(root, 'fictional.jsonl')
+            with open(path, 'wb') as source:
+                source.write(b'fictional')
+            # Keep the symlink target single-linked so the no-follow assertion
+            # cannot pass accidentally through the separate hardlink check.
+            unaliased = os.path.join(root, 'unaliased.jsonl')
+            with open(unaliased, 'wb') as source:
+                source.write(b'fictional')
+            os.symlink(unaliased, os.path.join(root, 'linked.jsonl'))
+            os.link(path, os.path.join(root, 'second.jsonl'))
+            os.mkdir(os.path.join(root, 'folder'))
+            if hasattr(os, 'mkfifo'):
+                os.mkfifo(os.path.join(root, 'pipe'))
+            with ps.open_folder(root) as held:
+                for name in ('linked.jsonl', 'second.jsonl', 'folder') + (('pipe',) if hasattr(os, 'mkfifo') else ()):
+                    with self.subTest(name=name), self.assertRaises(OSError):
+                        held.open_stat(name, single_link=True)
+                with self.assertRaises(FileNotFoundError):
+                    held.open_stat('absent.jsonl')
+                with patch.object(ps.os, 'open', side_effect=AssertionError('Invalid child reached open')):
+                    for name in ('', '.', '..', 'a/b'):
+                        with self.subTest(name=name), self.assertRaises(ps.PrivateStorageError):
+                            held.open_stat(name)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX held-folder rename')
+    def test_posix_open_stat_stays_anchored_when_folder_path_is_replaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = os.path.realpath(temporary)
+            folder, moved = os.path.join(root, 'working'), os.path.join(root, 'held')
+            os.mkdir(folder)
+            with open(os.path.join(folder, 'fictional.jsonl'), 'wb') as source:
+                source.write(b'original')
+            original = os.stat(os.path.join(folder, 'fictional.jsonl'))
+            with ps.open_folder(folder) as held:
+                os.rename(folder, moved)
+                os.mkdir(folder)
+                with open(os.path.join(folder, 'fictional.jsonl'), 'wb') as source:
+                    source.write(b'replacement')
+                fd, info = held.open_stat('fictional.jsonl', single_link=True)
+                try:
+                    self.assertEqual((info.st_dev, info.st_ino), (original.st_dev, original.st_ino))
+                    self.assertEqual(os.read(fd, 20), b'original')
+                finally:
+                    os.close(fd)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX stat failure cleanup')
+    def test_posix_open_stat_closes_descriptor_if_metadata_query_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with open(os.path.join(temporary, 'fictional.jsonl'), 'wb') as source:
+                source.write(b'fictional')
+            with ps.open_folder(os.path.realpath(temporary)) as held:
+                close = os.close
+                with patch.object(ps.os, 'fstat', side_effect=OSError('Fictional stat failure')), \
+                        patch.object(ps.os, 'close', wraps=close) as closed:
+                    with self.assertRaises(OSError):
+                        held.open_stat('fictional.jsonl', single_link=True)
+                self.assertEqual(closed.call_count, 1)
+
+    @unittest.skipUnless(os.name == 'nt', 'real Windows descriptor metadata comparison')
+    def test_real_windows_open_stat_matches_fstat_before_and_after_rewrite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = os.path.realpath(temporary)
+            path = os.path.join(root, 'fictional.jsonl')
+            with open(path, 'wb') as source:
+                source.write(b'fictional first')
+            with ps.open_folder(root) as held:
+                fd, info = held.open_stat('fictional.jsonl', single_link=True)
+                try:
+                    self.assertEqual(self.fields(info), self.fields(os.fstat(fd)))
+                finally:
+                    os.close(fd)
+                with open(path, 'r+b') as source:
+                    source.write(b'fictional later')
+                fd, after = held.open_stat('fictional.jsonl', single_link=True)
+                try:
+                    self.assertEqual(self.fields(after), self.fields(os.fstat(fd)))
+                    self.assertEqual((info.st_dev, info.st_ino, info.st_size),
+                                     (after.st_dev, after.st_ino, after.st_size))
+                finally:
+                    os.close(fd)
+
+
+class WindowsOpenStat(unittest.TestCase):
+    """Win32 metadata reuse against fake native calls, on every test platform."""
+    EPOCH = 116444736000000000
+    HANDLE, FD, PARENT = 91, 9091, 73
+
+    @contextmanager
+    def native(self, *, schema='extended', attributes=0x20, links=1, file_type=1,
+               information=True, fail_ex=None, fallback=None):
+        class Filetime(ctypes.Structure):
+            _fields_ = [('low', ctypes.c_uint32), ('high', ctypes.c_uint32)]
+
+        class Fileinfo(ctypes.Structure):
+            _fields_ = [('attributes', ctypes.c_uint32), ('created', Filetime), ('accessed', Filetime),
+                        ('written', Filetime), ('volume', ctypes.c_uint32), ('size_high', ctypes.c_uint32),
+                        ('size_low', ctypes.c_uint32), ('links', ctypes.c_uint32),
+                        ('index_high', ctypes.c_uint32), ('index_low', ctypes.c_uint32)]
+
+        facts = SimpleNamespace(calls=[], closed_handles=[], closed_fds=[], fstat_calls=[],
+                                created=self.EPOCH + 123456789, written=self.EPOCH + 234567891,
+                                changed=self.EPOCH + 345678912, volume=0xF23456789ABCDEF0,
+                                identifier=0xFEDCBA9876543210_0123456789ABCDEF,
+                                legacy_volume=0xA2345678, legacy_identifier=0x9876543210ABCDEF,
+                                size=(1 << 34) + 123, attributes=attributes, links=links)
+
+        def information_by_handle(handle, output):
+            facts.calls.append(('information', handle))
+            if not information:
+                return False
+            info = ctypes.cast(output, ctypes.POINTER(Fileinfo)).contents
+            info.attributes, info.links, info.volume = facts.attributes, facts.links, facts.legacy_volume
+            info.size_high, info.size_low = facts.size >> 32, facts.size & 0xffffffff
+            info.index_high, info.index_low = facts.legacy_identifier >> 32, facts.legacy_identifier & 0xffffffff
+            for field, ticks in ((info.created, facts.created), (info.accessed, facts.created),
+                                 (info.written, facts.written)):
+                field.low, field.high = ticks & 0xffffffff, ticks >> 32
+            return True
+
+        def information_ex(handle, info_class, output, size):
+            facts.calls.append(('extended', handle, info_class, size))
+            if info_class == fail_ex:
+                return False
+            if info_class == 0:
+                self.assertEqual(size, 40)
+                raw = b''.join(value.to_bytes(8, 'little', signed=True) for value in
+                               (facts.created, facts.created, facts.written, facts.changed))
+                raw += facts.attributes.to_bytes(4, 'little') + b'\0' * 4
+            elif info_class == 18:
+                self.assertEqual(size, 24)
+                raw = facts.volume.to_bytes(8, 'little') + facts.identifier.to_bytes(16, 'little')
+            else:
+                self.fail('Unexpected metadata information class')
+            ctypes.memmove(output, raw, len(raw))
+            return True
+
+        def child(parent, name, access, share, directory, *args, **kwargs):
+            facts.calls.append(('child', parent, name, access, share, directory))
+            return self.HANDLE
+
+        def descriptor(handle, flags=0):
+            facts.calls.append(('descriptor', handle, flags))
+            return self.FD
+
+        def filetype(handle):
+            facts.calls.append(('type', handle))
+            return file_type
+
+        kernel = SimpleNamespace(GetFileInformationByHandle=information_by_handle,
+                                 GetFileInformationByHandleEx=information_ex, GetFileType=filetype,
+                                 DuplicateHandle=_forbid_open_stat_call('DuplicateHandle'))
+        held = ps.NoLinkFolder('C:\\fictional', True, handles=[self.PARENT])
+        # Fallback metadata is supplied explicitly; successful known schemas may
+        # not perform a redundant Python stat or duplicate their handles.
+        def query(fd):
+            facts.fstat_calls.append(fd)
+            if fallback is None:
+                raise AssertionError('Known open-stat schema unexpectedly used os.fstat')
+            return fallback
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for context in (patch.object(ps, '_win_api', return_value=(None, kernel, None, None, Fileinfo)),
+                            patch.object(ps, '_win_child', child), patch.object(ps, '_win_fd', descriptor),
+                            patch.object(ps, '_windows_fstat_schema', return_value=schema),
+                            patch.object(ps, '_win_close', facts.closed_handles.append),
+                            patch.object(ps.os, 'fstat', side_effect=query),
+                            patch.object(ps.os, 'close', side_effect=facts.closed_fds.append)):
+                stack.enter_context(context)
+            facts.held = held
+            yield facts
+            held.closed = True  # fake parent belongs to this fixture, not a real handle
+
+    def assert_regular_metadata(self, info, facts, *, extended):
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_nlink, facts.links)
+        self.assertEqual(info.st_size, facts.size)
+        self.assertEqual(info.st_mtime_ns, (facts.written - self.EPOCH) * 100)
+        self.assertEqual(info.st_ctime_ns, ((facts.changed if extended else facts.created) - self.EPOCH) * 100)
+        self.assertEqual(info.st_dev, facts.volume if extended else facts.legacy_volume)
+        self.assertEqual(info.st_ino, facts.identifier if extended else facts.legacy_identifier)
+
+    def test_only_checked_cpython_runtime_schemas_use_record_conversion(self):
+        cases = ((3, 8, None), (3, 9, 'legacy'), (3, 11, 'legacy'),
+                 (3, 12, 'extended'), (3, 15, 'extended'), (3, 16, None), (4, 0, None))
+        for major, minor, expected in cases:
+            runtime = SimpleNamespace(implementation=SimpleNamespace(name='cpython'),
+                                      version_info=(major, minor, 0))
+            with self.subTest(version=(major, minor)), patch.object(ps, 'sys', runtime):
+                self.assertEqual(ps._windows_fstat_schema(), expected)
+        runtime = SimpleNamespace(implementation=SimpleNamespace(name='pypy'), version_info=(3, 12, 0))
+        with patch.object(ps, 'sys', runtime):
+            self.assertIsNone(ps._windows_fstat_schema())
+
+    def test_native_stat_record_structures_match_windows_abi(self):
+        self.assertEqual(ctypes.sizeof(ps._WinBasicInfo), 40)
+        self.assertEqual(ps._WinBasicInfo.change.offset, 24)
+        self.assertEqual(ps._WinBasicInfo.attributes.offset, 32)
+        self.assertEqual(ctypes.sizeof(ps._WinFileIdInfo), 24)
+        self.assertEqual(ps._WinFileIdInfo.identifier.offset, 8)
+
+    def test_extended_metadata_reuses_kind_info_and_preserves_128_bit_identity(self):
+        with self.native() as facts:
+            fd, info = facts.held.open_stat('fictional.jsonl', single_link=True)
+            self.assertEqual(fd, self.FD)
+            self.assert_regular_metadata(info, facts, extended=True)
+            self.assertGreater(info.st_dev, 1 << 63)
+            self.assertGreater(info.st_ino, 1 << 64)
+            self.assertEqual([call[0] for call in facts.calls],
+                             ['child', 'information', 'type', 'descriptor', 'extended', 'extended'])
+            self.assertEqual([call[2] for call in facts.calls if call[0] == 'extended'], [0, 18])
+            self.assertEqual(facts.calls[0][1:3], (self.PARENT, 'fictional.jsonl'))
+            self.assertEqual(facts.closed_handles, [])
+            os.close(fd)
+            self.assertEqual(facts.closed_fds, [self.FD])
+
+    def test_legacy_metadata_keeps_its_original_identity_and_creation_time(self):
+        with self.native(schema='legacy') as facts:
+            fd, info = facts.held.open_stat('fictional.jsonl', single_link=True)
+            self.assert_regular_metadata(info, facts, extended=False)
+            self.assertEqual([call[0] for call in facts.calls], ['child', 'information', 'type', 'descriptor'])
+            os.close(fd)
+
+    def test_upper_file_id_bits_distinguish_files_with_equal_low_bits(self):
+        with self.native() as facts:
+            fd, first = facts.held.open_stat('fictional.jsonl')
+            os.close(fd)
+            facts.identifier ^= 1 << 100
+            fd, second = facts.held.open_stat('fictional.jsonl')
+            os.close(fd)
+            self.assertEqual(first.st_ino & ((1 << 64) - 1), second.st_ino & ((1 << 64) - 1))
+            self.assertNotEqual((first.st_dev, first.st_ino), (second.st_dev, second.st_ino))
+            self.assertEqual(second.st_ino, facts.identifier)
+
+    def test_unavailable_extended_queries_use_native_fstat_fallback(self):
+        fallback = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_dev=77, st_ino=(1 << 126) + 99,
+                                   st_size=123, st_mtime_ns=987654321, st_ctime_ns=876543219, st_nlink=1)
+        for schema, failing in (('extended', 0), ('extended', 18), (None, None)):
+            with self.subTest(schema=schema, failing=failing), \
+                    self.native(schema=schema, fail_ex=failing, fallback=fallback) as facts:
+                fd, info = facts.held.open_stat('fictional.jsonl', single_link=True)
+                self.assertEqual(OpenStat.fields(info), OpenStat.fields(fallback))
+                self.assertEqual(facts.fstat_calls, [self.FD])
+                self.assertEqual(facts.closed_handles, [])
+                os.close(fd)
+
+    def test_zero_extended_file_id_uses_legacy_index_without_truncating_volume(self):
+        with self.native() as facts:
+            facts.identifier = 0
+            fd, info = facts.held.open_stat('fictional.jsonl')
+            self.assertEqual(info.st_ino, facts.legacy_identifier)
+            self.assertEqual(info.st_dev, facts.volume)
+            self.assertEqual(facts.fstat_calls, [])
+            os.close(fd)
+
+    def test_nanoseconds_are_exact_for_fractional_ticks_and_before_unix_epoch(self):
+        for schema in ('legacy', 'extended'):
+            with self.subTest(schema=schema), self.native(schema=schema) as facts:
+                facts.created, facts.written, facts.changed = self.EPOCH - 1, self.EPOCH + 1, self.EPOCH - 123456789
+                fd, info = facts.held.open_stat('fictional.jsonl')
+                self.assertEqual(info.st_mtime_ns, 100)
+                self.assertEqual(info.st_ctime_ns, -12345678900 if schema == 'extended' else -100)
+                os.close(fd)
+
+    def test_fallback_failure_closes_transferred_descriptor_once(self):
+        with self.native(schema=None) as facts, \
+                patch.object(ps.os, 'fstat', side_effect=OSError('Fictional fallback failure')):
+            with self.assertRaises(OSError):
+                facts.held.open_stat('fictional.jsonl')
+            self.assertEqual(facts.closed_fds, [self.FD])
+            self.assertEqual(facts.closed_handles, [])
+
+    def test_crt_transfer_failure_does_not_close_the_raw_handle_twice(self):
+        with self.native() as facts:
+            def failed_transfer(handle, flags=0):
+                # _win_fd already closes its handle when open_osfhandle fails.
+                ps._win_close(handle)
+                raise OSError('Fictional CRT transfer failure')
+            with patch.object(ps, '_win_fd', failed_transfer):
+                with self.assertRaises(OSError):
+                    facts.held.open_stat('fictional.jsonl')
+            self.assertEqual(facts.closed_handles, [self.HANDLE])
+            self.assertEqual(facts.closed_fds, [])
+
+    def test_invalid_leaf_names_are_refused_before_any_child_open(self):
+        with self.native() as facts:
+            for name in ('', '.', '..', 'a/b', 'a\\b', 'fictional.jsonl:stream'):
+                with self.subTest(name=name), self.assertRaises(ps.PrivateStorageError):
+                    facts.held.open_stat(name)
+            self.assertEqual(facts.calls, [])
+
+    def test_wrong_kind_link_or_multiple_names_closes_without_descriptor_transfer(self):
+        cases = ((ps.REPARSE_POINT | 0x20, 1, 1, 'link'),
+                 (ps.DIRECTORY, 1, 1, 'not_regular'), (0x20, 1, 2, 'not_regular'),
+                 (0x20, 2, 1, 'links'))
+        for attributes, links, file_type, expected in cases:
+            with self.subTest(reason=expected), self.native(attributes=attributes, links=links, file_type=file_type) as facts:
+                reason(self, lambda: facts.held.open_stat('fictional.jsonl', single_link=True), expected)
+                self.assertEqual(facts.closed_handles, [self.HANDLE])
+                self.assertFalse(any(call[0] == 'descriptor' for call in facts.calls))
+                self.assertFalse(any(call[0] == 'extended' for call in facts.calls))
+
+    def test_information_failure_closes_untransferred_handle(self):
+        with self.native(information=False) as facts:
+            with self.assertRaises(OSError):
+                facts.held.open_stat('fictional.jsonl')
+            self.assertEqual(facts.closed_handles, [self.HANDLE])
+            self.assertEqual(facts.closed_fds, [])
+
+    def test_open_stat_uses_the_held_parent_without_reopening_its_path(self):
+        with self.native() as facts:
+            facts.held.path = 'C:\\fictional-replacement'
+            fd, _ = facts.held.open_stat('fictional.jsonl')
+            self.assertEqual(facts.calls[0][1], self.PARENT)
+            os.close(fd)
+            facts.held.closed = True
+            with self.assertRaises(ps.PrivateStorageError):
+                facts.held.open_stat('fictional.jsonl')
+
+
+def _forbid_open_stat_call(name):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Known open-stat schema unexpectedly used ' + name)
+    return forbidden
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
