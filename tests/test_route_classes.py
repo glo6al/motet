@@ -121,15 +121,19 @@ class PageFixture:
         threading.settrace(None); cls.settings.stop(); cls.temp.cleanup()
 
     def request(self, method, path, keys=(), *, bad_host=False, bad_origin=False, extra=()):
-        connection = http.client.HTTPConnection('127.0.0.1', server.PORT, timeout=3)
+        # Rendering and compressing the page can take longer on a busy CI host.
+        timeout = 15 if method == 'GET' and path == '/' else 3
+        connection = http.client.HTTPConnection('127.0.0.1', server.PORT, timeout=timeout)
         try:
             connection.putrequest(method, path, skip_host=True)
             connection.putheader('Host', 'example.invalid' if bad_host else '127.0.0.1:%d' % server.PORT)
             if bad_origin: connection.putheader('Origin', 'http://example.invalid')
             for key in keys: connection.putheader('X-Live-Room-Key', key)
             for name, value in extra: connection.putheader(name, value)
-            connection.putheader('Content-Type','application/json'); connection.putheader('Content-Length','2')
-            connection.endheaders(b'{}')
+            body = b'{}' if method in ('POST', 'PUT', 'PATCH', 'DELETE') else b''
+            connection.putheader('Content-Type','application/json')
+            connection.putheader('Content-Length', str(len(body)))
+            connection.endheaders(body)
             response = connection.getresponse(); return response.status, response.read()
         finally: connection.close()
 

@@ -147,6 +147,18 @@ class KeyTests(Fixture, unittest.TestCase):
         self.assertEqual((directory / 'key').read_bytes(), original)
         self.assertEqual(server.KEY, original.decode().strip())
 
+    def test_windows_hook_pass_still_requires_its_private_access_list(self):
+        server.load_key()
+        before = self.files()
+        hook = str(self.home / '.live-room' / 'hook-key')
+        with patch.object(server, 'WIN', True), patch.object(
+                server.private_storage, 'open_private_file',
+                side_effect=OSError('Fictional hook pass access list refusal')) as strict:
+            with self.assertRaisesRegex(OSError, 'hook pass access list refusal'):
+                server.load_key()
+        strict.assert_called_once_with(hook, single_link=True)
+        self.assertEqual(self.files(), before)
+
     def test_cleanup_keeps_self_init_folder_and_unrelated_files(self):
         directory = Path(server.key_directory())
         leftover = directory / '.motet-self-init-abc123'; leftover.mkdir()
