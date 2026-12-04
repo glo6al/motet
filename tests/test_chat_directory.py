@@ -1246,7 +1246,7 @@ class PinnedClaudeTests(unittest.TestCase):
         # A new same-folder transcript is checked even before the next filename coverage pass.
         sibling=uid();other=os.path.join(os.path.dirname(path),sibling+'.jsonl')
         with open(other,'w') as f:f.write('{"unfinished":')
-        with self.assertRaisesRegex(d.ContinuationCheckDeferred,'Motet is still finding chats'):directory.resolve(aid,revision)
+        with self.assertRaisesRegex(d.ContinuationCheckDeferred,'Motet is checking whether this chat has continued'):directory.resolve(aid,revision)
         with open(other,'w') as f:f.write(json.dumps({'type':'user','sessionId':sibling,'message':{'content':'Ordinary'}})+'\n')
         self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
         with open(other,'w') as f:
@@ -1331,14 +1331,17 @@ class PinnedClaudeTests(unittest.TestCase):
         self.append(sibling,{'type':'user','sessionId':native,'message':{'content':'Fictional'}})
         directory=self.directory(max_bytes=512,max_scan_seconds=1);self.covered(directory)
         waits=0
-        for _ in range(30):
-            try:
-                target=directory.resolve(aid,revision)
-                break
-            except d.ContinuationCheckDeferred:waits+=1
-        else:self.fail('large stable head did not finish bounded parsing and verification')
-        self.assertGreater(waits,1)
-        self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
+        # This contract exercises trusted-stamp incremental verification. The
+        # unsupported-filesystem refusal has its own bounded acceptance test.
+        with patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=True):
+            for _ in range(30):
+                try:
+                    target=directory.resolve(aid,revision)
+                    break
+                except d.ContinuationCheckDeferred:waits+=1
+            else:self.fail('large stable head did not finish bounded parsing and verification')
+            self.assertGreater(waits,1)
+            self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
 
     def test_completed_large_folder_pin_ignores_active_target_appends(self):
         """Completed discovery must suffice for one exact send, even with multi-MB sibling heads.
@@ -1419,9 +1422,22 @@ class PinnedClaudeTests(unittest.TestCase):
                     appended.append(True)
                 yield items
 
+        fd = os.open(paths[1], os.O_RDONLY)
+        try:
+            reusable = d.continuation_storage.supports_stamp_reuse(fd)
+        finally:
+            os.close(fd)
         with patch.object(d.time, 'monotonic', return_value=0), \
                 patch.object(d.os, 'scandir', append_target), \
                 patch.object(d.os, 'read', counted_head_read):
+            if not reusable:
+                # The actual detector decides which platform contract applies.
+                # Dedicated native-APFS tests pin that APFS is enabled by default.
+                with self.assertRaises(d.ContinuationCheckDeferred) as caught:
+                    directory.resolve(aid, selected['identity_revision'])
+                self.assertEqual(caught.exception.reason_code, 'verify_pending')
+                self.assertLessEqual(head_bytes[0], directory.max_bytes)
+                return
             target = directory.resolve(aid, selected['identity_revision'])
         # The implementation must scope the first-success optimization to its
         # supported filesystem policy; other platforms get a fallback contract.
@@ -1490,7 +1506,8 @@ class PinnedClaudeTests(unittest.TestCase):
                               'message': {'content': 'Fictional opening.'}})
         directory = self.directory()
         self.complete(directory, maximum=1000)
-        with patch.object(d.time, 'monotonic', return_value=0):
+        with patch.object(d.time, 'monotonic', return_value=0), \
+                patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=True):
             for _ in range(3):
                 self.append(sibling, {'type': 'assistant', 'sessionId': native,
                                       'message': {'content': 'Fictional active sibling.'}})

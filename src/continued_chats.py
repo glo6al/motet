@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import threading
+from typing import NamedTuple
 
 HEAD_RECORDS = 256
 HEAD_BYTES = 4 * 1024 * 1024
@@ -61,26 +62,65 @@ def summary_reference(record, folder, ident):
     return stem
 
 
+def file_stamp(st):
+    """One descriptor version; inode identity alone is never a content version."""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class HeadSnapshot(NamedTuple):
+    generation: int
+    token: tuple
+    offset: int
+    digest: bytes
+    eof: bool
+    result: str
+    predecessor: str
+    boundary: str
+    clean_stamp: tuple
+    reason: str
+
+
 class _Head:
-    __slots__ = ('token', 'offset', 'carry', 'records', 'phase', 'after', 'boundary', 'result', 'predecessor', 'digest', 'eof')
+    __slots__ = ('token', 'offset', 'carry', 'records', 'phase', 'after', 'boundary', 'result',
+                 'predecessor', 'digest', 'eof', 'first_stamp', 'dirty', 'generation', 'reason')
 
     def __init__(self, token):
         self.token, self.offset, self.carry, self.records = token, 0, b'', 0
         self.phase, self.after, self.boundary = 'start', 0, None
         self.result, self.predecessor = 'pending', None
         self.digest, self.eof = hashlib.sha256(), False
+        self.first_stamp, self.dirty, self.generation, self.reason = None, False, 0, None
+
+    def clone(self):
+        other = object.__new__(_Head)
+        for name in self.__slots__:
+            value = getattr(self, name)
+            setattr(other, name, value.copy() if name == 'digest' and not isinstance(value, bytes) else value)
+        return other
+
+    def digest_bytes(self):
+        return self.digest if isinstance(self.digest, bytes) else self.digest.digest()
+
+    def unknown(self, reason):
+        self.result, self.reason, self.carry = 'unknown', reason, b''
 
 
 def _classify(head, record, ident, folder):
     """Advance the head by one complete record; sets head.result once it is decided."""
-    if not isinstance(record, dict) or record.get('isSidechain') is True:
+    if not isinstance(record, dict):
+        head.unknown('malformed')
+        return
+    if record.get('isSidechain') is True:
         head.result = 'none'
         return
     if record.get('sessionId') is not None and record.get('sessionId') != ident:
-        head.result = 'none'
+        head.unknown('identity')
         return
     if 'uuid' not in record and record.get('type') not in CONVERSATION:
         return                                         # the app's state, snapshot and queue records
+    if record.get('type') not in CONVERSATION:
+        head.unknown('unsupported')
+        return
     if head.phase == 'start':
         if (record.get('type') == 'system' and record.get('subtype') == 'compact_boundary'
                 and record.get('parentUuid') is None and record.get('sessionId') == ident
@@ -99,36 +139,51 @@ def _classify(head, record, ident, folder):
 
 
 class Continuations:
-    """Head results per transcript, shared by the directory's scan and everything that reads its snapshot."""
+    """Bounded head parsing, published as immutable generations for other readers."""
 
     def __init__(self, opener):
-        self._open = opener                            # path -> (fd, stat): the directory's safe open
-        self._heads = {}
-        self._checks = {}
+        self._open = opener
+        self._heads, self._checks, self._verified = {}, {}, {}
         self._lock = threading.Lock()
+        self._generation, self._epoch = 0, 0
+
+    def _publish(self, path, source, epoch, head):
+        # A concurrent advance, retain or invalidation must win over stale I/O.
+        with self._lock:
+            if self._epoch == epoch and self._heads.get(path) is source:
+                self._generation += 1
+                head.generation = self._generation
+                self._heads[path] = head
 
     def advance(self, path, ident, budget, more=lambda: True):
-        """Read more of one transcript's head within ``budget`` bytes while ``more()`` (the scan's deadline) allows;
-        returns the budget left."""
+        """Advance private work, then atomically publish it; never mutate a published head."""
         with self._lock:
-            head = self._heads.get(path)
+            source, epoch = self._heads.get(path), self._epoch
+            head = source.clone() if source is not None else None
+        fd = None
         try:
             fd, st = self._open(path)
-        except OSError:
-            with self._lock:
-                self._heads.pop(path, None)
-            return budget
-        try:
-            token = (st.st_dev, st.st_ino)
+            stamp = file_stamp(st)
+            token = stamp[:2]
             if (head is None or head.token != token or st.st_size < head.offset + len(head.carry)
-                    or head.eof and st.st_size != head.offset):
+                    or head.eof and st.st_size != head.offset
+                    or head.result == 'unknown' and head.first_stamp != stamp):
                 head = _Head(token)
             if head.result == 'pending':
+                if head.first_stamp is None:
+                    head.first_stamp = stamp
+                elif head.first_stamp != stamp:
+                    head.dirty = True
                 budget = self._read(fd, st, head, ident, os.path.dirname(path), budget, more)
+                if file_stamp(os.fstat(fd)) != head.first_stamp:
+                    head.dirty = True
+        except OSError:
+            head = _Head(None)
+            head.unknown('unreadable')
         finally:
-            os.close(fd)
-        with self._lock:
-            self._heads[path] = head
+            if fd is not None:
+                os.close(fd)
+        self._publish(path, source, epoch, head)
         return budget
 
     @staticmethod
@@ -136,20 +191,28 @@ class Continuations:
         while head.result == 'pending' and budget > 0 and more():
             position = head.offset + len(head.carry)
             if head.records >= HEAD_RECORDS or position >= HEAD_BYTES:
-                head.result = 'none'                   # no continuation within the head allowance
+                head.unknown('head_limit')
                 break
             want = min(budget, READ_STEP, HEAD_BYTES - position, max(0, st.st_size - position))
             if want <= 0:
-                break                                  # the writer has not finished the head yet: read again later
-            os.lseek(fd, position, os.SEEK_SET)
-            raw = os.read(fd, want)
+                break
+            try:
+                if file_stamp(os.fstat(fd)) != head.first_stamp:
+                    head.dirty = True
+                os.lseek(fd, position, os.SEEK_SET)
+                raw = os.read(fd, want)
+                budget -= len(raw)
+                if file_stamp(os.fstat(fd)) != head.first_stamp:
+                    head.dirty = True
+            except OSError:
+                head.unknown('unreadable')
+                return budget
             if not raw:
                 break
-            budget -= len(raw)
             data = head.carry + raw
             end = data.rfind(b'\n')
             if end < 0:
-                head.carry = data                      # part of one record: only complete records count
+                head.carry = data
                 continue
             head.carry = data[end + 1:]
             for line in data[:end].split(b'\n'):
@@ -159,66 +222,140 @@ class Continuations:
                 try:
                     record = json.loads(line)
                 except (ValueError, RecursionError):
-                    head.result = 'none'
+                    head.unknown('malformed')
                     break
                 _classify(head, record, ident, folder)
-                if head.result != 'pending' or head.records >= HEAD_RECORDS:
+                if head.result != 'pending':
                     break
+                if head.records >= HEAD_RECORDS:
+                    head.unknown('head_limit')
+                    break
+        if head.result == 'pending' and head.offset + len(head.carry) >= HEAD_BYTES:
+            head.unknown('head_limit')
         if head.result == 'pending' and head.phase == 'start' and not head.carry and head.offset == st.st_size:
             head.result, head.eof = 'none', True
         if head.result != 'pending':
             head.carry = b''
         return budget
 
-    def proof(self, path):
-        """The exact consumed prefix; only an undecided EOF also depends on the file ending there."""
+    def snapshot(self, path):
+        """One decided generation, with digest bytes, never a live head/hash object."""
         with self._lock:
             head = self._heads.get(path)
             if head is None or head.result == 'pending':
                 return None
-            return head.token, head.offset, head.digest.digest(), head.eof
+            return HeadSnapshot(head.generation, head.token, head.offset, head.digest_bytes(), head.eof,
+                                head.result, head.predecessor, head.boundary,
+                                None if head.dirty else head.first_stamp, head.reason)
 
-    def verify(self, path, proof, budget, more=lambda: True):
-        """Fresh bounded prefix validation. None means more budget is needed, False means changed/unreadable."""
+    def seed(self, path, snapshot):
+        """Seed private gate state from a coherent decided snapshot; no shared mutables."""
+        if not isinstance(snapshot, HeadSnapshot) or snapshot.result not in ('none', 'linked', 'unknown'):
+            return False
+        head = _Head(snapshot.token)
+        head.offset, head.digest, head.eof = snapshot.offset, snapshot.digest, snapshot.eof
+        head.result, head.predecessor, head.boundary = snapshot.result, snapshot.predecessor, snapshot.boundary
+        head.first_stamp, head.reason = snapshot.clean_stamp, snapshot.reason
+        head.dirty = snapshot.clean_stamp is None
+        with self._lock:
+            self._generation += 1
+            head.generation = self._generation
+            self._heads[path] = head
+            self._checks.pop(path, None)
+            self._verified.pop(path, None)
+        return True
+
+    def mark_unknown(self, path, reason='unreadable'):
+        """Record a failed fresh gate open without reopening or retaining old authority."""
+        head = _Head(None)
+        head.unknown(reason)
+        with self._lock:
+            self._generation += 1
+            head.generation = self._generation
+            self._heads[path] = head
+            self._checks.pop(path, None)
+            self._verified.pop(path, None)
+
+    def proof(self, path):
+        snapshot = self.snapshot(path)
+        if snapshot is None or snapshot.result == 'unknown':
+            return None
+        return snapshot.token, snapshot.offset, snapshot.digest, snapshot.eof
+
+    def clean_stamp(self, path):
+        snapshot = self.snapshot(path)
+        return snapshot.clean_stamp if snapshot else None
+
+    def verified_stamp(self, path, proof):
+        with self._lock:
+            found = self._verified.get(path)
+            return found[1] if found and found[0] == proof else None
+
+    def verify(self, path, proof, budget, more=lambda: True, *, allow_partial=True):
+        """Validate the whole prefix against one version, including its final read.
+
+        On unsupported timestamp filesystems, allow_partial=False prevents a
+        multi-pass digest from being mistaken for one observed immutable version.
+        """
         token, length, digest, eof = proof
+        fd, valid, stamp = None, False, None
+        with self._lock:
+            source, epoch = self._heads.get(path), self._epoch
         try:
             fd, st = self._open(path)
-        except OSError:
-            return budget, False
-        try:
-            if (st.st_dev, st.st_ino) != token or st.st_size < length or eof and st.st_size != length:
-                self._checks.pop(path, None)
+            stamp = file_stamp(st)
+            if stamp[:2] != token or st.st_size < length or eof and st.st_size != length:
                 return budget, False
-            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            previous = self._checks.get(path)
-            offset, found = (previous[2], previous[3]) if previous and previous[:2] == (proof, stamp) else (0, hashlib.sha256())
+            with self._lock:
+                previous = self._checks.get(path) if allow_partial else None
+                offset, found = ((previous[2], previous[3].copy())
+                                 if previous and previous[:2] == (proof, stamp) else (0, hashlib.sha256()))
             os.lseek(fd, offset, os.SEEK_SET)
             while offset < length and budget > 0 and more():
-                raw = os.read(fd, min(READ_STEP, length - offset, budget))
-                if not raw:
-                    self._checks.pop(path, None)
+                if file_stamp(os.fstat(fd)) != stamp:
                     return budget, False
-                found.update(raw); offset += len(raw); budget -= len(raw)
-            after = os.fstat(fd)
-            if offset < length:
-                after_stamp = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-                if after_stamp == stamp:
-                    self._checks[path] = (proof, stamp, offset, found)
-                else:
-                    self._checks.pop(path, None)
-                return budget, None
-            self._checks.pop(path, None)
-            return budget, (found.digest() == digest and after.st_size >= length and (not eof or after.st_size == length))
+                raw = os.read(fd, min(READ_STEP, length - offset, budget))
+                budget -= len(raw)
+                if not raw or file_stamp(os.fstat(fd)) != stamp:
+                    return budget, False
+                found.update(raw)
+                offset += len(raw)
+            if file_stamp(os.fstat(fd)) != stamp:
+                return budget, False
+            with self._lock:
+                if self._epoch != epoch or self._heads.get(path) is not source:
+                    return budget, False
+                if offset < length:
+                    valid = None
+                    if allow_partial:
+                        self._checks[path] = (proof, stamp, offset, found)
+                    return budget, None
+            valid = found.digest() == digest
+            return budget, valid
+        except OSError:
+            self.mark_unknown(path, 'unreadable')
+            return budget, False
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            with self._lock:
+                if self._epoch == epoch and self._heads.get(path) is source:
+                    if valid is not None:
+                        self._checks.pop(path, None)
+                    if valid is True:
+                        self._verified[path] = (proof, stamp)
+                    else:
+                        self._verified.pop(path, None)
 
     def retain(self, paths):
         with self._lock:
-            for path in [p for p in self._heads if p not in paths]:
-                del self._heads[path]
+            self._epoch += 1
+            for cache in (self._heads, self._checks, self._verified):
+                for path in list(cache):
+                    if path not in paths:
+                        del cache[path]
 
     def links(self):
-        """{successor id: predecessor id} for linked heads whose predecessor file exists now."""
         with self._lock:
             heads = [(path, head.predecessor) for path, head in self._heads.items() if head.result == 'linked']
         out = {}

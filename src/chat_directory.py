@@ -17,6 +17,7 @@ import time
 import uuid
 import codex_transcript
 import continued_chats
+import continuation_storage
 import private_storage
 
 MAX_LINE = 262144
@@ -1038,22 +1039,28 @@ class ChatDirectory:
         return {'agents': page, 'next_cursor': next_cursor, 'directory': directory_status}
 
     def _claude_folder_heads(self, path, ident):
-        """Reuse bounded head parsing, but check every sibling's current file version before trusting it."""
+        """Prove current sibling heads, borrowing immutable discovery work when its version is still current."""
+        def refuse(reason, deferred=True):
+            message = ("Motet is checking whether this chat has continued, so nothing was sent."
+                       if deferred else "Motet couldn't read a nearby chat's history safely, so nothing was sent.")
+            error = (ContinuationCheckDeferred if deferred else DirectoryError)(
+                409, message + ' [continuation: ' + reason + ']')
+            error.reason_code = reason
+            raise error
+
         if not self._claude_pinned_lock.acquire(timeout=self.max_scan_seconds):
-            raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
+            refuse('lock_timeout')
         try:
             folder = os.path.dirname(path)
             deadline = time.monotonic() + self.max_scan_seconds
 
             def check_time():
                 if time.monotonic() >= deadline:
-                    raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
+                    refuse('deadline')
 
             def siblings():
                 found = {}
                 try:
-                    # Windows DirEntry.stat has no file identity. Use the same
-                    # descriptor metadata as the parser, holding the folder once.
                     hold = private_storage.open_folder(folder) if private_storage.WIN else nullcontext()
                     with hold as held, os.scandir(folder) as items:
                         for count, item in enumerate(items, 1):
@@ -1062,79 +1069,165 @@ class ChatDirectory:
                                 raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification work limit.')
                             if item.path == path or not item.name.endswith('.jsonl') or not _uuid(item.name[:-6]):
                                 continue
-                            if _link(item) or not item.is_file(follow_symlinks=False):
-                                raise DirectoryError(409, 'A Claude continuation head is unreadable.')
-                            if held is None:
-                                st = item.stat(follow_symlinks=False)
-                            else:
-                                fd = held.open(item.name, single_link=True)
-                                try:
-                                    st = os.fstat(fd)
-                                finally:
-                                    os.close(fd)
-                            found[item.path] = (item.name[:-6], (st.st_dev, st.st_ino), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                            try:
+                                if _link(item) or not item.is_file(follow_symlinks=False):
+                                    found[item.path] = (item.name[:-6], None)
+                                    continue
+                                if held is None:
+                                    st = item.stat(follow_symlinks=False)
+                                else:
+                                    fd = held.open(item.name, single_link=True)
+                                    try:
+                                        st = os.fstat(fd)
+                                    finally:
+                                        os.close(fd)
+                                found[item.path] = (item.name[:-6], continued_chats.file_stamp(st))
+                            except OSError:
+                                found[item.path] = (item.name[:-6], None)
                 except OSError:
-                    raise DirectoryError(409, 'The selected Claude folder is unreadable.') from None
+                    refuse('head_unknown', False)
                 return found
+
             with self.lock:
                 if not self._claude_covered or self._claude_errors:
                     if self._claude_errors:
                         raise DirectoryError(409, "Motet couldn't verify the selected chat's identity, so nothing was sent.")
                     raise DirectoryError(409, DISCOVERY_PENDING)
             paths = siblings()
-            if len(paths) > self.max_entries:
-                raise DirectoryError(409, 'Selected chat folder exceeds the continuation verification limit.')
-            # This is a disposable performance cache, not saved proof or admission authority.
             if len(self._claude_pinned_passes) + sum(p not in self._claude_pinned_passes for p in paths) > self.max_entries:
                 self._claude_pinned_passes.clear()
-            budget, reads, pending = self.max_bytes, 0, False
+            budget, reads, pending, unknown = self.max_bytes, 0, None, False
             checks = []
-            for sibling, observed_file in sorted(paths.items()):
-                native, observed, size = observed_file[:3]
+            linked = False
+            for sibling, (native, inventory_stamp) in sorted(paths.items()):
                 check_time()
                 cached = self._claude_pinned_passes.get(sibling)
-                if cached is None or cached['identity'] != observed:
-                    cached = dict(identity=observed, heads=continued_chats.Continuations(lambda p: _open(self.claude_root, p)),
-                                  verified_stamp=None, parsed_stamp=None)
+                identity = inventory_stamp[:2] if inventory_stamp else None
+                if cached is None or cached['identity'] != identity:
+                    cached = dict(identity=identity,
+                                  heads=continued_chats.Continuations(lambda p: _open(self.claude_root, p)),
+                                  parsed_stamp=None, borrowed_generation=None, rejected_generation=None,
+                                  borrowed_proof=None, rejected_proof=None)
                     self._claude_pinned_passes[sibling] = cached
                 heads = cached['heads']
-                previous = heads.proof(sibling)
-                if previous is None and cached['parsed_stamp'] is not None and cached['parsed_stamp'] != observed_file[2:]:
+                try:
+                    fd, st = _open(self.claude_root, sibling)
+                    try:
+                        reusable = continuation_storage.supports_stamp_reuse(fd)
+                        stamp = continued_chats.file_stamp(os.fstat(fd))
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    # A failed safe open has no current negative proof. Keep an
+                    # explicit unknown head rather than silently dropping it.
+                    heads.mark_unknown(sibling)
+                    unknown = True
+                    continue
+                if inventory_stamp is None or stamp[:2] != identity:
+                    pending = 'inventory_changed'
+                    continue
+                snapshot = heads.snapshot(sibling)
+                if (snapshot and snapshot.result == 'unknown'
+                        and (snapshot.reason == 'unreadable' or cached['parsed_stamp'] != stamp)):
                     heads = cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
-                if (previous is None or previous[3] and previous[1] != size) and reads < self.max_files and budget > 0:
-                    budget = heads.advance(sibling, native, budget, lambda: time.monotonic() < deadline)
-                    cached['parsed_stamp'] = observed_file[2:]
-                    reads += 1
+                    snapshot = None
+                if snapshot is None:
+                    borrowed = self.continuations.snapshot(sibling)
+                    if (borrowed is not None and borrowed.result in ('none', 'linked')
+                            and borrowed.token == stamp[:2]
+                            and borrowed.generation not in (cached['borrowed_generation'], cached['rejected_generation'])
+                            and borrowed._replace(generation=0) != cached['rejected_proof']):
+                        heads.seed(sibling, borrowed)
+                        cached['borrowed_generation'] = borrowed.generation
+                        cached['borrowed_proof'] = borrowed._replace(generation=0)
+                proof = heads.proof(sibling)
+                # Pending parsing cannot mix file versions, even when growth is
+                # ordinary; stable work still advances across bounded calls.
+                if proof is None and cached['parsed_stamp'] is not None and cached['parsed_stamp'] != stamp:
+                    heads = cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                state = heads.state(sibling)
+                advanced = False
+                if (state is None or state[0] == 'pending' or proof and proof[3] and proof[1] != stamp[2]):
+                    if reads < self.max_files and budget > 0:
+                        budget = heads.advance(sibling, native, budget, lambda: time.monotonic() < deadline)
+                        cached['parsed_stamp'] = stamp
+                        reads += 1
+                        advanced = True
                 state, proof = heads.state(sibling), heads.proof(sibling)
+                if state and state[0] == 'unknown':
+                    cached['parsed_stamp'] = stamp
+                    unknown = True
+                    continue
                 if proof is None:
-                    pending = True
-                else:
-                    checks.append((sibling, heads, state, proof))
-            current = siblings()
-            if {p:v[:2] for p,v in current.items()} != {p:v[:2] for p,v in paths.items()}:
-                raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
-            linked = False
-            for sibling, heads, state, proof in checks:
-                check_time()
-                cached = self._claude_pinned_passes[sibling]
-                if proof[0] != current[sibling][1]:
+                    pending = pending or 'head_pending'
+                    continue
+                if advanced:
+                    try:
+                        fd, _ = _open(self.claude_root, sibling)
+                        try:
+                            stamp = continued_chats.file_stamp(os.fstat(fd))
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        heads.mark_unknown(sibling)
+                        unknown = True
+                        continue
+                if proof[0] != stamp[:2]:
                     valid = False
-                elif cached['verified_stamp'] == current[sibling][2:]:
+                elif reusable and (heads.clean_stamp(sibling) == stamp or heads.verified_stamp(sibling, proof) == stamp):
                     valid = True
                 else:
-                    budget, valid = heads.verify(sibling, proof, budget, lambda: time.monotonic() < deadline)
+                    budget, valid = heads.verify(sibling, proof, budget,
+                                                 lambda: time.monotonic() < deadline,
+                                                 allow_partial=reusable)
                 if valid is False:
-                    self._claude_pinned_passes.pop(sibling, None)
-                if valid is not True:
-                    pending = True
+                    if heads.state(sibling) and heads.state(sibling)[0] == 'unknown':
+                        unknown = True
+                        cached['parsed_stamp'] = stamp
+                    else:
+                        cached['rejected_generation'] = cached['borrowed_generation']
+                        cached['rejected_proof'] = cached['borrowed_proof']
+                        cached['heads'] = continued_chats.Continuations(lambda p: _open(self.claude_root, p))
+                        cached['parsed_stamp'] = stamp
+                        pending = 'verify_changed'
+                elif valid is None:
+                    pending = pending or 'verify_pending'
                 else:
-                    cached['verified_stamp'] = current[sibling][2:]
-                    if state[0] == 'linked' and state[1] == ident:
-                        linked = True
-            if pending:
-                raise ContinuationCheckDeferred(409, DISCOVERY_PENDING)
+                    verified = heads.verified_stamp(sibling, proof) if not (
+                        reusable and heads.clean_stamp(sibling) == stamp) else stamp
+                    # A successful verify may have opened a newer version. Its
+                    # own full before/after stamp, not inventory metadata, binds it.
+                    if verified is None:
+                        pending = 'verify_changed'
+                    else:
+                        checks.append((sibling, verified, state))
+            current = siblings()
+            if ({p: (v[0], v[1][:2] if v[1] else None) for p, v in current.items()} !=
+                    {p: (v[0], v[1][:2] if v[1] else None) for p, v in paths.items()}):
+                refuse('inventory_changed')
+            for sibling, stamp, state in checks:
+                check_time()
+                try:
+                    fd, st = _open(self.claude_root, sibling)
+                    try:
+                        final_stamp = continued_chats.file_stamp(os.fstat(fd))
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    unknown = True
+                    continue
+                if final_stamp != stamp or current[sibling][1] != stamp:
+                    pending = 'verify_changed'
+                elif state[0] == 'linked' and state[1] == ident:
+                    linked = True
             if linked:
-                raise DirectoryError(409, continued_chats.CONTINUED)
+                error = DirectoryError(409, continued_chats.CONTINUED)
+                error.reason_code = 'continued'
+                raise error
+            if unknown:
+                refuse('head_unknown', False)
+            if pending:
+                refuse(pending)
         finally:
             self._claude_pinned_lock.release()
 

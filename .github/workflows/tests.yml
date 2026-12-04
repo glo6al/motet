@@ -242,6 +242,12 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_continued_chats.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_continuation_storage.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_pinned_continuation.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_pinned_boundary_cases.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_watch_peer.py
         if: ${{ !cancelled() }}
       - run: python tests/test_install_antigravity_bridge.py

@@ -178,17 +178,196 @@ class HeadTests(unittest.TestCase):
         self.heads.advance(path, NEW, 1 << 20)
         self.assertEqual(self.heads.state(path)[:2], ('linked', OLD))
 
-    def test_the_head_allowance_and_side_chains_rule_it_out(self):
+    def test_head_allowance_is_unknown_and_side_chains_are_not_continuations(self):
         many = [{'type': 'queue-operation', 'operation': 'enqueue', 'sessionId': NEW}] * (cc.HEAD_RECORDS + 1)
         path = self.write(NEW, many + continuation(NEW, self.folder, OLD))
         self.heads.advance(path, NEW, 1 << 22)
-        self.assertEqual(self.heads.state(path)[0], 'none')
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertEqual(self.heads.snapshot(path).reason, 'head_limit')
         records = continuation(NEW, self.folder, OLD)
         records[4]['isSidechain'] = True
         heads = cc.Continuations(opener)
         path = self.write(NEW, records)
         heads.advance(path, NEW, 1 << 20)
         self.assertEqual(heads.state(path)[0], 'none')
+
+    def test_clean_snapshot_covers_every_head_pass_and_seed_is_immutable(self):
+        path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 128)
+        self.assertIsNone(self.heads.snapshot(path))
+        self.heads.advance(path, NEW, 4096)
+        snapshot = self.heads.snapshot(path)
+        self.assertEqual(snapshot.clean_stamp, cc.file_stamp(os.stat(path)))
+        self.assertIsInstance(snapshot.digest, bytes)
+        with self.assertRaises(AttributeError):
+            snapshot.result = 'linked'
+        private = cc.Continuations(opener)
+        self.assertTrue(private.seed(path, snapshot))
+        self.assertEqual(private.proof(path), self.heads.proof(path))
+        private.retain(set())
+        self.assertEqual(self.heads.snapshot(path), snapshot)
+
+    def test_rewritten_earlier_bytes_make_provenance_dirty_and_verification_fails(self):
+        path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 128)
+        before = os.stat(path)
+        with open(path, 'r+b') as source:
+            raw = source.read()
+            source.seek(0)
+            source.write(raw.replace(b'x', b'y'))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000))
+        self.heads.advance(path, NEW, 4096)
+        self.assertIsNone(self.heads.clean_stamp(path), 'last-read stamp must not bless earlier old bytes')
+        proof = self.heads.proof(path)
+        self.assertIsNotNone(proof)
+        self.assertFalse(self.heads.verify(path, proof, 4096)[1])
+        self.assertIsNone(self.heads.verified_stamp(path, proof))
+
+    def test_inflight_copy_cannot_change_published_work_or_resurrect_retained_path(self):
+        path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * (cc.READ_STEP * 3)}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 128)
+        published = self.heads._heads[path]
+        before = published.carry
+        read = os.read
+        calls = []
+
+        def observe(fd, amount):
+            calls.append(True)
+            if len(calls) == 2:
+                self.assertEqual(published.carry, before, 'advance mutated a published head before commit')
+                self.heads.retain(set())
+            return read(fd, amount)
+
+        with patch.object(cc.os, 'read', observe):
+            self.heads.advance(path, NEW, cc.READ_STEP * 2)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(self.heads.state(path), 'stale I/O resurrected an invalidated generation')
+
+    def test_initial_read_invalidated_before_publication_cannot_resurrect_path(self):
+        path = self.write(NEW, ordinary(NEW))
+        invalidate = [True]
+
+        def more():
+            if invalidate:
+                invalidate.pop()
+                self.heads.retain(set())
+            return True
+
+        self.heads.advance(path, NEW, 4096, more)
+        self.assertIsNone(self.heads.state(path))
+
+    def test_malformed_and_oversized_heads_are_unknown_not_negative_proof(self):
+        for raw, reason in [(b'{bad json}\n', 'malformed'), (b'[]\n', 'malformed'),
+                            (line({'type': 'user', 'sessionId': OTHER}), 'identity'),
+                            (line({'type': 'file-history-snapshot', 'data': 'x' * cc.HEAD_BYTES}), 'head_limit')]:
+            with self.subTest(reason=reason, size=len(raw)):
+                heads = cc.Continuations(opener)
+                path = self.write(NEW, [raw])
+                heads.advance(path, NEW, len(raw))
+                self.assertEqual(heads.state(path)[0], 'unknown')
+                self.assertEqual(heads.snapshot(path).reason, reason)
+                self.assertIsNone(heads.proof(path))
+
+    def test_uuid_record_with_unsupported_shape_is_unknown(self):
+        path = self.write(NEW, [{'type': 'unrecognized', 'uuid': str(uuid.uuid4()), 'sessionId': NEW}])
+        self.heads.advance(path, NEW, 4096)
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertEqual(self.heads.snapshot(path).reason, 'unsupported')
+        self.assertIsNone(self.heads.proof(path))
+
+    def test_verification_cannot_publish_after_retention_invalidates_its_generation(self):
+        path = self.write(NEW, ordinary(NEW))
+        for operation in ('read', 'close'):
+            with self.subTest(invalidate_at=operation):
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                proof = heads.proof(path)
+                native = getattr(os, operation)
+
+                def invalidate(*args):
+                    result = native(*args)
+                    heads.retain(set())
+                    return result
+
+                with patch.object(cc.os, operation, invalidate):
+                    valid = heads.verify(path, proof, 4096)[1]
+                # Closing after a completed check does not falsify its digest,
+                # but it still must not resurrect an invalidated cache entry.
+                self.assertEqual(valid, operation == 'close')
+                self.assertIsNone(heads.state(path))
+                self.assertIsNone(heads.verified_stamp(path, proof))
+                self.assertNotIn(path, heads._checks)
+
+    def test_unreadable_head_is_explicit_unknown_without_poisoning_other_head(self):
+        path = self.write(NEW, ordinary(NEW))
+        other = self.write(OTHER, ordinary(OTHER))
+
+        def selective_opener(filename):
+            if filename == path:
+                raise OSError('fictional unreadable head')
+            return opener(filename)
+
+        heads = cc.Continuations(selective_opener)
+        heads.advance(path, NEW, 4096)
+        heads.advance(other, OTHER, 4096)
+        self.assertEqual(heads.state(path)[0], 'unknown')
+        self.assertEqual(heads.snapshot(path).reason, 'unreadable')
+        self.assertIsNone(heads.proof(path))
+        self.assertEqual(heads.state(other)[0], 'none')
+
+    def test_failed_gate_open_discards_old_authority_without_reopening(self):
+        path = self.write(NEW, ordinary(NEW))
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        self.assertTrue(self.heads.verify(path, proof, 4096)[1])
+        self.assertIsNotNone(self.heads.verified_stamp(path, proof))
+        with patch.object(self.heads, '_open', side_effect=AssertionError('No second open')):
+            self.heads.mark_unknown(path)
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertIsNone(self.heads.proof(path))
+        self.assertIsNone(self.heads.verified_stamp(path, proof))
+        self.assertEqual(self.heads.snapshot(path).reason, 'unreadable')
+
+    def test_verification_io_failure_is_explicit_unknown(self):
+        path = self.write(NEW, ordinary(NEW))
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        with patch.object(cc.os, 'read', side_effect=OSError('Fictional failed head read')):
+            self.assertFalse(self.heads.verify(path, proof, 4096)[1])
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertEqual(self.heads.snapshot(path).reason, 'unreadable')
+        self.assertIsNone(self.heads.proof(path))
+
+    def test_verification_cannot_mint_stamp_after_its_final_read_changes_file(self):
+        path = self.write(NEW, ordinary(NEW))
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        read = os.read
+        changed = []
+
+        def append_after_read(fd, amount):
+            raw = read(fd, amount)
+            if not changed:
+                self.write(NEW, [{'type': 'assistant', 'message': {'content': 'Fictional tail'}}], mode='ab')
+                changed.append(True)
+            return raw
+
+        with patch.object(cc.os, 'read', append_after_read):
+            self.assertFalse(self.heads.verify(path, proof, 4096)[1])
+        self.assertIsNone(self.heads.verified_stamp(path, proof))
+
+    def test_partial_verification_requires_supported_stamp_policy(self):
+        path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        for _ in range(4):
+            self.assertIsNone(self.heads.verify(path, proof, 512, allow_partial=False)[1])
+        for _ in range(4):
+            left, valid = self.heads.verify(path, proof, 512)
+            if valid is True:
+                break
+        self.assertTrue(valid)
+        self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.stat(path)))
 
     def test_chains_competing_successors_and_unselectable_newest(self):
         everything = lambda aid: True
