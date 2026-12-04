@@ -110,7 +110,7 @@ def _snapshot(db, transport_id):
                 _check_binding(keys, evidence, {key: evidence.get(key) for key in keys})
     else:
         progress = dict.fromkeys(_FIELDS.values()) | {'version': _VERSION}
-    return agent, created, launched, execution, capture, raw, evidence, progress
+    return admission, execution, capture, raw, evidence, progress
 
 
 def load(db, transport_id):
@@ -160,7 +160,8 @@ def busy_detail(progress, now):
 
 def public_progress(db, transport_id, *, target, created, row, expired, now):
     """Project exact shared evidence into a bounded, metadata-only public view."""
-    agent, admission_created, launched, execution, capture, _, evidence, dates = _snapshot(db, transport_id)
+    admission, execution, capture, _, evidence, dates = _snapshot(db, transport_id)
+    agent, admission_created, launched, _ = admission
     provider = 'codex' if agent.startswith('x:') else 'claude'
     if (agent, admission_created, provider) != (target.get('agent_id'), created, target.get('provider')):
         raise ProgressError('Peer progress target does not match its admission.')
@@ -205,7 +206,7 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
             summary += ' Reply unavailable.'
         elif capture == 'pending':
             summary += ' Reply not verified yet.'
-    elif peer_lifecycle.waiting_for_owner((agent, admission_created, launched, 2), row, execution, capture, evidence, now):
+    elif peer_lifecycle.waiting_for_owner(admission, row, execution, capture, evidence, now):
         phase, waiting = 'accepted', True
         name = target.get('name')
         name = name.strip()[:120] if isinstance(name, str) and name.strip() else 'this chat'
@@ -253,7 +254,8 @@ def _require_transaction(db):
 
 
 def _write(db, transport_id, snapshot, progress):
-    agent, created, _, execution, capture, raw, evidence, _ = snapshot
+    admission, execution, capture, raw, evidence, _ = snapshot
+    agent, created, _, _ = admission
     try:
         updated = json.dumps(dict(evidence, progress=progress), sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
@@ -307,7 +309,8 @@ def record(db, transport_id, observation, *, agent, created, binding, fresh, clo
     if fresh is not True or not isinstance(observation, str) or observation not in _FIELDS:
         raise ProgressError('A new verified provider observation is required.')
     snapshot = _snapshot(db, transport_id)
-    target, admission_created, launched, execution, _, _, evidence, progress = snapshot
+    admission, execution, _, _, evidence, progress = snapshot
+    target, admission_created, launched, _ = admission
     if not _timestamp(created) or (agent, created) != (target, admission_created):
         raise ProgressError('Observation identity does not match the immutable peer admission.')
     if launched is None or evidence.get('launched') is not True or execution in ('reserved', 'dropped', 'retired'):
@@ -365,12 +368,13 @@ def _store_observation(store, row, observation=None):
             return False
         try:
             current = _snapshot(db, row['request_id'])
-            if (row.get('agent'), row.get('created')) != current[:2]:
+            admission = current[0]
+            if (row.get('agent'), row.get('created')) != admission[:2]:
                 raise ProgressError('The progress caller does not match the exact admission.')
             if observation is None:
                 migrate(db, row['request_id'])
             else:
-                keys = _binding_fields(current[0], observation, current[-2])
+                keys = _binding_fields(admission[0], observation, current[-2])
                 binding = {key: row.get(key) for key in keys}
                 record(db, row['request_id'], observation, agent=row['agent'], created=row['created'],
                        binding=binding, fresh=True,

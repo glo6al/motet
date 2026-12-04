@@ -1,4 +1,5 @@
 """Owner metadata and exact retirement for native peer requests."""
+from copy import deepcopy
 import hmac
 import json
 import math
@@ -481,7 +482,19 @@ def _caught_up(store, row, name):
         return None
     if not data.endswith(b'\n'):
         return cant                                  # ends inside a record: wait until it is complete
-    return f"{name} has already started on it, so it wasn't opened."    # unread complete records: started or active
+    # Use the worker's exact envelope and turn checks on a copy. Open never advances its tracker.
+    probe = deepcopy(row)
+    for raw in data[:-1].split(b'\n'):
+        try:
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                return cant
+            observation = store._consume(probe, event)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return cant
+        if observation == 'started':
+            return f"{name} has already started on it, so it wasn't opened."
+    return f"{name} is busy right now, so it wasn't opened."
 
 
 def open_waiting(store, data):

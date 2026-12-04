@@ -468,8 +468,9 @@ class PeerBridge:
                 raise PeerError(409, 'Answer the pending inbound peer request before sending another.')
             import peer_admin  # Here only: peer_admin imports this module.
             capacity = peer_lifecycle.capacity_error(db, row['agent'], now, TTL, describe_recipient=lambda tid, state: (
-                peer_lifecycle.capacity_message(db, tid, state, now, releasable=state != 'uncertain'
-                                                or peer_admin.release_eligible(self.store, tid))))
+                peer_lifecycle.capacity_message(db, tid, state, now,
+                                                releasable=state != 'uncertain' or peer_admin.release_eligible(self.store, tid),
+                                                held_accepted_at=peer_admin.held_acceptance(self.store, tid))))
             if capacity:
                 raise PeerError(429, capacity)
             if (sum(source == sender['id'] and created > now - 3600 for source, _, created, _, _ in rows) >= 10

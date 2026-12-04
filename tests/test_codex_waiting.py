@@ -46,6 +46,14 @@ class WaitingProofTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertFalse(life.held_for_owner(admission, None, 'submitted', 'pending', dict(evidence, progress=progress)))
 
+        row = dict(origin='peer', bridge_version=2, agent=agent, launched=True, state='queued')
+        self.assertTrue(life.held_for_owner(admission, row, 'submitted', 'pending', evidence))
+        with self.subTest(disagreement='agent'):
+            other = dict(row, agent='x:' + str(uuid.uuid4()))
+            self.assertFalse(life.held_for_owner(admission, other, 'submitted', 'pending', evidence))
+        with self.subTest(disagreement='state'):
+            self.assertFalse(life.held_for_owner(admission, row, 'uncertain', 'pending', evidence))
+
 
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')
 class WaitingTests(unittest.TestCase):
@@ -261,6 +269,19 @@ class WaitingTests(unittest.TestCase):
         [item] = self.waiting()
         self.assertFalse(item['can_open'])
         self.assertIn('the owner can dismiss it in Motet', str(self.refused_after_admission(self.a)))
+
+    def test_legacy_sender_gets_waiting_refusal_without_a_shared_request_id(self):
+        self.queued(self.a)
+        sender = self.target('Fictional legacy sender')
+        with self.store.db:
+            source = p.enroll(self.store.db, sender['name'], 'codex', sender['native_id'], sender['project'], sender['identity'])
+            target = p.enroll(self.store.db, self.a['name'], 'codex', self.a['native_id'], self.a['project'], self.a['identity'])
+        principal = p.principal(self.store.db, source['endpoint_id'])
+        with self.assertRaises(p.PeerError) as error:
+            self.store.peers.send(principal, target['endpoint_id'], 'Fictional follow-up.', str(uuid.uuid4()))
+        self.assertEqual(error.exception.status, 429)
+        self.assertEqual(str(error.exception), "Busy: an earlier message is waiting; the owner can dismiss it in Motet, "
+                         "or it's freed 24 hours after Codex accepted it. The new request was not accepted.")
 
     def test_open_and_dismiss_cannot_act_during_the_grace(self):
         cid, row, _ = self.queued(self.a, visible=False)
@@ -481,12 +502,24 @@ class WaitingTests(unittest.TestCase):
         self.assertIn(('owner_opened',), events)
         self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'submitted')
 
-    def test_open_refuses_a_chat_that_has_written_since_motet_last_read_it(self):
+    def test_open_refuses_when_a_different_turn_has_started(self):
         _, row, _ = self.queued()
         self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-new-turn'})
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user',
+                                                  'content': [{'text': 'Fictional unrelated request.\n' + row['envelope']}]})
+        result = self.open()
+        self.assertEqual(result, {'status': 'not_opened', 'message': "Cedar is busy right now, so it wasn't opened."})
+        self.assertEqual(self.opened, [])
+
+    def test_open_refuses_when_the_waiting_request_has_started(self):
+        cid, row, _ = self.queued()
+        self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-waiting-turn'})
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user',
+                                                  'content': [{'text': row['envelope'] + '\n'}]})
         result = self.open()
         self.assertEqual(result, {'status': 'not_opened', 'message': "Cedar has already started on it, so it wasn't opened."})
         self.assertEqual(self.opened, [])
+        self.assertEqual(self.row(cid), row)
 
     def test_open_refuses_a_partial_record(self):
         _, row, _ = self.queued()
@@ -524,7 +557,7 @@ class WaitingTests(unittest.TestCase):
 
     def test_the_log_is_read_again_right_before_the_open(self):
         for write, said in ((b'{"type": "event_msg", "payload": {"type": "task_started"}}\n',
-                             "Cedar has already started on it, so it wasn't opened."),
+                             "Cedar is busy right now, so it wasn't opened."),
                             (b'{"type": "event_msg"', "Motet can't check Cedar's log right now, so it wasn't opened.")):
             with self.subTest(said):
                 self.tearDown(); self.setUp()
@@ -559,7 +592,7 @@ class WaitingTests(unittest.TestCase):
             self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-late-turn'})
             return True
         self.store.codex_app_running = running_then_written
-        self.assertEqual(self.open()['message'], "Cedar has already started on it, so it wasn't opened.")
+        self.assertEqual(self.open()['message'], "Cedar is busy right now, so it wasn't opened.")
         self.assertEqual(self.opened, [])
 
     def test_a_failed_open_records_no_open(self):
