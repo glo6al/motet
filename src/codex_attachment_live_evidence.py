@@ -32,13 +32,9 @@ _COMPLETE_FIELDS = {
     'type', 'turn_id', 'root_turn_id', 'started_at', 'completed_at',
     'duration_ms', 'time_to_first_token_ms', 'last_agent_message',
 }
-_USER_FIELDS = {'type', 'role', 'id', 'content', 'internal_chat_message_metadata_passthrough'}
-_INPUT_FIELDS = {'turn_id', 'create_time', 'content_item_kinds', 'content_item_metadata'}
+_USER_FIELDS = codex_transcript.USER_RECORD_FIELDS
+_INPUT_FIELDS = codex_transcript.USER_INPUT_FIELDS
 _INPUT_METADATA_FIELDS = {'client_authored', 'mcp_attribution', 'retained_source', 'user_input_order'}
-_CONTEXT_KINDS = {
-    'agents_md.instructions': {'type': 'agents_md'},
-    'environments.environment_context': {'type': 'harness', 'hook': False},
-}
 _EVENT_DIAGNOSTICS = {
     'thread_settings_applied', 'token_count', 'agent_message', 'agent_reasoning',
     'exec_command_begin', 'exec_command_end', 'task_aborted', 'turn_aborted',
@@ -328,9 +324,7 @@ def _raw_user(record, owner_request, envelope_sha256):
     body = codex_transcript.pure_text(content, 'user')
     matches = _body_digest(body, owner_request, envelope_sha256)
     metadata = record.get('metadata')
-    if not matches and metadata is None and all(
-            type(kind) is str and kind in _CONTEXT_KINDS and detail == {'provenance': _CONTEXT_KINDS[kind]}
-            for kind, detail in zip(kinds, content_metadata)) and body:
+    if not matches and metadata is None and codex_transcript.context_parts(kinds, content_metadata) and body:
         return turn, 'context', False
     if matches:
         _need(kinds == ['user.text'] and content_metadata == [{'provenance': {'type': 'user'}}]

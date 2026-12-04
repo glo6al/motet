@@ -1779,6 +1779,9 @@ class MessagingStore:
                     self._codex_gap(row)
                 return
             turn = explicit or row['current_turn']
+            if (row.get('origin') == 'peer' and p.get('role') == 'user' and not matches_envelope
+                    and codex_transcript.is_context_record(data)):
+                return      # Codex's own context note (for example the day's first turn): nobody's input
             if row.get('origin') == 'peer' and p.get('role') == 'user' and not matches_envelope:
                 if turn and turn == row.get('bound_turn'):
                     row['peer_mixed_input'] = True

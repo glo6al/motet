@@ -171,6 +171,77 @@ class SharedTests(unittest.TestCase):
         self.assertEqual(self.bridge.result(rid)['reply'],'Answer.')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0],1)
 
+    # -- Codex's own context note in a peer turn (0.3.1) ----------------------------------------------------------
+
+    @staticmethod
+    def context_note(turn):
+        return {'type': 'response_item', 'payload': {
+            'type': 'message', 'id': 'msg_' + uid(), 'role': 'user',
+            'content': [{'type': 'input_text', 'text': '<environment_context>\n  <current_date>2026-01-01</current_date>\n'
+                                                       '</environment_context>'}],
+            'internal_chat_message_metadata_passthrough': {
+                'turn_id': turn, 'create_time': 1.0, 'content_item_kinds': ['environments.environment_context'],
+                'content_item_metadata': [{'provenance': {'type': 'harness', 'hook': False}}]}}}
+
+    def answered_with(self, record_for_turn):
+        """One peer turn: start, an extra user record, the envelope, the marked answer. Returns the result."""
+        rid = uid()
+        self.send(rid=rid)
+        self.tick()
+        row = self.row(rid)
+        turn = uid()
+        self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': turn})
+        with open(row['path'], 'ab') as f:
+            f.write(json.dumps(record_for_turn(turn)).encode() + b'\n')
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user', 'content': [{'text': row['envelope']}]})
+        self.append(row['path'], 'event_msg', {'type': 'task_complete', 'turn_id': turn,
+                                               'last_agent_message': 'WATCH_REPLY ' + row['request_id'] + '\nAnswer.'})
+        for _ in range(3):
+            self.tick()
+        return self.bridge.result(rid)
+
+    def test_codex_context_note_before_the_envelope_keeps_the_reply(self):
+        result = self.answered_with(self.context_note)
+        self.assertEqual((result['reply'], result['error']), ('Answer.', ''))
+        def paginated(turn):           # the newer log format: the history's own counters on the record
+            return dict(self.context_note(turn), ordinal=7, timestamp='2026-01-01T00:00:00Z', metadata={
+                'history_sequence': 634, 'sampled_through_sequence': 631, 'client_authored': False})
+        result = self.answered_with(paginated)
+        self.assertEqual((result['reply'], result['error']), ('Answer.', ''))
+
+    def test_anything_short_of_codexs_exact_context_note_still_withholds(self):
+        def changed(edit):
+            def make(turn):
+                record = self.context_note(turn)
+                edit(record, record['payload'], record['payload']['internal_chat_message_metadata_passthrough'])
+                return record
+            return make
+        typed = {'type': 'input_text', 'text': 'Fictional typed words.'}
+        cases = {
+            'user provenance': changed(lambda r, p, n: n.update(content_item_metadata=[{'provenance': {'type': 'user'}}])),
+            'typed text that looks like a note': changed(lambda r, p, n: n.update(
+                content_item_kinds=['user.text'], content_item_metadata=[{'provenance': {'type': 'user'}}])),
+            'an unknown kind': changed(lambda r, p, n: n.update(content_item_kinds=['environments.something_else'])),
+            'an extra field': changed(lambda r, p, n: p.update(extra=True)),
+            'client-written record': changed(lambda r, p, n: r.update(metadata={
+                'history_sequence': 1, 'sampled_through_sequence': 1, 'client_authored': True})),
+            'a retained source': changed(lambda r, p, n: r.update(metadata={
+                'history_sequence': 1, 'sampled_through_sequence': 1, 'client_authored': False,
+                'retained_source': {'complete': True}})),
+            'other record metadata': changed(lambda r, p, n: r.update(metadata={'client_authored': False})),
+            'a second, typed part': changed(lambda r, p, n: (p['content'].append(typed),
+                                                             n['content_item_kinds'].append('user.text'),
+                                                             n['content_item_metadata'].append({'provenance': {'type': 'user'}}))),
+            'mismatched lengths': changed(lambda r, p, n: n['content_item_metadata'].append(
+                {'provenance': {'type': 'harness', 'hook': False}})),
+            'an empty note': changed(lambda r, p, n: p.update(content=[{'type': 'input_text', 'text': ''}])),
+        }
+        for label, make in cases.items():
+            with self.subTest(label):
+                result = self.answered_with(make)
+                self.assertEqual(result['reply'], '')
+                self.assertIn('withheld', result['error'].lower())
+
     def test_shared_clients_cross_project_reply_and_private_owner_view(self):
         result = self.send(sender='An unverified name')
         self.assertFalse(result['duplicate'])

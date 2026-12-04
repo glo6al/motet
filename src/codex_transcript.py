@@ -32,6 +32,55 @@ def filename_id(name):
     return tail if re.fullmatch(UUID, tail) else None
 
 
+# Context Codex itself adds to a turn as a user message (the environment note, AGENTS.md text). Codex writes the
+# kinds and provenance; typed input is `user.text` with user provenance and never matches.
+CONTEXT_KINDS = {
+    'agents_md.instructions': {'type': 'agents_md'},
+    'environments.environment_context': {'type': 'harness', 'hook': False},
+}
+USER_RECORD_FIELDS = {'type', 'role', 'id', 'content', 'internal_chat_message_metadata_passthrough'}
+USER_INPUT_FIELDS = {'turn_id', 'create_time', 'content_item_kinds', 'content_item_metadata'}
+
+
+def context_parts(kinds, content_metadata):
+    """Every part is a known context kind with exactly its expected provenance."""
+    return (type(kinds) is list and type(content_metadata) is list and bool(kinds)
+            and len(kinds) == len(content_metadata)
+            and all(type(kind) is str and kind in CONTEXT_KINDS and detail == {'provenance': CONTEXT_KINDS[kind]}
+                    for kind, detail in zip(kinds, content_metadata)))
+
+
+def _history_only(metadata):
+    """No record metadata (older logs), or only the paginated history's own counters on a record the client didn't
+    write. Anything else, such as a retained source (queued input), is not Codex's context."""
+    if metadata is None:
+        return True
+    return (type(metadata) is dict and set(metadata) == {'history_sequence', 'sampled_through_sequence', 'client_authored'}
+            and metadata['client_authored'] is False
+            and all(type(metadata[k]) is int and metadata[k] >= 0 for k in ('history_sequence', 'sampled_through_sequence')))
+
+
+def is_context_record(record):
+    """True only for a complete user message that Codex marks as its own context, part by part; anything else,
+    including typed text that merely looks like a context note, is False."""
+    if type(record) is not dict or record.get('type') != 'response_item' or not _history_only(record.get('metadata')):
+        return False
+    payload = record.get('payload')
+    if type(payload) is not dict or set(payload) != USER_RECORD_FIELDS or payload.get('type') != 'message' \
+            or payload.get('role') != 'user':
+        return False
+    nested = payload['internal_chat_message_metadata_passthrough']
+    if type(nested) is not dict or set(nested) != USER_INPUT_FIELDS:
+        return False
+    turn, content = nested['turn_id'], payload['content']
+    if type(turn) is not str or re.fullmatch(UUID, turn) is None or type(content) is not list:
+        return False
+    if not context_parts(nested['content_item_kinds'], nested['content_item_metadata']) \
+            or len(content) != len(nested['content_item_kinds']):
+        return False
+    return bool(pure_text(content, 'user'))
+
+
 def pure_text(content, role):
     """Return complete native text, or None when a part is not understood.
 
