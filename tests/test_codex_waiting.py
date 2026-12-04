@@ -210,15 +210,10 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(str(self.refused()), generic)
         self.directory.status = lambda: {'complete': False, 'reasons': [d._WALK_PENDING, 'Some chat metadata could not be verified.']}
         self.assertEqual(str(self.refused()), generic)           # a gap during active discovery: still generic
-        # A status that can't be read for this decision keeps the generic sentence.
-        reads = iter([working])
-        def flaky():
-            try:
-                return next(reads)
-            except StopIteration:
-                raise RuntimeError('fictional status failure') from None
-        self.directory.status = flaky
-        self.assertEqual(str(self.refused()), generic)
+        # A status that can't be read keeps the generic sentence (one read serves both decisions).
+        self.directory.status = lambda: (_ for _ in ()).throw(RuntimeError('fictional status failure'))
+        refusal = self.refused()
+        self.assertEqual((refusal.status, str(refusal)), (409, generic))
         self.directory.status = lambda: working
         # A stale selection (for example, a replaced log) keeps "List agents again", even while discovery works.
         strict = self.resolve_like_the_directory
@@ -235,6 +230,20 @@ class WaitingTests(unittest.TestCase):
         with self.assertRaises(p.PeerError) as caught:
             self.store.shared._resolve(self.cedar['agent_id'], self.cedar['identity_revision'], quiet=True)
         self.assertEqual(str(caught.exception), generic)
+
+    def test_the_fresh_lookup_before_reservation_also_names_discovery_in_progress(self):
+        # The first admission lookup proves the chat quiet; discovery then restarts before the fresh lookup.
+        bridge = self.store.shared
+        original, calls = bridge._resolve, []
+        def resolve(*args, **kwargs):
+            calls.append(kwargs.get('admission'))
+            if len(calls) == 2:
+                self.directory.status = lambda: {'complete': False, 'reasons': [d._WALK_PENDING]}
+            return original(*args, **kwargs)
+        with patch.object(bridge, '_resolve', side_effect=resolve):
+            refusal = self.refused()
+        self.assertEqual(calls, [True, True])
+        self.assertEqual((refusal.status, str(refusal)), (409, 'Motet is still finding chats, so nothing was sent to Cedar.'))
 
     def test_dispatch_repeats_the_quiet_check(self):
         cid, row = self.admitted()

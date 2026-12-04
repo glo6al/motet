@@ -960,10 +960,14 @@ class SharedBridge:
                 if (relaxed is not None and relaxed.get('provider') == 'codex' and relaxed.get('capability') == 'unverified'
                         and relaxed.get('outside_room') is True and isinstance(relaxed.get('reason'), str)
                         and str(error) == 'Selected chat is unverified: ' + relaxed['reason']):
-                    evidence = self._quiet_evidence(relaxed)
+                    try:
+                        status_now = self.directory.status()       # read once: both decisions use this one read
+                    except Exception:
+                        status_now = None
+                    evidence = self._quiet_evidence(relaxed, status_now) if isinstance(status_now, dict) else None
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
-                    if admission and self._discovery_in_progress():
+                    if admission and self._discovery_in_progress(status_now):
                         # The same selection still matches and discovery is still working (for example, minutes
                         # after a restart): state that fact, as for Claude chats. Wording only; no retry promise.
                         name = relaxed.get('name')
@@ -978,23 +982,23 @@ class SharedBridge:
             raise PeerError(409, 'The selected chat does not have verified transport readiness.')
         return target
 
-    def _discovery_in_progress(self):
+    @staticmethod
+    def _discovery_in_progress(status):
         """Discovery is incomplete only because it is still working: the directory's own test, never a gap."""
         import chat_directory
         try:
-            status = self.directory.status()
-            return (status.get('complete') is not True
+            return (isinstance(status, dict) and status.get('complete') is not True
                     and chat_directory.name_discovery_refusal(status) == chat_directory.DISCOVERY_PENDING)
         except Exception:
             return False
 
-    def _quiet_evidence(self, target):
+    def _quiet_evidence(self, target, status):
         """Positive evidence that a Codex chat is quiet, or None. Discovery must be complete, and the freshly pinned,
         unarchived rollout must end in a complete record with a timestamp; that record and the file itself must both
         be older than the room's quiet window. Anything missing, partial or unreadable is None (refused)."""
         quiet = getattr(self.store, 'room_quiet', None)
         try:
-            if type(quiet) not in (int, float) or quiet <= 0 or self.directory.status().get('complete') is not True:
+            if type(quiet) not in (int, float) or quiet <= 0 or status.get('complete') is not True:
                 return None
             identity, now = target['identity'], time.time()
             _, source, st, _ = codex_transcript.open_pinned(self.store.sessions_dir, identity['path'],
