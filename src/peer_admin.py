@@ -1,4 +1,5 @@
 """Owner metadata and exact retirement for native peer requests."""
+from room_auth import header_key
 from copy import deepcopy
 import hmac
 import json
@@ -691,12 +692,11 @@ def handle_http(handler, store, owner_key, port):
     def headers(name):
         return handler.headers.get_all(name, [])
 
-    hosts, origins, keys = headers('Host'), headers('Origin'), headers('X-Live-Room-Key')
+    hosts, origins = headers('Host'), headers('Origin')
     local = ['127.0.0.1:%d' % port, 'localhost:%d' % port]
     if (len(hosts) != 1 or hosts[0] not in local or len(origins) > 1
             or origins and origins[0] not in ['http://' + x for x in local]
-            or len(keys) != 1 or not isinstance(owner_key, str) or not owner_key
-            or not hmac.compare_digest(keys[0].encode(), owner_key.encode())):
+            or not header_key(handler.headers, owner_key)):
         return reply(403, {'error': 'Owner authentication is required.'})
     try:
         parsed = urllib.parse.urlsplit(handler.path)

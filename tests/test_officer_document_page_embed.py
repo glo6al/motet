@@ -90,6 +90,8 @@ class EmbedTests(unittest.TestCase):
             headers = {'X-Live-Room-Key': 'fictional-owner'}
             allowed = True
             def host_ok(self): return self.allowed
+            def owner_keyed(self): return self.keyed(self.headers.get('X-Live-Room-Key', ''))
+
             def keyed(self, key): return self.allowed and key == 'fictional-owner'
             def send(self, code, body, kind=None, extra=()): return code, body, extra
         req = Request()

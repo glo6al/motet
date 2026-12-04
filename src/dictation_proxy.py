@@ -3,6 +3,7 @@
 Construction and disabled/demo requests perform no filesystem or network I/O.
 The dedicated helper capability is read only by this server and never returned.
 """
+from room_auth import header_key
 import hmac
 import http.client
 import json
@@ -403,13 +404,12 @@ def handle_http(handler, proxy, owner_key, server_port, demo=False):
     def values(name):
         return handler.headers.get_all(name, [])
 
-    hosts, origins, keys, sites = (values(name) for name in ('Host', 'Origin', 'X-Live-Room-Key', 'Sec-Fetch-Site'))
+    hosts, origins, sites = (values(name) for name in ('Host', 'Origin', 'Sec-Fetch-Site'))
     local = ['127.0.0.1:%d' % server_port, 'localhost:%d' % server_port]
     if (len(hosts) != 1 or hosts[0] not in local or len(origins) > 1
             or origins and origins[0] not in ['http://' + host for host in local]
             or len(sites) > 1 or sites and sites[0] not in ('none', 'same-origin')
-            or len(keys) != 1 or type(owner_key) is not str or not owner_key
-            or not hmac.compare_digest(keys[0].encode(), owner_key.encode())):
+            or not header_key(handler.headers, owner_key)):
         return reply(403, _error('forbidden'))
     try:
         parsed = urllib.parse.urlsplit(handler.path)

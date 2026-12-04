@@ -1490,6 +1490,7 @@ class OfficerEngineTests(unittest.TestCase):
         handler.path = '/officer/engines'
         handler.host_ok = lambda: True
         handler.keyed = lambda value: value == 'fictional-owner'
+        handler.owner_keyed = lambda: handler.keyed(handler.headers.get('X-Live-Room-Key', ''))
         handler.headers = {'X-Live-Room-Key': 'fictional-owner'}
         handler.send = lambda code, body, *a: (code, json.loads(body))
         return handler.engines_http('GET')
@@ -1639,6 +1640,7 @@ class OfficerEngineTests(unittest.TestCase):
         handler.path = '/officer/engines'
         handler.host_ok = lambda: True
         handler.keyed = lambda value: value == 'fictional-owner'
+        handler.owner_keyed = lambda: handler.keyed(handler.headers.get('X-Live-Room-Key', ''))
         handler.headers = {}
         handler.send = lambda code, body, *args: (code, body)
         self.assertEqual(handler.engines_http('GET')[0], 403)
@@ -1664,6 +1666,7 @@ class OfficerEngineTests(unittest.TestCase):
         handler.path = route
         handler.host_ok = lambda: True
         handler.keyed = lambda value: True
+        handler.owner_keyed = lambda: True
         handler.headers = {}
         handler.body = lambda: body
         handler.send = lambda code, raw, *a: (code, json.loads(raw))
@@ -1731,6 +1734,7 @@ class OfficerEngineTests(unittest.TestCase):
         handler.path = '/officer/engines/retry'
         handler.host_ok = lambda: True
         handler.keyed = lambda value: value == 'fictional-owner'
+        handler.owner_keyed = lambda: handler.keyed(handler.headers.get('X-Live-Room-Key', ''))
         handler.headers = {'X-Live-Room-Key': 'fictional-owner'}
         handler.body = lambda: {'source': 'claude'}
         handler.send = lambda code, body, *a: (code, json.loads(body))

@@ -1212,6 +1212,7 @@ class ContextTests(unittest.TestCase):
         handler.headers = {}
         handler.host_ok = lambda: True
         handler.keyed = lambda key: True
+        handler.owner_keyed = lambda: True
         handler.body = lambda: payload
         handler.send = lambda code, body, *args: (code, body)
         return handler.do_POST()

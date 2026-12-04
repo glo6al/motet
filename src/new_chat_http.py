@@ -1,4 +1,5 @@
 """Strict owner-only HTTP boundary for the separate New chat service."""
+from room_auth import header_key
 import hmac
 import json
 import math
@@ -31,12 +32,11 @@ def handle_http(handler, service, owner_key, port, unavailable=None):
     def headers(name):
         return handler.headers.get_all(name, [])
 
-    hosts, origins, keys = headers('Host'), headers('Origin'), headers('X-Live-Room-Key')
+    hosts, origins = headers('Host'), headers('Origin')
     local = ['127.0.0.1:%d' % port, 'localhost:%d' % port]
     if (len(hosts) != 1 or hosts[0] not in local or len(origins) > 1
             or origins and origins[0] not in ['http://' + x for x in local]
-            or len(keys) != 1 or not isinstance(owner_key, str) or not owner_key
-            or not hmac.compare_digest(keys[0].encode(), owner_key.encode())):
+            or not header_key(handler.headers, owner_key)):
         return error(403, 'forbidden', 'Owner authentication is required.')
     try:
         parsed = urllib.parse.urlsplit(handler.path)

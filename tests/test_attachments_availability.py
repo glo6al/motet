@@ -49,6 +49,8 @@ class Request:
     def host_ok(self):
         return True
 
+    def owner_keyed(self): return self.keyed(self.headers.get('X-Live-Room-Key', ''))
+
     def keyed(self, key):
         return key == KEY
 

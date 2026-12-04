@@ -584,7 +584,7 @@ def test_platform():
         k = server.load_key()
         check('key made once', len(k) >= 24 and server.load_key() == k)
         with open(os.path.join(home, '.live-room', 'header'), encoding='utf-8') as f:
-            check('header written', f.read().strip().endswith(k))
+            check('hook header written', f.read().strip().endswith(server.HOOK_KEY) and server.HOOK_KEY != k)
         proj = os.path.join(home, 'work', 'site')
         os.makedirs(os.path.join(proj, 'css'))
         page = os.path.join(proj, 'index.html')

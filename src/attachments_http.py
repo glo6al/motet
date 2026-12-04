@@ -1,4 +1,5 @@
 """Strict framed owner HTTP boundary. No lazy initialization or provider calls."""
+from room_auth import header_key
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hmac
@@ -159,8 +160,8 @@ def handle_http(handler, service, owner_key, port, *, native=None,
         return data
     try:
         local = ['127.0.0.1:%d' % port, 'localhost:%d' % port]
-        hosts, origins, keys = headers('Host'), headers('Origin'), headers('X-Live-Room-Key')
-        if len(keys) != 1 or type(owner_key) is not str or not owner_key or not hmac.compare_digest(keys[0].encode(), owner_key.encode()):
+        hosts, origins = headers('Host'), headers('Origin')
+        if not header_key(handler.headers, owner_key):
             return error(401, 'unauthorized', 'Owner authentication is required.')
         if len(hosts) != 1 or hosts[0] not in local or len(origins) > 1 or origins and origins[0] not in ['http://' + h for h in local]:
             return error(403, 'forbidden', 'This attachment origin is not authorized.')

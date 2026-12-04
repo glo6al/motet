@@ -14,21 +14,13 @@ What it does
   * An explicit request to Motet can message a local Codex chat or connected Claude session and track its reply.
 
 Trust boundary
-  The server binds to 127.0.0.1. Every data or action endpoint (/events, /check, /keep, /unlink,
-  /presence, /open, /decide, /hook, /permission) needs the key stored in ~/.live-room/key (mode 0600 on
-  macOS; on Windows the server checks no permissions and relies on the user profile's defaults).
-  Unlock (/pair) makes the server open a private file in your default browser; that file carries a
-  one-time code, which the page trades for the key once, over HTTP on this machine (/claim). Served
-  without the key: /pair, /claim, the page itself, and its own icon files under /static/ (an exact
-  allow-list of exact named assets). Previews of files an agent wrote (/fs/...) use a separate per-run
-  capability token, not the key, and are served in an opaque sandbox; they reach only files the
-  server granted. A program that can read the key file, or drive your browser, has the same power
-  you do here. That is an OS-level boundary this tool does not try to cross.
-
-  The hooks do not authenticate the server. They send the key, and the permission hook accepts an
-  Allow or Deny, from whatever process is listening on the port. While this server is not running,
-  another local program able to bind that port could collect the key and answer prompts. Keeping
-  other local programs off the port is likewise outside what this tool protects against.
+  The page pass in ~/.live-room/key opens page routes. The separate hook pass
+  in ~/.live-room/hook-key is published to header and opens only /hook and
+  /permission (which also accept the page pass). Service routes keep their
+  own passes and codes. /events and /check require one page-pass query value.
+  Startup locks and binds before publishing any pass. Both passes stay stable.
+  Hooks trust the process listening on the port, and a program running as the
+  same OS user can deliberately read the page pass. Those remain accepted limits.
 
 Run:  python3 src/server.py      (Windows: py src/server.py) then open http://127.0.0.1:8793/ and press Unlock
 Env:  PORT (8793), WINDOW_MIN (20: how recently a session must have been active to appear)
@@ -367,88 +359,116 @@ LAST_PAIR = 0.0
 LAST_PRUNE = [0.0]           # when stored links were last checked for children not seen in LINK_DAYS (see prune_links)
 
 
-def load_key():
-    """On macOS the key lives in a directory and a regular file forced to private modes and checked to be owned by
-    you. On Windows the server checks neither owner nor permissions: it relies on the user profile's default
-    permissions, which keep other non-administrator accounts out unless they have been changed, and refuses only a
-    link or junction in the folder's place. A folder this function creates on Windows gets a private access list
-    (this user and SYSTEM) from the start, so the files made in it inherit only those. Creation is serialised with a lock and each file is published by rename, so two servers starting together agree on one key and a hook never
-    reads a half-written header. Unlock files old enough to be dead are removed; a younger one may belong to a
-    server that is still running, and is left for it."""
-    import stat as _st, tempfile
-    d = os.path.join(HOME, '.live-room')
-    if WIN and not os.path.lexists(d):
+def key_directory():
+    """Keep the existing folder boundary; newly created Windows folders are private."""
+    import stat
+    directory = os.path.join(HOME, '.live-room')
+    if WIN and not os.path.lexists(directory):
         os.makedirs(HOME, exist_ok=True)
         try:
-            private_storage.make_private_folder(d)
+            private_storage.make_private_folder(directory)
         except OSError:
-            if not os.path.lexists(d):    # another server made it first: it is checked below like any other
+            if not os.path.lexists(directory):
                 raise
     else:
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    # Here only a link (or, on Windows, a junction) is refused on both systems; POSIX also requires the folder to be
-    # ours. On Windows a folder made above starts with a private access list; one made earlier keeps the profile's
-    # permissions. Motet's answers and agent messaging check the folder's owner and access list themselves.
-    if os.path.islink(d) or (WIN and os.lstat(d).st_file_attributes & _st.FILE_ATTRIBUTE_REPARSE_POINT) \
-            or (not WIN and os.stat(d).st_uid != os.getuid()):
-        raise SystemExit('~/.live-room is a link' if WIN else '~/.live-room is not a private directory owned by you; refusing to start')
-    os.chmod(d, 0o700)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    info = os.lstat(directory)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or getattr(info, 'st_file_attributes', 0) & 0x400
+            or not WIN and info.st_uid != os.getuid()):
+        raise OSError('Motet state directory is unavailable')
+    if not WIN:
+        os.chmod(directory, 0o700)
+    return directory
+
+
+def load_key():
+    """Load stable page and hook passes and publish the hooks' private header.
+
+    Only lstat proving a name absent permits creation. Existing unreadable,
+    nonprivate or malformed keys abort without repairing or replacing them.
+    Production calls this only after taking motet.lock and binding its listener.
+    """
+    global HOOK_KEY
+    directory = key_directory()
+
+    def read(name):
+        path = os.path.join(directory, name)
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        fd, info = private_storage.open_private_file(path, single_link=True)
+        try:
+            raw = os.read(fd, 401)
+            value = raw.decode('ascii').strip()
+            if info.st_size > 400 or not re.fullmatch(r'[A-Za-z0-9_-]{24,128}', value):
+                raise ValueError('Invalid Motet key file')
+            return value
+        finally:
+            os.close(fd)
 
     def publish(name, text):
-        fd, tmp = tempfile.mkstemp(dir=d, prefix='.' + name + '-')
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(text)
-        os.chmod(tmp, 0o600)
-        for tries in range(5):          # Windows refuses while another program (a virus scanner, say) has the file open
-            try:
-                os.replace(tmp, os.path.join(d, name))
-                return
-            except PermissionError:
-                if not WIN or tries == 4:
-                    raise
-                time.sleep(0.2)
-
-    lock = os.open(os.path.join(d, '.lock'), os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        if WIN:
-            import msvcrt
-            msvcrt.locking(lock, msvcrt.LK_LOCK, 1)      # retries for about ten seconds, then gives up loudly
-        else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        p, k = os.path.join(d, 'key'), ''
+        fd, temporary = private_storage.create_private_temp(directory, '.motet-' + name + '-')
         try:
-            fd = os.open(p, os.O_RDONLY | BINARY | getattr(os, 'O_NOFOLLOW', 0))
+            with os.fdopen(fd, 'w', encoding='ascii', newline='\n') as target:
+                target.write(text)
+                target.flush()
+                os.fsync(target.fileno())
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, os.path.join(directory, name))
+                    break
+                except PermissionError:
+                    if not WIN or attempt == 4:
+                        raise
+                    time.sleep(0.2)
+        finally:
             try:
-                st = os.fstat(fd)
-                if _st.S_ISREG(st.st_mode) and (WIN or st.st_uid == os.getuid()):
-                    if not WIN:
-                        os.fchmod(fd, 0o600)
-                    k = os.read(fd, 400).decode('ascii', 'ignore').strip()
-            finally:
-                os.close(fd)
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+    # Validate every existing key before publishing anything at all.
+    room, hook = read('key'), read('hook-key')
+    for temporary in glob.glob(os.path.join(directory, '.motet-*-*')):
+        os.unlink(temporary)
+    if room is None:
+        room = secrets.token_urlsafe(32)
+        publish('key', room)
+    if hook is None:
+        hook = secrets.token_urlsafe(32)
+        publish('hook-key', hook)
+    publish('header', 'X-Live-Room-Key: %s\n' % hook)
+    HOOK_KEY = hook
+    for stale in glob.glob(os.path.join(directory, 'unlock-*.html')):
+        try:
+            if time.time() - os.lstat(stale).st_mtime > 180:
+                os.unlink(stale)
         except OSError:
             pass
-        if len(k) < 24:
-            k = secrets.token_urlsafe(32)
-            publish('key', k)
-        publish('header', 'X-Live-Room-Key: %s\n' % k)
-        for stale in glob.glob(os.path.join(d, 'unlock-*.html')):
-            try:
-                if time.time() - os.lstat(stale).st_mtime > 180:
-                    os.unlink(stale)
-            except OSError:
-                pass
-    finally:
-        if WIN:
-            try:
-                msvcrt.locking(lock, msvcrt.LK_UNLCK, 1)      # Windows may otherwise keep it a while after closing
-            except OSError:
-                pass
-        os.close(lock)
-    return k
+    return room
 
 
+def prepare_server():
+    """Lock, bind, then publish keys. Failed second starts cannot rewrite a header."""
+    global KEY
+    lock = private_storage.open_lock_file(os.path.join(key_directory(), 'motet.lock'))
+    listener = None
+    try:
+        if not private_storage.try_lock(lock):
+            raise OSError('Another Motet is running; stop it before starting this build')
+        listener = Server(('127.0.0.1', PORT), H)
+        KEY = load_key()
+        return listener, lock
+    except BaseException:
+        if listener is not None:
+            listener.server_close()
+        private_storage.close_lock(lock)
+        raise
+
+
+HOOK_KEY = ''                  # set only while publishing startup keys
 KEY = ''                       # set in main(); importing this file must not write ~/.live-room
 
 
@@ -6516,16 +6536,32 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def host_ok(self):
-        if self.headers.get('Host') not in ('127.0.0.1:%d' % PORT, 'localhost:%d' % PORT):
+        from room_auth import header_values
+        hosts = header_values(self.headers, 'Host')
+        origins = header_values(self.headers, 'Origin')
+        if len(hosts) != 1 or len(origins) > 1 or hosts[0] not in ('127.0.0.1:%d' % PORT, 'localhost:%d' % PORT):
             return False
-        origin = self.headers.get('Origin')
+        origin = origins[0] if origins else None
         return origin in (None, 'http://127.0.0.1:%d' % PORT, 'http://localhost:%d' % PORT)
 
     def keyed(self, given):
         return isinstance(given, str) and hmac.compare_digest(given.encode(), KEY.encode())
 
+    def owner_keyed(self):
+        from room_auth import header_key
+        return header_key(self.headers, KEY)
+
+    def hook_keyed(self):
+        from room_auth import header_key
+        return header_key(self.headers, HOOK_KEY, KEY)
+
+    def query_keyed(self, query):
+        pairs = urllib.parse.parse_qs(query, keep_blank_values=True)
+        values = pairs.get('k', [])
+        return len(values) == 1 and self.keyed(values[0])
+
     def history_http(self, method):
-        if not self.host_ok() or not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+        if not self.host_ok() or not self.owner_keyed():
             return self.send(403, b'forbidden')
         def answer(code, value):
             return self.send(code, json.dumps(value).encode(), 'application/json')
@@ -6609,7 +6645,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(403, b'{"error":"stopped"}', 'application/json')
 
     def engines_http(self, method):
-        if not self.host_ok() or not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+        if not self.host_ok() or not self.owner_keyed():
             return self.send(403, b'forbidden')
         def answer(code, value):
             return self.send(code, json.dumps(value).encode(), 'application/json', (('Cache-Control', 'no-store'),))
@@ -6673,7 +6709,7 @@ class H(BaseHTTPRequestHandler):
             return answer(503, {'error': 'The Motet model choice could not be saved. Nothing was changed.'})
 
     def officer_models_http(self, method):
-        if not self.host_ok() or not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+        if not self.host_ok() or not self.owner_keyed():
             return self.send(403, b'forbidden')
         def answer(code, value):
             return self.send(code, json.dumps(value).encode(), 'application/json', (('Cache-Control', 'no-store'),))
@@ -6811,20 +6847,20 @@ class H(BaseHTTPRequestHandler):
                     pass
             return self.send(404, b'not found')
         if u.path.startswith('/app-icon/'):
-            if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.owner_keyed():
                 return self.send(403, b'forbidden')
             icon = None if u.query or u.params or u.fragment else app_icon(u.path[len('/app-icon/'):])
             if not icon:
                 return self.send(404, b'not found')
             return self.send(200, icon[0], icon[1], (('Content-Security-Policy', APP_ICON_CSP),))
         if u.path == '/antigravity-open/status':
-            if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.owner_keyed():
                 return self.send(403, b'forbidden')
             if u.query or u.fragment:
                 return self.send(400, b'Invalid navigation status query.')
             return self.send(200, json.dumps(antigravity_open_status()).encode(), 'application/json')
         if u.path == '/agent-capabilities':
-            if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.owner_keyed():
                 return self.send(403, b'forbidden')
             try:
                 if len(u.query) > 256 or u.fragment or re.search(r'%(?![0-9a-fA-F]{2})', u.query):
@@ -6845,14 +6881,14 @@ class H(BaseHTTPRequestHandler):
                 return self.send(error.status, json.dumps({'error': str(error)}).encode(), 'application/json')
             return self.send(200, json.dumps(out).encode(), 'application/json')
         if u.path == '/agent-messages':
-            if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.owner_keyed():
                 return self.send(403, b'forbidden')
             out = MESSAGING.snapshot() if MESSAGING else {'requests': [], 'controls': [], 'available': False, 'reason': MESSAGING_WHY}
             return self.send(200, json.dumps(scrub(out)).encode(), 'application/json')
         if u.path == '/check':
-            return self.send(200 if self.keyed((q.get('k') or [''])[0]) else 403, b'')
+            return self.send(200 if self.query_keyed(u.query) else 403, b'')
         if u.path == '/events':
-            if not self.keyed((q.get('k') or [''])[0]):
+            if not self.query_keyed(u.query):
                 return self.send(403, b'forbidden')
             return self.events()
         if u.path.startswith('/fs/' + PKEY + '/'):
@@ -6967,7 +7003,7 @@ class H(BaseHTTPRequestHandler):
             import new_chat_http
             return new_chat_http.handle_http(self, NEW_CHAT, KEY, PORT, new_chat_unavailable_reason())
         if self.path in ('/officer/validate', '/officer/evidence'):
-            if not self.host_ok() or not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.host_ok() or not self.owner_keyed():
                 return self.send(403, b'forbidden')
             d = self.body()
             if not isinstance(d, dict) or set(d) - {'receipt', 'text', 'ref'} or not isinstance(d.get('text'), str) or len(d['text']) > ANSWER_CHARS:
@@ -7096,7 +7132,7 @@ class H(BaseHTTPRequestHandler):
             if t is None or time.time() - t > 120:
                 return self.send(403, b'that unlock link has expired; press Unlock again')
             return self.send(200, KEY.encode())
-        if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+        if not (self.hook_keyed() if route in ('/hook', '/permission') else self.owner_keyed()):
             return self.send(403, b'forbidden')
         if route in ('/antigravity-open/setup', '/antigravity-open/disconnect'):
             if d or self.path != route:
@@ -7220,7 +7256,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, b'Invalid Antigravity navigation request.')
             return self.open_session(str(d.get('agent', '')))
         if route == '/ask':
-            if not self.keyed(self.headers.get('X-Live-Room-Key', '')):
+            if not self.owner_keyed():
                 return self.send(403, b'forbidden')
             if set(d) - {'turns','request_id','context'}:
                 return self.send(400, b'Document conversations use the attachment conversation route.')
@@ -8211,7 +8247,7 @@ def start_new_chat():
 
 
 if __name__ == '__main__':
-    KEY = load_key()
+    srv, motet_lock = prepare_server()
     from dictation_proxy import from_environment as dictation_from_environment
     DICTATION_PROXY = dictation_from_environment(HOME, PORT)
     CLAUDE_MANAGED, CLAUDE_MANAGED_FAILED = start_managed_claude()
@@ -8249,15 +8285,6 @@ if __name__ == '__main__':
     threading.Thread(target=watch, daemon=True).start()
     if not WIN:
         threading.Thread(target=CloudExec().run, daemon=True).start()     # the process list, on its own clock
-    try:
-        srv = Server(('127.0.0.1', PORT), H)
-    except OSError as e:
-        if MESSAGING is not None:
-            MESSAGING.stop_native_attachment_runtime()
-        if ATTACHMENTS is not None:
-            ATTACHMENTS.close()
-        raise SystemExit('Port %d is busy (%s). Another Motet may be running; a server just stopped can hold it for a '
-                         'minute or two on Windows. Try again shortly, or set PORT.' % (PORT, e))
     print('Motet on http://127.0.0.1:%d/  — open it and press Unlock (sessions active in the last %d min)' % (PORT, WINDOW // 60))
     from native_observation import NativeObservationService
     NATIVE_OBSERVATIONS = NativeObservationService(resolve_native_agent)
@@ -8279,3 +8306,5 @@ if __name__ == '__main__':
             HISTORY.close()
         if OFFICER_USAGE is not None:
             OFFICER_USAGE.close()
+        srv.server_close()
+        private_storage.close_lock(motet_lock)
