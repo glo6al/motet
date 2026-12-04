@@ -1340,6 +1340,83 @@ class PinnedClaudeTests(unittest.TestCase):
         self.assertGreater(waits,1)
         self.assertEqual(directory.revalidate(target)['identity'],target['identity'])
 
+    def test_completed_large_folder_pin_ignores_active_target_appends(self):
+        """Completed discovery must suffice for one exact send, even with multi-MB sibling heads.
+
+        Fictional, real-sized files: 67 MiB target, 37/5 MiB siblings. Freeze only
+        the pin's clock so CPU speed cannot turn this byte-budget regression into
+        a deadline race. No transport or real provider storage is involved.
+        """
+        mib = 1024 * 1024
+        natives = ['10000000-0000-4000-8000-000000000001',
+                   '20000000-0000-4000-8000-000000000002',
+                   '30000000-0000-4000-8000-000000000003']
+        folder = os.path.join(self.claude, 'project-key')
+        os.makedirs(folder)
+        paths = [os.path.join(folder, native + '.jsonl') for native in natives]
+
+        def write_history(path, native, size, title, compact=False, long_head=False):
+            with open(path, 'wb') as source:
+                def record(value):
+                    source.write((json.dumps(value) + '\n').encode())
+
+                if long_head:
+                    record({'type': 'file-history-snapshot', 'data': 'x' * (3 * mib)})
+                if compact:
+                    record({'type': 'system', 'subtype': 'compact_boundary', 'parentUuid': None,
+                            'sessionId': native, 'uuid': '40000000-0000-4000-8000-000000000004'})
+                    record({'type': 'user', 'sessionId': native, 'cwd': self.root,
+                            'isCompactSummary': True,
+                            'message': {'content': 'Fictional summary. read the full transcript at: ' + paths[2]}})
+                else:
+                    record({'type': 'user', 'sessionId': native, 'cwd': self.root,
+                            'message': {'content': 'Fictional opening.'}})
+                tail = (json.dumps({'type': 'custom-title', 'sessionId': native,
+                                    'customTitle': title}) + '\n').encode()
+                source.write(b'{"type":"file-history-snapshot","data":"')
+                remaining = size - source.tell() - len(b'"}\n') - len(tail)
+                self.assertGreater(remaining, 0)
+                block = b'x' * 65536
+                while remaining:
+                    take = min(remaining, len(block))
+                    source.write(block[:take])
+                    remaining -= take
+                source.write(b'"}\n' + tail)
+            self.assertEqual(os.path.getsize(path), size)
+
+        write_history(paths[0], natives[0], 67 * mib, 'Juniper')
+        write_history(paths[1], natives[1], 37 * mib, 'Maple', compact=True, long_head=True)
+        write_history(paths[2], natives[2], 5 * mib, 'Cedar', long_head=True)
+        aid = 'c:' + natives[0]
+        self.live[aid] = dict(capability='reachable', reason='', supported_transport='claude_mod',
+                              mod_enrollment=uid(), project=self.root)
+        directory = self.directory()  # production defaults: 2 MiB and 50 ms
+        listed = self.complete(directory, maximum=1000)
+        self.assertTrue(listed['directory']['complete'])
+        selected = next(row for row in listed['agents'] if row['agent_id'] == aid)
+        self.assertEqual(selected['capability'], 'reachable')
+        # Append during inventory, after the first selected metadata read. No
+        # parser implementation is patched, so warming/reusing proofs can fix it.
+        scandir = d.os.scandir
+        appended = []
+
+        @contextmanager
+        def append_target(directory_path):
+            with scandir(directory_path) as items:
+                if os.fspath(directory_path) == folder and not appended:
+                    self.append(paths[0], {'type': 'assistant', 'sessionId': natives[0],
+                                           'message': {'content': 'Fictional active work.'}})
+                    appended.append(True)
+                yield items
+
+        with patch.object(d.time, 'monotonic', return_value=0), \
+                patch.object(d.os, 'scandir', append_target):
+            target = directory.resolve(aid, selected['identity_revision'])
+        self.assertEqual(appended, [True])
+        self.assertEqual(target['agent_id'], aid)
+        self.assertEqual(target['identity_revision'], selected['identity_revision'])
+        self.assertEqual(target['identity']['path'], paths[0])
+
     def test_final_proof_and_published_continuation_are_mandatory(self):
         aid,path,revision=self.selected();directory=self.directory();self.covered(directory)
         self.assertEqual(directory.resolve(aid,revision)['agent_id'],aid)
