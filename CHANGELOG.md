@@ -2,13 +2,13 @@
 
 ## 0.3.2 — 2026-12-04
 
-- **Agents can no longer act as you through Motet.** Motet's agent hooks now have their own pass, which works only for reporting what they are doing and for passing permission prompts to you; it cannot answer them. They no longer carry the key your Motet page uses. Sending, steering, approving, stopping, deleting and changing settings in Motet now need your page or your own command-line tools.
-  - Installed hooks keep working, with no reinstall, and open tabs don't need unlocking again.
-  - Agent-to-agent messages keep their own separate credentials and work as before.
-  - Programs running as your own user account could still read Motet's key files directly. This change stops the routine path, not deliberate misuse.
-- **If Motet is already running or its port is busy, it says so plainly,** instead of showing a raw error.
-- **Messages to Claude chats with long histories get through again.** In 0.3.1, a message to a Claude chat whose project folder held large transcripts could be refused with "Motet is still finding chats" even after Motet had finished finding chats. Motet now reuses what it has already verified about neighbouring transcripts instead of re-reading them before every send. It still never delivers to a chat that has moved on to a newer conversation, a namesake or a replaced transcript. If a neighbouring chat's history really can't be read, the message is refused and says so.
-- Known limit: on Windows, a project folder with several hundred Claude chats may still sometimes get "Motet is still finding chats", as in 0.3.1. Folders of everyday size aren't affected. Mac and Linux handle large folders.
+- **Claude hooks now have their own limited pass.** Hooks use it to report what an agent is doing and to pass permission prompts on to you; it cannot approve or deny a prompt. Everything else Motet does on your behalf (sending from your page, steering, approving, stopping, deleting and changing settings) now needs the owner key that your Motet page and Motet's own command-line tools use.
+  - Installed hooks keep working without a reinstall, and open tabs don't need unlocking again.
+  - Agent-to-agent messages through the bridge keep their own separate credentials and work as before.
+  - The owner key itself stays the same, so a copy obtained before the upgrade still works. Programs running under your own user account can still read it and act as you. This change stops the routine path, not deliberate misuse.
+- **A blocked start is explained plainly.** If another Motet is already running or its port is busy, the new one says so and exits without changing any key files, instead of showing a raw error.
+- **Fewer "Motet is still finding chats" refusals for Claude chats.** In 0.3.1, the check Motet makes just before sending to a Claude chat could keep refusing with that message after chat discovery had finished, when neighbouring transcripts in the same project were large. Motet now reuses what it has already verified about the start of each neighbouring transcript, as long as it can confirm that information is still current. It still checks that the chat hasn't continued into a newer conversation, and verifies the chat's identity, before sending. If a neighbouring transcript can't be read or verified, Motet says so and sends nothing.
+- **Known limits.** On Windows, a project folder with several hundred Claude chats may still sometimes get "Motet is still finding chats". A neighbouring transcript that is being written to at that moment can also make a send wait, on any system. Where the file system can't confirm that a transcript is unchanged, Motet reads it again, and may refuse if the check can't finish in time. A refused send isn't retried automatically.
 
 ## 0.3.1 — 2026-12-04
 
