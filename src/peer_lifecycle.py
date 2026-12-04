@@ -25,8 +25,9 @@ AUTO_RELEASE_MESSAGE = ('Motet released its reservation for this chat after no c
 _RELEASE_VERSION = 1
 RELEASED_WINDOW = 86400
 DROP_MESSAGE = 'The native input was dropped before it started. Nothing was resubmitted.'
-# A message queued for a quiet Codex chat waits for the owner to open the chat or dismiss it (never auto-released).
+# An accepted Codex message without a recorded start waits for the owner for up to a day.
 DISMISS_SOURCE = 'owner_dismissed_waiting'
+WAIT_GRACE = 60
 WAIT_LIMIT = 86400
 WAIT_RELEASE_REASON = 'waiting_message_not_opened_in_a_day'
 DISMISS_MESSAGE = ('The owner dismissed this message before the chat was opened. Codex may still hold it; '
@@ -189,22 +190,26 @@ def retired_message(record):
     return RETIRE_MESSAGE
 
 
-def held_for_owner(row, execution, capture, evidence):
-    """A message queued for a quiet Codex chat that Codex accepted and that has not been seen to start. It is judged
-    from the durable record, so it holds after the payload row is pruned too, and after an Open that started nothing.
-    It stays the owner's to dismiss and keeps the chat reserved until WAIT_LIMIT after acceptance (held_until),
-    because Codex may still hold it. A payload row, when there is one, must agree. Open needs waiting_for_owner."""
+def held_for_owner(admission, row, execution, capture, evidence):
+    """Protect an exact v2 Codex acceptance until start or release, even before the notice and after pruning."""
+    agent, _, launched, version = admission
     progress = evidence.get('progress') if isinstance(evidence, dict) else None
-    if not (isinstance(evidence, dict) and evidence.get('codex_quiet') is True and evidence.get('launched') is True
+    accepted = progress.get('accepted_at') if isinstance(progress, dict) else None
+    if not (version == 2 and isinstance(agent, str) and agent.startswith('x:') and _hold_timestamp(launched)
+            and _hold_timestamp(accepted) and accepted >= launched and evidence.get('launched') is True
             and not evidence.get('bound_turn') and execution in ('submitted', 'uncertain') and capture != 'captured'
-            and isinstance(progress, dict) and _hold_timestamp(progress.get('accepted_at'))
-            and progress.get('started_at') is None):
+            and progress.get('started_at') is None and progress.get('ended_at') is None):
         return False
     return row is None or (
         isinstance(row, dict) and row.get('origin') == 'peer' and row.get('bridge_version') == 2
-        and isinstance(row.get('agent'), str) and row['agent'].startswith('x:')
-        and isinstance(row.get('codex_quiet'), dict) and row.get('launched') is True
-        and not row.get('bound_turn') and not row.get('settled') and not row.get('execution_outcome'))
+        and row.get('agent') == agent and row.get('launched') is True
+        and row.get('state') in (('unknown', 'expired') if execution == 'uncertain' else ('queued',))
+        and not row.get('bound_turn') and not row.get('settled') and not row.get('execution_outcome')
+        and row.get('capture_disposition') != 'captured')
+
+
+def waiting_grace_elapsed(accepted_at, now):
+    return _hold_timestamp(now) and now - accepted_at >= WAIT_GRACE
 
 
 def held_until(evidence):
@@ -212,11 +217,10 @@ def held_until(evidence):
     return evidence['progress']['accepted_at'] + WAIT_LIMIT
 
 
-def waiting_for_owner(row, execution, capture, evidence):
-    """A held message whose chat Motet still follows, so the owner may open it: its row is kept, still queued, the
-    log still tracked. Only Open uses it; the notice, the sender's wording, Dismiss and the release use the hold."""
-    return (row is not None and held_for_owner(row, execution, capture, evidence) and row.get('state') == 'queued'
-            and not row.get('tracking_stopped') and execution == 'submitted' and capture == 'pending')
+def waiting_for_owner(admission, row, execution, capture, evidence, now):
+    """Expose a held delivery in waiting notices, after the grace period."""
+    return (held_for_owner(admission, row, execution, capture, evidence)
+            and waiting_grace_elapsed(evidence['progress']['accepted_at'], now))
 
 
 def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32):
@@ -239,7 +243,7 @@ def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32)
             continue
         if enrollment is not None and evidence.get('mod_enrollment') != enrollment:
             continue
-        # A message that waited a day for the owner to open its quiet chat: the release recorded that reason.
+        # The release records whether the message waited a day for the owner.
         waited = automatic and decision.get('reason') == WAIT_RELEASE_REASON
         out.append(dict(transport_id=tid, agent=agent, decided_at=decided, automatic=automatic,
                         attempt_id=evidence.get('mod_attempt_id'), waited=waited))
@@ -421,8 +425,6 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
         evidence['codex_gap_seen'] = True
     if row.get('codex_abort_seen') is True:
         evidence['codex_abort_seen'] = True
-    if isinstance(row.get('codex_quiet'), dict):
-        evidence['codex_quiet'] = True      # durable: the row (and its quiet evidence) is pruned after a day
     for key in ('mod_enrollment', 'mod_attempt_id', 'mod_generation', 'mod_turn', 'bound_turn', 'lifecycle_protocol',
                 'completion_event_id', 'completion_fingerprint', 'answer_event_id', 'answer_fingerprint'):
         value = row.get(key)
@@ -581,7 +583,7 @@ def blockers(db, agent, *, excluding=None):
     return [r for r in rows if r[0] != excluding]
 
 
-def capacity_message(db, request_id, state, now, *, public_id=None, detail='', releasable=True, held=False):
+def capacity_message(db, request_id, state, now, *, public_id=None, detail='', releasable=True, held_accepted_at=None):
     """One refusal sentence stating when the earlier delivery can be released. It always ends with the
     adapter's required "The new request was not accepted." and names only an ID get_reply can read."""
     tail = ' The new request was not accepted.'
@@ -591,8 +593,9 @@ def capacity_message(db, request_id, state, now, *, public_id=None, detail='', r
     launched = isinstance(evidence, dict) and evidence.get('launched') is True
     if state in OPEN and launched and exact_admission(db, request_id) is None:
         return "Busy: Motet can't match an earlier message to this chat, so it can't release it by itself." + tail
-    if state in ('submitted', 'uncertain') and launched and held:
-        # A message held for the owner for its quiet Codex chat (held_for_owner), its log still tracked or not.
+    if state in ('submitted', 'uncertain') and launched and held_accepted_at is not None:
+        if not waiting_grace_elapsed(held_accepted_at, now):
+            return f'An earlier message{named} is still pending.' + tail
         return (f"Busy: an earlier message{named} is waiting; the owner can dismiss it in Motet, or it's freed 24 hours "
                 'after Codex accepted it.' + tail)
     if state == 'uncertain' and launched and not releasable:

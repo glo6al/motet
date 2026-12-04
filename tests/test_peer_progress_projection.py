@@ -46,18 +46,21 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(submitted['phase'], 'unavailable')
         self.assertEqual(submitted['summary'], 'Sent. Not confirmed as accepted by the app.')
         self.observe(row, 'accepted', 5)
-        for age, suffix in ((900, ''), (901, OWNER_CLEAR)):
+        with patch.object(peer_bridge.time, 'time', return_value=row['created'] + 64):
+            accepted = self.bridge.result(rid)['progress']
+        self.assertEqual(accepted['summary'], f"Accepted by the app at {accepted['accepted_at']} (59 seconds ago). "
+                         'Start not observed.')
+        waiting = f"Codex accepted the message for {sent['target']['name']}. Motet hasn't seen it start."
+        for age in (65, 900, 901):
             with self.subTest(age=age), patch.object(peer_bridge.time, 'time', return_value=row['created'] + age):
-                accepted = self.bridge.result(rid)['progress']
-                self.assertEqual(accepted['summary'], f"Accepted by the app at {accepted['accepted_at']} (14 minutes ago). "
-                                 f'Start not observed.{suffix}')
+                self.assertEqual(self.bridge.result(rid)['progress']['summary'], waiting)
         with patch.object(peer_bridge.time, 'time', return_value=row['created'] + 1205):
             accepted = self.bridge.result(rid)['progress']
             busy = self.bridge._recipient_capacity(row['request_id'], row['agent'], 'submitted')
         self.assertEqual(accepted['phase'], 'accepted')
-        self.assertEqual(accepted['summary'], f"Accepted by the app at {accepted['accepted_at']} (20 minutes ago). "
-                         f'Start not observed.{OWNER_CLEAR}')
-        self.assertEqual(busy, f'Busy with request ({rid}). Accepted 20 minutes ago, start not observed. The new request was not accepted.')
+        self.assertEqual(accepted['summary'], waiting)
+        self.assertEqual(busy, f"Busy: an earlier message (request {rid}) is waiting; the owner can dismiss it in Motet, "
+                               "or it's freed 24 hours after Codex accepted it. The new request was not accepted.")
         row.update(bound_turn='fictional-turn', state='awaiting_reply')
         self.store._save(row)
         self.observe(row, 'checked', 6)

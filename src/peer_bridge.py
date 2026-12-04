@@ -1101,7 +1101,7 @@ class SharedBridge:
                    target_project=target['project'], identity_revision=identity_revision,
                    envelope=envelope, **transport)
         if 'codex_quiet' in target:
-            row['codex_quiet'] = target['codex_quiet']    # queued for the owner to open: see peer_admin.waiting
+            row['codex_quiet'] = target['codex_quiet']    # The worker repeats quiet-chat admission before dispatch.
         # Fresh pinned lookup outside SQLite transaction; authorization repeats it.
         again = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'))
         if again['identity'] != target['identity'] or ('codex_quiet' in again) != ('codex_quiet' in target):
@@ -1150,6 +1150,7 @@ class SharedBridge:
 
     def _recipient_capacity(self, transport_id, target, state):
         public, detail = None, ''
+        now = time.time()
         try:
             item = self.store.db.execute('''SELECT client_id,target_snapshot,created FROM shared_bridge_requests
                                              WHERE transport_id=? AND target=?''', (transport_id, target)).fetchone()
@@ -1159,7 +1160,6 @@ class SharedBridge:
                 if admission and admission[0] == target and admission[1] == item[2] and admission[3] == 2:
                     public = item[0]  # The shared public request ID: get_reply can read it.
                     if state != 'uncertain':
-                        now = time.time()
                         expired = now - item[2] > RETENTION
                         row = json.loads(raw[0]) if raw and not expired else None
                         if row is None or peer_lifecycle.valid_payload(transport_id, row, admission):
@@ -1169,10 +1169,10 @@ class SharedBridge:
         except (PeerError, ValueError, TypeError, sqlite3.Error, RecursionError):
             pass  # Optional progress cannot change a capacity denial.
         import peer_admin  # Here only: peer_admin imports this module.
-        releasable = state != 'uncertain' or peer_admin.release_eligible(self.store, transport_id)
-        held = state in ('submitted', 'uncertain') and peer_admin.held_for_owner_now(self.store, transport_id)
-        return peer_lifecycle.capacity_message(self.store.db, transport_id, state, time.time(),
-                                               public_id=public, detail=detail, releasable=releasable, held=held)
+        held_at = peer_admin.held_acceptance(self.store, transport_id) if state in ('submitted', 'uncertain') else None
+        releasable = state != 'uncertain' or (held_at is None and peer_admin.release_eligible(self.store, transport_id))
+        return peer_lifecycle.capacity_message(self.store.db, transport_id, state, now,
+                                               public_id=public, detail=detail, releasable=releasable, held_accepted_at=held_at)
 
     def result(self, request_id, *, duplicate=False, include_reply=True):
         item = self.store.db.execute('SELECT target,target_snapshot,transport_id,created,preview FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()

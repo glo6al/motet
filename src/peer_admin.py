@@ -285,7 +285,7 @@ def _held_item(store, candidate, now):
     episode = lifecycle.hold_episode(record)
     if episode and episode['since'] >= launched:
         item.update(held_since=episode['since'], episode_id=episode['episode_id'])
-    held = lifecycle.held_for_owner(row, execution, capture, evidence)
+    held = lifecycle.held_for_owner(meta, row, execution, capture, evidence)
     item['release_at'] = None if held else lifecycle.release_due(evidence)
     return item
 
@@ -334,7 +334,7 @@ def held(store, data):
             cursor = f'{version}:{rowid}:{item["item_id"]}'
         first = data.get('cursor') is None
         released = _released_items(store.db, now) if first else []
-        held_items, waiting_next = _waiting(store, None, WAITING_PAGE) if first else ([], None)
+        held_items, waiting_next = _waiting(store, now, limit=WAITING_PAGE) if first else ([], None)
     return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released,
                 waiting=_waiting_public(held_items), waiting_next_cursor=waiting_next)
 
@@ -390,8 +390,8 @@ def _waiting_cursor(cursor):
     return float(match[1]), match[2]
 
 
-def _waiting(store, after=None, limit=None):
-    """Messages queued for quiet Codex chats that the owner may open or dismiss, oldest first, from `after` (a
+def _waiting(store, now, after=None, limit=None):
+    """Waiting Codex messages that the owner may open or dismiss, oldest first, from `after` (a
     (created, transport ID) pair). Returns (items, next cursor). Caller holds store.lock."""
     out, more = [], None
     query = ("SELECT request_id,created FROM peer_execution WHERE execution IN ('submitted','uncertain') "
@@ -402,8 +402,8 @@ def _waiting(store, after=None, limit=None):
         try:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             row = _payload(tid, raw, meta, revision) if raw else None     # None once the payload is pruned
-            if (meta[2] is None or meta[3] != 2
-                    or not lifecycle.held_for_owner(row, record['execution'], record['capture'], record['evidence'])):
+            execution, capture, evidence = record['execution'], record['capture'], record['evidence']
+            if not lifecycle.waiting_for_owner(meta, row, execution, capture, evidence, now):
                 continue
             snapshot = store.db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
                                         (tid,)).fetchone()
@@ -413,10 +413,11 @@ def _waiting(store, after=None, limit=None):
         if limit is not None and len(out) == limit:
             more = f'{out[-1]["created"]!r}:{out[-1]["transport_id"]}'
             break
+        can_open = (row is not None and row['state'] == 'queued' and not row.get('tracking_stopped')
+                    and execution == 'submitted' and capture == 'pending')
         out.append(dict(item_id=_held_id(10, tid, tid), transport_id=tid, created=created, agent=meta[0], row=row,
-                        name=_display_name(name, 'codex'), accepted_at=record['evidence']['progress']['accepted_at'],
-                        can_open=lifecycle.waiting_for_owner(row, record['execution'], record['capture'],
-                                                             record['evidence'])))
+                        name=_display_name(name, 'codex'), accepted_at=evidence['progress']['accepted_at'],
+                        can_open=can_open))
     return out, more
 
 
@@ -430,7 +431,7 @@ def waiting(store, data):
     if set(data) != {'cursor'} or not isinstance(data['cursor'], str):
         raise peer_bridge.PeerError(400, 'Expected one waiting message cursor.')
     with store.lock:
-        items, more = _waiting(store, _waiting_cursor(data['cursor']), WAITING_PAGE)
+        items, more = _waiting(store, time.time(), _waiting_cursor(data['cursor']), WAITING_PAGE)
     return dict(waiting=_waiting_public(items), next_cursor=more)
 
 
@@ -438,7 +439,7 @@ def _waiting_item(store, data):
     """The waiting message with this identifier, found among all of them (not only the first page)."""
     if set(data) != {'item_id'} or not isinstance(data['item_id'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['item_id']):
         raise peer_bridge.PeerError(400, 'Expected one waiting message identifier.')
-    return next((item for item in _waiting(store)[0] if item['item_id'] == data['item_id']), None)
+    return next((item for item in _waiting(store, time.time())[0] if item['item_id'] == data['item_id']), None)
 
 
 def _pinned_log(store, row):
@@ -604,23 +605,24 @@ def release_eligible(store, tid):
             if not isinstance(evidence, dict) or evidence.get('launched') is not True:
                 return False
             row = _payload(tid, raw, meta, revision) if raw else None
-            if lifecycle.held_for_owner(row, record['execution'], record['capture'], evidence):
+            if lifecycle.held_for_owner(meta, row, record['execution'], record['capture'], evidence):
                 return False          # it waits for the owner: no countdown is promised
             return row is None or _payload_agrees(row, record['execution'], evidence)
     except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         return False
 
 
-def held_for_owner_now(store, tid):
-    """Read-only: is this open delivery a message held for the owner (held_for_owner)? Used for its refusal."""
+def held_acceptance(store, tid):
+    """Read the verified acceptance time of a protected delivery, regardless of the notice grace."""
     try:
         with store.lock:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             row = _payload(tid, raw, meta, revision) if raw else None
-            return bool(record) and lifecycle.held_for_owner(row, record['execution'], record['capture'],
-                                                             record['evidence'])
+            if record and lifecycle.held_for_owner(meta, row, record['execution'], record['capture'], record['evidence']):
+                return record['evidence']['progress']['accepted_at']
     except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
-        return False
+        pass
+    return None
 
 
 class _NotReleased(Exception):
@@ -651,7 +653,7 @@ def _automatic_retire_in_transaction(store, tid, when):
             or lifecycle.release_due(evidence) != when):
         raise _NotReleased()
     reason = lifecycle.AUTO_RELEASE_REASON
-    if lifecycle.held_for_owner(row, record['execution'], record['capture'], evidence):
+    if lifecycle.held_for_owner(meta, row, record['execution'], record['capture'], evidence):
         # The owner's decisions: a waiting message waits for Open or Dismiss, and is freed a day after Codex accepted
         # it, judged from the durable record (it holds after its payload is pruned, and after an Open that started
         # nothing).

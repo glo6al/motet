@@ -205,8 +205,7 @@ def public_progress(db, transport_id, *, target, created, row, expired, now):
             summary += ' Reply unavailable.'
         elif capture == 'pending':
             summary += ' Reply not verified yet.'
-    elif peer_lifecycle.held_for_owner(row, execution, capture, evidence):
-        # Queued for a quiet Codex chat and accepted, waiting for the owner, even if Motet lost track of its log.
+    elif peer_lifecycle.waiting_for_owner((agent, admission_created, launched, 2), row, execution, capture, evidence, now):
         phase, waiting = 'accepted', True
         name = target.get('name')
         name = name.strip()[:120] if isinstance(name, str) and name.strip() else 'this chat'

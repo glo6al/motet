@@ -1,4 +1,4 @@
-"""A message for a quiet Codex chat waits for the owner to open the chat (0.3.1 item 4).
+"""An accepted Codex message without an observed start waits for the owner (0.3.1 item 4).
 
 Motet never opens a chat by itself: it queues the message once, shows it as waiting, and opens the chat only when the
 owner clicks Open (or releases it on Dismiss). Native dispatch is mocked; the Codex opener is a recorder.
@@ -34,6 +34,19 @@ def stamp(when):
     return datetime.fromtimestamp(when, timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
+class WaitingProofTests(unittest.TestCase):
+    def test_pruned_hold_requires_a_modern_admission_and_a_valid_unstarted_acceptance(self):
+        agent = 'x:' + str(uuid.uuid4())
+        admission = (agent, 999, 1000, 2)
+        evidence = {'launched': True, 'progress': dict(accepted_at=1001, started_at=None, ended_at=None)}
+        self.assertTrue(life.held_for_owner(admission, None, 'submitted', 'pending', evidence))
+        self.assertFalse(life.held_for_owner((agent, 999, 1000, 1), None, 'submitted', 'pending', evidence))
+        for changes in (dict(accepted_at=None), dict(accepted_at=999), dict(started_at=1002), dict(ended_at=1002)):
+            progress = dict(evidence['progress'], **changes)
+            with self.subTest(changes=changes):
+                self.assertFalse(life.held_for_owner(admission, None, 'submitted', 'pending', dict(evidence, progress=progress)))
+
+
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')
 class WaitingTests(unittest.TestCase):
     tearDown = shared.SharedTests.tearDown
@@ -45,6 +58,10 @@ class WaitingTests(unittest.TestCase):
 
     def setUp(self):
         shared.SharedTests.setUp(self)
+        self.now = time.time()
+        clock = patch('time.time', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.directory.status = lambda: {'complete': True}
         self.directory.resolve = self.resolve_like_the_directory
         self.store.room_quiet = QUIET
@@ -88,13 +105,20 @@ class WaitingTests(unittest.TestCase):
         cid = self.send(target or self.cedar)['request_id']
         return cid, self.row(cid)
 
-    def queued(self, target=None):
+    def queued(self, target=None, *, visible=True):
         cid, _ = self.admitted(target)
         launch = self.tick()
+        if visible:
+            self.now += life.WAIT_GRACE
         return cid, self.row(cid), launch
 
     def waiting(self):
         return admin.held(self.store, {})['waiting']
+
+    def observe_start(self, row):
+        self.append(row['path'], 'event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
+        self.append(row['path'], 'response_item', {'type': 'message', 'role': 'user', 'content': [{'text': row['envelope']}]})
+        self.tick().assert_not_called()
 
     def refused(self, target=None):
         with self.assertRaises(p.PeerError) as caught:
@@ -129,9 +153,9 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(self.store.shared.result(cid)['reply'], 'Fictional answer from Cedar.')
         self.assertEqual(self.waiting(), [])
 
-    def refused_after_admission(self):
+    def refused_after_admission(self, target=None):
         with self.assertRaises(p.PeerError) as caught:
-            self.send(self.cedar)
+            self.send(target or self.cedar)
         return caught.exception
 
     def test_admission_needs_positive_quiet_evidence(self):
@@ -179,13 +203,77 @@ class WaitingTests(unittest.TestCase):
         with open(path, 'ab') as f:
             f.write(json.dumps({'timestamp': stamp(when), 'type': 'event_msg', 'payload': {'type': 'token_count'}}).encode() + b'\n')
 
-    def test_a_recent_chat_takes_todays_path_with_no_notice(self):
-        cid = self.send(self.a)['request_id']
-        self.tick()
-        self.assertNotIn('codex_quiet', self.row(cid))
-        self.assertEqual(self.row(cid)['state'], 'queued')
+    def test_recent_chat_shows_waiting_and_sender_wording_at_the_grace_boundary(self):
+        cid, row, launch = self.queued(self.a, visible=False)
+        launch.assert_called_once()
+        self.assertNotIn('codex_quiet', row)
+        self.assertEqual(row['state'], 'queued')
+        self.now += 59
         self.assertEqual(self.waiting(), [])
         self.assertNotIn('accepted the message', self.store.shared.result(cid)['progress']['summary'])
+        self.now += 1
+        waiting = self.waiting()
+        self.assertEqual(len(waiting), 1)
+        [item] = waiting
+        self.assertEqual((item['name'], item['can_open']), (self.a['name'], True))
+        self.assertEqual(self.store.shared.result(cid)['progress']['summary'],
+                         f"Codex accepted the message for {self.a['name']}. Motet hasn't seen it start.")
+        self.observe_start(row)
+        self.assertEqual(self.waiting(), [])
+        self.assertEqual(self.store.shared.result(cid)['progress']['phase'], 'started')
+        selection = {'item_id': item['item_id']}
+        self.assertEqual(admin.open_waiting(self.store, selection)['status'], 'not_opened')
+        self.assertEqual(admin.dismiss_waiting(self.store, selection)['status'], 'not_dismissed')
+
+    def test_start_inside_the_grace_never_shows_a_waiting_line(self):
+        cid, row, _ = self.queued(self.a, visible=False)
+        self.now += 59
+        self.assertEqual(self.waiting(), [])
+        self.observe_start(row)
+        self.now += 1
+        self.assertEqual(self.waiting(), [])
+        self.assertEqual(self.store.shared.result(cid)['progress']['phase'], 'started')
+        record = life.get(self.store.db, row['request_id'])
+        box = self.release_at(life.release_due(record['evidence']))
+        self.assertEqual([item['waited'] for item in box['released']], [False])
+
+    def test_recent_chat_busy_and_settings_inside_the_grace(self):
+        accepted = self.now
+        cid, row, _ = self.queued(self.a, visible=False)
+        expected = f'An earlier message (request {cid}) is still pending. The new request was not accepted.'
+        self.now += 10
+        self.assertEqual(str(self.refused_after_admission(self.a)), expected)
+
+        # Lose the exact rollout after acceptance, before observing a start.
+        shutil.copy2(row['path'], row['path'] + '.copy')
+        os.replace(row['path'] + '.copy', row['path'])
+        self.tick().assert_not_called()
+        self.a['identity']['inode'] = os.stat(row['path']).st_ino
+        self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'uncertain')
+        self.assertEqual(str(self.refused_after_admission(self.a)), expected)
+        box = admin.held(self.store, {})
+        self.assertEqual(box['waiting'], [])
+        [hold] = box['items']
+        self.assertIsNone(hold['release_at'])
+        self.assertFalse(admin.release_eligible(self.store, row['request_id']))
+
+        self.now = accepted + 60
+        [item] = self.waiting()
+        self.assertFalse(item['can_open'])
+        self.assertIn('the owner can dismiss it in Motet', str(self.refused_after_admission(self.a)))
+
+    def test_open_and_dismiss_cannot_act_during_the_grace(self):
+        cid, row, _ = self.queued(self.a, visible=False)
+        self.now += 59
+        tid = row['request_id']
+        selection = {'item_id': admin._held_id(10, tid, tid)}
+        self.assertEqual(admin.open_waiting(self.store, selection)['status'], 'not_opened')
+        self.assertEqual(admin.dismiss_waiting(self.store, selection)['status'], 'not_dismissed')
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.row(cid)['state'], 'queued')
+        self.now += 1
+        [item] = self.waiting()
+        self.assertEqual(item['item_id'], selection['item_id'])
 
     def test_an_unknown_queue_outcome_shows_no_notice_even_after_a_restart(self):
         cid, _ = self.admitted()
@@ -210,12 +298,12 @@ class WaitingTests(unittest.TestCase):
         self.assertNotIn('accepted the message', self.store.shared.result(cid)['progress']['summary'])
 
     def test_a_waiting_notice_is_rebuilt_after_a_restart(self):
-        self.queued()
+        self.queued(self.a)
         self.store.close()
         self.store = m.MessagingStore(self.state, self.sessions)
         self.store.available = True
         self.store.shared.directory = self.directory
-        self.assertEqual([item['name'] for item in self.waiting()], ['Cedar'])
+        self.assertEqual([item['name'] for item in self.waiting()], [self.a['name']])
 
     def test_only_the_exact_outside_room_refusal_is_looked_at_again(self):
         strict = self.resolve_like_the_directory
@@ -262,13 +350,19 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(self.waiting(), [])
 
     def test_every_waiting_message_is_listed_a_page_at_a_time_and_stays_actionable(self):
-        chats = [self.cedar] + [self.quiet_target('Quiet %02d' % n) for n in range(1, 33)]
+        chats = [self.cedar] + [self.target('Reachable %02d' % n) for n in range(1, 33)]
         start = time.time()
         for batch in range(0, len(chats), 4):          # four open deliveries per 15 minutes at most
             with patch('time.time', return_value=start + batch // 4 * 960):
                 for chat in chats[batch:batch + 4]:
                     self.send(chat)
                 self.tick()
+        self.now = start + 8 * 960 + 59
+        before = admin.held(self.store, {})
+        self.assertEqual((len(before['waiting']), before['waiting_next_cursor']), (32, None))
+        cursor = f'{start + 7 * 960!r}:ffffffff-ffff-4fff-afff-ffffffffffff'
+        self.assertEqual(admin.waiting(self.store, {'cursor': cursor})['waiting'], [])
+        self.now += 1
         first = admin.held(self.store, {})
         self.assertEqual(len(first['waiting']), 32)
         self.assertIsInstance(first['waiting_next_cursor'], str)
@@ -289,8 +383,8 @@ class WaitingTests(unittest.TestCase):
 
     # -- no automatic release ---------------------------------------------------------------------------------------
 
-    def test_a_waiting_message_is_never_released_by_itself(self):
-        cid, row, _ = self.queued()
+    def test_a_waiting_reachable_message_skips_the_30_minute_release(self):
+        cid, row, _ = self.queued(self.a)
         due = life.release_due(life.get(self.store.db, row['request_id'])['evidence'])
         self.assertIsNotNone(due)
         later = due + 3600
@@ -305,7 +399,7 @@ class WaitingTests(unittest.TestCase):
         # The owner's decision (3 Dec, "Free after 24 hours"): no click for a day, and item 1's release frees it.
         cid, row, _ = self.queued()
         record = life.get(self.store.db, row['request_id'])
-        self.assertIs(record['evidence'].get('codex_quiet'), True)    # kept after the row itself is pruned
+        self.assertNotIn('codex_quiet', record['evidence'])
         later = record['created'] + 86400 + 120
         self.store._release_scanned_at = 0
         with patch('time.time', return_value=later):
@@ -330,7 +424,7 @@ class WaitingTests(unittest.TestCase):
         # Sent now, accepted ten minutes later: the day is counted from the acceptance, not the admission.
         sent = time.time()
         with patch('time.time', return_value=sent):
-            cid, row = self.admitted()
+            cid, row = self.admitted(self.a)
         with patch('time.time', return_value=sent + 600):
             self.tick()
         record = life.get(self.store.db, row['request_id'])
@@ -339,16 +433,16 @@ class WaitingTests(unittest.TestCase):
         return cid, row, accepted
 
     def assert_freed_a_day_after_acceptance(self, cid, row, accepted):
-        box = self.release_at(accepted + 86400 - 60)        # its payload is already pruned by now
+        box = self.release_at(accepted + 86400 - 1)        # its payload is already pruned by now
         self.assertIsNone(self.store.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone())
         self.assertEqual(life.get(self.store.db, row['request_id'])['execution'], 'submitted')
         [item] = box['waiting']                                # still listed, with Dismiss only
-        self.assertEqual((item['name'], item['can_open']), ('Cedar', False))
-        box = self.release_at(accepted + 86400 + 60)
+        self.assertEqual((item['name'], item['can_open']), (self.a['name'], False))
+        box = self.release_at(accepted + 86400)
         record = life.get(self.store.db, row['request_id'])
         self.assertEqual(record['execution'], 'retired')
         self.assertEqual(record['evidence']['automatic_release']['reason'], life.WAIT_RELEASE_REASON)
-        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [('Cedar', True)])
+        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [(self.a['name'], True)])
         self.assertEqual(box['waiting'], [])
 
     def test_the_day_is_counted_from_codex_accepting_it(self):
@@ -361,13 +455,14 @@ class WaitingTests(unittest.TestCase):
         self.assert_freed_a_day_after_acceptance(cid, row, accepted)
 
     def test_a_queue_timeout_is_released_at_30_minutes_with_the_ordinary_line(self):
-        cid, row = self.admitted()
+        cid, row = self.admitted(self.a)
         self.tick(subprocess.TimeoutExpired('codex', 10))
         due = life.release_due(life.get(self.store.db, row['request_id'])['evidence'])
-        box = self.release_at(due + 30)
+        self.assertEqual(self.release_at(due - 1)['released'], [])
+        box = self.release_at(due)
+        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [(self.a['name'], False)])
         record = life.get(self.store.db, row['request_id'])
         self.assertEqual(record['evidence']['automatic_release']['reason'], life.AUTO_RELEASE_REASON)
-        self.assertEqual([(line['name'], line['waited']) for line in box['released']], [('Cedar', False)])
         self.assertEqual(box['waiting'], [])
 
     # -- Open --------------------------------------------------------------------------------------------------------
@@ -377,10 +472,10 @@ class WaitingTests(unittest.TestCase):
         return admin.open_waiting(self.store, {'item_id': item['item_id']})
 
     def test_open_opens_the_exact_chat_once_and_sends_nothing(self):
-        cid, row, _ = self.queued()
+        cid, row, _ = self.queued(self.a)
         with patch.object(m.subprocess, 'Popen', side_effect=AssertionError('no second queue')):
             self.assertEqual(self.open(), {'status': 'opened', 'message': ''})
-        self.assertEqual(self.opened, ['codex://threads/' + self.cedar['native_id']])
+        self.assertEqual(self.opened, ['codex://threads/' + self.a['native_id']])
         events = self.store.db.execute("SELECT kind FROM peer_execution_events WHERE request_id=?",
                                        (row['request_id'],)).fetchall()
         self.assertIn(('owner_opened',), events)
@@ -508,7 +603,7 @@ class WaitingTests(unittest.TestCase):
     # -- Dismiss -----------------------------------------------------------------------------------------------------
 
     def test_dismiss_releases_it_as_the_owner_and_resends_nothing(self):
-        cid, row, _ = self.queued()
+        cid, row, _ = self.queued(self.a)
         [item] = self.waiting()
         ledger = self.store.db.execute('SELECT * FROM shared_bridge_requests').fetchall()
         with patch.object(m.subprocess, 'Popen', side_effect=AssertionError('no resend')):
@@ -524,7 +619,7 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(self.waiting(), [])
         self.assertEqual(admin.dismiss_waiting(self.store, {'item_id': item['item_id']})['status'], 'not_dismissed')
         self.assertEqual(self.opened, [])
-        self.send(self.cedar)                             # the chat is free for the next message
+        self.send(self.a)                                 # the chat is free for the next message
 
     def serve(self):
         test = self

@@ -362,6 +362,33 @@ class ClaudePeerBackendTests(unittest.TestCase):
         next_claim = self.global_poll(self.body['client_id'])[1]['claim']
         self.assertEqual(next_claim['request_id'], self.peer_row(followup['request_id'])['request_id'])
 
+    def test_pruned_claude_acceptance_does_not_get_codex_waiting_or_24_hour_hold(self):
+        import peer_admin as admin
+        import peer_lifecycle as life
+        import peer_progress
+
+        self.enable_lifecycle()
+        public_id = self.send()['request_id']
+        status, poll = self.global_poll(self.body['client_id'])
+        self.assertEqual(status, 200, poll)
+        tid = poll['claim']['request_id']
+        with self.store.lock, self.store.db:
+            row = self.peer_row(public_id)
+            self.assertTrue(peer_progress.observe(self.store, row, 'accepted'))
+            self.store.db.execute('DELETE FROM requests WHERE id=?', (tid,))
+        self.assertEqual(self.store._peer_payload(tid), ('clear', None))
+        record = life.get(self.store.db, tid)
+        self.assertIsNotNone(record['evidence']['progress']['accepted_at'])
+        self.assertIsNone(record['evidence']['progress']['started_at'])
+        due = life.release_due(record['evidence'])
+        with patch('time.time', return_value=due):
+            self.assertEqual(self.store.shared.result(public_id)['progress']['provider'], 'claude')
+            self.assertNotIn('Codex accepted', self.store.shared.result(public_id)['progress']['summary'])
+            self.assertIsNone(admin.held_acceptance(self.store, tid))
+            self.assertTrue(admin.release_eligible(self.store, tid))
+            self.assertEqual(admin.release_overdue(self.store, now=due), [tid])
+        self.assertEqual(life.get(self.store.db, tid)['evidence']['automatic_release']['reason'], life.AUTO_RELEASE_REASON)
+
     def test_dropped_execution_rejects_v1_and_v2_contradictory_answers(self):
         import peer_lifecycle
         self.enable_lifecycle(); sent = self.send()
