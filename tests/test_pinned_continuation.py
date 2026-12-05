@@ -65,7 +65,7 @@ class PinnedContinuationTests(unittest.TestCase):
         with patch.object(d.os, 'read', guarded):
             yield attempted
 
-    def foreign_prefix(self, target_path, foreign, *, other_folder=False):
+    def foreign_prefix(self, target_path, foreign, *, other_folder=False, before_deciding=()):
         native = '60000000-0000-4000-8000-000000000006'
         folder = os.path.dirname(target_path)
         if other_folder:
@@ -75,6 +75,12 @@ class PinnedContinuationTests(unittest.TestCase):
         for number in range(32):
             self.append(path, {'type': 'file-history-snapshot', 'messageId': fixtures.uid(),
                                'snapshot': {'fictional': number}, 'isSnapshotUpdate': False})
+        for record in before_deciding:
+            if isinstance(record, bytes):
+                with open(path, 'ab') as source:
+                    source.write(record)
+            else:
+                self.append(path, record)
         boundary = {'compactMetadata': {'trigger': 'auto', 'preTokens': 1234},
                     'cwd': self.root, 'entrypoint': 'cli', 'gitBranch': 'fictional-branch',
                     'isSidechain': False, 'level': 'info', 'logicalParentUuid': fixtures.uid(),
@@ -83,60 +89,110 @@ class PinnedContinuationTests(unittest.TestCase):
                     'userType': 'external', 'uuid': fixtures.uid(), 'version': '0.0.0-fictional'}
         self.append(path, boundary)
         with open(path, 'rb') as source:
-            records = [json.loads(raw) for raw in source]
-        self.assertEqual(len(records), 33)
-        self.assertEqual(records[32]['sessionId'], foreign)
+            raw = source.read()
+        self.assertEqual(len(raw.splitlines()), 33 + len(before_deciding))
+        self.assertEqual(json.loads(raw.splitlines()[-1])['sessionId'], foreign)
         self.assertNotEqual(native, foreign)
-        return native, path
+        return native, path, len(raw)
 
-    def append_own_successor(self, native, sibling, target):
-        self.append(sibling, {'type': 'system', 'subtype': 'compact_boundary', 'sessionId': native,
-                              'parentUuid': None, 'uuid': fixtures.uid()})
+    def append_copied_history_and_own_record(self, native, sibling, foreign):
+        copied_records = 320
+        self.assertGreater(copied_records, d.continued_chats.HEAD_RECORDS)
+        for number in range(copied_records):
+            self.append(sibling, {'type': 'user' if number % 2 else 'assistant', 'sessionId': foreign,
+                                  'uuid': fixtures.uid(), 'message': {'content': 'Fictional copy.' + 'x' * 16384}})
+        self.assertGreater(os.path.getsize(sibling), d.continued_chats.HEAD_BYTES)
         self.append(sibling, {'type': 'user', 'sessionId': native, 'cwd': self.root,
-                              'isCompactSummary': True,
-                              'message': {'content': 'read the full transcript at: ' + target}})
+                              'uuid': fixtures.uid(), 'message': {'content': 'Fictional own work after the copy.'}})
 
-    def test_foreign_boundary_after_32_metadata_records_allows_unrelated_target(self):
+    @contextmanager
+    def forbid_copied_tail(self, sibling):
+        token, read, observations = self.token(sibling), d.os.read, []
+
+        def guarded(fd, amount):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == token:
+                offset = os.lseek(fd, 0, os.SEEK_CUR)
+                if offset >= d.continued_chats.READ_STEP:
+                    raise OSError('Fictional copied tail must not be read')
+                raw = read(fd, amount)
+                observations.append((offset, len(raw)))
+                return raw
+            return read(fd, amount)
+
+        with patch.object(d.os, 'read', guarded):
+            yield observations
+
+    def test_large_copied_foreign_history_allows_unrelated_target_without_reading_tail(self):
         aid, path, revision = self.selected()
-        self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007')
+        foreign = '70000000-0000-4000-8000-000000000007'
+        native, sibling, decisive = self.foreign_prefix(path, foreign)
+        self.append_copied_history_and_own_record(native, sibling, foreign)
         directory = self.directory(); self.covered(directory)
         self.assertFalse(directory._continued)
-        with patch.object(d.time, 'monotonic', return_value=0):
+        with self.forbid_copied_tail(sibling) as reads, \
+                patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False), \
+                patch.object(d.time, 'monotonic', return_value=0):
             resolved = directory.resolve(aid, revision)
         self.assertEqual(resolved['agent_id'], aid)
         self.assertEqual(resolved['identity_revision'], revision)
+        self.assertTrue(reads)
+        self.assertTrue(all(offset == 0 for offset, amount in reads), 'Only initial/prefix verification reads are needed')
+        self.assertLessEqual(sum(amount for offset, amount in reads), d.continued_chats.READ_STEP + decisive)
+        snapshot = directory._claude_pinned_passes[sibling]['heads'].snapshot(sibling)
+        self.assertEqual(snapshot.offset, decisive, 'The proof must end at the deciding 33rd record')
+        self.assertEqual(snapshot.dependencies, (foreign,))
+        self.assertFalse(snapshot.eof, 'A conversation decision does not depend on the copied tail ending')
 
-    def test_foreign_boundary_naming_selected_target_is_explicit_refusal(self):
+    def test_large_copied_foreign_history_refuses_its_named_target_without_reading_tail(self):
         aid, path, revision = self.selected()
-        self.foreign_prefix(path, aid[2:])
+        native, sibling, decisive = self.foreign_prefix(path, aid[2:])
+        self.append_copied_history_and_own_record(native, sibling, aid[2:])
         directory = self.directory(); self.covered(directory)
-        with patch.object(d.time, 'monotonic', return_value=0):
+        with self.forbid_copied_tail(sibling) as reads, \
+                patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False), \
+                patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.DirectoryError) as caught:
                 directory.resolve(aid, revision)
         self.assertNotIsInstance(caught.exception, d.ContinuationCheckDeferred)
         self.assertEqual(caught.exception.status, 409)
-        self.assertTrue(getattr(caught.exception, 'reason_code', None), 'Refusal needs an explicit cause')
+        self.assertTrue(getattr(caught.exception, 'reason_code', None))
+        self.assertTrue(all(offset == 0 for offset, amount in reads))
+        snapshot = directory._claude_pinned_passes[sibling]['heads'].snapshot(sibling)
+        self.assertEqual(snapshot.offset, decisive)
+        self.assertEqual(snapshot.dependencies, (aid[2:],))
 
-    def test_foreign_prefix_does_not_hide_later_own_file_successor_to_another_target(self):
+    def test_post_deciding_foreign_tail_is_not_reclassified(self):
         aid, path, revision = self.selected()
-        foreign = '70000000-0000-4000-8000-000000000007'
-        self.assertNotEqual(foreign, aid[2:])
-        native, sibling = self.foreign_prefix(path, foreign)
-        # The selected predecessor is unrelated to the copied foreign identity.
-        # Own-file evidence later in the head must still refuse that selection.
-        self.append_own_successor(native, sibling, path)
+        native, sibling, decisive = self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007')
+        # Once the first real conversation decides the head, later malformed or
+        # compacted history is tail data, just as after an ordinary own message.
+        with open(sibling, 'ab') as source:
+            source.write(b'{"type": malformed fictional tail}\n')
+        self.append(sibling, {'type': 'system', 'subtype': 'compact_boundary', 'sessionId': native,
+                              'parentUuid': None, 'uuid': fixtures.uid()})
+        self.append(sibling, {'type': 'user', 'sessionId': native, 'isCompactSummary': True,
+                              'message': {'content': 'read the full transcript at: ' + path}})
         directory = self.directory(); self.covered(directory)
-        self.assertFalse(directory._continued)
+        with patch.object(d.time, 'monotonic', return_value=0):
+            self.assertEqual(directory.resolve(aid, revision)['identity_revision'], revision)
+        self.assertEqual(directory._claude_pinned_passes[sibling]['heads'].snapshot(sibling).offset, decisive)
+
+    def test_malformed_first_deciding_record_cannot_be_excused_by_later_foreign_record(self):
+        aid, path, revision = self.selected()
+        self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007',
+                            before_deciding=(b'{"type": malformed fictional record}\n',))
+        directory = self.directory(); self.covered(directory)
         with patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.DirectoryError) as caught:
                 directory.resolve(aid, revision)
-        self.assertEqual(caught.exception.reason_code, 'continued')
+        self.assertEqual(caught.exception.reason_code, 'head_unknown')
+        self.assertNotIsInstance(caught.exception, d.ContinuationCheckDeferred)
 
-    def test_malformed_record_after_foreign_prefix_is_not_exonerated(self):
+    def test_missing_identity_first_deciding_record_cannot_be_excused_by_later_foreign_record(self):
         aid, path, revision = self.selected()
-        _, sibling = self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007')
-        with open(sibling, 'ab') as source:
-            source.write(b'{"type": malformed fictional record}\n')
+        missing = {'type': 'system', 'subtype': 'compact_boundary', 'parentUuid': None, 'uuid': fixtures.uid()}
+        self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007', before_deciding=(missing,))
         directory = self.directory(); self.covered(directory)
         with patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.DirectoryError) as caught:
@@ -146,7 +202,9 @@ class PinnedContinuationTests(unittest.TestCase):
 
     def assert_invalid_foreign_prefix(self, foreign):
         aid, path, revision = self.selected()
-        self.foreign_prefix(path, foreign)
+        _, sibling, _ = self.foreign_prefix(path, foreign)
+        self.append(sibling, {'type': 'system', 'subtype': 'compact_boundary', 'parentUuid': None,
+                              'sessionId': '70000000-0000-4000-8000-000000000007', 'uuid': fixtures.uid()})
         directory = self.directory(); self.covered(directory)
         with patch.object(d.time, 'monotonic', return_value=0):
             with self.assertRaises(d.DirectoryError) as caught:
@@ -162,7 +220,7 @@ class PinnedContinuationTests(unittest.TestCase):
 
     def test_other_folder_foreign_dependency_does_not_poison_target(self):
         aid, path, revision = self.selected()
-        native, other = self.foreign_prefix(path, aid[2:], other_folder=True)
+        native, other, decisive = self.foreign_prefix(path, aid[2:], other_folder=True)
         directory = self.directory(); self.covered(directory)
         heads = d.continued_chats.Continuations(lambda name: d._open(self.claude, name))
         heads.advance(other, native, directory.max_bytes)
@@ -172,25 +230,55 @@ class PinnedContinuationTests(unittest.TestCase):
             self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
         self.assertIs(directory._claude_pinned_passes[other]['heads'], heads)
 
-    def test_foreign_only_eof_growth_rechecks_a_later_own_successor(self):
+    def test_foreign_decision_survives_appended_copied_history(self):
         aid, path, revision = self.selected()
-        native, sibling = self.foreign_prefix(path, '70000000-0000-4000-8000-000000000007')
+        foreign = '70000000-0000-4000-8000-000000000007'
+        native, sibling, decisive = self.foreign_prefix(path, foreign)
         directory = self.directory(); self.covered(directory)
-        with patch.object(d.time, 'monotonic', return_value=0):
+        with patch.object(d.time, 'monotonic', return_value=0), \
+                patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False):
             self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
-            self.append_own_successor(native, sibling, path)
+            self.append_copied_history_and_own_record(native, sibling, foreign)
+            with self.forbid_copied_tail(sibling) as reads:
+                self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+        self.assertTrue(reads)
+        self.assertTrue(all(offset == 0 for offset, amount in reads))
+        self.assertEqual(directory._claude_pinned_passes[sibling]['heads'].snapshot(sibling).offset, decisive)
+
+    def test_rewritten_first_foreign_identity_invalidates_cached_scope(self):
+        aid, path, revision = self.selected()
+        foreign = '70000000-0000-4000-8000-000000000007'
+        _, sibling, decisive = self.foreign_prefix(path, foreign)
+        directory = self.directory(); self.covered(directory)
+        with patch.object(d.time, 'monotonic', return_value=0), \
+                patch.object(d.continuation_storage, 'supports_stamp_reuse', return_value=False):
+            self.assertEqual(directory.resolve(aid, revision)['agent_id'], aid)
+            before = os.stat(sibling)
+            with open(sibling, 'r+b') as source:
+                raw = source.read()
+                changed = raw.replace(foreign.encode(), aid[2:].encode())
+                self.assertNotEqual(changed, raw)
+                self.assertEqual(len(changed), len(raw))
+                source.seek(0); source.write(changed)
+            # Windows path-stat ctime may be creation time; force a distinct
+            # mtime instead of relying on the write landing in a later tick.
+            os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns + 4_000_000_000))
+            after = os.stat(sibling)
+            self.assertEqual((before.st_dev, before.st_ino, before.st_size),
+                             (after.st_dev, after.st_ino, after.st_size))
+            self.assertNotEqual(d.continued_chats.file_stamp(before), d.continued_chats.file_stamp(after))
             for _ in range(8):
                 try:
                     directory.resolve(aid, revision)
                 except d.DirectoryError as error:
                     if isinstance(error, d.ContinuationCheckDeferred):
                         continue
-                    self.assertEqual(error.reason_code, 'continued')
+                    self.assertEqual(error.reason_code, 'head_unknown')
                     break
                 else:
-                    self.fail('A grown foreign-only head hid its new own-file successor')
+                    self.fail('A rewritten first foreign identity reused its old exclusion scope')
             else:
-                self.fail('Stable grown head did not converge to continued refusal')
+                self.fail('Stable rewritten scope did not converge to explicit refusal')
 
     def test_unreadable_deciding_head_is_explicit_unknown_not_discovery_pending(self):
         aid, path, revision = self.selected()

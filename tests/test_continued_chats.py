@@ -472,35 +472,41 @@ class HeadTests(unittest.TestCase):
                 heads.advance(path, NEW, 4096)
                 self.assertEqual(heads.state(path)[:2], ('linked', OLD))
 
-    def test_canonical_foreign_conversation_is_scoped_only_after_clean_eof(self):
-        path = self.write(NEW, [{'type': 'user', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER,
-                                'message': {'content': 'Fictional copied message.'}}])
-        self.heads.advance(path, NEW, 4096)
-        proof = self.heads.proof(path)
-        self.assertIsNotNone(proof)
-        self.assertTrue(proof[3], 'copied-history-only proof must depend on this EOF')
-        self.assertEqual(self.heads.decision(path, proof), ('none', None, None, (OTHER,)))
+    def test_first_own_and_foreign_ordinary_records_stop_at_the_same_decisive_prefix(self):
+        tail = [boundary(NEW), summary(NEW, self.folder, OLD),
+                {'type': 'file-history-snapshot', 'data': 'x' * (cc.HEAD_BYTES + 1)}, b'{bad JSON}\n']
+        for kind in ('user', 'assistant', 'system'):
+            for sidechain in (False, True):
+                for native in (NEW, OTHER):
+                    with self.subTest(kind=kind, sidechain=sidechain, native=native):
+                        first = {'type': kind, 'sessionId': native, 'isSidechain': sidechain,
+                                 'message': {'content': 'Fictional first conversation record.'}}
+                        path = self.write(NEW, [first, *tail])
+                        heads = cc.Continuations(opener)
+                        read, sizes = os.read, []
 
-    def test_foreign_prefix_waits_for_own_continuation_before_exposing_scope(self):
-        prefix = {'type': 'user', 'sessionId': OTHER, 'message': {'content': 'Fictional copied history.'}}
-        path = self.write(NEW, [prefix, boundary(NEW), summary(NEW, self.folder, OLD)])
-        self.heads.advance(path, NEW, len(line(prefix)))
-        self.assertEqual(self.heads.state(path)[0], 'pending')
-        self.assertIsNone(self.heads.proof(path))
-        self.assertIsNone(self.heads.decision(path, None), 'partial foreign history cannot excuse another target')
-        self.heads.advance(path, NEW, 4096)
-        proof = self.heads.proof(path)
-        decision = self.heads.decision(path, proof)
-        self.assertEqual(decision[:2], ('linked', OLD))
-        self.assertEqual(decision[3], (OTHER,))
+                        def counted(fd, amount):
+                            raw = read(fd, amount)
+                            sizes.append(len(raw))
+                            return raw
 
-    def test_multiple_copied_ids_are_immutable_unique_and_bound_to_own_message(self):
-        copied = [{'type': 'user', 'sessionId': OTHER}, {'type': 'assistant', 'sessionId': OLD},
-                  {'type': 'system', 'sessionId': OTHER}]
-        path = self.write(NEW, [*copied, *ordinary(NEW)])
+                        budget = cc.HEAD_BYTES * 2
+                        with patch.object(cc.os, 'read', counted):
+                            left = heads.advance(path, NEW, budget)
+                        proof = heads.proof(path)
+                        dependencies = () if native == NEW else (OTHER,)
+                        self.assertEqual(heads.decision(path, proof), ('none', None, None, dependencies))
+                        self.assertEqual(proof[1:3], (len(line(first)), hashlib.sha256(line(first)).digest()))
+                        self.assertFalse(proof[3], 'first-conversation decisions do not depend on EOF')
+                        self.assertLessEqual(sum(sizes), cc.READ_STEP, 'the later large tail must not be scanned')
+                        self.assertEqual(budget - left, sum(sizes))
+
+    def test_only_the_first_foreign_id_is_immutable_and_survives_snapshot_seed(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER},
+                                {'type': 'assistant', 'sessionId': OLD}, *ordinary(NEW)])
         self.heads.advance(path, NEW, 4096)
         proof = self.heads.proof(path)
-        expected = ('none', None, None, tuple(sorted((OLD, OTHER))))
+        expected = ('none', None, None, (OTHER,))
         snapshot = self.heads.snapshot(path)
         self.assertEqual(len(proof), 4, 'byte-proof API stays compatible')
         self.assertEqual(len(self.heads.state(path)), 3, 'state API stays compatible')
@@ -515,46 +521,48 @@ class HeadTests(unittest.TestCase):
         self.assertEqual(private.decision(path, private.proof(path)), expected)
         private.mark_unknown(path)
         self.assertIsNone(private.decision(path, proof))
-        self.assertEqual(decision, expected, 'returned scope cannot change with a later parser generation')
+        self.assertEqual(decision, expected)
 
-    def test_foreign_sidechain_records_do_not_hide_own_boundary(self):
-        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER, 'isSidechain': True},
-                                boundary(NEW), summary(NEW, self.folder, OLD)])
-        self.heads.advance(path, NEW, 4096)
-        proof = self.heads.proof(path)
-        decision = self.heads.decision(path, proof)
-        self.assertEqual(decision[:2], ('linked', OLD))
-        self.assertEqual(decision[3], (OTHER,))
+    def test_first_foreign_boundary_is_distinct_from_genuine_own_boundary(self):
+        metadata = [{'type': 'queue-operation', 'operation': 'enqueue'}] * 32
+        for native in (NEW, OTHER):
+            with self.subTest(boundary_session=native):
+                marker = boundary(native)
+                path = self.write(NEW, [*metadata, marker, summary(NEW, self.folder, OLD)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                proof = heads.proof(path)
+                decision = heads.decision(path, proof)
+                if native == NEW:
+                    self.assertEqual(decision[:2], ('linked', OLD))
+                    self.assertEqual(decision[3], ())
+                else:
+                    self.assertEqual(decision, ('none', None, None, (OTHER,)))
+                    prefix = b''.join(line(record) for record in [*metadata, marker])
+                    self.assertEqual(proof[1:3], (len(prefix), hashlib.sha256(prefix).digest()))
+                    self.assertFalse(proof[3])
 
-    def test_copied_history_keeps_preconversation_attachment_identity_nondecisive(self):
-        prefix = {'type': 'user', 'sessionId': OTHER}
+    def test_preconversation_attachment_identity_stays_nondecisive_before_foreign_message(self):
         for metadata in ({'type': 'attachment'}, {'type': 'attachment', 'sessionId': OLD},
                          {'type': 'attachment', 'sessionId': 'not-a-session'}):
             with self.subTest(metadata=metadata):
-                path = self.write(NEW, [prefix, metadata, boundary(NEW), summary(NEW, self.folder, OLD)])
+                first = {'type': 'user', 'sessionId': OTHER}
+                path = self.write(NEW, [metadata, first, boundary(NEW), summary(NEW, self.folder, OLD)])
                 heads = cc.Continuations(opener)
                 heads.advance(path, NEW, 4096)
-                decision = heads.decision(path, heads.proof(path))
-                self.assertEqual(decision[:2], ('linked', OLD))
-                self.assertEqual(decision[3], (OTHER,))
+                self.assertEqual(heads.decision(path, heads.proof(path)), ('none', None, None, (OTHER,)))
 
-    def test_own_file_sidechain_preserves_decisive_negative_after_copied_history(self):
-        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER},
-                                {'type': 'assistant', 'sessionId': NEW, 'isSidechain': True},
-                                boundary(NEW), summary(NEW, self.folder, OLD)])
-        self.heads.advance(path, NEW, 4096)
-        proof = self.heads.proof(path)
-        self.assertEqual(self.heads.decision(path, proof), ('none', None, None, (OTHER,)))
-        self.assertFalse(proof[3], 'an own-file sidechain marker is decisive without EOF')
-
-    def test_missing_or_invalid_conversation_ids_after_copied_history_are_global_unknown(self):
-        prefix = {'type': 'user', 'sessionId': OTHER}
-        cases = [{'type': 'user'}, {'type': 'assistant', 'sessionId': None}]
-        cases.extend({'type': 'user', 'sessionId': native}
-                     for native in ('', 'not-a-session', OTHER.upper(), OTHER + '\n', 7))
+    def test_missing_or_invalid_first_conversation_ids_are_global_unknown(self):
+        cases = [{'type': kind} for kind in ('user', 'assistant', 'system')]
+        cases.extend({'type': kind, 'sessionId': native}
+                     for kind in ('user', 'assistant', 'system')
+                     for native in (None, '', 'not-a-session', OTHER.upper(), OTHER + '\n', 7))
+        cases.extend({'type': kind, 'sessionId': native, 'isSidechain': True}
+                     for kind in ('user', 'assistant', 'system')
+                     for native in (None, 'not-a-session'))
         for record in cases:
             with self.subTest(record=record):
-                path = self.write(NEW, [prefix, record, *ordinary(NEW)])
+                path = self.write(NEW, [record, {'type': 'user', 'sessionId': OTHER}, *ordinary(NEW)])
                 heads = cc.Continuations(opener)
                 heads.advance(path, NEW, 4096)
                 self.assertEqual(heads.state(path)[0], 'unknown')
@@ -562,40 +570,36 @@ class HeadTests(unittest.TestCase):
                 self.assertIsNone(heads.proof(path))
                 self.assertIsNone(heads.decision(path, None))
 
-    def test_foreign_conversation_after_own_boundary_is_global_unknown(self):
-        for prefix in ([], [{'type': 'user', 'sessionId': OTHER}]):
-            with self.subTest(with_copied_prefix=bool(prefix)):
-                path = self.write(NEW, [*prefix, boundary(NEW),
-                                        {'type': 'user', 'sessionId': OLD, 'isCompactSummary': True},
-                                        summary(NEW, self.folder, OLD)])
-                heads = cc.Continuations(opener)
-                heads.advance(path, NEW, 4096)
-                self.assertEqual(heads.state(path)[0], 'unknown')
-                self.assertEqual(heads.snapshot(path).reason, 'identity')
-                self.assertIsNone(heads.decision(path, None))
-
-    def test_copied_history_eof_growth_reopens_the_classification(self):
-        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER}])
+    def test_foreign_conversation_after_genuine_own_boundary_is_global_unknown(self):
+        path = self.write(NEW, [boundary(NEW),
+                                {'type': 'user', 'sessionId': OLD, 'isCompactSummary': True},
+                                summary(NEW, self.folder, OLD)])
         self.heads.advance(path, NEW, 4096)
-        before = self.heads.proof(path)
-        decision = self.heads.decision(path, before)
-        self.assertTrue(before[3])
-        self.assertEqual(decision, ('none', None, None, (OTHER,)))
-        self.write(NEW, [boundary(NEW), summary(NEW, self.folder, OLD)], mode='ab')
-        self.heads.advance(path, NEW, 4096)
-        after = self.heads.proof(path)
-        self.assertNotEqual(after, before)
-        self.assertIsNone(self.heads.decision(path, before))
-        self.assertEqual(self.heads.decision(path, after)[:2], ('linked', OLD))
-        self.assertEqual(self.heads.decision(path, after)[3], (OTHER,))
-        self.assertEqual(decision, ('none', None, None, (OTHER,)))
+        self.assertEqual(self.heads.state(path)[0], 'unknown')
+        self.assertEqual(self.heads.snapshot(path).reason, 'identity')
+        self.assertIsNone(self.heads.decision(path, None))
 
-    def test_partial_malformed_or_overlimit_copied_history_never_exposes_scope(self):
-        prefix = {'type': 'user', 'sessionId': OTHER}
-        cases = [([prefix, b'{"type":"user"'], 'pending'),
-                 ([prefix, b'{bad JSON}\n'], 'unknown'),
-                 ([prefix] * cc.HEAD_RECORDS, 'unknown'),
-                 ([prefix, {'type': 'file-history-snapshot', 'data': 'x' * cc.HEAD_BYTES}], 'unknown')]
+    def test_append_does_not_reopen_decisive_first_foreign_conversation(self):
+        first = {'type': 'user', 'sessionId': OTHER}
+        path = self.write(NEW, [first])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        decision = self.heads.decision(path, proof)
+        self.assertFalse(proof[3])
+        self.write(NEW, [boundary(NEW), summary(NEW, self.folder, OLD), b'{bad JSON}\n'], mode='ab')
+        self.heads.advance(path, NEW, 4096)
+        self.assertEqual(self.heads.proof(path), proof)
+        self.assertEqual(self.heads.decision(path, proof), decision)
+        self.assertTrue(self.heads.verify(path, proof, 4096)[1])
+        self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.stat(path)))
+
+    def test_partial_malformed_or_overlimit_heads_before_first_decision_never_expose_scope(self):
+        metadata = {'type': 'queue-operation', 'operation': 'enqueue'}
+        cases = [([metadata, b'{"type":"user","sessionId":"' + OTHER.encode()], 'pending'),
+                 ([metadata, b'{bad JSON}\n'], 'unknown'),
+                 ([metadata] * cc.HEAD_RECORDS + [{'type': 'user', 'sessionId': OTHER}], 'unknown'),
+                 ([{'type': 'file-history-snapshot', 'data': 'x' * cc.HEAD_BYTES},
+                   {'type': 'user', 'sessionId': OTHER}], 'unknown')]
         for records, expected in cases:
             with self.subTest(result=expected, records=len(records)):
                 path = self.write(NEW, records)
@@ -629,8 +633,8 @@ class HeadTests(unittest.TestCase):
                 self.assertIsNone(self.heads.verified_stamp(path, proof))
 
     def test_partial_verify_cannot_resume_under_a_different_dependency_decision(self):
-        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER},
-                                {'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])
+        path = self.write(NEW, [{'type': 'file-history-snapshot', 'data': 'x' * 900},
+                                {'type': 'user', 'sessionId': OTHER}, *ordinary(NEW)])
         self.heads.advance(path, NEW, 4096)
         snapshot = self.heads.snapshot(path)
         proof = self.heads.proof(path)

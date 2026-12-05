@@ -127,7 +127,7 @@ def _classify(head, record, ident, folder):
     native = record.get('sessionId')
     if kind in CONVERSATION:
         if native is None:
-            if head.dependencies and kind in ('user', 'assistant', 'system'):
+            if kind in ('user', 'assistant', 'system'):
                 head.unknown('identity')
                 return
         elif not isinstance(native, str) or _UUID.fullmatch(native) is None:
@@ -138,10 +138,12 @@ def _classify(head, record, ident, folder):
                 head.unknown('identity')
                 return
             if kind in ('user', 'assistant', 'system'):
-                # Copied history can precede the file's own conversation. Its
-                # IDs constrain only a fully proved final decision, never an
-                # incomplete prefix. Keep reading for an own-file boundary.
-                head.dependencies = tuple(sorted(set(head.dependencies) | {native}))
+                # The first complete conversation record decides this head,
+                # just as an ordinary own-file record does. A foreign boundary
+                # is not this file's own fresh continuation marker. Its named
+                # session stays a dependency; later records cannot change it.
+                head.dependencies = (native,)
+                head.result = 'none'
                 return
     if record.get('isSidechain') is True:
         head.result = 'none'
