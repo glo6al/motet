@@ -73,6 +73,17 @@ def opener(path):
     return fd, os.fstat(fd)
 
 
+def descriptor_stamp(path):
+    # The product stamps open descriptors. On Windows a path stat can briefly
+    # disagree with a descriptor fstat right after a write, so tests compare
+    # like with like.
+    fd, info = opener(path)
+    try:
+        return cc.file_stamp(info)
+    finally:
+        os.close(fd)
+
+
 class HeadTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -198,7 +209,7 @@ class HeadTests(unittest.TestCase):
         self.assertIsNone(self.heads.snapshot(path))
         self.heads.advance(path, NEW, 4096)
         snapshot = self.heads.snapshot(path)
-        self.assertEqual(snapshot.clean_stamp, cc.file_stamp(os.stat(path)))
+        self.assertEqual(snapshot.clean_stamp, descriptor_stamp(path))
         self.assertIsInstance(snapshot.digest, bytes)
         with self.assertRaises(AttributeError):
             snapshot.result = 'linked'
@@ -222,7 +233,7 @@ class HeadTests(unittest.TestCase):
         info = os.stat(path)
         prefix = b''.join(line(record) for record in records[:-1])
         expected = ((info.st_dev, info.st_ino), len(prefix), hashlib.sha256(prefix).digest(), False)
-        stamp = cc.file_stamp(info)
+        stamp = descriptor_stamp(path)
         with patch.object(self.heads, 'snapshot', side_effect=AssertionError('Full snapshot allocation')):
             proof = self.heads.proof(path)
             self.assertEqual(proof, expected)
@@ -255,7 +266,7 @@ class HeadTests(unittest.TestCase):
         self.heads.advance(path, NEW, 4096)
         snapshot = self.heads.snapshot(path)
         self.assertEqual(snapshot.result, 'unknown')
-        stamp = cc.file_stamp(os.stat(path))
+        stamp = descriptor_stamp(path)
         self.assertEqual(snapshot.clean_stamp, stamp)
         with patch.object(self.heads, 'snapshot', side_effect=AssertionError('Full snapshot allocation')):
             self.assertIsNone(self.heads.proof(path))
