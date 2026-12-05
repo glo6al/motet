@@ -194,13 +194,13 @@ class SkillInstructionsTests(InstructionFixture):
         self.write_skill(body='')
         self.assertEqual(instructions.load_instructions().skills, ())
 
-    def test_self_templates_are_shipped_but_not_read_yet(self):
+    def test_self_templates_do_not_change_legacy_before_installation(self):
         real = Path(instructions.__file__).resolve().parents[1] / 'motet'
         with patch.object(instructions, '_OFFICER_DIR', real):
             bundle = instructions.load_instructions()
-        live = (real / 'VOCABULARY.md').read_text(encoding='utf-8') + (real / 'legacy' / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
+        live = (real / 'legacy' / 'VOCABULARY.md').read_text(encoding='utf-8') + (real / 'legacy' / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
         self.assertEqual(bundle.system, live + instructions.CORE_AUTHORITY)
-        templates = ['SOUL.md', 'RULES.md', 'IDENTITY.md', 'VOCABULARY.next.md', 'ASKING_MOTET.md']
+        templates = ['SOUL.md', 'RULES.md', 'IDENTITY.md', 'ASKING_MOTET.md']
         templates += ['skills/' + name + '.md' for name in (
             'morning-brief', 'project-sweep', 'end-of-day', 'kick-off', 'next-step', 'review-loop', 'ready-for-yes',
             'close-out', 'unstick-an-agent', 'something-went-wrong', 'helping-an-agent', 'waiting-on-you', 'wake-and-deliver')]

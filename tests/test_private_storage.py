@@ -2921,6 +2921,31 @@ class HeldPublication(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_existing_rw_never_creates_or_changes_and_can_flush_the_checked_inode(self):
+        with self.assertRaises(FileNotFoundError):
+            self.held.open_existing_rw('missing')
+        self.assertNotIn('missing', self.held.names())
+        name = self.temp()
+        before = os.stat(os.path.join(self.path, name))
+        fd = self.held.open_existing_rw(name)
+        try:
+            current = os.fstat(fd)
+            self.assertEqual((current.st_dev, current.st_ino), (before.st_dev, before.st_ino))
+            self.assertEqual(os.read(fd, 4096), b'fictional data')
+            ps.sync_file(fd)
+        finally:
+            os.close(fd)
+        self.assertEqual(self.read(name), b'fictional data')
+
+    def test_existing_rw_refuses_a_second_name(self):
+        name = self.temp()
+        try:
+            os.link(os.path.join(self.path, name), os.path.join(self.path, 'second'))
+        except OSError:
+            self.skipTest('This filesystem cannot create a hard link')
+        with self.assertRaises(OSError):
+            self.held.open_existing_rw(name)
+
     def test_temp_is_created_private_in_the_held_folder(self):
         name = self.temp()
         self.assertTrue(name.startswith('.motet-sealed-'))
@@ -3031,10 +3056,13 @@ class HeldPublication(unittest.TestCase):
                 ctypes.set_errno(errno.EINVAL)
                 return -1
         library = SimpleNamespace(renameatx_np=Rename(), renameat2=Rename())
-        for code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-            with self.subTest(code=code), patch.object(ps.ctypes, 'CDLL', return_value=library), \
+        cases = [('linux', code) for code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP,
+                                             getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP))] + [('darwin', 45)]
+        for platform, code in cases:
+            with self.subTest(platform=platform, code=code), patch.object(ps.sys, 'platform', platform), \
+                 patch.object(ps.ctypes, 'CDLL', return_value=library), \
                  patch.object(ps.ctypes, 'get_errno', return_value=code):
-                with self.assertRaisesRegex(OSError, 'publication is unsupported') as raised:
+                with self.assertRaisesRegex(ps.PublicationUnsupported, 'publication is unsupported') as raised:
                     ps.publish_no_replace(self.held, name, self.held, 'record')
             self.assertEqual(raised.exception.errno, errno.EOPNOTSUPP)
             self.assertEqual(self.read(name), b'fictional data')

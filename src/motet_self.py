@@ -6,7 +6,6 @@ All managed writes use held parents; existing working files are never replaced.
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import copy
-import errno
 import json
 import os
 from pathlib import Path
@@ -79,18 +78,22 @@ def _json(raw):
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Invalid JSON number')))
 
 
+def _raw_fd(fd, limit):
+    chunks, total = [], 0
+    while True:
+        chunk = os.read(fd, min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk); total += len(chunk)
+        if total > limit:
+            raise SelfError('A self file is larger than Motet allows.')
+    return b''.join(chunks)
+
+
 def _raw(parent, name, limit=history.MAX_RECORD_BYTES, private=True):
     fd = parent.open(name, single_link=True, private=private)
     try:
-        chunks, total = [], 0
-        while True:
-            chunk = os.read(fd, min(65536, limit + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk); total += len(chunk)
-            if total > limit:
-                raise SelfError('A self file is larger than Motet allows.')
-        return b''.join(chunks)
+        return _raw_fd(fd, limit)
     finally:
         os.close(fd)
 
@@ -393,6 +396,8 @@ def _preview(operation, args, home, release_root):
         for item in roster:
             if working.get(item['name']) not in ('absent', item['sha256']):
                 notes.append('Your working %s holds different text from what Motet will use.' % item['name'])
+        if refusals:
+            validation['ok'] = False
         data = dict(operation=operation, args=args, base_checkpoint=base_checkpoint,
                     highest_manifest=view.highest_manifest, built_sha256=history.digest(built_raw),
                     roster=roster, changes=changes, working=working, notes=notes, validation=validation)
@@ -506,13 +511,24 @@ def _publish(parent, name, data, prefix, replace=False, published=None):
         else:
             try: storage.publish_no_replace(parent, temporary, parent, name)
             except FileExistsError:
-                try: existing = _raw(parent, name, max(len(data), history.MAX_RECORD_BYTES))
+                try: fd = parent.open_existing_rw(name)
                 except (SelfError, OSError):
                     raise SelfError('A stored record at %s is damaged; move that entry aside manually before a fresh preview.' %
                                     ('.history/sealed/' + name if prefix == '.motet-sealed-' else name)) from None
-                if existing != data:
-                    raise SelfError('A stored record at %s is damaged; move that entry aside manually before a fresh preview.' %
-                                    ('.history/sealed/' + name if prefix == '.motet-sealed-' else name))
+                try:
+                    try: existing = _raw_fd(fd, max(len(data), history.MAX_RECORD_BYTES))
+                    except (SelfError, OSError):
+                        raise SelfError('A stored record at %s is damaged; move that entry aside manually before a fresh preview.' %
+                                        ('.history/sealed/' + name if prefix == '.motet-sealed-' else name)) from None
+                    if existing != data:
+                        raise SelfError('A stored record at %s is damaged; move that entry aside manually before a fresh preview.' %
+                                        ('.history/sealed/' + name if prefix == '.motet-sealed-' else name))
+                    if published is not None:
+                        published()                          # this complete final name is already visible
+                        published = None
+                    storage.sync_file(fd)
+                finally:
+                    os.close(fd)
                 _remove(parent, temporary)
         temporary = None
         if published is not None: published()
@@ -601,7 +617,7 @@ def _fresh(parent, live, texts, manifest, manifest_data, published):
 
 def confirm(operation, args, plan_id, *, home=None, release_root=None):
     args = _args(operation, args); release_root = _release_root(release_root)
-    published = None
+    published, fresh_install = None, False
     try:
         with _writer(home) as held:
             parent, live, root, hist, sealed, manifests = held
@@ -619,6 +635,7 @@ def confirm(operation, args, plan_id, *, home=None, release_root=None):
                 nonlocal published
                 published = generation
             if root is None:
+                fresh_install = operation == 'install'
                 _fresh(parent, live, texts, manifest, manifest_data, manifest_published)
             else:
                 _sync_chain(*held)
@@ -650,11 +667,14 @@ def confirm(operation, args, plan_id, *, home=None, release_root=None):
         raise
     except (OSError, ValueError, SelfError) as error:
         message = (str(error) if isinstance(error, SelfError) else
-                   'Publication is unsupported on this filesystem.' if getattr(error, 'errno', None) in
-                   (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP) else 'The self files could not be saved.')
+                   'Publication is unsupported on this filesystem.' if isinstance(error, storage.PublicationUnsupported)
+                   else 'The self files could not be saved.')
         if published is not None:
-            message += (' A manifest was saved but activation did not finish. Before restarting Motet, preview and '
-                        'confirm the same command again, or preview and confirm repair --to %d.' % published)
+            if fresh_install and published == 1:
+                message += ' ' + ORPHAN
+            else:
+                message += (' A manifest was saved but activation did not finish. Before restarting Motet, preview and '
+                            'confirm the same command again, or preview and confirm repair --to %d.' % published)
         raise SelfError(message) from None
 
 

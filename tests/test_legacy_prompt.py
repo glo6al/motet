@@ -77,6 +77,73 @@ class LegacyTests(unittest.TestCase):
         catalog_path.write_text(json.dumps(catalog))
         self.assertEqual(self.capture(), before)
 
+    def test_crlf_released_exact_digest_preserves_legacy_with_one_source_open(self):
+        before = self.capture()
+        catalog_path = self.root / 'TEMPLATE_DIGESTS.json'
+        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        sources = {}
+        for name in ('VOCABULARY.md', 'skills/shift-report.md'):
+            path = self.root / name
+            text = path.read_text(encoding='utf-8') + '\nFictional released CRLF refresh.\n'
+            # Explicit newline translation simulates the unchanged Windows
+            # failing test on every platform, without running a provider.
+            with path.open('w', encoding='utf-8', newline='\r\n') as stream:
+                stream.write(text)
+            raw = path.read_bytes()
+            exact = hashlib.sha256(raw).hexdigest()
+            normalized = hashlib.sha256(raw.decode('utf-8').replace('\r\n', '\n').encode('utf-8')).hexdigest()
+            self.assertNotEqual(exact, normalized)
+            self.assertNotIn(normalized, catalog['shipped'][name])
+            catalog['shipped'][name].append(exact)
+            sources[path] = raw
+        catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+        opened = {os.fspath(path): 0 for path in sources}
+        native_open = os.open
+
+        def counted(path, *args, **kwargs):
+            name = os.fspath(path)
+            if name in opened:
+                opened[name] += 1
+            return native_open(path, *args, **kwargs)
+
+        with patch.object(instructions.os, 'open', counted):
+            self.assertEqual(self.capture(), before)
+        self.assertEqual(list(opened.values()), [1, 1], 'Fingerprinting must not reopen either source')
+        self.assertEqual({path: path.read_bytes() for path in sources}, sources)
+
+    def test_local_edits_do_not_match_guessed_newlines_or_other_paths_catalog_entries(self):
+        catalog_path = self.root / 'TEMPLATE_DIGESTS.json'
+        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        sources = {}
+        for name in ('VOCABULARY.md', 'skills/shift-report.md'):
+            path = self.root / name
+            raw = (path.read_text(encoding='utf-8') + '\nFictional private LF edit.\n').encode('utf-8')
+            path.write_bytes(raw)
+            exact = hashlib.sha256(raw).hexdigest()
+            guessed_crlf = hashlib.sha256(raw.replace(b'\n', b'\r\n')).hexdigest()
+            self.assertNotEqual(exact, guessed_crlf)
+            self.assertNotIn(exact, catalog['shipped'][name])
+            catalog['shipped'][name].append(guessed_crlf)
+            catalog['shipped']['INSTRUCTIONS.md'].append(exact)
+            sources[path] = raw
+        catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+        answer = self.capture()
+        self.assertIn('Fictional private LF edit.', answer['system'])
+        self.assertIn('Fictional private LF edit.', answer['skills']['shift-report']['instructions'])
+        self.assertEqual({path: path.read_bytes() for path in sources}, sources)
+
+    def test_exact_released_digest_cannot_bypass_source_text_validation(self):
+        catalog_path = self.root / 'TEMPLATE_DIGESTS.json'
+        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        raw = b'Fictional invalid core\x00\r\n'
+        (self.root / 'VOCABULARY.md').write_bytes(raw)
+        catalog['shipped']['VOCABULARY.md'].append(hashlib.sha256(raw).hexdigest())
+        catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+        bundle = instructions.load_instructions()
+        self.assertFalse(bundle.packaged)
+        self.assertEqual(bundle.skills, ())
+        self.assertIn('built-in', bundle.reason)
+
     def test_large_catalogued_refresh_does_not_apply_legacy_override_limit(self):
         before = self.capture()
         catalog_path = self.root / 'TEMPLATE_DIGESTS.json'

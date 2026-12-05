@@ -36,7 +36,8 @@ class CatalogTests(unittest.TestCase):
             shutil.copytree(ROOT / 'motet', folder / 'motet')
             shutil.copyfile(ROOT / '.gitattributes', folder / '.gitattributes')
             built = folder / 'motet/BUILT.md'
-            if not built.exists(): built.write_bytes(b'Built powers\nActive cards: shift-report\n')
+            if not built.exists():
+                built.write_bytes(b'Built powers\nActive cards: shift-report, stuck-agent, conflict-check, handover, watch-rule\n')
             before = {p.relative_to(folder): p.read_bytes() for p in (folder / 'motet').rglob('*') if p.is_file()}
             def git(*args):
                 value = subprocess.run(['git','-C',str(folder),*args],capture_output=True,timeout=30)
@@ -45,7 +46,8 @@ class CatalogTests(unittest.TestCase):
             shutil.rmtree(folder / 'motet'); git('checkout-index','--all','--force')
             for name, raw in before.items():
                 with self.subTest(name=str(name)): self.assertEqual((folder / name).read_bytes(), raw)
-            self.assertIn(b'Active cards: shift-report\n', built.read_bytes())
+            self.assertEqual(officer_prompt.parse_active_cards(built.read_text(encoding='utf-8')),
+                             ('shift-report', 'stuck-agent', 'conflict-check', 'handover', 'watch-rule'))
 
 
 if __name__ == '__main__': unittest.main()

@@ -59,7 +59,7 @@ def _plain_file(info):
     return stat.S_ISREG(info.st_mode) and not (getattr(info, 'st_file_attributes', 0) & 0x400)
 
 
-def _read_text(parts, limit, *, with_size=False):
+def _read_text(parts, limit, *, with_size=False, with_fingerprint=False):
     """Only fixed package paths are accepted; never follow a link or special file."""
     if parts not in _FIXED_FILES:
         raise ValueError('Unknown instruction file')
@@ -91,6 +91,8 @@ def _read_text(parts, limit, *, with_size=False):
     text = raw.decode('utf-8').replace('\r\n', '\n')
     if not text.strip() or '\x00' in text or '\r' in text:
         raise ValueError('Invalid instruction text')
+    if with_fingerprint:
+        return text, len(raw), hashlib.sha256(raw).hexdigest()
     return (text, len(raw)) if with_size else text
 
 
@@ -141,13 +143,17 @@ def legacy_catalog():
 
 def _legacy_text(parts, limit, catalog):
     try:
-        text, raw_size = _read_text(parts, 256 * 1024, with_size=True)
+        text, raw_size, exact_hash = _read_text(parts, 256 * 1024, with_fingerprint=True)
     except FileNotFoundError:
         if parts != ('INSTRUCTIONS.md',):
             raise
         return _read_text(('legacy', *parts), limit)
     normalized_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
-    if normalized_hash in catalog['shipped']['/'.join(parts)]:
+    released = catalog['shipped']['/'.join(parts)]
+    # Catalogs can retain exact CRLF release bytes as well as normalized LF
+    # classifiers. Both fingerprints come from this one checked read; never
+    # invent alternate byte spellings or borrow another path's release hashes.
+    if exact_hash in released or normalized_hash in released:
         return _read_text(('legacy', *parts), limit)
     if raw_size > limit:
         raise ValueError('Legacy override is too large')

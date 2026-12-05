@@ -1455,6 +1455,32 @@ class NoLinkFolder:
             raise
         return fd
 
+    def open_existing_rw(self, name):
+        """Open a private, single-link existing child for checked reads and flushes.
+
+        Never create or truncate. Windows needs GENERIC_WRITE for FlushFileBuffers;
+        checking and flushing a reused immutable record must use the same handle.
+        """
+        self._changeable(name)
+        if self._windows:
+            try:
+                handle = _win_child(self._handles[-1], name, _GENERIC_READ | _GENERIC_WRITE,
+                                    _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE, False)
+            except OSError as error:
+                status = getattr(error, 'ntstatus', 0)
+                if status in _NT_NOT_FOUND or status == _NT_DELETE_PENDING:
+                    raise _missing('file') from None
+                raise _refuse('not_regular' if status in _NT_WRONG_TYPE else 'open', 'file') from None
+            return _win_fd(_win_checked(handle, False, 'file', True, True),
+                           os.O_RDWR | getattr(os, 'O_BINARY', 0))
+        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC, dir_fd=self._fd)
+        try:
+            posix_verdict(os.fstat(fd), False, True)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def open_append(self, name, create=True):
         """Open the existing regular file ``name`` here to read it and append to it, or with ``create`` make it if it is
         missing, and return ``(fd, created)``; the caller closes ``fd``. The file need not be private (Git's
@@ -2266,8 +2292,12 @@ def create_temp(parent, prefix):
     raise _refuse('unavailable', message='a private temporary file could not be created')
 
 
+class PublicationUnsupported(OSError):
+    """The held-parent rename primitive cannot provide this publication."""
+
+
 def _publication_unsupported():
-    error = OSError(errno.EOPNOTSUPP, 'publication is unsupported on this filesystem')
+    error = PublicationUnsupported(errno.EOPNOTSUPP, 'publication is unsupported on this filesystem')
     return error
 
 
@@ -2287,7 +2317,8 @@ def _posix_rename_at(source_parent, temporary_name, target_parent, final_name, r
     flags = 0 if replace else 4 if sys.platform == 'darwin' else 1
     if rename(source_parent._fd, os.fsencode(temporary_name), target_parent._fd, os.fsencode(final_name), flags):
         code = ctypes.get_errno()
-        if code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        if (code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP))
+                or sys.platform == 'darwin' and code == 45):
             raise _publication_unsupported()
         if code == errno.EEXIST:
             raise FileExistsError(code, 'publication target already exists')

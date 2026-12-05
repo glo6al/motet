@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Self publication and consent against fictional releases and temporary homes."""
 import copy
+import errno
 import json
 import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -61,7 +63,11 @@ class WriterTests(unittest.TestCase):
         return writer.scan(home=str(self.home))
 
     def tree(self):
-        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob('*') if p.is_file()}
+        locks = (self.live / writer.LOCK, self.root / '.history' / '.lock')
+        # Windows denies reads of held lock files. Their contents are not
+        # publication state; keep checking every working/history/activation byte.
+        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob('*')
+                if p.is_file() and (os.name != 'nt' or p not in locks)}
 
     def manifest(self, n):
         return self.root / '.history' / 'manifests' / ('m%d.json' % n)
@@ -184,7 +190,9 @@ class WriterTests(unittest.TestCase):
             return original(parent, name, target, final)
         plan = self.plan()
         with patch.object(storage, 'replace_child', stop):
-            with self.assertRaisesRegex(history.SelfError, 'repair --to 1'): self.confirm(plan)
+            with self.assertRaisesRegex(history.SelfError, 'repair --to 1') as error: self.confirm(plan)
+        self.assertIn(writer.ORPHAN, str(error.exception))
+        self.assertNotIn('same command', str(error.exception))
         self.assertTrue(self.manifest(1).exists()); self.assertFalse((self.live / writer.CHECKPOINT).exists())
         self.assertIn(writer.ORPHAN, self.plan().refusals)
         repair = self.plan('repair', {'to': 1}); self.assertEqual(repair.refusals, [])
@@ -222,7 +230,30 @@ class WriterTests(unittest.TestCase):
             self.assertTrue(storage.try_lock(fd)); before = self.tree()
             with self.assertRaisesRegex(history.SelfError, 'Another self-file command'): self.confirm(self.plan())
             self.assertEqual(self.tree(), before)
+            self.assertFalse(self.manifest(2).exists())
         finally: storage.close_lock(fd)
+
+    def test_windows_tree_snapshot_omits_only_known_lock_bytes(self):
+        self.install()
+        locks = (self.live / writer.LOCK, self.root / '.history' / '.lock')
+        read = Path.read_bytes
+        def refuse_lock(path):
+            if path in locks:
+                raise PermissionError('Fictional held Windows lock')
+            return read(path)
+        with patch.object(sys.modules[__name__], 'os', SimpleNamespace(name='nt')), \
+                patch.object(Path, 'read_bytes', refuse_lock):
+            snapshot = self.tree()
+        self.assertIn(str((self.root / 'RULES.md').relative_to(self.home)), snapshot)
+        self.assertIn(str((self.live / writer.CHECKPOINT).relative_to(self.home)), snapshot)
+        self.assertTrue(all(str(path.relative_to(self.home)) not in snapshot for path in locks))
+        def refuse_working(path):
+            if path == self.root / 'RULES.md':
+                raise PermissionError('Fictional unavailable working file')
+            return read(path)
+        with patch.object(sys.modules[__name__], 'os', SimpleNamespace(name='nt')), \
+                patch.object(Path, 'read_bytes', refuse_working), self.assertRaises(PermissionError):
+            self.tree()
 
     def test_old_history_lock_is_also_respected(self):
         self.install(); fd = storage.open_lock_file(str(self.root / '.history' / '.lock'))
@@ -254,6 +285,52 @@ class WriterTests(unittest.TestCase):
         plan = self.plan('activate', {'changes': {}})
         self.assertFalse(plan.validation['ok']); self.assertEqual(set(plan.validation), {'ok','platform','codex','claude','api','cards'})
         self.assertIsNone(plan.validation['codex']['developer_arg_bytes'])
+
+    def test_roster_refusal_keeps_measurements_but_marks_validation_not_ok(self):
+        self.install()
+        plan = self.plan('activate', {'changes': {'skills/missing.md': 1}})
+        self.assertTrue(plan.refusals)
+        self.assertFalse(plan.validation['ok'])
+        self.assertIsInstance(plan.validation['codex']['developer_arg_bytes'], int)
+        with self.assertRaises(writer.PlanRefused) as error:
+            self.confirm(plan)
+        self.assertFalse(error.exception.plan.validation['ok'])
+
+    def test_nonrename_flush_errors_are_not_mislabeled_as_publication_unsupported(self):
+        for code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP,
+                     getattr(errno, 'ENOTSUP', errno.EOPNOTSUPP)):
+            with self.subTest(code=code), patch.object(storage, 'sync_file', side_effect=OSError(code, 'Fictional flush failure')):
+                with self.assertRaises(history.SelfError) as error:
+                    self.confirm(self.plan())
+            self.assertNotIn('unsupported', str(error.exception).lower())
+            self.assertFalse((self.live / writer.CHECKPOINT).exists())
+
+    def test_mkdir_einval_is_an_ordinary_save_failure(self):
+        with patch.object(storage.NoLinkFolder, 'mkdir', side_effect=OSError(errno.EINVAL, 'Fictional mkdir failure')):
+            with self.assertRaises(history.SelfError) as error:
+                self.confirm(self.plan())
+        self.assertNotIn('unsupported', str(error.exception).lower())
+        self.assertFalse(self.live.exists())
+
+    def test_rename_unsupported_uses_specific_wording_before_and_after_manifest(self):
+        for phase in ('record', 'checkpoint'):
+            with self.subTest(phase=phase):
+                if phase == 'record':
+                    operation = patch.object(storage, 'publish_no_replace',
+                                             side_effect=storage.PublicationUnsupported(errno.EOPNOTSUPP, 'Fictional unsupported rename'))
+                else:
+                    original = storage.replace_child
+                    def checkpoint_only(*args):
+                        if args[-1] == writer.CHECKPOINT:
+                            raise storage.PublicationUnsupported(errno.EOPNOTSUPP, 'Fictional unsupported rename')
+                        return original(*args)
+                    operation = patch.object(storage, 'replace_child', side_effect=checkpoint_only)
+                with operation, self.assertRaises(history.SelfError) as error:
+                    self.confirm(self.plan())
+                self.assertIn('Publication is unsupported on this filesystem.', str(error.exception))
+                self.assertFalse((self.live / writer.CHECKPOINT).exists())
+                if phase == 'checkpoint':
+                    self.assertIn(writer.ORPHAN, str(error.exception))
 
     def test_refresh_refuses_serialized_sealed_text_larger_than_reader_limit(self):
         self.install(); self.refresh('ASKING_MOTET.md', '\x01' * (history.MAX_RECORD_BYTES // 6))
