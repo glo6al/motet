@@ -80,11 +80,12 @@ class HeadSnapshot(NamedTuple):
     boundary: str
     clean_stamp: tuple
     reason: str
+    dependencies: tuple = ()
 
 
 class _Head:
     __slots__ = ('token', 'offset', 'carry', 'records', 'phase', 'after', 'boundary', 'result',
-                 'predecessor', 'digest', 'eof', 'first_stamp', 'dirty', 'generation', 'reason')
+                 'predecessor', 'digest', 'eof', 'first_stamp', 'dirty', 'generation', 'reason', 'dependencies')
 
     def __init__(self, token):
         self.token, self.offset, self.carry, self.records = token, 0, b'', 0
@@ -92,6 +93,7 @@ class _Head:
         self.result, self.predecessor = 'pending', None
         self.digest, self.eof = hashlib.sha256(), False
         self.first_stamp, self.dirty, self.generation, self.reason = None, False, 0, None
+        self.dependencies = ()
 
     def clone(self):
         other = object.__new__(_Head)
@@ -122,11 +124,27 @@ def _classify(head, record, ident, folder):
     # Skipping remains bounded; a later real compaction boundary must be read.
     if head.phase == 'start' and kind not in ('user', 'assistant', 'system'):
         return
+    native = record.get('sessionId')
+    if kind in CONVERSATION:
+        if native is None:
+            if head.dependencies and kind in ('user', 'assistant', 'system'):
+                head.unknown('identity')
+                return
+        elif not isinstance(native, str) or _UUID.fullmatch(native) is None:
+            head.unknown('identity')
+            return
+        elif native != ident:
+            if head.phase != 'start':
+                head.unknown('identity')
+                return
+            if kind in ('user', 'assistant', 'system'):
+                # Copied history can precede the file's own conversation. Its
+                # IDs constrain only a fully proved final decision, never an
+                # incomplete prefix. Keep reading for an own-file boundary.
+                head.dependencies = tuple(sorted(set(head.dependencies) | {native}))
+                return
     if record.get('isSidechain') is True:
         head.result = 'none'
-        return
-    if record.get('sessionId') is not None and record.get('sessionId') != ident:
-        head.unknown('identity')
         return
     if kind not in CONVERSATION:
         head.unknown('unsupported')
@@ -256,16 +274,22 @@ class Continuations:
                 return None
             return HeadSnapshot(head.generation, head.token, head.offset, head.digest_bytes(), head.eof,
                                 head.result, head.predecessor, head.boundary,
-                                None if head.dirty else head.first_stamp, head.reason)
+                                None if head.dirty else head.first_stamp, head.reason, head.dependencies)
 
     def seed(self, path, snapshot):
         """Seed private gate state from a coherent decided snapshot; no shared mutables."""
         if not isinstance(snapshot, HeadSnapshot) or snapshot.result not in ('none', 'linked', 'unknown'):
             return False
+        dependencies = snapshot.dependencies
+        if (not isinstance(dependencies, tuple) or len(dependencies) > HEAD_RECORDS
+                or any(not isinstance(ident, str) or _UUID.fullmatch(ident) is None for ident in dependencies)
+                or dependencies != tuple(sorted(set(dependencies)))):
+            return False
         head = _Head(snapshot.token)
         head.offset, head.digest, head.eof = snapshot.offset, snapshot.digest, snapshot.eof
         head.result, head.predecessor, head.boundary = snapshot.result, snapshot.predecessor, snapshot.boundary
         head.first_stamp, head.reason = snapshot.clean_stamp, snapshot.reason
+        head.dependencies = dependencies
         head.dirty = snapshot.clean_stamp is None
         with self._lock:
             self._generation += 1
@@ -302,10 +326,30 @@ class Continuations:
                 return None
             return head.first_stamp
 
+    def _decision(self, path, expected_proof):
+        # Caller holds _lock. A decision is usable only with this exact prefix.
+        head = self._heads.get(path)
+        if head is None or head.result not in ('none', 'linked'):
+            return None
+        proof = head.token, head.offset, head.digest_bytes(), head.eof
+        if proof != expected_proof:
+            return None
+        return head.result, head.predecessor, head.boundary, head.dependencies
+
+    def decision(self, path, expected_proof):
+        """One immutable, decided classification bound to the expected byte proof.
+
+        Pending/unknown heads never expose a scope that could excuse another
+        target. This does not itself establish current filesystem freshness.
+        """
+        with self._lock:
+            return self._decision(path, expected_proof)
+
     def verified_stamp(self, path, proof):
         with self._lock:
+            decision = self._decision(path, proof)
             found = self._verified.get(path)
-            return found[1] if found and found[0] == proof else None
+            return found[1] if decision is not None and found and found[0] == (proof, decision) else None
 
     def verify(self, path, proof, budget, more=lambda: True, *, allow_partial=True):
         """Validate the whole prefix against one version, including its final read.
@@ -317,6 +361,10 @@ class Continuations:
         fd, valid, stamp = None, False, None
         with self._lock:
             source, epoch = self._heads.get(path), self._epoch
+            decision = self._decision(path, proof)
+            if decision is None:
+                return budget, False
+            binding = proof, decision
         try:
             fd, st = self._open(path)
             stamp = file_stamp(st)
@@ -325,7 +373,7 @@ class Continuations:
             with self._lock:
                 previous = self._checks.get(path) if allow_partial else None
                 offset, found = ((previous[2], previous[3].copy())
-                                 if previous and previous[:2] == (proof, stamp) else (0, hashlib.sha256()))
+                                 if previous and previous[:2] == (binding, stamp) else (0, hashlib.sha256()))
             os.lseek(fd, offset, os.SEEK_SET)
             while offset < length and budget > 0 and more():
                 if file_stamp(os.fstat(fd)) != stamp:
@@ -344,7 +392,7 @@ class Continuations:
                 if offset < length:
                     valid = None
                     if allow_partial:
-                        self._checks[path] = (proof, stamp, offset, found)
+                        self._checks[path] = (binding, stamp, offset, found)
                     return budget, None
             valid = found.digest() == digest
             return budget, valid
@@ -359,7 +407,7 @@ class Continuations:
                     if valid is not None:
                         self._checks.pop(path, None)
                     if valid is True:
-                        self._verified[path] = (proof, stamp)
+                        self._verified[path] = (binding, stamp)
                     else:
                         self._verified.pop(path, None)
 

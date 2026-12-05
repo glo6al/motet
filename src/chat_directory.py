@@ -1154,7 +1154,7 @@ class ChatDirectory:
                 self._claude_pinned_passes.clear()
             budget, reads, pending, unknown = self.max_bytes, 0, None, False
             checks = []
-            linked = False
+            linked, dependent = False, False
             for sibling, (native, inventory_stamp) in sorted(paths.items()):
                 check_time()
                 cached = self._claude_pinned_passes.get(sibling)
@@ -1246,10 +1246,11 @@ class ChatDirectory:
                         reusable and heads.clean_stamp(sibling) == stamp) else stamp
                     # A successful verify may have opened a newer version. Its
                     # own full before/after stamp, not inventory metadata, binds it.
-                    if verified is None:
+                    decision = heads.decision(sibling, proof)
+                    if verified is None or decision is None:
                         pending = 'verify_changed'
                     else:
-                        checks.append((sibling, verified, state))
+                        checks.append((sibling, verified, decision))
             current = siblings()
             if ({p: v[0] for p, v in current.items()} != {p: v[0] for p, v in paths.items()}):
                 refuse('inventory_changed')
@@ -1283,6 +1284,10 @@ class ChatDirectory:
                     pending = 'verify_changed'
                 elif state[0] == 'linked' and state[1] == ident:
                     linked = True
+                elif ident in state[3]:
+                    # A copied foreign history is relevant only to its named
+                    # session, and only after its full current proof matched.
+                    dependent = True
             # The held descriptor survives a POSIX rename. Recheck its original
             # no-link path once, not once per sibling, before trusting that work.
             try:
@@ -1298,7 +1303,7 @@ class ChatDirectory:
                 error = DirectoryError(409, continued_chats.CONTINUED)
                 error.reason_code = 'continued'
                 raise error
-            if unknown:
+            if unknown or dependent:
                 refuse('head_unknown', False)
             if pending:
                 refuse(pending)

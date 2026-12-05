@@ -315,7 +315,7 @@ class HeadTests(unittest.TestCase):
 
     def test_malformed_and_oversized_heads_are_unknown_not_negative_proof(self):
         for raw, reason in [(b'{bad json}\n', 'malformed'), (b'[]\n', 'malformed'),
-                            (line({'type': 'user', 'sessionId': OTHER}), 'identity'),
+                            (line({'type': 'user', 'sessionId': 'not-a-session'}), 'identity'),
                             (line({'type': 'file-history-snapshot', 'data': 'x' * cc.HEAD_BYTES}), 'head_limit')]:
             with self.subTest(reason=reason, size=len(raw)):
                 heads = cc.Continuations(opener)
@@ -472,13 +472,188 @@ class HeadTests(unittest.TestCase):
                 heads.advance(path, NEW, 4096)
                 self.assertEqual(heads.state(path)[:2], ('linked', OLD))
 
-    def test_foreign_identity_on_real_conversation_still_fails_closed(self):
+    def test_canonical_foreign_conversation_is_scoped_only_after_clean_eof(self):
         path = self.write(NEW, [{'type': 'user', 'uuid': str(uuid.uuid4()), 'sessionId': OTHER,
-                                'message': {'content': 'Fictional ordinary message.'}}])
+                                'message': {'content': 'Fictional copied message.'}}])
         self.heads.advance(path, NEW, 4096)
-        self.assertEqual(self.heads.state(path)[0], 'unknown')
-        self.assertEqual(self.heads.snapshot(path).reason, 'identity')
+        proof = self.heads.proof(path)
+        self.assertIsNotNone(proof)
+        self.assertTrue(proof[3], 'copied-history-only proof must depend on this EOF')
+        self.assertEqual(self.heads.decision(path, proof), ('none', None, None, (OTHER,)))
+
+    def test_foreign_prefix_waits_for_own_continuation_before_exposing_scope(self):
+        prefix = {'type': 'user', 'sessionId': OTHER, 'message': {'content': 'Fictional copied history.'}}
+        path = self.write(NEW, [prefix, boundary(NEW), summary(NEW, self.folder, OLD)])
+        self.heads.advance(path, NEW, len(line(prefix)))
+        self.assertEqual(self.heads.state(path)[0], 'pending')
         self.assertIsNone(self.heads.proof(path))
+        self.assertIsNone(self.heads.decision(path, None), 'partial foreign history cannot excuse another target')
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        decision = self.heads.decision(path, proof)
+        self.assertEqual(decision[:2], ('linked', OLD))
+        self.assertEqual(decision[3], (OTHER,))
+
+    def test_multiple_copied_ids_are_immutable_unique_and_bound_to_own_message(self):
+        copied = [{'type': 'user', 'sessionId': OTHER}, {'type': 'assistant', 'sessionId': OLD},
+                  {'type': 'system', 'sessionId': OTHER}]
+        path = self.write(NEW, [*copied, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        expected = ('none', None, None, tuple(sorted((OLD, OTHER))))
+        snapshot = self.heads.snapshot(path)
+        self.assertEqual(len(proof), 4, 'byte-proof API stays compatible')
+        self.assertEqual(len(self.heads.state(path)), 3, 'state API stays compatible')
+        self.assertEqual(snapshot.dependencies, expected[3])
+        with patch.object(self.heads, 'snapshot', side_effect=AssertionError('No snapshot allocation')):
+            decision = self.heads.decision(path, proof)
+        self.assertEqual(decision, expected)
+        with self.assertRaises(TypeError):
+            decision[3][0] = NEW
+        private = cc.Continuations(opener)
+        self.assertTrue(private.seed(path, snapshot))
+        self.assertEqual(private.decision(path, private.proof(path)), expected)
+        private.mark_unknown(path)
+        self.assertIsNone(private.decision(path, proof))
+        self.assertEqual(decision, expected, 'returned scope cannot change with a later parser generation')
+
+    def test_foreign_sidechain_records_do_not_hide_own_boundary(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER, 'isSidechain': True},
+                                boundary(NEW), summary(NEW, self.folder, OLD)])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        decision = self.heads.decision(path, proof)
+        self.assertEqual(decision[:2], ('linked', OLD))
+        self.assertEqual(decision[3], (OTHER,))
+
+    def test_copied_history_keeps_preconversation_attachment_identity_nondecisive(self):
+        prefix = {'type': 'user', 'sessionId': OTHER}
+        for metadata in ({'type': 'attachment'}, {'type': 'attachment', 'sessionId': OLD},
+                         {'type': 'attachment', 'sessionId': 'not-a-session'}):
+            with self.subTest(metadata=metadata):
+                path = self.write(NEW, [prefix, metadata, boundary(NEW), summary(NEW, self.folder, OLD)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                decision = heads.decision(path, heads.proof(path))
+                self.assertEqual(decision[:2], ('linked', OLD))
+                self.assertEqual(decision[3], (OTHER,))
+
+    def test_own_file_sidechain_preserves_decisive_negative_after_copied_history(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER},
+                                {'type': 'assistant', 'sessionId': NEW, 'isSidechain': True},
+                                boundary(NEW), summary(NEW, self.folder, OLD)])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        self.assertEqual(self.heads.decision(path, proof), ('none', None, None, (OTHER,)))
+        self.assertFalse(proof[3], 'an own-file sidechain marker is decisive without EOF')
+
+    def test_missing_or_invalid_conversation_ids_after_copied_history_are_global_unknown(self):
+        prefix = {'type': 'user', 'sessionId': OTHER}
+        cases = [{'type': 'user'}, {'type': 'assistant', 'sessionId': None}]
+        cases.extend({'type': 'user', 'sessionId': native}
+                     for native in ('', 'not-a-session', OTHER.upper(), OTHER + '\n', 7))
+        for record in cases:
+            with self.subTest(record=record):
+                path = self.write(NEW, [prefix, record, *ordinary(NEW)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                self.assertEqual(heads.state(path)[0], 'unknown')
+                self.assertEqual(heads.snapshot(path).reason, 'identity')
+                self.assertIsNone(heads.proof(path))
+                self.assertIsNone(heads.decision(path, None))
+
+    def test_foreign_conversation_after_own_boundary_is_global_unknown(self):
+        for prefix in ([], [{'type': 'user', 'sessionId': OTHER}]):
+            with self.subTest(with_copied_prefix=bool(prefix)):
+                path = self.write(NEW, [*prefix, boundary(NEW),
+                                        {'type': 'user', 'sessionId': OLD, 'isCompactSummary': True},
+                                        summary(NEW, self.folder, OLD)])
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, 4096)
+                self.assertEqual(heads.state(path)[0], 'unknown')
+                self.assertEqual(heads.snapshot(path).reason, 'identity')
+                self.assertIsNone(heads.decision(path, None))
+
+    def test_copied_history_eof_growth_reopens_the_classification(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER}])
+        self.heads.advance(path, NEW, 4096)
+        before = self.heads.proof(path)
+        decision = self.heads.decision(path, before)
+        self.assertTrue(before[3])
+        self.assertEqual(decision, ('none', None, None, (OTHER,)))
+        self.write(NEW, [boundary(NEW), summary(NEW, self.folder, OLD)], mode='ab')
+        self.heads.advance(path, NEW, 4096)
+        after = self.heads.proof(path)
+        self.assertNotEqual(after, before)
+        self.assertIsNone(self.heads.decision(path, before))
+        self.assertEqual(self.heads.decision(path, after)[:2], ('linked', OLD))
+        self.assertEqual(self.heads.decision(path, after)[3], (OTHER,))
+        self.assertEqual(decision, ('none', None, None, (OTHER,)))
+
+    def test_partial_malformed_or_overlimit_copied_history_never_exposes_scope(self):
+        prefix = {'type': 'user', 'sessionId': OTHER}
+        cases = [([prefix, b'{"type":"user"'], 'pending'),
+                 ([prefix, b'{bad JSON}\n'], 'unknown'),
+                 ([prefix] * cc.HEAD_RECORDS, 'unknown'),
+                 ([prefix, {'type': 'file-history-snapshot', 'data': 'x' * cc.HEAD_BYTES}], 'unknown')]
+        for records, expected in cases:
+            with self.subTest(result=expected, records=len(records)):
+                path = self.write(NEW, records)
+                heads = cc.Continuations(opener)
+                heads.advance(path, NEW, cc.HEAD_BYTES + 4096)
+                self.assertEqual(heads.state(path)[0], expected)
+                self.assertIsNone(heads.proof(path))
+                self.assertIsNone(heads.decision(path, None))
+
+    def test_same_byte_proof_cannot_reuse_verified_authority_for_changed_dependencies(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 4096)
+        proof = self.heads.proof(path)
+        snapshot = self.heads.snapshot(path)
+        decision = self.heads.decision(path, proof)
+        self.assertTrue(self.heads.verify(path, proof, 4096)[1])
+        cached = self.heads._verified[path]
+        self.assertEqual(cached[0], (proof, decision))
+        self.assertIsNotNone(self.heads.verified_stamp(path, proof))
+        for changed in (snapshot._replace(dependencies=(OLD,)),
+                        snapshot._replace(result='linked', predecessor=OLD, boundary=OTHER),
+                        snapshot._replace(boundary=OTHER)):
+            with self.subTest(decision=(changed.result, changed.predecessor, changed.boundary, changed.dependencies)):
+                self.assertTrue(self.heads.seed(path, changed))
+                self.assertEqual(self.heads.proof(path), proof)
+                self.assertNotEqual(self.heads.decision(path, proof), decision)
+                self.assertIsNone(self.heads.verified_stamp(path, proof), 'seed must drop earlier semantic authority')
+                # Fault injection: even a stale entry surviving an invalidation
+                # cannot authorize different same-byte classification metadata.
+                self.heads._verified[path] = cached
+                self.assertIsNone(self.heads.verified_stamp(path, proof))
+
+    def test_partial_verify_cannot_resume_under_a_different_dependency_decision(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER},
+                                {'type': 'file-history-snapshot', 'data': 'x' * 900}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 4096)
+        snapshot = self.heads.snapshot(path)
+        proof = self.heads.proof(path)
+        self.assertIsNone(self.heads.verify(path, proof, 128)[1])
+        cached = self.heads._checks[path]
+        self.assertEqual(cached[0], (proof, self.heads.decision(path, proof)))
+        self.assertTrue(self.heads.seed(path, snapshot._replace(dependencies=(OLD,))))
+        self.assertNotIn(path, self.heads._checks)
+        self.heads._checks[path] = cached  # deliberately inject stale same-byte progress
+        self.assertIsNone(self.heads.verify(path, proof, proof[1] - 128)[1],
+                          'a changed decision must start its verification from byte zero')
+
+    def test_dependency_decision_rejects_wrong_proofs_and_mutable_or_invalid_seed_scope(self):
+        path = self.write(NEW, [{'type': 'user', 'sessionId': OTHER}, *ordinary(NEW)])
+        self.heads.advance(path, NEW, 4096)
+        snapshot = self.heads.snapshot(path)
+        proof = self.heads.proof(path)
+        self.assertIsNone(self.heads.decision(path, (proof[0], proof[1], b'wrong digest', proof[3])))
+        self.assertIsNone(self.heads.decision(path, None))
+        for dependencies in ([OTHER], ('invalid-session',), (OTHER, OTHER), tuple(reversed(sorted((OLD, OTHER))))):
+            with self.subTest(dependencies=dependencies):
+                self.assertFalse(self.heads.seed(path, snapshot._replace(dependencies=dependencies)))
+        self.assertEqual(self.heads.decision(path, proof)[3], (OTHER,))
 
     def test_chains_competing_successors_and_unselectable_newest(self):
         everything = lambda aid: True
