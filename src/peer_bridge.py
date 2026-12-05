@@ -1065,8 +1065,8 @@ class SharedBridge:
                     if pos <= 0:
                         lines, at_start = ([carry] if carry else []), True
                     else:
-                        step = min(QUIET_TAIL, pos)
-                        if size - (pos - step) > QUIET_MAX:
+                        step = min(QUIET_TAIL, pos, QUIET_MAX - (size - pos))
+                        if step <= 0:
                             return None                        # beyond the bound with no decision
                         source.seek(pos - step)
                         chunk = source.read(step)
@@ -1088,6 +1088,11 @@ class SharedBridge:
                             break
                     if decision is None and at_start:
                         decision = 'clean'                     # the whole history holds no stop
+                # Anything written while this scan ran (a Stop, a new turn) is
+                # unread evidence: refuse rather than decide on the old snapshot.
+                now = os.fstat(source.fileno())
+                if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                    return None
             if codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id']) != entries:
                 return None                                    # native archive evidence disappeared or changed
             if decision == 'stopped':

@@ -741,6 +741,58 @@ class CodexWakeRouteTests(unittest.TestCase):
         with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
             self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
 
+    def test_stop_split_across_read_steps_with_an_older_start_is_refused_as_stopped(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        before = self.path.stat().st_size
+        self.append('event_msg', {'type': 'turn_aborted'})
+        stop_length = self.path.stat().st_size - before
+        # Size a final record so the first read step's start falls inside the stop line.
+        base = len(json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'pad': ''}})) + 1
+        target = peer_bridge.QUIET_TAIL + 1 - stop_length // 2
+        self.append('event_msg', {'type': 'token_count', 'pad': 'x' * (target - base)})
+        size = self.path.stat().st_size
+        boundary = size - 1 - peer_bridge.QUIET_TAIL
+        self.assertTrue(before < boundary < before + stop_length, 'the stop line must straddle the step boundary')
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_decisive_record_in_a_last_partial_step_is_used(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-resumed-turn'})
+        for _ in range(3 * peer_bridge.QUIET_TAIL // 32):
+            self.append('event_msg', {'type': 'token_count'})
+        # A bound that ends partway into a step still reads up to the bound.
+        size = self.path.stat().st_size
+        with patch.object(peer_bridge, 'QUIET_MAX', size - 40):
+            _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def test_record_written_during_the_scan_refuses(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
+        original = peer_bridge.codex_transcript.open_pinned
+        path = self.path
+
+        def opened(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with path.open('a', encoding='utf-8') as source:      # a Stop lands mid-scan
+                source.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'turn_aborted'}}) + '\n')
+            return result
+        with patch.object(peer_bridge.codex_transcript, 'open_pinned', opened):
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_archive_changed_during_the_scan_never_launches(self):
+        _, transport = self.send()
+        original = peer_bridge.codex_transcript.open_pinned
+        database = self.codex / 'state_5.sqlite'
+
+        def opened(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with sqlite3.connect(database) as db:                  # archived while the log is read
+                db.execute('UPDATE threads SET archived=1')
+            return result
+        with patch.object(peer_bridge.codex_transcript, 'open_pinned', opened):
+            self.tick().assert_not_called()
+        self.assertEqual(self.row(transport)['state'], 'failed')
+
     def test_long_completed_turn_after_a_start_is_admitted(self):
         # A working chat's last turn often writes far more than one read step
         # (tool output); its start must still be found and the chat admitted.
