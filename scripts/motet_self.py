@@ -1,83 +1,253 @@
 #!/usr/bin/env python3
-"""Install Motet's self folder and keep the version history of its files. The owner's command; Motet never runs it.
+"""Preview and confirm Motet's self files, or read their history.
 
-Motet's self lives in ~/.live-room/motet-self/: SOUL.md, RULES.md, IDENTITY.md, VOCABULARY.md, ASKING_MOTET.md
-and skills/*.md. Every saved version of each file is kept in motet-self/.history/, with who changed it, when and why.
-History is never rewritten or deleted: a restore is recorded as a new version. If the history of a file and its
-latest-version marker disagree (a record missing or changed by hand), every command refuses rather than guess.
+  install --from motet/       preview this release's templates
+  activate FILE=N [...]       preview selected recorded versions
+  repair --to N               preview a complete saved manifest
 
-  init --from FOLDER        create the folder, private, from your prepared copies; each becomes version 1.
-                            FOLDER must be your prepared copies, never the repository's motet/ templates
-                            (a folder holding INSTRUCTIONS.md or VOCABULARY.next.md is refused).
-                            Refuses if the self folder already exists.
-  scan                      record every file you edited directly since its last version.
-  history [FILE]            list the versions of one file, or of every file.
-  show FILE VERSION         print one version of a file.
-  restore FILE VERSION      make an earlier version current again (recorded as "restored from vN").
+Repeat the same command with --confirm PLAN_ID to publish its checked preview.
+Restart Motet afterwards to apply it. Existing working files are never replaced.
 
-FILE is SOUL.md, RULES.md, IDENTITY.md, VOCABULARY.md, ASKING_MOTET.md or skills/<name>.md. VERSION is 3 or v3.
-Nothing here asks a model, and nothing in Motet's server, tools or engines can write these files.
+  scan                        record direct edits; does not activate them
+  history [FILE]              list recorded versions without changing anything
+  show FILE VERSION           print exact stored UTF-8 bytes, with no added newline
+  check                       inspect disk eligibility, not the running process
+
+FILE is a core .md name or skills/<name>.md. Versions accept 3, v3 or V3.
+No command calls a model or restarts Motet.
 """
 import argparse
+import io
+import json
+import os
 from pathlib import Path
+import re
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+RELEASE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RELEASE_ROOT / 'src'))
 import motet_self
 import motet_self_history as history
+import officer_self
 
 
-def main(argv=None):
+def _name(value):
+    try:
+        return history.check_name(value)
+    except history.SelfError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _version(value):
+    try:
+        return history.parse_version(value)
+    except history.SelfError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _assignment(value):
+    if '=' not in value:
+        raise argparse.ArgumentTypeError('Use FILE=N, such as IDENTITY.md=v2.')
+    name, version = value.rsplit('=', 1)
+    return _name(name), _version(version)
+
+
+def _generation(value):
+    if not re.fullmatch(r'[0-9]+', value):
+        raise argparse.ArgumentTypeError('A manifest generation is a positive number, such as 1.')
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError('A manifest generation is a positive number, such as 1.')
+    return number
+
+
+def _plan_id(value):
+    if not re.fullmatch(r'[0-9a-f]{64}', value):
+        raise argparse.ArgumentTypeError('Use the complete plan ID printed by a fresh preview.')
+    return value
+
+
+def _source(value):
+    if not value:
+        raise argparse.ArgumentTypeError('Install needs a template folder.')
+    return value
+
+
+def _parser():
     parser = argparse.ArgumentParser(prog='motet_self.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(dest='command', metavar='COMMAND')
-    commands.required = True
-    init = commands.add_parser('init', help='create the private self folder from your prepared copies')
-    init.add_argument('--from', dest='source', required=True, metavar='FOLDER',
-                      help='your prepared copies: SOUL.md, RULES.md, IDENTITY.md, VOCABULARY.md, ASKING_MOTET.md and skills/ '
-                           '(not the repository\'s motet/ folder)')
-    commands.add_parser('scan', help='record files you edited directly as new versions')
-    listing = commands.add_parser('history', help='list recorded versions')
-    listing.add_argument('file', nargs='?', metavar='FILE')
-    show = commands.add_parser('show', help='print one version of a file')
-    show.add_argument('file', metavar='FILE')
-    show.add_argument('version', metavar='VERSION')
-    restore = commands.add_parser('restore', help='make an earlier version current again')
-    restore.add_argument('file', metavar='FILE')
-    restore.add_argument('version', metavar='VERSION')
+    commands = parser.add_subparsers(dest='command', metavar='COMMAND', required=True)
+    install = commands.add_parser('install', help="preview this release's templates")
+    install.add_argument('--from', dest='source', required=True, type=_source, metavar='FOLDER')
+    activate = commands.add_parser('activate', help='preview explicit recorded versions')
+    activate.add_argument('changes', nargs='+', type=_assignment, metavar='FILE=N')
+    repair = commands.add_parser('repair', help='preview a saved manifest as a new generation')
+    repair.add_argument('--to', required=True, type=_generation, metavar='N')
+    for command in (install, activate, repair):
+        command.add_argument('--confirm', type=_plan_id, metavar='PLAN_ID',
+                             help='publish only if the rebuilt preview still has this ID')
+    commands.add_parser('scan', help='record direct edits without activating them')
+    listing = commands.add_parser('history', help='read recorded versions')
+    listing.add_argument('file', nargs='?', type=_name, metavar='FILE')
+    show = commands.add_parser('show', help='print exact bytes of a recorded version')
+    show.add_argument('file', type=_name, metavar='FILE')
+    show.add_argument('version', type=_version, metavar='VERSION')
+    commands.add_parser('check', help='read disk eligibility and repair candidates')
+    return parser
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _preview(plan):
+    data = plan.to_dict()
+    print('Preview: ' + data['operation'])
+    print('Plan ID: ' + data['id'])
+    print('Arguments: ' + _json(data['args']))
+    print('Base checkpoint: ' + _json(data['base_checkpoint']))
+    print('Highest manifest: ' + str(data['highest_manifest']))
+    print('BUILT.md SHA-256: ' + data['built_sha256'])
+    print('Roster:')
+    for item in data['roster']:
+        print('  %s  %s  %s' % (item['name'], item['sha256'], item['source']))
+    print('Changes:')
+    if not data['changes']:
+        print('  None.')
+    for change in data['changes']:
+        print('  %s %s' % (change['kind'], change['name']))
+        print('    from: ' + _json(change['from']))
+        print('    to: ' + _json(change['to']))
+    print('Working copies:')
+    for name, observed in sorted(data['working'].items()):
+        print('  %s  %s' % (name, observed))
+    print('Validation:')
+    print(json.dumps(data['validation'], ensure_ascii=False, sort_keys=True, indent=2))
+    for note in data['notes']:
+        print(note)
+    if data['refusals']:
+        for refusal in data['refusals']:
+            print(refusal, file=sys.stderr)
+        return 1
+    print('To confirm, repeat this command with --confirm ' + data['id'])
+    return 0
+
+
+def _result(result, *, home, release_root):
+    data = result.to_dict()
+    print('Saved self generation %d.' % data['generation'])
+    print('Manifest SHA-256: ' + data['manifest_sha256'])
+    if data['durable']:
+        print('Restart Motet to apply.')
+    else:
+        print("Saved, but the disk didn't confirm it. Restart Motet; `check` shows which setting is in use.")
+    previous = data['previous_generation']
+    if data['previous_state'] == 'absent':
+        print('Before this, Motet used its built-in prompt')
+    else:
+        valid = False
+        if data['previous_state'] == 'valid' and type(previous) is int and previous > 0:
+            try:
+                valid = officer_self.verify_manifest(previous, home=home, release_root=release_root)['valid'] is True
+            except (OSError, history.SelfError, ValueError, TypeError):
+                pass
+        if valid:
+            print('To go back: repair --to %d' % previous)
+        else:
+            print("The earlier setting couldn't be read; `check` lists the manifests you can repair to.")
+    return 0 if data['durable'] else 3
+
+
+def _show(name, version, *, home):
+    root = history.self_folder(home)
+    if history.pending_change(root):
+        raise history.SelfError("A change to Motet's self is pending; run scan to settle it.")
+    record = history.read_version(root, name, version)
+    output = getattr(sys.stdout, 'buffer', None)
+    if output is None and isinstance(sys.stdout, (io.BufferedIOBase, io.RawIOBase)):
+        output = sys.stdout
+    if output is None:
+        raise history.SelfError('This output cannot accept exact bytes; show needs a binary stdout stream.')
+    sys.stdout.flush()
+    if os.name == 'nt':
+        try:
+            descriptor = output.fileno()
+        except (AttributeError, io.UnsupportedOperation):
+            pass
+        else:
+            history.binary(descriptor)
+    remaining = memoryview(record['content'].encode('utf-8'))
+    while remaining:
+        count = output.write(remaining)
+        if type(count) is not int or count <= 0 or count > len(remaining):
+            raise history.SelfError('The output did not accept the complete stored bytes.')
+        remaining = remaining[count:]
+    output.flush()
+
+
+def _check(*, home, release_root):
+    data = officer_self.check(home=home, release_root=release_root)
+    print('Disk state: ' + data['disk_state'])
+    if data['reason']:
+        print(data['reason'])
+    print('Checkpoint: ' + _json(data['checkpoint']))
+    print('Highest manifest: ' + str(data['highest_manifest']))
+    for item in data['manifests']:
+        print('Manifest %d: %s' % (item['generation'], 'valid' if item['valid'] else 'unavailable'))
+        print('  SHA-256: ' + str(item['manifest_sha256']))
+        if item['reason']:
+            print(item['reason'])
+        print('  Validation: ' + _json(item['validation']))
+    print(data['runtime_state'])
+    return 1 if data['disk_state'] == 'suspended' else 0
+
+
+def main(argv=None, *, home=None, release_root=None):
+    parser = _parser()
     args = parser.parse_args(argv)
+    release_root = os.fspath(RELEASE_ROOT if release_root is None else release_root)
+    if args.command == 'activate':
+        changes = {}
+        for name, number in args.changes:
+            if name in changes:
+                parser.error('Name each file only once, including equivalent separator spellings.')
+            changes[name] = number
+        operation_args = {'changes': changes}
+    elif args.command == 'install':
+        operation_args = {'source': args.source}
+    elif args.command == 'repair':
+        operation_args = {'to': args.to}
     try:
-        if args.command == 'init':
-            names = motet_self.init(args.source)
-            print('Installed %d files in %s, each as version 1.' % (len(names), history.self_folder()))
-        elif args.command == 'scan':
-            for name, status in motet_self.scan():
+        if args.command in ('install', 'activate', 'repair'):
+            if args.confirm is None:
+                return _preview(motet_self.preview(args.command, operation_args, home=home, release_root=release_root))
+            return _result(motet_self.confirm(args.command, operation_args, args.confirm,
+                                              home=home, release_root=release_root),
+                           home=home, release_root=release_root)
+        if args.command == 'scan':
+            for name, status in motet_self.scan(home=home):
                 print('%-32s %s' % (name, status))
         elif args.command == 'history':
-            motet_self.settle()
-            for name, rows in history.list_history(name=args.file).items():
+            for name, rows in history.list_history(home=home, name=args.file).items():
                 print(name)
                 for row in rows:
                     print('  v%-5d %s  %-5s  %s' % (row['version'], row['at'], row['author'], row['reason']))
         elif args.command == 'show':
-            motet_self.settle()
-            root = history.self_folder()
-            history.check_folders(root, args.file)
-            record = history.read_version(root, history.check_name(args.file), history.parse_version(args.version))
-            out = getattr(sys.stdout, 'buffer', None)
-            if out is not None:
-                sys.stdout.flush()
-                out.write(record['content'].encode('utf-8'))
-            else:
-                sys.stdout.write(record['content'])
-        elif args.command == 'restore':
-            number = motet_self.restore(args.file, history.parse_version(args.version))
-            print('Restored %s from v%d as v%d.' % (history.check_name(args.file), history.parse_version(args.version), number))
-    except history.SelfError as e:
-        print(str(e), file=sys.stderr)
+            _show(args.file, args.version, home=home)
+        elif args.command == 'check':
+            return _check(home=home, release_root=release_root)
+    except motet_self.PlanRefused as error:
+        for refusal in error.refusals:
+            print(refusal, file=sys.stderr)
         return 1
-    except OSError:
-        print('A file in Motet\'s self folder could not be read or written; that change did not complete.', file=sys.stderr)
+    except history.SelfError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError, TypeError, ValueError):
+        print('Motet could not finish this command. Run check before repeating a change.', file=sys.stderr)
         return 1
     return 0
 

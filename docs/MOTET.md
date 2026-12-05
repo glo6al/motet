@@ -4,18 +4,21 @@ How Motet is instructed, what evidence it answers from, what its questions cost,
 
 ## Motet instructions and skills
 
-Motet's voice and working methods live in [`motet/INSTRUCTIONS.md`](../motet/INSTRUCTIONS.md), [`motet/VOCABULARY.md`](../motet/VOCABULARY.md), and five cards it loads from [`motet/skills/`](../motet/skills/): shift reports, stuck-agent checks, conflict checks, handovers, and Watch-rule drafts. The folder also holds thirteen skill templates for the agent core, listed below. Ask normally; Motet selects a card when useful. Each question snapshots the instructions and available cards, so an edit applies to the next question without changing one already running.
+Until the owner installs a self bundle and restarts, Motet keeps its legacy instructions and five method cards. Released templates select the frozen copies in [`motet/legacy/`](../motet/legacy/); uncatalogued local edits at the old vocabulary and card locations remain effective. An old locally edited INSTRUCTIONS.md is likewise preserved when present. Legacy reads these inputs per question. An unreadable core uses the existing built-in fallback; an unreadable card is omitted, with the limit reported.
 
-Only a short skill menu is sent initially. The read-only `load_skill` tool returns a selected card; it adds no stage actions or authority. Loading a card uses the existing request allowance and may add an API round. Tools, permission boundaries, redaction, dispatch, and request limits remain in Python. Missing or invalid core files use the complete built-in instructions; an unavailable card is omitted. A new skill file alone cannot add a tool or enable messaging.
+After a confirmed installation and restart, Motet uses the private self files selected by a checked manifest: IDENTITY, SOUL, RULES and VOCABULARY, followed by this release's [`BUILT.md`](../motet/BUILT.md). The process pins this snapshot until its next restart. Editing a working copy, scanning it, or confirming another generation does not change a running Motet. A damaged installed bundle suspends stage answers instead of falling back to shipped rules; Tell dispatch and document analysis remain on their existing paths.
+
+Only a short card menu is sent initially. The read-only `load_skill` tool returns a selected active card; it adds no stage actions or authority. Loading a card uses the existing request allowance and may add an API round. Tools, permission boundaries, redaction, dispatch, and request limits remain in Python. A card alone cannot add a tool or enable messaging. BUILT.md lists this release's five active cards; the thirteen other templates remain sealed but inactive. ASKING_MOTET.md is also sealed without being added to the answer prompt or introducing a new tool.
 
 ### Templates for Motet's self
 
-The `motet/` folder also holds the agreed templates for Motet's self, the files a future agent core will read in place of today's instructions. They are templates only: Motet does not read them yet, and nothing in Motet writes to `motet/`. `motet/INSTRUCTIONS.md` and `motet/VOCABULARY.md` stay the live instructions until the agent core switches over.
+The `motet/` folder supplies the exact release templates for the owner-managed self. Nothing in Motet writes to that folder. The broader duties described by the templates are not all implemented: BUILT.md decides which powers exist. This step adds no autonomous cycles, Agenda, self-editing, scheduled brief or automatic wake-and-deliver.
 
 - `motet/SOUL.md`: Motet's persona, the values and habits it tries to hold to.
 - `motet/RULES.md`: what Motet may do on its own, what it must ask the owner first, and what needs the owner's own yes.
-- `motet/IDENTITY.md`: who Motet is, its job, each cycle, and how it knows things.
-- `motet/VOCABULARY.next.md`: the agreed next version of `motet/VOCABULARY.md`. It replaces that file when the agent core switches over.
+- `motet/IDENTITY.md`: who Motet is, its job and knowledge rules, including the complete former stage-answer contract and unchanged messaging boundary.
+- `motet/VOCABULARY.md`: plain English, evidence qualifications, answer layout and message wording. It incorporates the former VOCABULARY.next.md.
+- `motet/BUILT.md`: the powers available in this release and its exact active-card list. It is release metadata, not a privately activated template.
 - `motet/ASKING_MOTET.md`: the short block every project's agent instruction files will carry about asking Motet for help.
 - Thirteen new skills in `motet/skills/`, one for each point where work can stall: `morning-brief.md`, `project-sweep.md`, `end-of-day.md`, `kick-off.md`, `next-step.md`, `review-loop.md`, `ready-for-yes.md`, `close-out.md`, `unstick-an-agent.md`, `something-went-wrong.md`, `helping-an-agent.md`, `waiting-on-you.md` and `wake-and-deliver.md`. Only the five cards above are loaded today.
 
@@ -23,19 +26,51 @@ The templates say "the owner" and use fictional agents such as Ada, Bram and Cle
 
 ### The self folder and its history
 
-`scripts/motet_self.py` is the owner's command for that folder. Motet does not read it yet, and nothing in Motet's server, tools or engines can write it.
+`scripts/motet_self.py` is the owner's command for the private self folder. Motet's server and model tools do not import this writer. The three activation commands always preview first; without `--confirm` they change nothing. Replace PREVIEW_ID below with the exact ID printed by a fresh preview of that same command and arguments.
 
-    python scripts/motet_self.py init --from FOLDER    create the folder, private, from your prepared copies (each becomes version 1); refuses an existing folder
-    python scripts/motet_self.py scan                  record every file you edited directly since its last version
-    python scripts/motet_self.py history [FILE]        list the versions of one file, or of every file
-    python scripts/motet_self.py show FILE VERSION     print one version
-    python scripts/motet_self.py restore FILE VERSION  make an earlier version current again, recorded as "restored from vN"
+```sh
+python scripts/motet_self.py install --from motet/
+python scripts/motet_self.py install --from motet/ --confirm PREVIEW_ID
 
-`init --from` takes your prepared copies of the self files, never the repository's `motet/` templates: a folder that holds `INSTRUCTIONS.md` or `VOCABULARY.next.md` is refused.
+python scripts/motet_self.py activate RULES.md=4 IDENTITY.md=2
+python scripts/motet_self.py activate RULES.md=4 IDENTITY.md=2 --confirm PREVIEW_ID
 
-The folder, its files and its history are private from the start, with the same owner and permission checks as the rest of `~/.live-room` (the access list on Windows); anything that is not private is refused, never repaired. Every saved version is kept in `motet-self/.history/<file>/v000001.json` and so on, one record per version with who changed it, when and why. Each record holds the sha256 of the record before it, and `latest.json` beside them names the newest record, so a record that goes missing or is changed by hand is noticed: every command then refuses rather than guess. Records are never changed or removed. Each save is all or nothing: the new record is staged first, the file is replaced by rename, and a save that stopped partway is settled at the next change, so an interrupted save leaves the previous version in place. Server code that lists history later will use `src/motet_self_history.py`, which only reads; the writer, `src/motet_self.py`, is used by the owner's command alone.
+python scripts/motet_self.py repair --to 1
+python scripts/motet_self.py repair --to 1 --confirm PREVIEW_ID
+```
 
-If a command refuses because a file's history does not match its latest-version marker, nothing was changed. To recover, restore that file's `.history/<file>/` folder from a backup (for example Time Machine), or ask for help. Never edit the records by hand. If a command says the pending record (`.history/.pending.json`) is damaged, a link or a folder, move it aside by hand and run the command again.
+The preview lists the ordered candidate files, exact digests and sources, changes, validation measurements, notes and refusals. A changed input or checkpoint makes the old ID unusable: preview again. Confirmation rechecks under the locks before publishing. There is no live activation, implicit confirmation, automatic restart, `init`, `save`, `restore`, `--out`, `--keep` or `--use-template`.
+
+**Install and refresh.** `install --from motet/` accepts only this release's exact current roster and bytes, checked against its own TEMPLATE_DIGESTS.json rather than a catalog supplied by the source folder. The first cutover requires the existing working files and recorded latest versions to match those templates exactly; a genuinely absent self folder is created with version-one history. Existing edits, older templates, missing files, extra files and pending history refuse first cutover. Later refreshes can update shipped templates only when their active, working and recorded copies meet the checked shipped-template rules; an owner edit in either copy refuses and names the file. Existing working files are never created, replaced or removed by install-refresh, activate or repair.
+
+**Record and activate edits.** Edit your working copy, run `scan`, inspect `history` or `show`, then preview `activate` with each desired FILE=VERSION explicitly named. Versions can be written as `4`, `v4` or `V4`; there is no implicit latest. Unnamed files retain their active sealed text, including a refreshed template that has no per-file history version. A named unscanned edit or pending history refuses activation; run scan first. Only install can add a file to the active roster.
+
+```sh
+python scripts/motet_self.py scan
+python scripts/motet_self.py history
+python scripts/motet_self.py history RULES.md
+python scripts/motet_self.py show RULES.md 4
+python scripts/motet_self.py check
+```
+
+History, show and check are read-only: they do not lock, recover, activate or create an output file. Show writes the exact stored UTF-8 bytes, including original line endings, with no added newline; it refuses a stream that cannot accept bytes. Scan records working-file edits and alone may settle the history journal, but changes no activation checkpoint. History records are immutable and chained; never edit them by hand. Damaged history needs a checked backup or help, not guessed repairs. An unsafe journal or checkpoint must be moved aside manually when the diagnostic asks; the commands never silently replace an unsafe entry.
+
+**Restart and rollback.** A successful confirmed operation prints “Restart Motet to apply.” The owner decides when to restart; no self command restarts it. The running process keeps its previous snapshot until then. `check` reports disk eligibility and available manifests, not a running generation; it says “Runtime state: ask the running Motet”. Runtime status separately reports the running and waiting generations. A new pointer whose final disk flush could not be confirmed exits with code 3 and says “Saved, but the disk didn't confirm it. Restart Motet; `check` shows which setting is in use.” Treat that as durability unknown, not a successful durable activation; startup performs its own checks.
+
+`repair --to N` independently checks the entire target manifest and its sealed records, validates them against this release, and publishes that roster as a new generation above every existing manifest. It works from suspended state and takes its text from the sealed manifest rather than working text or pending/latest history. Working-path safety checks and consent observations still apply. A previously checked base remains usable for a new preview/confirmation even if a newer orphan manifest survives; startup still suspends when a manifest is newer than its checkpoint. Rollback advice names a previous generation only if it independently validates with the current release. Otherwise use check to see the available candidates. A template refresh has no intermediate per-file history version: its rollback is whole-manifest repair, not an invented FILE=VERSION.
+
+**Interrupted first install: orphan manifest 1.** If manifest 1 was saved but no activation checkpoint exists, a fresh install preview refuses: “An earlier install saved manifest 1 without activating it; run repair --to 1, then confirm that new preview before restarting Motet.” Do not reuse the install ID or treat the home as empty. The exact recovery sequence is:
+
+```sh
+python scripts/motet_self.py repair --to 1
+python scripts/motet_self.py repair --to 1 --confirm REPAIR_PREVIEW_ID
+```
+
+Replace REPAIR_PREVIEW_ID with the new repair preview's ID, review and confirm it, then restart Motet. Repair publishes a new higher generation; it does not overwrite the orphan or any sealed record. If a manifest was saved before a later operation stopped, freshly preview and confirm the same command or the diagnostic's repair target. Never retry using an earlier ID.
+
+The folder, history and activation files use the existing owner, single-link and private-mode checks, including access lists on Windows. Release templates and their catalog are pinned to LF in Git so a CRLF-converting checkout still matches. Private files retain exact-byte checks: normalizing a CRLF view for parsing never makes different private bytes equal for consent or history.
+
+The paid API answer path retains its **512 KiB cumulative request budget**. One validated self bundle fitting one request does not promise a long multi-round answer; keep self files moderate. This step neither increases that budget nor adds automatic paid fallback.
 
 Motet's model policy and price list are settings, not part of its self: they live in `config/MODEL_POLICY.md` and `config/PRICING.json`. Motet reads them but never writes them.
 

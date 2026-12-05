@@ -2,13 +2,13 @@
 
 How Motet could keep agreed work moving between the owner's questions: its goals, wake-ups, permissions and limits.
 
-> **A design, not built.** Templates for Motet's self are in `motet/`; nothing described here changes Motet's behaviour until it is built.
+> **A design, with owner-managed self files built separately.** The install, activate and repair workflow is described in [Motet](MOTET.md). Current powers are listed in [BUILT.md](../motet/BUILT.md); the autonomous core described below is not enabled by installing its templates.
 
 Part of the [Motet README](../README.md).
 
 Everything here is decided design except the items under "Not decided yet" at the end, which must not be built on as
 if settled. Each build step still needs an independent review by the other provider and the owner's yes to merge.
-Today the self templates exist in `motet/`; the core itself is not built.
+The self templates and owner-managed activation are available; the autonomous core itself is not built.
 
 ## In one paragraph
 
@@ -508,9 +508,9 @@ thinks and what it costs, never who Motet is or what it remembers.
 | File | What it is | Who changes it |
 | --- | --- | --- |
 | `SOUL.md` | Its persona: values and habits | Motet refines it and tells the owner; the owner can edit it |
-| `IDENTITY.md` | Who Motet is, its job as chief of staff, how it knows things. Replaces `INSTRUCTIONS.md` at step 1 | Motet refines it; every change recorded |
+| `IDENTITY.md` | Who Motet is, its job as chief of staff, how it knows things. Owner-managed activation replaces legacy instructions at step 1b | Motet refining it is planned; the owner can record and activate edits now |
 | `RULES.md` | What Motet may and may not do | Only the owner; Motet may propose |
-| `VOCABULARY.md` | Writing style. The agreed new text waits in `VOCABULARY.next.md` until step 1 | Motet refines it |
+| `VOCABULARY.md` | Writing style, with the former VOCABULARY.next text folded in | Motet refining it is planned; the owner can record and activate edits now |
 | `ASKING_MOTET.md` | The block every project's agents get (part 6) | Changes like any project file, on the owner's yes |
 | `skills/` | Eighteen skills (see below) | Motet refines and adds skills |
 | `PROJECTS.md` and `projects/` (planned; not yet a template in `motet/`) | The owner's projects, roles and teams | The owner corrects each project's details at their own pace; Motet keeps team lists current |
@@ -530,13 +530,14 @@ Every cycle the engine reads `SOUL.md` and `RULES.md` (with `IDENTITY.md`), so a
 database holds the agenda and the record. `motet/` is the template that ships to other people. `config/` holds engine
 settings (`MODEL_POLICY.md`, `PRICING.json`), which are not part of the self.
 
-**Change history.** Every self file is versioned, including the owner's own edits; `scripts/motet_self.py` gives the
-owner `init`, `scan`, `history`, `show` and `restore` (see [Motet](MOTET.md)). Motet and the engine get no direct
-write access: changes go through Motet's own tools.
+**Change history.** The owner records working-file edits with `scan` and reads them with `history` and `show`.
+`scripts/motet_self.py` previews `install`, explicit `activate FILE=VERSION` and whole-manifest `repair --to N`;
+each requires the fresh preview ID with `--confirm`, then a restart to apply (see [Motet](MOTET.md)). `check`
+is read-only. Neither Motet nor its answer engine can call this writer, and no command silently restores a working file.
 
-**Refining itself** ships at step 1, with the switch from `INSTRUCTIONS.md` to `SOUL.md`, `IDENTITY.md` and
-`RULES.md`. With it comes a "built so far" note that each builder updates, so Motet never promises a power that isn't
-built.
+**Owner-managed self** ships at step 1b: after confirmed installation and restart, the pinned private IDENTITY,
+SOUL, RULES and VOCABULARY replace legacy instructions. BUILT.md limits the available powers and active cards.
+Motet refining its own files is a later step, not a power granted by this workflow or these templates.
 
 **Backups.**
 
@@ -748,9 +749,10 @@ engine reaching its provider's usage limit. Results come from the test runner's 
 confirmed goal is a Next up proposal. Step 4 turns on everything Motet does on its own: kick-offs, the 10 a.m. start
 of suggested goals, passing work along, and Wake and deliver.
 
-**Templates (in place).** Self templates in `motet/`, brought up to the agreed design; settings in `config/`; the
-private self folder with its change history; and `scripts/motet_self.py`. No behaviour change: Motet still answers
-from `INSTRUCTIONS.md`. The owner's private copies must match the templates before step 1 switches Motet over.
+**Templates and owner-managed self (in place).** Self templates in `motet/`, settings in `config/`, and the
+private self folder with its change history and confirmed manifest workflow. Until installation and restart,
+legacy preserves its effective instructions and local overrides. First cutover requires exact release templates.
+The workflow does not start autonomous cycles, enable dormant cards, edit Motet's self or wake agents.
 
 **Engines.** Entry conditions: the provider-terms recheck; the owner's dedicated sign-in per engine, through the
 provider's own sign-in; on Windows, the owner's native install of Claude Code; then the engine investigation rerun on
@@ -765,8 +767,8 @@ count; quitting or removing an engine leaves no engine process, and none survive
 the tool list is checked at each start; usage is recorded every cycle.
 
 **1. Agenda and morning brief, read-only.** The goal and promise store, the "you came back" wake-up and the brief.
-Nothing is sent. Also the switch from `INSTRUCTIONS.md` to `SOUL.md`, `IDENTITY.md` and `RULES.md`, Motet refining
-its own files, and the "built so far" note. Acceptance: the brief uses only reliable signals, labelled honestly; the
+Nothing is sent. The owner-managed self switch and BUILT.md are the separate step 1b; Motet refining its own
+files remains a later step. Acceptance: the brief uses only reliable signals, labelled honestly; the
 owner-activity record ignores hook traffic; the switch happens behind the "built so far" note; every write is
 repeat-safe.
 
