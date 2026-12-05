@@ -1088,13 +1088,14 @@ class SharedBridge:
                             break
                     if decision is None and at_start:
                         decision = 'clean'                     # the whole history holds no stop
-                # Anything written while this scan ran (a Stop, a new turn) is
-                # unread evidence: refuse rather than decide on the old snapshot.
+                if codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id']) != entries:
+                    return None                                # native archive evidence disappeared or changed
+                # Last of all: anything written to the log since the snapshot (a
+                # Stop, a new turn) is unread evidence, so refuse. A Stop after this
+                # point races native queue acceptance, the accepted limit.
                 now = os.fstat(source.fileno())
                 if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
                     return None
-            if codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id']) != entries:
-                return None                                    # native archive evidence disappeared or changed
             if decision == 'stopped':
                 raise PeerError(409, f"{self._wake_subject(target)}'s last turn was stopped, so Motet didn't send this. Nothing was sent.")
             return dict(checked_at=time.time())

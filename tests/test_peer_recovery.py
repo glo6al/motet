@@ -766,32 +766,41 @@ class CodexWakeRouteTests(unittest.TestCase):
             _, transport = self.send()
         self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
 
-    def test_record_written_during_the_scan_refuses(self):
+    def scan_hook(self, action):
+        """Run `action` once, from inside the evidence scan's final archive lookup."""
+        original_open, original_index = peer_bridge.codex_transcript.open_pinned, peer_bridge.codex_transcript.index
+        state = {'scanning': False, 'done': False}
+
+        def opened(*args, **kwargs):
+            result = original_open(*args, **kwargs)
+            if sys._getframe(1).f_code.co_name == '_quiet_evidence':
+                state['scanning'] = True                        # the evidence scan has its snapshot
+            return result
+
+        def indexed(*args, **kwargs):
+            if state['scanning'] and not state['done']:
+                state['done'] = True
+                action()
+            return original_index(*args, **kwargs)
+        return patch.multiple(peer_bridge.codex_transcript, open_pinned=opened, index=indexed), state
+
+    def test_stop_written_during_the_final_archive_lookup_refuses(self):
         self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
-        original = peer_bridge.codex_transcript.open_pinned
-        path = self.path
-
-        def opened(*args, **kwargs):
-            result = original(*args, **kwargs)
-            with path.open('a', encoding='utf-8') as source:      # a Stop lands mid-scan
-                source.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'turn_aborted'}}) + '\n')
-            return result
-        with patch.object(peer_bridge.codex_transcript, 'open_pinned', opened):
+        hook, state = self.scan_hook(lambda: self.append('event_msg', {'type': 'turn_aborted'}))
+        with hook:
             self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+        self.assertTrue(state['done'], 'the Stop must land inside the scan, after its snapshot')
 
-    def test_archive_changed_during_the_scan_never_launches(self):
-        _, transport = self.send()
-        original = peer_bridge.codex_transcript.open_pinned
-        database = self.codex / 'state_5.sqlite'
+    def test_archive_changed_during_the_scan_is_refused_by_the_final_lookup(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
 
-        def opened(*args, **kwargs):
-            result = original(*args, **kwargs)
-            with sqlite3.connect(database) as db:                  # archived while the log is read
+        def archive():
+            with sqlite3.connect(self.codex / 'state_5.sqlite') as db:
                 db.execute('UPDATE threads SET archived=1')
-            return result
-        with patch.object(peer_bridge.codex_transcript, 'open_pinned', opened):
-            self.tick().assert_not_called()
-        self.assertEqual(self.row(transport)['state'], 'failed')
+        hook, state = self.scan_hook(archive)
+        with hook:
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+        self.assertTrue(state['done'], 'the archive must change inside the scan, after its snapshot')
 
     def test_long_completed_turn_after_a_start_is_admitted(self):
         # A working chat's last turn often writes far more than one read step
