@@ -494,4 +494,395 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(peer_lifecycle.get(self.db,row['tid'])['execution'],'retired')
 
 
-if __name__=='__main__':unittest.main()
+
+
+@unittest.skipIf(os.name == 'nt', 'POSIX private bridge state')
+class CodexWakeRouteTests(unittest.TestCase):
+    """Real directory and room snapshot, with fictional native files and a mocked queue."""
+
+    def setUp(self):
+        import chat_directory
+        import server
+        self.directory_module, self.server = chat_directory, server
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(os.path.realpath(self.temp.name))
+        self.root.chmod(0o700)
+        self.codex = self.root / 'codex'
+        self.sessions = self.codex / 'sessions'
+        self.claude = self.root / 'fictional-claude-projects'
+        self.project = self.root / 'fictional-orchard'
+        for folder in (self.sessions, self.claude, self.project):
+            folder.mkdir(parents=True)
+        self.native = ident()
+        self.aid = 'x:' + self.native
+        self.path = self.sessions / ('rollout-' + self.native + '.jsonl')
+        self.append('session_meta', {'id': self.native, 'cwd': str(self.project), 'source': 'vscode'})
+        self.append('event_msg', {'type': 'task_complete', 'turn_id': 'fictional-completed-turn'})
+        then = time.time() - 30 * 60
+        os.utime(self.path, (then, then))
+        jsonl(self.codex / 'session_index.jsonl', [{'id': self.native, 'thread_name': 'Cedar'}])
+        with sqlite3.connect(self.codex / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads '
+                       '(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, archived INTEGER, source TEXT)')
+            db.execute('INSERT INTO threads VALUES (?,?,?,?,?)',
+                       (self.native, str(self.path), str(self.project), 0, 'vscode'))
+        self.store = officer_messaging.MessagingStore(str(self.root / 'state'), str(self.sessions))
+        self.addCleanup(self.store.close)
+        self.store.available = True
+        self.store.room_quiet = server.ROOM_QUIET
+        self.running, self.followed, self.scan_ready = True, False, True
+        self.opened = []
+        self.store.codex_app_running = lambda: self.running
+        self.store.codex_open = self.opened.append
+        self.directory = chat_directory.ChatDirectory(
+            str(self.codex), str(self.claude), live_snapshot=self.snapshot,
+            policy={'history_days': 'all'}, cache_seconds=100)
+        self.refresh()
+        self.selected = self.selection()
+        self.store.shared.directory = self.directory
+        credential = peer_bridge.initialize_service(
+            self.store.db, {'providers': ['codex', 'claude'], 'history_days': 'all'})
+        self.auth = peer_bridge.service_credential(self.store.db, credential['credential_id'])
+
+    def append(self, typ, payload):
+        with self.path.open('a', encoding='utf-8') as source:
+            source.write(json.dumps({'type': typ, 'payload': payload}) + '\n')
+
+    def snapshot(self):
+        agents = {self.aid: {'runtime': 'Codex', 'cwd': str(self.project)}} if self.followed else {}
+        with patch.object(self.server, 'AGENTS', agents), \
+                patch.dict(self.server.SCAN, {'ready': self.scan_ready}), \
+                patch.object(self.server, 'codex_desktop_running', return_value=self.running):
+            return self.server.shared_directory_snapshot(self.store)
+
+    def refresh(self):
+        for _ in range(200):
+            if self.directory.refresh(force=True)['complete']:
+                return
+        self.fail('Fictional directory discovery did not finish')
+
+    def selection(self):
+        return next(entry for entry in self.directory.list_agents()['agents'] if entry['agent_id'] == self.aid)
+
+    def send(self, client=None):
+        selection = self.selected
+        client = client or ident()
+        self.store.shared.send(self.auth, self.aid, selection['identity_revision'],
+                               'Fictional Orchard question.', client, 'Fictional sender')
+        transport = self.store.db.execute(
+            'SELECT transport_id FROM shared_bridge_requests WHERE client_id=?', (client,)).fetchone()[0]
+        return client, transport
+
+    def row(self, transport):
+        return next(row for row in self.store._rows() if row['request_id'] == transport)
+
+    def tick(self):
+        from unittest.mock import Mock
+        process = Mock()
+        process.wait.return_value = 0
+        with patch.object(officer_messaging.subprocess, 'Popen', return_value=process) as launch:
+            self.store.tick()
+        self.assertEqual(self.opened, [])
+        return launch
+
+    def assert_refused(self, expected=None):
+        before = self.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0]
+        with self.assertRaises(peer_bridge.PeerError) as caught:
+            self.send()
+        if expected is not None:
+            self.assertEqual(str(caught.exception), expected)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0], before)
+        return caught.exception
+
+    def test_restart_idle_30_minutes_uses_quiet_route_and_queues_once(self):
+        self.assertFalse(self.server.active(str(self.path), time.time()))
+        self.assertLess(time.time() - self.path.stat().st_mtime, self.server.ROOM_QUIET)
+        self.assertTrue(self.directory._entries[self.aid]['outside_room'])
+        client, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+        self.send(client)
+        launch = self.tick()
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(launch.call_args.args[0][1:4], ['queue', '--thread', self.native])
+        self.tick().assert_not_called()
+
+    def test_followed_idle_30_minutes_uses_reachable_route_without_quiet_mark(self):
+        self.followed = True
+        self.refresh()
+        self.assertFalse(self.directory._entries[self.aid].get('outside_room', False))
+        _, transport = self.send()
+        self.assertNotIn('codex_quiet', self.row(transport))
+        self.tick().assert_called_once()
+
+    def test_rejoin_between_admission_lookups_keeps_the_original_quiet_row(self):
+        original = self.store.shared._resolve
+        calls = []
+        def resolve(*args, **kwargs):
+            if kwargs.get('admission'):
+                calls.append(True)
+                if len(calls) == 2:
+                    self.followed = True
+            return original(*args, **kwargs)
+        with patch.object(self.store.shared, '_resolve', side_effect=resolve):
+            _, transport = self.send()
+        self.assertEqual(len(calls), 2)
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+        self.tick().assert_called_once()
+
+    def test_rejoin_after_reservation_keeps_the_original_quiet_row(self):
+        _, transport = self.send()
+        self.followed = True
+        self.tick().assert_called_once()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def stopped_until_resume(self, kind, resume_type, resume):
+        self.append('event_msg', {'type': kind})
+        self.append('event_msg', {'type': 'token_count'})
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+        self.append(resume_type, resume)
+        _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+        self.tick().assert_called_once()
+
+    def test_turn_aborted_and_heartbeat_stay_stopped_until_task_started(self):
+        self.stopped_until_resume('turn_aborted', 'event_msg',
+                                 {'type': 'task_started', 'turn_id': 'fictional-new-turn'})
+
+    def test_task_aborted_and_heartbeat_stay_stopped_until_user_message(self):
+        self.stopped_until_resume('task_aborted', 'response_item',
+                                 {'type': 'message', 'role': 'user', 'content': [
+                                     {'type': 'input_text', 'text': 'A new fictional question.'}],
+                                  'internal_chat_message_metadata_passthrough': {
+                                      'content_item_kinds': ['user.text'],
+                                      'content_item_metadata': [{'provenance': {'type': 'user'}}]}})
+
+    def test_unproven_user_record_does_not_clear_a_stop(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('response_item', {'type': 'message', 'role': 'user',
+                                     'content': [{'type': 'input_text', 'text': 'Unproven fictional input.'}]})
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_native_user_message_event_clears_a_stop(self):
+        self.stopped_until_resume('task_aborted', 'event_msg',
+                                 {'type': 'user_message', 'message': 'A new fictional question.'})
+
+    def test_context_injection_does_not_clear_a_stop(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('response_item', {'type': 'message', 'role': 'user', 'id': ident(),
+            'content': [{'type': 'input_text', 'text': 'Fictional injected environment.'}],
+            'internal_chat_message_metadata_passthrough': {
+                'turn_id': ident(), 'create_time': '2026-01-01T00:00:00Z',
+                'content_item_kinds': ['environments.environment_context'],
+                'content_item_metadata': [{'provenance': {'type': 'harness', 'hook': False}}]}})
+        self.append('event_msg', {'type': 'token_count'})
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_worker_rechecks_stop_even_when_the_chat_has_rejoined(self):
+        _, transport = self.send()
+        self.followed = True
+        self.append('event_msg', {'type': 'task_aborted'})
+        self.append('event_msg', {'type': 'token_count'})
+        self.tick().assert_not_called()
+        row = self.row(transport)
+        self.assertEqual(row['state'], 'failed')
+        self.assertIn("Cedar's last turn was stopped", row.get('error', ''))
+
+    def test_missing_native_archive_evidence_refuses_admission(self):
+        (self.codex / 'state_5.sqlite').unlink()
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_native_archive_evidence_disappearing_during_check_refuses_admission(self):
+        target = self.directory.resolve(self.aid, self.selected['identity_revision'], require_reachable=False)
+        original, calls = peer_bridge.codex_transcript.index, []
+        def disappears(*args, **kwargs):
+            calls.append(True)
+            return original(*args, **kwargs) if len(calls) == 1 else None
+        with patch.object(peer_bridge.codex_transcript, 'index', side_effect=disappears):
+            self.assertIsNone(self.store.shared._quiet_evidence(target, {'complete': True}))
+        self.assertGreaterEqual(len(calls), 4)
+
+    def test_wake_evidence_checks_descriptor_against_the_selected_pin(self):
+        target = self.directory.resolve(self.aid, self.selected['identity_revision'], require_reachable=False)
+        target['identity']['inode'] += 1
+        self.assertIsNone(self.store.shared._quiet_evidence(target, {'complete': True}))
+
+    def test_rejoin_stopped_before_reservation_is_refused_without_a_row(self):
+        original, calls = self.store.shared._resolve, []
+        def resolve(*args, **kwargs):
+            if kwargs.get('admission'):
+                calls.append(True)
+                if len(calls) == 2:
+                    self.followed = True
+                    self.append('event_msg', {'type': 'turn_aborted'})
+                    self.append('event_msg', {'type': 'token_count'})
+            return original(*args, **kwargs)
+        with patch.object(self.store.shared, '_resolve', side_effect=resolve):
+            self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_worker_rechecks_stop_while_still_outside_the_room(self):
+        _, transport = self.send()
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('event_msg', {'type': 'token_count'})
+        self.tick().assert_not_called()
+        self.assertEqual(self.row(transport)['state'], 'failed')
+
+    def test_stop_more_than_one_read_step_back_is_still_found(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        for _ in range(peer_bridge.QUIET_TAIL // 32):
+            self.append('event_msg', {'type': 'token_count'})
+        self.assertGreater(self.path.stat().st_size, peer_bridge.QUIET_TAIL)
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_no_decision_within_the_read_back_bound_refuses(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        for _ in range(3 * peer_bridge.QUIET_TAIL // 32):
+            self.append('event_msg', {'type': 'token_count'})
+        with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_stop_split_across_read_steps_with_an_older_start_is_refused_as_stopped(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        before = self.path.stat().st_size
+        self.append('event_msg', {'type': 'turn_aborted'})
+        stop_length = self.path.stat().st_size - before
+        # Size a final record so the first read step's start falls inside the stop line.
+        base = len(json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'pad': ''}})) + 1
+        target = peer_bridge.QUIET_TAIL + 1 - stop_length // 2
+        self.append('event_msg', {'type': 'token_count', 'pad': 'x' * (target - base)})
+        size = self.path.stat().st_size
+        boundary = size - 1 - peer_bridge.QUIET_TAIL
+        self.assertTrue(before < boundary < before + stop_length, 'the stop line must straddle the step boundary')
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_decisive_record_in_a_last_partial_step_is_used(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-resumed-turn'})
+        for _ in range(3 * peer_bridge.QUIET_TAIL // 32):
+            self.append('event_msg', {'type': 'token_count'})
+        # A bound that ends partway into a step still reads up to the bound.
+        size = self.path.stat().st_size
+        with patch.object(peer_bridge, 'QUIET_MAX', size - 40):
+            _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def scan_hook(self, action):
+        """Run `action` once, from inside the evidence scan's final archive lookup."""
+        original_open, original_index = peer_bridge.codex_transcript.open_pinned, peer_bridge.codex_transcript.index
+        state = {'scanning': False, 'done': False}
+
+        def opened(*args, **kwargs):
+            result = original_open(*args, **kwargs)
+            if sys._getframe(1).f_code.co_name == '_quiet_evidence':
+                state['scanning'] = True                        # the evidence scan has its snapshot
+            return result
+
+        def indexed(*args, **kwargs):
+            if state['scanning'] and not state['done']:
+                state['done'] = True
+                action()
+            return original_index(*args, **kwargs)
+        return patch.multiple(peer_bridge.codex_transcript, open_pinned=opened, index=indexed), state
+
+    def test_stop_written_during_the_final_archive_lookup_refuses(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
+        hook, state = self.scan_hook(lambda: self.append('event_msg', {'type': 'turn_aborted'}))
+        with hook:
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+        self.assertTrue(state['done'], 'the Stop must land inside the scan, after its snapshot')
+
+    def test_archive_changed_during_the_scan_is_refused_by_the_final_lookup(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-turn'})
+
+        def archive():
+            with sqlite3.connect(self.codex / 'state_5.sqlite') as db:
+                db.execute('UPDATE threads SET archived=1')
+        hook, state = self.scan_hook(archive)
+        with hook:
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+        self.assertTrue(state['done'], 'the archive must change inside the scan, after its snapshot')
+
+    def test_long_completed_turn_after_a_start_is_admitted(self):
+        # A working chat's last turn often writes far more than one read step
+        # (tool output); its start must still be found and the chat admitted.
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-long-turn'})
+        self.append('event_msg', {'type': 'user_message', 'message': 'Fictional question.'})
+        for number in range(40):
+            self.append('response_item', {'type': 'function_call_output', 'call_id': str(number), 'output': 'x' * 2000})
+        self.append('event_msg', {'type': 'task_complete', 'turn_id': 'fictional-long-turn'})
+        self.assertGreater(self.path.stat().st_size, peer_bridge.QUIET_TAIL)
+        _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def test_archived_after_admission_outside_the_room_is_refused_at_the_worker(self):
+        _, transport = self.send()
+        self.change_evidence('archive')
+        self.tick().assert_not_called()
+        self.assertEqual(self.row(transport)['state'], 'failed')
+
+    def test_partial_evidence_refuses_admission(self):
+        with self.path.open('ab') as source:
+            source.write(b'{"type":"event_msg"')
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_complete_json_without_its_record_newline_refuses_admission(self):
+        with self.path.open('ab') as source:
+            source.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count'}}).encode())
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def change_evidence(self, case):
+        if case == 'archive':
+            with sqlite3.connect(self.codex / 'state_5.sqlite') as db:
+                db.execute('UPDATE threads SET archived=1')
+        elif case == 'identity':
+            replacement = self.path.with_suffix('.replacement')
+            replacement.write_bytes(self.path.read_bytes())
+            os.replace(replacement, self.path)
+        elif case == 'app':
+            self.running = False
+        elif case == 'discovery':
+            self.directory.status = lambda: {'complete': False, 'reasons': [self.directory_module._WALK_PENDING]}
+        else:
+            (self.codex / 'state_5.sqlite').unlink()
+
+    def worker_refuses_changed_evidence(self, case):
+        _, transport = self.send()
+        self.followed = True
+        self.change_evidence(case)
+        self.tick().assert_not_called()
+        self.assertEqual(self.row(transport)['state'], 'failed')
+
+    def test_worker_rechecks_native_archive_after_rejoin(self):
+        self.worker_refuses_changed_evidence('archive')
+
+    def test_worker_rechecks_pinned_identity_after_rejoin(self):
+        self.worker_refuses_changed_evidence('identity')
+
+    def test_worker_rechecks_app_after_rejoin(self):
+        self.worker_refuses_changed_evidence('app')
+
+    def test_worker_rechecks_discovery_after_rejoin(self):
+        self.worker_refuses_changed_evidence('discovery')
+
+    def test_worker_rechecks_native_index_after_rejoin(self):
+        self.worker_refuses_changed_evidence('missing index')
+
+    def test_archived_selection_is_refused_at_admission(self):
+        self.change_evidence('archive')
+        self.assert_refused()
+
+    def test_changed_pinned_identity_is_refused_at_admission(self):
+        self.change_evidence('identity')
+        self.assert_refused()
+
+    def test_stopped_app_is_refused_at_admission(self):
+        self.change_evidence('app')
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_incomplete_discovery_is_named_at_admission(self):
+        self.change_evidence('discovery')
+        self.assert_refused('Motet is still finding chats, so nothing was sent to Cedar.')
+
+
+if __name__ == '__main__':
+    unittest.main()
