@@ -100,11 +100,13 @@ class PinnedTargetReadSafetyTests(unittest.TestCase):
             selected = directory._claude_selected.get(path)
             self.assertIsNotNone(selected, 'The done+partial broad parser must seed the cold selected reader')
             self.assertTrue(selected['done'] and selected['partial'])
-            for key in ('parser', 'meta', 'base_cache'):
+            for key in ('parser', 'meta'):
                 self.assertIsNot(selected[key], broad[key])
             self.assertIsNot(selected['parser'].buffer, broad['parser'].buffer)
             self.assertIsNot(selected['parser'].values, broad['parser'].values)
-            self.assertIsNot(selected['base_cache'][1], broad['base_cache'][1])
+            # Publication caches are rebuilt by the selected path, never shared.
+            self.assertNotIn('base_cache', selected)
+            self.assertNotIn('project_cache', selected)
             self.assertEqual(selected['parser'].__dict__, broad['parser'].__dict__)
             seeded.append(selected)
             return original(*args, **kwargs)
@@ -116,7 +118,8 @@ class PinnedTargetReadSafetyTests(unittest.TestCase):
         self.assertEqual(len(seeded), 1)
         selected = directory._claude_selected[path]
         selected['meta']['fixture']['nested'].append('selected')
-        selected['base_cache'][1]['identity']['fixture'] = 'selected'
+        if 'base_cache' in selected:
+            self.assertIsNot(selected['base_cache'], broad['base_cache'])
         selected['parser'].values['fixture'] = 'selected'
         selected['parser'].buffer.extend(b'x')
         self.assertEqual(self.fingerprint(broad), before)
@@ -234,6 +237,72 @@ class PinnedTargetReadSafetyTests(unittest.TestCase):
                     self.unavailable(directory, aid)
                 self.assertTrue(directory._claude_selected[path][flag])
                 self.assertFalse(broad.get(flag), 'Catch-up must not change the broad checkpoint')
+
+    def test_reset_seen_only_by_selected_is_never_undone_by_catch_up(self):
+        # Review finding: selected sees an in-place shrink and restarts; broad,
+        # which never saw the larger size, treats later growth as an append.
+        aid, path = self.claude_chat(name='Larch')
+        self.write_history(path, aid[2:], 8 * MIB)
+        directory = self.directory(); self.covered(directory)
+        self.read_broad(directory, aid, path)                     # broad: one chunk of the 8 MiB version
+        broad = directory._files[path]
+        broad['size'] = 6 * MIB                                   # broad last saw a smaller file
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            self.pending(directory, aid)                          # selected observes 8 MiB
+        token = directory._claude_selected[path]['token']
+        self.write_history(path, aid[2:], 7 * MIB, first_native=FOREIGN)   # in-place rewrite, smaller
+        self.assertEqual((os.stat(path).st_dev, os.stat(path).st_ino), token)
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            try:
+                directory.claude_metadata(aid, None)
+            except d.DirectoryError:
+                pass
+        selected = directory._claude_selected[path]
+        self.assertTrue(selected['reset'])
+        for _ in range(64):
+            _, done = self.read_broad(directory, aid, path)
+            if done: break
+        self.assertGreater(broad['offset'], selected['offset'])
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            with self.assertRaises(d.DirectoryError):
+                directory.claude_metadata(aid, None)
+        self.assertIs(directory._claude_selected[path], selected, 'A reset seen by selected must not be undone')
+
+    def test_newer_broad_version_does_not_inherit_old_selected_problem(self):
+        # Review finding: a problem from an older version must not stick to a
+        # clean in-place rewrite that broad has already reread from the start.
+        aid, path = self.claude_chat(name='Larch')
+        self.write_history(path, aid[2:], 6 * MIB)
+        directory = self.directory(); self.covered(directory)
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            self.pending(directory, aid)
+        selected = directory._claude_selected[path]
+        selected['invalid'] = True                                # problem seen in the old version
+        self.append(path, {'type': 'assistant', 'sessionId': aid[2:], 'message': {'content': 'x' * (2 * MIB)}})
+        self.read_broad(directory, aid, path)                     # broad first sees the larger file
+        self.write_history(path, aid[2:], 7 * MIB)                # clean in-place rewrite, smaller than broad saw
+        for _ in range(64):
+            _, done = self.read_broad(directory, aid, path)
+            if done: break
+        broad = directory._files[path]
+        self.assertTrue(broad['done'] and broad['reset'])
+        self.assertGreater(broad['lineage_at'], selected['lineage_at'])
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            proof = directory.claude_metadata(aid, None)
+        self.assertEqual(proof['agent'], aid)
+        self.assertFalse(directory._claude_selected[path]['invalid'])
+
+    def test_checkpoint_copy_leaves_publication_caches_behind(self):
+        aid, path, directory, selected, broad = self.early_then_broad(6 * MIB)
+        sentinel_project, sentinel_base = ('fixture', 'fixture'), (('fixture',), {})
+        broad['project_cache'], broad['base_cache'] = sentinel_project, sentinel_base
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            directory.claude_metadata(aid, None)
+        adopted = directory._claude_selected[path]
+        self.assertIsNot(adopted, selected)
+        self.assertIsNot(adopted.get('project_cache'), sentinel_project)
+        self.assertIsNot(adopted.get('base_cache'), sentinel_base)
+        self.assertFalse(adopted['reset'])
 
     def test_no_catch_up_from_other_version_older_observation_or_behind_checkpoint(self):
         for case in ('token', 'older', 'behind'):

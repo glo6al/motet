@@ -76,6 +76,21 @@ def _text(value, limit):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= limit and not any(ord(c) < 32 or ord(c) == 127 for c in value)
 
 
+def _checkpoint_copy(broad):
+    """An independent copy of discovery's reader state for the selected cache.
+
+    dict.copy() takes one consistent view even while publication adds its
+    caches without the file lock; those caches are left for the selected path
+    to rebuild. The copy has not itself seen the file change underneath it.
+    """
+    snapshot = broad.copy()
+    snapshot.pop('project_cache', None)
+    snapshot.pop('base_cache', None)
+    copied = copy.deepcopy(snapshot)
+    copied['reset'] = False
+    return copied
+
+
 def _timestamp(value):
     return type(value) in (int, float) and math.isfinite(value) and 0 < value <= MAX_TIMESTAMP
 
@@ -419,19 +434,26 @@ class ChatDirectory:
             broad = self._files.get(path)
             if (path not in self._claude_selected and len(self._claude_selected) < self.max_entries
                     and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident):
-                self._claude_selected[path] = copy.deepcopy(broad)
+                self._claude_selected[path] = _checkpoint_copy(broad)
             selected = self._claude_selected.get(path)
             # An early lookup can leave this cache far behind discovery. Catch up
-            # only from the same file version, observed no earlier than this
-            # cache last was (so a reset it saw is never undone), keeping every
-            # problem either reader has seen.
-            if (selected is not None and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident
+            # only from the same file version, never after this cache itself saw
+            # the file change underneath it, and only from a reader that has seen
+            # at least as much of the file, at least as recently.
+            if (selected is not None and not selected.get('reset')
+                    and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident
                     and broad.get('token') == selected.get('token')
                     and broad.get('offset', 0) > selected.get('offset', 0)
+                    and broad.get('size', 0) >= selected.get('size', float('inf'))
                     and broad.get('checked_at', 0) >= selected.get('checked_at', float('inf'))):
-                adopted = copy.deepcopy(broad)
-                for flag in ('invalid', 'uncertain', 'skip'):
-                    adopted[flag] = bool(broad.get(flag) or selected.get(flag))
+                adopted = _checkpoint_copy(broad)
+                # Keep problems this cache found in the same file version. A broad
+                # reader that restarted after this cache began has read a newer
+                # version, so older problems no longer describe the file.
+                newer = broad.get('reset') and broad.get('lineage_at', 0) > selected.get('lineage_at', float('inf'))
+                if not newer:
+                    for flag in ('invalid', 'uncertain', 'skip'):
+                        adopted[flag] = bool(broad.get(flag) or selected.get(flag))
                 self._claude_selected[path] = adopted
             # Progress for this selected path cannot depend on broad provider traversal.
             deadline = time.monotonic() + self.max_scan_seconds
@@ -507,7 +529,8 @@ class ChatDirectory:
                     and (st.st_size < state['size']
                          or st.st_size == state['size'] and st.st_mtime_ns != state['mtime']))):
             state = {'token': token, 'offset': 0, 'pending': b'', 'skip': False,
-                     'uncertain': False, 'meta': {}, 'invalid': False, 'done': False}
+                     'uncertain': False, 'meta': {}, 'invalid': False, 'done': False,
+                     'reset': state is not None, 'lineage_at': time.monotonic()}
             states[path] = state
         state['changed'] = state.get('stamp') != stamp
         state.update(size=st.st_size, mtime=st.st_mtime_ns, last_seen=st.st_mtime, stamp=stamp, checked_at=time.monotonic())
