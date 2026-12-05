@@ -173,16 +173,18 @@ class PinnedTargetReadSafetyTests(unittest.TestCase):
         self.assertTrue(directory._claude_selected[path]['invalid'])
         self.assertFalse(broad['invalid'], 'Selected completion must not mutate the broad checkpoint')
 
-    def test_existing_selected_progress_is_not_replaced_by_newer_broad_checkpoint(self):
+    def test_existing_selected_progress_catches_up_from_newer_broad_checkpoint(self):
+        # An early lookup (for example a plugin registering right after a
+        # restart) must not leave the selected cache permanently behind.
         aid, path, directory, broad = self.checkpoint(total=8 * MIB)
         with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
             self.pending(directory, aid)
         selected = directory._claude_selected[path]
-        selected['meta']['fixture'] = {'owner': 'selected'}
         start = selected['offset']
         while broad['offset'] <= start:
             self.read_broad(directory, aid, path)
-        self.assertGreater(broad['offset'], start)
+        ahead = broad['offset']
+        self.assertGreater(ahead, start)
         read, offsets = d.os.read, []
         token = selected['token']
         def observed(fd, amount):
@@ -190,10 +192,62 @@ class PinnedTargetReadSafetyTests(unittest.TestCase):
             if (info.st_dev, info.st_ino) == token: offsets.append(os.lseek(fd, 0, os.SEEK_CUR))
             return read(fd, amount)
         with patch.object(d.os, 'read', observed), patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
-            self.pending(directory, aid)
-        self.assertIs(directory._claude_selected[path], selected)
-        self.assertEqual(offsets[0], start)
-        self.assertEqual(selected['meta']['fixture'], {'owner': 'selected'})
+            try:
+                directory.claude_metadata(aid, None)
+            except d.DirectoryError as error:
+                self.assertEqual(str(error), d.DISCOVERY_PENDING)
+        adopted = directory._claude_selected[path]
+        self.assertIsNot(adopted, selected)
+        self.assertEqual(offsets[0], ahead, 'The selected read continues from the newer broad checkpoint')
+        for key in ('parser', 'meta'):
+            self.assertIsNot(adopted.get(key), broad.get(key))
+
+    def early_then_broad(self, total):
+        aid, path = self.claude_chat(name='Larch')
+        self.write_history(path, aid[2:], total)
+        directory = self.directory(); self.covered(directory)
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            self.pending(directory, aid)        # early lookup, no broad progress yet
+        selected = directory._claude_selected[path]
+        self.assertLess(selected['offset'], total)
+        for _ in range(4 * total // CHUNK + 4):
+            _, done = self.read_broad(directory, aid, path)
+            if done: break
+        broad = directory._files[path]
+        self.assertTrue(broad['done'])
+        return aid, path, directory, selected, broad
+
+    def test_early_lookup_then_completed_discovery_sends_in_one_lookup(self):
+        aid, path, directory, selected, broad = self.early_then_broad(12 * MIB)
+        self.assertGreater(12 * MIB - selected['offset'], directory.max_bytes)
+        with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+            proof = directory.claude_metadata(aid, None)
+        self.assertEqual(proof['agent'], aid)
+
+    def test_selected_problem_flags_survive_catch_up(self):
+        for flag in ('invalid', 'uncertain', 'skip'):
+            with self.subTest(flag=flag):
+                aid, path, directory, selected, broad = self.early_then_broad(6 * MIB)
+                selected[flag] = True
+                self.assertFalse(broad.get(flag))
+                with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+                    self.unavailable(directory, aid)
+                self.assertTrue(directory._claude_selected[path][flag])
+                self.assertFalse(broad.get(flag), 'Catch-up must not change the broad checkpoint')
+
+    def test_no_catch_up_from_other_version_older_observation_or_behind_checkpoint(self):
+        for case in ('token', 'older', 'behind'):
+            with self.subTest(case=case):
+                aid, path, directory, selected, broad = self.early_then_broad(6 * MIB)
+                if case == 'token':
+                    broad['token'] = (broad['token'][0], broad['token'][1] + 1)
+                elif case == 'older':
+                    broad['checked_at'] = selected['checked_at'] - 1
+                else:
+                    broad['offset'] = selected['offset']
+                with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()):
+                    self.pending(directory, aid)
+                self.assertIs(directory._claude_selected[path], selected)
 
     def assert_selected_reset(self, change):
         aid, path, directory, broad = self.checkpoint(total=6 * MIB)

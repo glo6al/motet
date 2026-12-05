@@ -420,6 +420,19 @@ class ChatDirectory:
             if (path not in self._claude_selected and len(self._claude_selected) < self.max_entries
                     and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident):
                 self._claude_selected[path] = copy.deepcopy(broad)
+            selected = self._claude_selected.get(path)
+            # An early lookup can leave this cache far behind discovery. Catch up
+            # only from the same file version, observed no earlier than this
+            # cache last was (so a reset it saw is never undone), keeping every
+            # problem either reader has seen.
+            if (selected is not None and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident
+                    and broad.get('token') == selected.get('token')
+                    and broad.get('offset', 0) > selected.get('offset', 0)
+                    and broad.get('checked_at', 0) >= selected.get('checked_at', float('inf'))):
+                adopted = copy.deepcopy(broad)
+                for flag in ('invalid', 'uncertain', 'skip'):
+                    adopted[flag] = bool(broad.get(flag) or selected.get(flag))
+                self._claude_selected[path] = adopted
             # Progress for this selected path cannot depend on broad provider traversal.
             deadline = time.monotonic() + self.max_scan_seconds
             _, done = self._read_chat_locked('claude', path, ident, self.max_bytes, self._claude_selected, True,
