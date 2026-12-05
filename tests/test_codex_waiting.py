@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import shutil
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -58,7 +59,14 @@ class WaitingProofTests(unittest.TestCase):
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')
 class WaitingTests(unittest.TestCase):
     tearDown = shared.SharedTests.tearDown
-    target = shared.SharedTests.target
+    def target(self, name, project=None):
+        target = shared.SharedTests.target(self, name, project)
+        with sqlite3.connect(Path(self.sessions).parent / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE IF NOT EXISTS threads '
+                       '(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, archived INTEGER, source TEXT)')
+            db.execute('INSERT INTO threads VALUES (?,?,?,?,?)',
+                       (target['native_id'], target['identity']['path'], target['project'], 0, 'vscode'))
+        return target
     append = shared.SharedTests.append
     send = shared.SharedTests.send
     row = shared.SharedTests.row
@@ -166,42 +174,46 @@ class WaitingTests(unittest.TestCase):
             self.send(target or self.cedar)
         return caught.exception
 
-    def test_admission_needs_positive_quiet_evidence(self):
-        cases = {
-            'no timestamp': lambda: self.quiet_target('NoStamp', timestamp=False),
-            'recent record': lambda: self.quiet_target('Recent', age=600),
-            'another refusal': lambda: dict(self.quiet_target('Other'), outside_room=False, reason='Other reason.'),
-        }
-        for label, make in cases.items():
-            with self.subTest(label):
-                target = make()
-                self.directory.targets[target['agent_id']] = target
-                self.assertEqual(self.refused(target).status, 409)
+    def test_admission_needs_pinned_complete_evidence_not_age_or_timestamps(self):
+        other = dict(self.quiet_target('Other'), outside_room=False, reason='Other reason.')
+        self.directory.targets[other['agent_id']] = other
+        self.assertEqual(self.refused(other).status, 409)
         partial = self.quiet_target('Partial')
         with open(partial['identity']['path'], 'ab') as f:
-            f.write(b'{"timestamp": "2026-01-01T00:00:00Z", "type": "event_msg"')
-        old = time.time() - 3 * 3600
-        os.utime(partial['identity']['path'], (old, old))
-        self.assertEqual(self.refused(partial).status, 409)
-        fresh_record = self.quiet_target('FreshRecord')
-        self.append_record(fresh_record, time.time() - 60)      # a recent record in a file dated hours ago
-        old = time.time() - 3 * 3600
-        os.utime(fresh_record['identity']['path'], (old, old))
-        self.assertEqual(self.refused(fresh_record).status, 409)
-        recently_written = self.quiet_target('Touched')
-        os.utime(recently_written['identity']['path'], None)      # an old record, but the file was just written
-        self.assertEqual(self.refused(recently_written).status, 409)
+            f.write(b'{"type": "event_msg"')
+        self.assertEqual(str(self.refused(partial)),
+                         "Motet couldn't confirm Partial is available. Nothing was sent.")
         self.directory.status = lambda: {'complete': False, 'reasons': [d._WALK_PENDING]}
         warming = self.refused(self.cedar)
-        self.assertEqual((warming.status, str(warming)), (409, 'Motet is still finding chats, so nothing was sent to Cedar.'))
+        self.assertEqual((warming.status, str(warming)),
+                         (409, 'Motet is still finding chats, so nothing was sent to Cedar.'))
+
+    def test_recent_records_missing_timestamps_and_disabled_room_age_can_be_admitted(self):
+        no_stamp = self.quiet_target('NoStamp', timestamp=False)
+        recent = self.quiet_target('Recent', age=600)
+        fresh_record = self.quiet_target('FreshRecord')
+        self.append_record(fresh_record, time.time() - 60)
+        old = time.time() - 3 * 3600
+        os.utime(fresh_record['identity']['path'], (old, old))
+        touched = self.quiet_target('Touched')
+        os.utime(touched['identity']['path'], None)
         self.store.room_quiet = None
-        self.directory.status = lambda: {'complete': True}
-        unwarmed = self.refused(self.cedar)
-        self.assertEqual((unwarmed.status, str(unwarmed)),
-                         (409, 'The selected chat is unavailable or changed. List agents again.'))
+        for target in (no_stamp, recent, fresh_record, touched):
+            with self.subTest(name=target['name']):
+                _, row = self.admitted(target)
+                self.assertIsInstance(row['codex_quiet'], dict)
+
+    def test_wake_requires_a_fresh_app_check_even_if_snapshot_still_says_outside_room(self):
+        def broken():
+            raise RuntimeError('Fictional app status unavailable')
+        for checker in (None, lambda: False, broken):
+            with self.subTest(checker=checker):
+                self.store.codex_app_running = checker
+                self.assertEqual(str(self.refused()),
+                                 "Motet couldn't confirm Cedar is available. Nothing was sent.")
 
     def test_still_finding_chats_only_while_discovery_works_and_the_same_quiet_selection_matches(self):
-        generic = 'The selected chat is unavailable or changed. List agents again.'
+        generic = "Motet couldn't confirm Cedar is available. Nothing was sent."
         working = {'complete': False, 'reasons': [d._WALK_PENDING]}
         # A discovery gap that waiting won't close keeps the generic sentence.
         self.directory.status = lambda: {'complete': False, 'reasons': ['Some chat metadata could not be verified.']}
@@ -220,7 +232,7 @@ class WaitingTests(unittest.TestCase):
         def changed(ident, revision, require_reachable=True):
             raise d.DirectoryError(409, 'Selected chat identity changed or is not verified; discover and select it again.')
         self.directory.resolve = changed
-        self.assertEqual(str(self.refused()), generic)
+        self.assertEqual(str(self.refused()), 'The selected chat is unavailable or changed. List agents again.')
         self.directory.resolve = strict
         # A name that can't be sent as text is left out.
         odd = dict(self.quiet_target('Odd'), name='Odd\ud800')
@@ -245,14 +257,14 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(calls, [True, True])
         self.assertEqual((refusal.status, str(refusal)), (409, 'Motet is still finding chats, so nothing was sent to Cedar.'))
 
-    def test_dispatch_repeats_the_quiet_check(self):
-        cid, row = self.admitted()
-        # The chat wrote a recent record after admission and is still outside the room: nothing is queued.
+    def test_dispatch_allows_a_recent_heartbeat_without_a_stopped_turn(self):
+        cid, _ = self.admitted()
         self.append_record(self.cedar, time.time() - 30)
         launch = self.tick()
-        launch.assert_not_called()
-        self.assertEqual(self.row(cid)['state'], 'failed')
-        self.assertEqual(self.waiting(), [])
+        launch.assert_called_once()
+        self.assertEqual(self.row(cid)['state'], 'queued')
+        self.assertIsInstance(self.row(cid)['codex_quiet'], dict)
+        self.assertEqual(self.opened, [])
 
     def append_record(self, target, when):
         path = target['identity']['path']

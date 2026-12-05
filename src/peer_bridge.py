@@ -24,7 +24,7 @@ import private_storage
 
 RETENTION = 86400
 TTL = 900
-QUIET_TAIL = 65536          # the most bytes read back from a rollout's end to find its last record
+QUIET_TAIL = 65536          # bounded read-back to find the latest stop or positive resumption
 DB_TIMEOUT = 0.25
 MAX_PEER_TEXT = 16000
 MAX_PEER_ENVELOPE = 100000  # Both Unicode codepoints and UTF-8 bytes.
@@ -933,8 +933,8 @@ class SharedBridge:
         return self.directory.resolve(agent_id, revision, require_reachable=False)
 
     def _resolve(self, agent_id, revision, *, quiet=False, admission=False):
-        """A reachable chat, or, with `quiet`, a Codex chat refused only by the outside-room fallback whose freshly
-        pinned rollout proves it has been quiet: its message is queued for the owner to open (codex_quiet).
+        """A reachable chat, or, with `quiet`, an eligible pinned Codex chat outside the room.
+        The legacy codex_quiet mark retains the existing waiting-notice lifecycle.
         `admission` marks a new send, before anything is stored, the only place a retry advice is true."""
         from chat_directory import ContinuationCheckDeferred
         if self.directory is None:
@@ -956,6 +956,10 @@ class SharedBridge:
                     relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
                 except Exception:
                     relaxed = None
+                if (relaxed is not None and relaxed.get('provider') == 'codex'
+                        and relaxed.get('capability') == 'unavailable' and isinstance(relaxed.get('reason'), str)
+                        and str(error) == 'Selected chat is unavailable: ' + relaxed['reason']):
+                    refusal = self._wake_refusal(relaxed)
                 # Only when the strict refusal was exactly the outside-room fallback's: never any other error.
                 if (relaxed is not None and relaxed.get('provider') == 'codex' and relaxed.get('capability') == 'unverified'
                         and relaxed.get('outside_room') is True and isinstance(relaxed.get('reason'), str)
@@ -964,18 +968,14 @@ class SharedBridge:
                         status_now = self.directory.status()       # read once: both decisions use this one read
                     except Exception:
                         status_now = None
+                    refusal = self._wake_refusal(relaxed)
                     evidence = self._quiet_evidence(relaxed, status_now) if isinstance(status_now, dict) else None
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
                     if admission and self._discovery_in_progress(status_now):
                         # The same selection still matches and discovery is still working (for example, minutes
                         # after a restart): state that fact, as for Claude chats. Wording only; no retry promise.
-                        name = relaxed.get('name')
-                        try:
-                            safe = isinstance(name, str) and name and bool(name.encode('utf-8'))
-                        except UnicodeError:
-                            safe = False
-                        subject = name if safe else 'the selected chat'
+                        subject = self._wake_subject(relaxed)
                         refusal = PeerError(status, f'Motet is still finding chats, so nothing was sent to {subject}.')
             raise refusal from None
         if target.get('capability') != 'reachable':
@@ -992,38 +992,88 @@ class SharedBridge:
         except Exception:
             return False
 
-    def _quiet_evidence(self, target, status):
-        """Positive evidence that a Codex chat is quiet, or None. Discovery must be complete, and the freshly pinned,
-        unarchived rollout must end in a complete record with a timestamp; that record and the file itself must both
-        be older than the room's quiet window. Anything missing, partial or unreadable is None (refused)."""
-        quiet = getattr(self.store, 'room_quiet', None)
+    @staticmethod
+    def _wake_subject(target):
+        name = target.get('name')
         try:
-            if type(quiet) not in (int, float) or quiet <= 0 or status.get('complete') is not True:
+            safe = isinstance(name, str) and name and bool(name.encode('utf-8'))
+        except UnicodeError:
+            safe = False
+        return name if safe else 'the selected chat'
+
+    def _wake_refusal(self, target):
+        return PeerError(409, f"Motet couldn't confirm {self._wake_subject(target)} is available. Nothing was sent.")
+
+    @staticmethod
+    def _wake_resumed(record):
+        typ, payload = record.get('type'), record['payload']
+        kind = payload.get('type')
+        if typ == 'event_msg':
+            return (kind == 'task_started' or kind == 'user_message'
+                    and isinstance(payload.get('message'), str) and bool(payload['message'].strip()))
+        if typ != 'response_item' or kind != 'message' or payload.get('role') != 'user':
+            return False
+        text = codex_transcript.pure_text(payload.get('content'), 'user')
+        if not text or codex_transcript.is_context_record(record):
+            return False
+        provenance = payload.get('internal_chat_message_metadata_passthrough')
+        if not isinstance(provenance, dict):
+            return False                                      # unproven user/context provenance cannot clear Stop
+        kinds, metadata = provenance.get('content_item_kinds'), provenance.get('content_item_metadata')
+        return (isinstance(kinds, list) and isinstance(metadata, list) and bool(kinds)
+                and len(kinds) == len(metadata) == len(payload['content'])
+                and all(kind == 'user.text' for kind in kinds)
+                and all(item == {'provenance': {'type': 'user'}} for item in metadata))
+
+    def _quiet_evidence(self, target, status):
+        """Fresh pinned, unarchived, unstopped Codex evidence; no age or idle proof.
+
+        Scan backward to a stop or positive resumption. Heartbeats and turn ends
+        cannot clear a stop. If the bounded suffix has neither, refuse unless it
+        includes the whole history and therefore proves no earlier stop exists.
+        """
+        try:
+            running = getattr(self.store, 'codex_app_running', None)
+            if status.get('complete') is not True or not callable(running):
                 return None
-            identity, now = target['identity'], time.time()
+            try:
+                if not running():
+                    return None
+            except Exception:
+                return None
+            identity = target['identity']
+            # Header-only fallback cannot establish Codex's current archive
+            # flag. Outside-room admission needs the native index as evidence.
+            entries = codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id'])
+            entry = entries.get(target['native_id']) if entries is not None else None
+            if codex_transcript.selected(entry) != identity['path'] or entry['cwd'] != target['project']:
+                return None
             _, source, st, _ = codex_transcript.open_pinned(self.store.sessions_dir, identity['path'],
                                                             target['native_id'], target['project'])
             with source:
-                if ((st.st_ino, st.st_dev) != (identity['inode'], identity['device']) or not st.st_size
-                        or st.st_mtime > now - quiet):
+                if (st.st_ino, st.st_dev) != (identity['inode'], identity['device']) or not st.st_size:
                     return None
                 start = max(0, st.st_size - QUIET_TAIL)
                 source.seek(start)
                 tail = source.read(st.st_size - start)
+            if codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id']) != entries:
+                return None                                    # native archive evidence disappeared or changed
             if not tail.endswith(b'\n'):
                 return None                                    # a record still being written
             lines = tail[:-1].split(b'\n')
-            if start and len(lines) < 2:
-                return None                                    # the last record is longer than the read-back
-            record = json.loads(lines[-1])
-            stamp = record.get('timestamp') if isinstance(record, dict) else None
-            if not isinstance(stamp, str) or not 0 < len(stamp) <= 64:
-                return None
-            from datetime import datetime
-            when = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
-            if not when <= now - quiet:
-                return None
-            return dict(last_record_at=when, checked_at=now)
+            if start:
+                lines = lines[1:]                              # first fragment may start inside a record
+            for line in reversed(lines):
+                record = json.loads(line)
+                if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
+                    return None
+                typ, payload = record.get('type'), record['payload']
+                kind = payload.get('type')
+                if typ == 'event_msg' and kind in ('turn_aborted', 'task_aborted'):
+                    raise PeerError(409, f"{self._wake_subject(target)}'s last turn was stopped, so Motet didn't send this. Nothing was sent.")
+                if self._wake_resumed(record):
+                    return dict(checked_at=time.time())
+            return dict(checked_at=time.time()) if not start else None
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
                 codex_transcript.Unavailable):
             return None
@@ -1131,8 +1181,16 @@ class SharedBridge:
             row['codex_quiet'] = target['codex_quiet']    # The worker repeats quiet-chat admission before dispatch.
         # Fresh pinned lookup outside SQLite transaction; authorization repeats it.
         again = self._resolve(agent_id, identity_revision, quiet=agent_id.startswith('x:'), admission=True)
-        if again['identity'] != target['identity'] or ('codex_quiet' in again) != ('codex_quiet' in target):
+        if (again['identity'] != target['identity']
+                or 'codex_quiet' in again and 'codex_quiet' not in target):
             raise PeerError(409, 'The selected chat changed before reservation.')
+        if 'codex_quiet' in target and 'codex_quiet' not in again:
+            try:
+                status = self.directory.status()
+            except Exception:
+                status = None
+            if not isinstance(status, dict) or self._quiet_evidence(again, status) is None:
+                raise self._wake_refusal(again)
         with transaction(self.store.db, self.store.lock):
             db = self.store.db
             service_credential(db, credential['id'])
@@ -1340,8 +1398,16 @@ class SharedBridge:
             credential = service_credential(self.store.db, item[0])
         if time.time() >= meta['created'] + TTL:
             raise PeerError(409, 'Shared request expired before launch.')
-        # The same quiet check as admission: a chat that became active since then is simply reachable.
+        # Rejoining the room preserves the original quiet row, but cannot bypass
+        # its stopped-turn, app, archive and pinned-rollout recheck.
         target = self._resolve(row['agent'], row['identity_revision'], quiet=isinstance(row.get('codex_quiet'), dict))
+        if isinstance(row.get('codex_quiet'), dict) and 'codex_quiet' not in target:
+            try:
+                status = self.directory.status()
+            except Exception:
+                status = None
+            if not isinstance(status, dict) or self._quiet_evidence(target, status) is None:
+                raise self._wake_refusal(target)
         if target['identity'] != row['target_identity'] or target['project'] != row['target_project']:
             raise PeerError(409, 'The selected chat identity changed.')
         current = self._preflight(target)
