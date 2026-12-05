@@ -727,11 +727,37 @@ class CodexWakeRouteTests(unittest.TestCase):
         self.tick().assert_not_called()
         self.assertEqual(self.row(transport)['state'], 'failed')
 
-    def test_inconclusive_bounded_tail_does_not_hide_a_prior_stop(self):
+    def test_stop_more_than_one_read_step_back_is_still_found(self):
         self.append('event_msg', {'type': 'turn_aborted'})
         for _ in range(peer_bridge.QUIET_TAIL // 32):
             self.append('event_msg', {'type': 'token_count'})
-        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+        self.assertGreater(self.path.stat().st_size, peer_bridge.QUIET_TAIL)
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_no_decision_within_the_read_back_bound_refuses(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        for _ in range(3 * peer_bridge.QUIET_TAIL // 32):
+            self.append('event_msg', {'type': 'token_count'})
+        with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_long_completed_turn_after_a_start_is_admitted(self):
+        # A working chat's last turn often writes far more than one read step
+        # (tool output); its start must still be found and the chat admitted.
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-long-turn'})
+        self.append('event_msg', {'type': 'user_message', 'message': 'Fictional question.'})
+        for number in range(40):
+            self.append('response_item', {'type': 'function_call_output', 'call_id': str(number), 'output': 'x' * 2000})
+        self.append('event_msg', {'type': 'task_complete', 'turn_id': 'fictional-long-turn'})
+        self.assertGreater(self.path.stat().st_size, peer_bridge.QUIET_TAIL)
+        _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def test_archived_after_admission_outside_the_room_is_refused_at_the_worker(self):
+        _, transport = self.send()
+        self.change_evidence('archive')
+        self.tick().assert_not_called()
+        self.assertEqual(self.row(transport)['state'], 'failed')
 
     def test_partial_evidence_refuses_admission(self):
         with self.path.open('ab') as source:

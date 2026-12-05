@@ -24,7 +24,8 @@ import private_storage
 
 RETENTION = 86400
 TTL = 900
-QUIET_TAIL = 65536          # bounded read-back to find the latest stop or positive resumption
+QUIET_TAIL = 65536          # read-back step when looking for the latest stop or positive resumption
+QUIET_MAX = 8 * 1024 * 1024  # total read-back bound; a long last turn can push its start far back
 DB_TIMEOUT = 0.25
 MAX_PEER_TEXT = 16000
 MAX_PEER_ENVELOPE = 100000  # Both Unicode codepoints and UTF-8 bytes.
@@ -1028,9 +1029,9 @@ class SharedBridge:
     def _quiet_evidence(self, target, status):
         """Fresh pinned, unarchived, unstopped Codex evidence; no age or idle proof.
 
-        Scan backward to a stop or positive resumption. Heartbeats and turn ends
-        cannot clear a stop. If the bounded suffix has neither, refuse unless it
-        includes the whole history and therefore proves no earlier stop exists.
+        Scan backward, in QUIET_TAIL steps up to QUIET_MAX, to a stop or a
+        positive resumption. Heartbeats and turn ends cannot clear a stop. With
+        neither, refuse unless the whole history was read and so holds no stop.
         """
         try:
             running = getattr(self.store, 'codex_app_running', None)
@@ -1053,27 +1054,45 @@ class SharedBridge:
             with source:
                 if (st.st_ino, st.st_dev) != (identity['inode'], identity['device']) or not st.st_size:
                     return None
-                start = max(0, st.st_size - QUIET_TAIL)
-                source.seek(start)
-                tail = source.read(st.st_size - start)
+                size = st.st_size
+                source.seek(size - 1)
+                if source.read(1) != b'\n':
+                    return None                                # a record still being written
+                # Walk back step by step to the newest stop or resumption. A long
+                # last turn (large tool output) can put its start well past one step.
+                decision, pos, carry = None, size - 1, b''
+                while decision is None:
+                    if pos <= 0:
+                        lines, at_start = ([carry] if carry else []), True
+                    else:
+                        step = min(QUIET_TAIL, pos)
+                        if size - (pos - step) > QUIET_MAX:
+                            return None                        # beyond the bound with no decision
+                        source.seek(pos - step)
+                        chunk = source.read(step)
+                        if len(chunk) != step:
+                            return None
+                        pos -= step
+                        parts = (chunk + carry).split(b'\n')
+                        carry, lines, at_start = parts[0], parts[1:], False
+                    for line in reversed(lines):
+                        record = json.loads(line)
+                        if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
+                            return None
+                        typ, payload = record.get('type'), record['payload']
+                        if typ == 'event_msg' and payload.get('type') in ('turn_aborted', 'task_aborted'):
+                            decision = 'stopped'
+                            break
+                        if self._wake_resumed(record):
+                            decision = 'resumed'
+                            break
+                    if decision is None and at_start:
+                        decision = 'clean'                     # the whole history holds no stop
             if codex_transcript.index(os.path.dirname(self.store.sessions_dir), target['native_id']) != entries:
                 return None                                    # native archive evidence disappeared or changed
-            if not tail.endswith(b'\n'):
-                return None                                    # a record still being written
-            lines = tail[:-1].split(b'\n')
-            if start:
-                lines = lines[1:]                              # first fragment may start inside a record
-            for line in reversed(lines):
-                record = json.loads(line)
-                if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
-                    return None
-                typ, payload = record.get('type'), record['payload']
-                kind = payload.get('type')
-                if typ == 'event_msg' and kind in ('turn_aborted', 'task_aborted'):
-                    raise PeerError(409, f"{self._wake_subject(target)}'s last turn was stopped, so Motet didn't send this. Nothing was sent.")
-                if self._wake_resumed(record):
-                    return dict(checked_at=time.time())
-            return dict(checked_at=time.time()) if not start else None
+            if decision == 'stopped':
+                raise PeerError(409, f"{self._wake_subject(target)}'s last turn was stopped, so Motet didn't send this. Nothing was sent.")
+            return dict(checked_at=time.time())
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
                 codex_transcript.Unavailable):
             return None
