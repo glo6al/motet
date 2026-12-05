@@ -199,6 +199,18 @@ jobs:
       - run: python tests/test_motet_self_cli.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      - run: python tests/test_motet_self_changes.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_motet_self_gate.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_motet_self_sync.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_officer_self_notes.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_officer_self.py
         if: ${{ !cancelled() }}
       - run: python tests/test_legacy_prompt.py
