@@ -155,10 +155,10 @@ def empty_validation(*, windows=None):
             'api': {'system_tools_bytes': None}, 'cards': {}}
 
 
-def validate_candidate(texts, built, *, windows=None):
+def validate_candidate(texts, built, *, windows=None, bundle=None):
     import engines
     from officer_request import _json as request_json
-    bundle = active_bundle(texts, built)
+    bundle = active_bundle(texts, built) if bundle is None else bundle
     report = empty_validation(windows=windows)
     for card in bundle.skills:
         reply = {'skill': card.skill, 'name': card.name, 'use_when': card.use_when,

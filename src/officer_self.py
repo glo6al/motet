@@ -1,13 +1,15 @@
 """Pinned startup self snapshots and read-only activation diagnostics.
 
-This module never imports the writer. Only startup takes the shared lock and
-flushes visible directories; diagnostics and status perform no writes or syncs.
+Only startup lazily invokes activation recovery under the shared writer locks.
+Diagnostics and status perform no writes, locks or syncs. Runtime pins use only
+already verified bytes and never reread a candidate independently.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import time
+import threading
 from types import MappingProxyType
 
 import private_storage
@@ -86,14 +88,12 @@ def _held_live(home=None, writable=False):
 
 
 def _candidate(view, generation, release_root=None):
-    from officer_prompt import active_bundle, validate_candidate
+    import motet_self_changes as changes
     manifest, manifest_sha, texts = read_manifest(view.manifests, view.sealed, generation)
     built = read_built(release_root)
-    validation = validate_candidate(texts, built)
-    if validation.get('ok') is not True:
-        raise SelfError('The installed self does not fit this release.')
-    bundle = active_bundle(texts, built)
-    return manifest, manifest_sha, texts, built, validation, bundle
+    owned = changes.read_ownership(view, generation, texts)
+    snapshot = snapshot_from_verified(generation, manifest_sha, texts, built, owned=owned)
+    return manifest, manifest_sha, texts, built, snapshot.validation, snapshot.bundle
 
 
 def _verify(view, generation, release_root=None):
@@ -104,7 +104,7 @@ def _verify(view, generation, release_root=None):
         if view.manifests is not None:
             report['manifest_sha256'] = digest(read_at(view.manifests, 'm%d.json' % generation))
         _, manifest_sha, _, _, validation, _ = _candidate(view, generation, release_root)
-        report.update(manifest_sha256=manifest_sha, valid=True, validation=validation)
+        report.update(manifest_sha256=manifest_sha, valid=True, validation=_thaw(validation))
     except (OSError, SelfError, ValueError, TypeError, UnicodeError) as error:
         report['reason'] = _reason(error)
     return report
@@ -131,7 +131,9 @@ def _disk_state(view, reports):
     if view.checkpoint_value is None:
         return 'suspended', checkpoint['reason'] or 'An activation manifest exists without its checkpoint; run repair.'
     generation = view.checkpoint_value['generation']
-    if view.highest_manifest > generation:
+    import motet_self_changes as changes
+    orphans = set(changes.orphan_numbers(view))
+    if any(number > generation and number not in orphans for number in view.numbers):
         return 'suspended', 'A newer self manifest exists than the checkpoint; run repair.'
     selected = next((report for report in reports if report['generation'] == generation), None)
     if selected is None or not selected['valid']:
@@ -167,6 +169,10 @@ class Snapshot:
     bundle: object = None
     validation: object = None
     _home: object = field(default=None, repr=False, compare=False)
+    bodies: object = field(default_factory=lambda: MappingProxyType({}))
+    notes: object = field(default_factory=lambda: MappingProxyType({}))
+    owned: object = field(default_factory=lambda: MappingProxyType({}))
+    manifest_sha256: object = None
 
     def status(self, home=None):
         waiting = None
@@ -182,40 +188,120 @@ class Snapshot:
                 'running_generation': self.running_generation, 'waiting_generation': waiting}
 
 
+def _thaw(value):
+    if isinstance(value, MappingProxyType):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def _notes_bundle(bodies, notes, built):
+    """Owned notes cannot be selected by a reference inside a file or card."""
+    from officer_prompt import active_bundle
+    from officer_instructions import CORE_AUTHORITY_ACTIVE
+    import motet_self_gate as gate
+    bundle = active_bundle(bodies, built)
+    if not notes:
+        return bundle                  # Preserve every legacy and ordinary 1b byte.
+    labelled = []
+    active_cards = {card.skill for card in bundle.skills}
+    for name, section in notes.items():
+        if name.startswith('skills/') and name[len('skills/'):-len('.md')] not in active_cards:
+            continue
+        label = ('for the ' + name[len('skills/'):-len('.md')] + ' skill'
+                 if name.startswith('skills/') else name)
+        content = section[len(gate.NOTES_HEADING):].lstrip('\r\n')
+        labelled.append(label + ':\n' + content.replace('\r\n', '\n'))
+    if not labelled:
+        return bundle
+    block = gate.NOTES_TITLE + '\n\n' + '\n\n'.join(labelled)
+    normalized = lambda text: text.replace('\r\n', '\n')
+    system = '\n\n'.join(normalized(bodies[name])
+                          for name in ('IDENTITY.md', 'SOUL.md', 'VOCABULARY.md'))
+    system += '\n\n' + block + '\n\n' + normalized(bodies['RULES.md'])
+    system += '\n\n' + normalized(built) + CORE_AUTHORITY_ACTIVE
+    return replace(bundle, system=system)
+
+
+def snapshot_from_verified(generation, manifest_sha256, texts, built, *, owned=None, home=None):
+    """Render and freeze bytes already verified by the held activation reader.
+
+    ``owned`` is the result of changes.read_ownership, not inferred from content.
+    This function performs no disk reads, marker recovery or writer imports.
+    """
+    from officer_prompt import validate_candidate, parse_active_cards
+    import motet_self_gate as gate
+    if type(generation) is not int or generation < 1:
+        raise SelfError('The verified self generation is invalid.')
+    if (not isinstance(manifest_sha256, str) or len(manifest_sha256) != 64
+            or any(character not in '0123456789abcdef' for character in manifest_sha256)):
+        raise SelfError('The verified self manifest digest is invalid.')
+    texts = dict(texts)
+    ownership = dict.fromkeys(texts, None) if owned is None else dict(owned)
+    if set(ownership) != set(texts):
+        raise SelfError('The self notes ownership roster does not match its manifest.')
+    bodies, notes = dict(texts), {}
+    for name, owner in ownership.items():
+        if owner is None:
+            continue
+        if type(owner) is not int or owner < 1:
+            raise SelfError('The self notes ownership generation is invalid.')
+        body, _ = gate.split_notes(texts[name])
+        section = texts[name][len(body):]
+        if not section.startswith(gate.NOTES_HEADING):
+            raise SelfError('Verified self notes are missing from their file.')
+        bodies[name], notes[name] = body, section
+    bundle = _notes_bundle(bodies, notes, built)
+    validation = validate_candidate(texts, built, bundle=bundle)
+    if validation.get('ok') is not True:
+        raise SelfError('The installed self does not fit this release.')
+    missing = [card for card in parse_active_cards(built) if 'skills/' + card + '.md' not in texts]
+    reason = '; '.join('run install to add ' + card for card in missing)
+    return Snapshot('active', reason, generation, _freeze(texts), built, bundle,
+                    _freeze(validation), home, _freeze(bodies), _freeze(notes),
+                    _freeze(ownership), manifest_sha256)
+
+
+class Runtime:
+    """Atomic in-process pin; a command-line generation still waits for restart."""
+    def __init__(self, snapshot):
+        self._snapshot = snapshot
+        self._lock = threading.RLock()
+
+    @property
+    def snapshot(self):
+        with self._lock:
+            return self._snapshot
+
+    def pin_verified(self, snapshot, record):
+        with self._lock:
+            current = self._snapshot
+            if (not isinstance(snapshot, Snapshot) or snapshot.state != 'active'
+                    or current.state != 'active' or not isinstance(record, dict)
+                    or record.get('kind') not in ('change', 'apply', 'undo')
+                    or record.get('generation') != snapshot.running_generation
+                    or record.get('manifest_sha256') != snapshot.manifest_sha256
+                    or record.get('base') != {'generation': current.running_generation,
+                                              'manifest_sha256': current.manifest_sha256}):
+                return False
+            self._snapshot = snapshot
+            return True
+
+
 def load(home=None, release_root=None):
-    """Establish durability and pin a single active snapshot for this process."""
+    """Recover under the writer's locks, then pin its verified startup bytes."""
     try:
-        with _held_live(home, writable=True) as (parent, live):
+        # A clean home is read-only and does not import or invoke the writer.
+        with _held_live(home) as (_, live):
             if live is None:
                 return Snapshot('legacy', _home=home)
-            lock = live.open_or_create(WRITER_LOCK)
-            try:
-                deadline = time.monotonic() + LOCK_WAIT_SECONDS
-                while not private_storage.try_lock(lock):
-                    if time.monotonic() >= deadline:
-                        return Snapshot('suspended', 'A self-file command was running at start-up; restart Motet when it finishes.', _home=home)
-                    time.sleep(min(LOCK_POLL_SECONDS, max(0, deadline - time.monotonic())))
-                # Reuse the held parents so a moved path cannot select another tree.
-                with ActivationView(home, writable=True, held_home=parent, held_live=live) as view:
-                    view.sync_present()
-                    view.refresh_checkpoint()
-                    checkpoint = view.checkpoint
-                    if checkpoint['kind'] == 'absent' and not view.numbers:
-                        return Snapshot('legacy', _home=home)
-                    if checkpoint['kind'] == 'blocked' or view.checkpoint_value is None:
-                        return Snapshot('suspended', _runtime_reason(checkpoint['reason']) or 'An activation manifest exists without its checkpoint; run repair.', _home=home)
-                    generation = view.checkpoint_value['generation']
-                    if view.highest_manifest > generation:
-                        return Snapshot('suspended', 'A newer self manifest exists than the checkpoint; run repair.', _home=home)
-                    _, manifest_sha, texts, built, validation, bundle = _candidate(view, generation, release_root)
-                    if manifest_sha != view.checkpoint_value['manifest_sha256']:
-                        return Snapshot('suspended', 'The checkpoint does not match its manifest; run repair.', _home=home)
-                    from officer_prompt import parse_active_cards
-                    missing = [card for card in parse_active_cards(built) if 'skills/' + card + '.md' not in texts]
-                    reason = '; '.join('run install to add ' + card for card in missing)
-                    return Snapshot('active', reason, generation, MappingProxyType(dict(texts)), built,
-                                    bundle, _freeze(validation), home)
-            finally:
-                private_storage.close_lock(lock)
+        from motet_self import reconcile
+        report = reconcile(home=home, release_root=release_root)
+        snapshot = report.get('snapshot')
+        if isinstance(snapshot, Snapshot) and (report.get('valid') is True or snapshot.state == 'legacy'):
+            return snapshot
+        return Snapshot('suspended', _runtime_reason(report.get('reason') or
+                        'The installed self records could not be read; run motet_self.py check.'), _home=home)
     except (OSError, SelfError, ValueError, TypeError, UnicodeError) as error:
         return Snapshot('suspended', _runtime_reason(_reason(error)), _home=home)

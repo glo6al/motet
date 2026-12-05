@@ -72,13 +72,24 @@ class SelfTests(unittest.TestCase):
         self.assertEqual(self.check()['disk_state'], 'legacy')
         self.assertEqual(list(self.home.iterdir()), before)
 
-    def test_phase_one_home_flushes_only_present_folders(self):
+    def test_phase_one_startup_flushes_present_chain_without_creating_activation_folders(self):
         self.directory(self.tree())
-        seen=[]; original=private_storage.NoLinkFolder.sync
-        def sync(folder): seen.append(Path(folder.path).name); return original(folder)
+        working = self.home / '.live-room' / 'motet-self' / 'RULES.md'
+        self.write(working, b'Fictional unactivated owner rules.\r\n')
+        before = (working.read_bytes(), working.stat().st_mtime_ns)
+        seen = []
+        original = private_storage.NoLinkFolder.sync
+        def sync(folder):
+            seen.append(Path(folder.path))
+            return original(folder)
         with patch.object(private_storage.NoLinkFolder, 'sync', sync):
             self.assertEqual(self.load().state, 'legacy')
-        self.assertEqual(seen, ['.history','motet-self','.live-room'])
+        live, own = self.home / '.live-room', self.home / '.live-room' / 'motet-self'
+        self.assertEqual(seen, [self.home, self.home, live, self.tree(), own, live, self.home])
+        self.assertFalse((self.tree() / 'sealed').exists())
+        self.assertFalse((self.tree() / 'manifests').exists())
+        self.assertFalse((self.tree() / 'changes').exists())
+        self.assertEqual((working.read_bytes(), working.stat().st_mtime_ns), before)
 
     def test_startup_pins_bundle_and_status_only_observes_waiting_generation(self):
         self.seed(); snapshot = self.load()
@@ -105,17 +116,35 @@ class SelfTests(unittest.TestCase):
         self.assertEqual(self.check()['checkpoint']['kind'],'absent')
         self.assertEqual(self.check()['highest_manifest'],1)
 
-    def test_visible_checkpoint_is_read_only_after_successful_startup_sync(self):
-        self.seed(); synced=[]
-        original_sync=private_storage.NoLinkFolder.sync; original_read=officer_self.read_at
-        def sync(folder): synced.append(Path(folder.path).name); return original_sync(folder)
-        def read(parent,name,*args):
-            if name==history.CHECKPOINT: self.assertIn('.live-room',synced)
-            return original_read(parent,name,*args)
-        with patch.object(private_storage.NoLinkFolder,'sync',sync), patch.object(officer_self,'read_at',read), \
-             patch.object(history,'read_at',read):
-            self.assertEqual(self.load().running_generation,1)
-        self.assertEqual(synced,['sealed','manifests','.history','motet-self','.live-room'])
+    def test_startup_flushes_the_complete_held_parent_chain_before_reading_checkpoint(self):
+        own, text = self.seed_history()
+        working = own / 'RULES.md'
+        before = (working.read_bytes(), working.stat().st_mtime_ns)
+        synced, checkpoint_reads = [], []
+        original_sync, original_read = private_storage.NoLinkFolder.sync, history.read_at
+        live = self.home / '.live-room'
+        expected = [self.home, self.home, self.tree() / 'sealed', self.tree() / 'manifests', live,
+                    self.tree() / 'sealed', self.tree() / 'manifests', self.tree(), own, live, self.home]
+        def sync(folder):
+            synced.append(Path(folder.path))
+            return original_sync(folder)
+        def read(parent, name, *args):
+            if name == history.CHECKPOINT:
+                if not checkpoint_reads:
+                    self.assertEqual(synced, expected)
+                checkpoint_reads.append(True)
+            return original_read(parent, name, *args)
+        def no_publication(*args, **kwargs):
+            self.fail('Startup of an ordinary command-line generation must not publish working or activation text')
+        with patch.object(private_storage.NoLinkFolder, 'sync', sync), \
+                patch.object(officer_self, 'read_at', read), patch.object(history, 'read_at', read), \
+                patch.object(private_storage, 'publish_no_replace', no_publication), \
+                patch.object(private_storage, 'replace_child', no_publication):
+            self.assertEqual(self.load().running_generation, 1)
+        self.assertTrue(checkpoint_reads)
+        self.assertEqual(synced, expected)
+        self.assertEqual((working.read_bytes(), working.stat().st_mtime_ns), before)
+        self.assertEqual(working.read_bytes(), text.encode())
 
     def test_each_startup_flush_failure_suspends(self):
         self.seed(); original=private_storage.NoLinkFolder.sync
@@ -206,13 +235,33 @@ class SelfTests(unittest.TestCase):
             finally:path.unlink();aside.rename(path)
         self.assertEqual(self.load().state,'active')
 
-    def test_recognized_partial_records_and_staging_are_ignored_read_only(self):
-        self.seed();self.write(self.tree()/'manifests/.motet-manifest-abc',b'partial')
-        self.write(self.tree()/'sealed/.motet-sealed-abc',b'partial')
-        self.write(self.home/'.live-room/.motet-activation-abc',b'partial')
-        staging=self.home/'.live-room/.motet-self-install-abc';self.directory(staging)
-        self.assertEqual(self.load().state,'active');self.assertEqual(self.check()['highest_manifest'],1)
-        self.assertTrue(staging.exists());self.assertTrue((self.tree()/'manifests/.motet-manifest-abc').exists())
+    def test_diagnostics_leave_temps_untouched_and_startup_cleans_only_activation_temps(self):
+        self.seed()
+        temporary = [self.tree() / 'manifests/.motet-manifest-abc',
+                     self.tree() / 'sealed/.motet-sealed-abc',
+                     self.home / '.live-room/.motet-activation-abc']
+        for path in temporary:
+            self.write(path, b'Fictional incomplete activation record')
+        staging = self.home / '.live-room/.motet-self-install-abc'
+        self.directory(staging)
+        self.write(staging / 'fictional-partial.txt', b'Fictional staged owner text')
+        working = self.home / '.live-room/motet-self/RULES.md'
+        self.write(working, b'Fictional owner working copy.\r\n')
+        owner_before = (working.read_bytes(), working.stat().st_mtime_ns)
+        before = {path.relative_to(self.home): path.read_bytes()
+                  for path in self.home.rglob('*') if path.is_file()}
+        with patch.object(private_storage.NoLinkFolder, 'sync', side_effect=AssertionError('Diagnostic flush')), \
+                patch.object(private_storage.NoLinkFolder, 'open_or_create', side_effect=AssertionError('Diagnostic lock')):
+            self.assertEqual(self.check()['highest_manifest'], 1)
+            self.assertTrue(self.verify(1)['valid'])
+        self.assertEqual({path.relative_to(self.home): path.read_bytes()
+                          for path in self.home.rglob('*') if path.is_file()}, before)
+        self.assertEqual(self.load().state, 'active')
+        for path in temporary:
+            self.assertFalse(path.exists(), str(path.relative_to(self.home)))
+        self.assertTrue(staging.is_dir())
+        self.assertEqual((staging / 'fictional-partial.txt').read_bytes(), b'Fictional staged owner text')
+        self.assertEqual((working.read_bytes(), working.stat().st_mtime_ns), owner_before)
 
     @unittest.skipIf(os.name=='nt','POSIX link creation fixture')
     def test_temp_link_is_not_ignored_as_partial_bytes(self):
@@ -323,14 +372,37 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(history.read_version(str(own),'RULES.md',1)['content'],text)
         self.assertEqual(list(own.iterdir()),[])
 
-    def test_loader_has_no_writer_import(self):
+    def test_loader_imports_only_startup_reconcile_and_clean_legacy_imports_no_writer(self):
         import ast
-        path=Path(officer_self.__file__)
-        for file in (path,Path(history.__file__)):
-            tree=ast.parse(file.read_text())
-            for node in ast.walk(tree):
-                if isinstance(node,ast.Import):self.assertNotIn('motet_self',[x.name for x in node.names])
-                elif isinstance(node,ast.ImportFrom):self.assertNotEqual(node.module,'motet_self')
+        import builtins
+        loader = ast.parse(Path(officer_self.__file__).read_text())
+        history_tree = ast.parse(Path(history.__file__).read_text())
+        load_function = next(node for node in loader.body
+                             if isinstance(node, ast.FunctionDef) and node.name == 'load')
+        imports = []
+        for node in ast.walk(loader):
+            if isinstance(node, ast.Import):
+                self.assertNotIn('motet_self', [item.name for item in node.names])
+            elif isinstance(node, ast.ImportFrom) and node.module == 'motet_self':
+                self.assertEqual([item.name for item in node.names], ['reconcile'])
+                self.assertIn(node, list(ast.walk(load_function)))
+                imports.append(node)
+        self.assertEqual(len(imports), 1)
+        for node in ast.walk(history_tree):
+            if isinstance(node, ast.Import):
+                self.assertNotIn('motet_self', [item.name for item in node.names])
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, 'motet_self')
+        original_import = builtins.__import__
+        def without_writer(name, *args, **kwargs):
+            if name == 'motet_self':
+                self.fail('A clean legacy home must not import the writer')
+            return original_import(name, *args, **kwargs)
+        with patch.object(builtins, '__import__', without_writer), \
+                patch.object(private_storage.NoLinkFolder, 'sync', side_effect=AssertionError('Clean-home flush')), \
+                patch.object(private_storage.NoLinkFolder, 'open_or_create', side_effect=AssertionError('Clean-home lock')):
+            self.assertEqual(self.load().state, 'legacy')
+        self.assertEqual(list(self.home.iterdir()), [])
 
 
 if __name__=='__main__':unittest.main()

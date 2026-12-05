@@ -1,6 +1,6 @@
 """Owner-only preview, confirmation and append-only history for Motet's self.
 
-The runtime imports the read-only history/loader modules, never this writer.
+Server transitions and owner confirmations share activation-only recovery.
 All managed writes use held parents; existing working files are never replaced.
 """
 from contextlib import ExitStack, contextmanager
@@ -16,6 +16,8 @@ import time
 
 import private_storage as storage
 import motet_self_history as history
+import motet_self_changes as change_records
+import motet_self_gate as gate
 from motet_self_history import SelfError
 
 LOCK = 'motet-self.lock'
@@ -33,6 +35,7 @@ class Plan:
     operation: str
     args: dict
     base_checkpoint: dict
+    highest_number: int
     highest_manifest: int
     built_sha256: str
     roster: list
@@ -40,6 +43,7 @@ class Plan:
     working: dict
     notes: list
     validation: dict
+    owned: dict
     refusals: list
 
     def to_dict(self):
@@ -303,10 +307,11 @@ def _base(view):
 def _preview(operation, args, home, release_root):
     import officer_prompt
     catalog, built_raw, built = _read_release(release_root)
-    refusals, notes, texts, roster = [], [], {}, []
+    refusals, notes, texts, roster, recorded_owned = [], [], {}, [], {}
     validation = officer_prompt.empty_validation()
     with history.ActivationView(home) as view:
         base_checkpoint, base, base_texts = _base(view)
+        highest = change_records.highest_number(view)
         old = {entry['name']: entry for entry in base['roster']} if base else {}
         observed, extra = _names(view.self_folder, view.history)
         working_bytes = {name: _working_bytes(view.self_folder, name) for name in sorted(observed | set(old))}
@@ -372,13 +377,28 @@ def _preview(operation, args, home, release_root):
             raw = _working_bytes(view.self_folder, name)
             working[name] = history.digest(raw) if raw is not None else 'absent'
         if texts:
-            try: validation = officer_prompt.validate_candidate(texts, built)
-            except ValueError as error: refusals.append(str(error))
+            try:
+                import officer_self
+                if operation == 'repair':
+                    candidate_owned = change_records.read_ownership(view, args['to'], texts)
+                    recorded_owned = change_records.recorded_ownership(view, args['to'], texts)
+                else:
+                    candidate_owned = change_records.read_ownership(view, base['generation'], base_texts) if base else {}
+                    recorded_owned = change_records.recorded_ownership(view, base['generation'], base_texts) if base else {}
+                    recorded_owned = {name: recorded_owned.get(name) for name in texts}
+                    candidate_owned = {name: candidate_owned.get(name) for name in texts}
+                    for name in (texts if operation == 'install' else args['changes']):
+                        if name in candidate_owned:
+                            candidate_owned[name] = None
+                            recorded_owned[name] = None
+                rendered = officer_self.snapshot_from_verified(highest + 1, '0' * 64, texts, built, owned=candidate_owned, home=home)
+                validation = officer_self._thaw(rendered.validation)
+            except (ValueError, SelfError) as error: refusals.append(str(error))
             for name, text in texts.items():
                 sealed_bytes = history.canonical({'schema': 1, 'sha256': history.sha256(text), 'content': text}) + b'\n'
                 if len(sealed_bytes) > history.MAX_RECORD_BYTES:
                     refusals.append('%s exceeds the sealed-record size limit.' % name)
-            candidate_manifest = {'schema': 1, 'generation': view.highest_manifest + 1,
+            candidate_manifest = {'schema': 1, 'generation': highest + 1,
                                   'roster': [{'name': item['name'], 'sha256': item['sha256']} for item in roster],
                                   'built_sha256': history.digest(built_raw), 'built_release': catalog['release']}
             if len(history.canonical(candidate_manifest)) + 1 > history.MAX_RECORD_BYTES:
@@ -399,8 +419,8 @@ def _preview(operation, args, home, release_root):
         if refusals:
             validation['ok'] = False
         data = dict(operation=operation, args=args, base_checkpoint=base_checkpoint,
-                    highest_manifest=view.highest_manifest, built_sha256=history.digest(built_raw),
-                    roster=roster, changes=changes, working=working, notes=notes, validation=validation)
+                    highest_number=highest, highest_manifest=highest, built_sha256=history.digest(built_raw),
+                    roster=roster, changes=changes, working=working, notes=notes, validation=validation, owned=recorded_owned)
         plan = Plan(id=history.digest(history.canonical(data)), refusals=list(dict.fromkeys(refusals)), **data)
         previous_generation = view.checkpoint_value['generation'] if view.checkpoint_value else None
         previous_state = 'absent' if view.checkpoint['kind'] == 'absent' else 'valid' if base else 'unreadable'
@@ -454,8 +474,16 @@ def _remove_tree(folder):
     folder.sync()
 
 
+def _take_lock(fd, wait):
+    deadline = time.monotonic() + (5.0 if wait else 0)
+    while not storage.try_lock(fd):
+        if time.monotonic() >= deadline:
+            raise SelfError('Another self-file command is running.')
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+
 @contextmanager
-def _writer(home, activation=True):
+def _writer(home, activation=True, wait=False, cleanup=True):
     home = os.fspath(home or os.path.expanduser('~'))
     anchor = storage.anchored(os.path.join(home, '.live-room'))
     with ExitStack() as stack:
@@ -464,21 +492,23 @@ def _writer(home, activation=True):
         parent.sync()
         lock = live.open_or_create(LOCK)
         stack.callback(storage.close_lock, lock)
-        if not storage.try_lock(lock): raise SelfError('Another self-file command is running.')
+        _take_lock(lock, wait)
         root = _folder(stack, live, 'motet-self', writable=True)
-        hist = _folder(stack, root, '.history', create=True, writable=True) if root is not None else None
+        hist = _folder(stack, root, '.history', create=activation or cleanup, writable=True) if root is not None else None
         if hist is not None:
             old_lock = hist.open_or_create('.lock'); stack.callback(storage.close_lock, old_lock)
-            if not storage.try_lock(old_lock): raise SelfError('Another self-file command is running.')
-        _clean(live, PREFIXES['live'])
-        _clean(live, ('.motet-self-install-',), stage=True)
+            _take_lock(old_lock, wait)
+        if cleanup:
+            _clean(live, PREFIXES['live'])
+            _clean(live, ('.motet-self-install-',), stage=True)
         sealed = manifests = None
         if hist is not None:
-            _clean(hist, PREFIXES['history'])
-            tracked, _ = _names(root, hist)
-            for name in sorted(tracked):
-                version_folder = _path_folder(stack, hist, name.split('/'), writable=True)
-                if version_folder is not None: _clean(version_folder, PREFIXES['versions'])
+            if cleanup:
+                _clean(hist, PREFIXES['history'])
+                tracked, _ = _names(root, hist)
+                for name in sorted(tracked):
+                    version_folder = _path_folder(stack, hist, name.split('/'), writable=True)
+                    if version_folder is not None: _clean(version_folder, PREFIXES['versions'])
             sealed = _folder(stack, hist, 'sealed', create=activation, writable=True)
             manifests = _folder(stack, hist, 'manifests', create=activation, writable=True)
             if sealed is not None: _clean(sealed, PREFIXES['sealed'])
@@ -607,6 +637,11 @@ def _fresh(parent, live, texts, manifest, manifest_data, published):
             _history_write(hist, name, [], text, 'installed by install')
             sealed_data = history.canonical({'schema': 1, 'sha256': history.sha256(text), 'content': text}) + b'\n'
             _publish(sealed, history.sha256(text) + '.json', sealed_data, '.motet-sealed-')
+        changes = _folder(stack, hist, 'changes', create=True, writable=True)
+        _publish(changes, 'o%d.json' % manifest['generation'],
+                 history.canonical({'schema': 1, 'generation': manifest['generation'],
+                                    'owned': {name: None for name in texts}}) + b'\n', '.motet-change-')
+        changes.sync(); hist.sync()
         _publish(manifests, 'm%d.json' % manifest['generation'], manifest_data, '.motet-manifest-')
         # All staging descendants close before the final folder rename (Windows).
         _sync_chain(parent, live, root, hist, sealed, manifests, root_name=building)
@@ -621,11 +656,12 @@ def confirm(operation, args, plan_id, *, home=None, release_root=None):
     try:
         with _writer(home) as held:
             parent, live, root, hist, sealed, manifests = held
+            _reconcile_held(held, home=home, release_root=release_root)
             plan, texts, catalog, previous, previous_state = _preview(operation, args, home, release_root)
             if plan.refusals: raise PlanRefused(plan)
             if not isinstance(plan_id, str) or plan.id != plan_id:
                 raise SelfError('The preview changed; preview this command again before confirming.')
-            generation = plan.highest_manifest + 1
+            generation = plan.highest_number + 1
             manifest = {'schema': 1, 'generation': generation,
                         'roster': [{'name': e['name'], 'sha256': e['sha256']} for e in plan.roster],
                         'built_sha256': plan.built_sha256, 'built_release': catalog['release']}
@@ -642,6 +678,7 @@ def confirm(operation, args, plan_id, *, home=None, release_root=None):
                 for name, text in texts.items():
                     data = history.canonical({'schema': 1, 'sha256': history.sha256(text), 'content': text}) + b'\n'
                     _publish(sealed, history.sha256(text) + '.json', data, '.motet-sealed-')
+                _publish_owned(hist, generation, plan.owned)
                 _publish(manifests, 'm%d.json' % generation, manifest_data, '.motet-manifest-', published=manifest_published)
                 _sync_chain(*held)
             _sync_chain(*held)
@@ -684,6 +721,7 @@ def scan(home=None):
     try:
         with _writer(home, activation=False) as held:
             parent, live, root, hist, sealed, manifests = held
+            _reconcile_held(held, home=home)
             if root is None: raise SelfError('Install before scanning self files.')
             _recover(hist, root)
             names, extra = _names(root, hist)
@@ -703,3 +741,295 @@ def scan(home=None):
         return results
     except (OSError, ValueError) as error:
         raise SelfError('The self files could not be scanned; earlier completed records were kept.') from None
+
+
+def _publish_owned(hist, generation, owned):
+    with ExitStack() as stack:
+        place = _folder(stack, hist, 'changes', create=True, writable=True)
+        _publish(place, 'o%d.json' % generation,
+                 history.canonical({'schema': 1, 'generation': generation, 'owned': owned}) + b'\n', '.motet-change-')
+        if not os.path.samestat(hist.child_stat('changes'), place.stat()):
+            raise SelfError('The change-record folder moved; nothing was redirected.')
+        place.sync(); hist.sync()
+
+
+def _change_record(hist, prefix, generation, value):
+    with ExitStack() as stack:
+        place = _folder(stack, hist, 'changes', create=True, writable=True)
+        if not os.path.samestat(hist.child_stat('changes'), place.stat()):
+            raise SelfError('The change-record folder moved; nothing was redirected.')
+        raw = history.canonical(value) + b'\n'
+        if len(raw) > history.MAX_RECORD_BYTES:
+            raise SelfError('The self-change record is larger than Motet allows.')
+        _publish(place, '%s%d.json' % (prefix, generation), raw, '.motet-change-')
+        if not os.path.samestat(hist.child_stat('changes'), place.stat()):
+            raise SelfError('The change-record folder moved; nothing was redirected.')
+        place.sync(); hist.sync()
+        return history.digest(raw)
+
+
+def _marker(held, view, generation):
+    change = change_records.verify_change(view, generation)
+    with change_records.folder(view) as place:
+        raw = history.read_at(place, 'g%d.json' % generation)
+    marker = {'schema': 1, 'generation': generation, 'manifest_sha256': change['manifest_sha256'],
+              'change_sha256': history.digest(raw)}
+    _change_record(held[3], 'c', generation, marker)
+    return change
+
+
+def _committed_records(view):
+    with change_records.folder(view) as place:
+        numbers = [] if place is None else sorted(int(name[1:-5]) for name in place.names()
+                                                 if re.fullmatch(r'c[1-9][0-9]*\.json', name))
+    return [change_records.committed_binding(view, number) for number in numbers]
+
+
+def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=None):
+    """Activation-only recovery. The caller owns both writer locks throughout."""
+    import officer_self
+    parent, live, root, hist, sealed, manifests = held
+    report = {'valid': False, 'valid_active': False, 'snapshot': None, 'generation': None,
+              'manifest_sha256': None, 'committed': [], 'orphans': [], 'reason': ''}
+    _clean(live, PREFIXES['live'])
+    _sync_chain(*held)
+    if hist is not None:
+        from motet_self_sync import cleanup
+        cleanup(hist)
+        with ExitStack() as stack:
+            place = _folder(stack, hist, 'changes', writable=True)
+            if place is not None:
+                _clean(place, ('.motet-change-',))
+                place.sync(); hist.sync()
+    with history.ActivationView(home, writable=True, held_home=parent, held_live=live) as view:
+        view.refresh_checkpoint()
+        change_records.highest_number(view)  # unsafe names never become reusable numbers
+        if view.checkpoint['kind'] == 'absent' and not view.numbers:
+            report.update(snapshot=officer_self.Snapshot('legacy', _home=home))
+            return report
+        checkpoint = view.checkpoint_value
+        try:
+            if checkpoint is None:
+                raise SelfError(view.checkpoint['reason'] or 'An activation manifest exists without its checkpoint; run repair.')
+            generation = checkpoint['generation']
+            manifest, manifest_sha, texts = history.read_manifest(view.manifests, view.sealed, generation)
+            if manifest_sha != checkpoint['manifest_sha256']:
+                raise SelfError('The checkpoint does not match its manifest; run repair.')
+            g = change_records.read(view, 'g', generation, optional=True)
+            recovered = None
+            needs_marker = False
+            if g is not None:
+                g = change_records.verify_change(view, generation)
+                if g['manifest_sha256'] != manifest_sha:
+                    raise SelfError('The checkpoint does not match the self-change record; run repair.')
+                marker = change_records.read(view, 'c', generation, optional=True)
+                needs_marker = marker is None
+                recovered = g if needs_marker else change_records.verify_change(view, generation, committed=True)
+            orphans = change_records.orphan_numbers(view)
+            ordinary = set(view.numbers) - set(orphans)
+            if any(number > generation for number in ordinary):
+                raise SelfError('A newer self manifest exists than the checkpoint; run repair.')
+            built = runtime.snapshot.built_text if runtime is not None else officer_self.read_built(release_root)
+            owned = change_records.read_ownership(view, generation, texts, pending_generation=generation if needs_marker else None)
+            snapshot = officer_self.snapshot_from_verified(generation, manifest_sha, texts, built, owned=owned, home=home)
+            if needs_marker:
+                _marker(held, view, generation)
+            report.update(valid=True, valid_active=True, generation=generation, manifest_sha256=manifest_sha,
+                          snapshot=snapshot, orphans=list(orphans))
+            # Recover committed results from exact g/c bindings, even when a later CLI repair is active.
+            report['committed'] = _committed_records(view)
+            pinnable = (runtime is not None and recovered is not None and
+                        (_base_identity(runtime.snapshot) == recovered['base'] or
+                         _base_identity(runtime.snapshot) == checkpoint))
+            if settle is not None:
+                settle(report['committed'], snapshot if pinnable else None)
+            if pinnable:
+                runtime.pin_verified(snapshot, recovered)
+            return report
+        except (SelfError, FileNotFoundError, ValueError, UnicodeError) as error:
+            report.update(valid=False, valid_active=False, snapshot=None)
+            report['committed'] = _committed_records(view)
+            if settle is not None:
+                settle(report['committed'], None)
+            # Report-only states preserve 1b repair: no marker or pin is made for an invalid checkpoint.
+            report['reason'] = str(error)
+            return report
+
+
+def reconcile(*, home=None, release_root=None, runtime=None, settle=None):
+    """Recover only managed activation records, never editable working/history files."""
+    import officer_self
+    # Startup in a fresh home is still legacy and performs no writes.
+    with officer_self._held_live(home) as (_, live):
+        if live is None:
+            return {'valid': False, 'valid_active': False, 'snapshot': officer_self.Snapshot('legacy', _home=home),
+                    'committed': [], 'orphans': [], 'reason': '', 'generation': None, 'manifest_sha256': None}
+    with _writer(home, activation=False, wait=True, cleanup=False) as held:
+        return _reconcile_held(held, home=home, release_root=release_root, runtime=runtime, settle=settle)
+
+
+def _base_identity(base):
+    if hasattr(base, 'running_generation'):
+        base = {'generation': base.running_generation, 'manifest_sha256': base.manifest_sha256}
+    if (not isinstance(base, dict) or set(base) != {'generation', 'manifest_sha256'}
+            or type(base['generation']) is not int or base['generation'] < 1 or not change_records._sha(base['manifest_sha256'])):
+        raise SelfError('The self-change has no valid pinned base.')
+    return dict(base)
+
+
+def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=None,
+                generation=None, conflicts=(), home=None, release_root=None, settle=None, authorize=None):
+    """Publish one server transition; the owner-authenticated server supplies Apply consent.
+
+    ``authorize`` returns a reservation context manager yielding True for Apply.
+    Its exit settles a definite refusal before the writer locks are released.
+    It is the package-2 card reservation/validity boundary, not a model callback.
+    ``settle`` atomically settles card/revision/unseen rows before a runtime pin.
+    """
+    import officer_self
+    base = _base_identity(base)
+    if kind not in ('change', 'apply', 'undo') or not change_records._id(request_id) or not change_records._id(op_id):
+        raise SelfError('The self-change request is invalid.')
+    if not change_records._id(card_id, True):
+        raise SelfError('The self-change card is invalid.')
+    with _writer(home, wait=True, cleanup=False) as held, ExitStack() as reservation:
+        parent, live, root, hist, sealed, manifests = held
+        report = _reconcile_held(held, home=home, release_root=release_root, runtime=runtime, settle=settle)
+        for record in report['committed']:
+            if record['op_id'] == op_id:
+                return dict(record, durable=True, replay=True)
+        if not report['valid_active']:
+            raise SelfError(report['reason'] or 'Install before changing the active self.')
+        snapshot = report['snapshot']
+        current = {'generation': snapshot.running_generation, 'manifest_sha256': snapshot.manifest_sha256}
+        if current != base or _base_identity(runtime.snapshot) != base:
+            raise SelfError('The self-change base moved; ask again before saving it.')
+        texts = dict(snapshot.texts)
+        with history.ActivationView(home, held_home=parent, held_live=live) as view:
+            owned = change_records.recorded_ownership(view, snapshot.running_generation, texts)
+            active_manifest = history.parse_manifest(history.read_at(view.manifests, 'm%d.json' % snapshot.running_generation), snapshot.running_generation)
+        resolved_owned = dict(snapshot.owned)
+        if kind == 'undo':
+            if type(generation) is not int or generation < 1:
+                raise SelfError('Name a committed change to undo.')
+            with history.ActivationView(home, held_home=parent, held_live=live) as view:
+                try:
+                    target = change_records.verify_change(view, generation, committed=True)
+                except (SelfError, OSError):
+                    raise SelfError('That change has missing or damaged records; nothing was undone.') from None
+                _, _, old_texts = history.read_manifest(view.manifests, view.sealed, target['base']['generation'])
+                old_owned = change_records.recorded_ownership(view, target['base']['generation'], old_texts)
+                old_resolved = change_records.read_ownership(view, target['base']['generation'], old_texts)
+                files = {}
+                for name, entry in target['files'].items():
+                    if name not in texts or history.sha256(texts[name]) != entry['to']:
+                        raise SelfError('That change has moved; nothing was undone.')
+                    files[name] = old_texts[name]
+                    owned[name] = old_owned[name]
+                    resolved_owned[name] = old_resolved[name]
+        if not isinstance(files, dict) or not files or len(files) > len(texts):
+            raise SelfError('Name the files and exact replacement text.')
+        if kind == 'apply':
+            if len(files) != 1 or not card_id or authorize is None:
+                raise SelfError('This suggestion needs the owner\'s current Apply confirmation.')
+            consent = authorize()
+            if not hasattr(consent, '__enter__') or reservation.enter_context(consent) is not True:
+                raise SelfError('This suggestion needs the owner\'s current Apply confirmation.')
+        for name, text in files.items():
+            if (name not in texts or history.check_name(name) != name or not isinstance(text, str)
+                    or name.startswith('skills/') and name[7:-3] not in {card.skill for card in snapshot.bundle.skills}):
+                raise SelfError('That file is outside the active self.')
+            history.decode_text(text.encode('utf-8'))
+            if kind == 'change' and (conflicts or not gate.check(name, texts[name], text,
+                         owned=snapshot.owned.get(name) is not None, vocabulary=texts['VOCABULARY.md'])):
+                raise SelfError('That change needs an Apply card.')
+            if name.startswith('skills/'):
+                from officer_instructions import _parse_skill
+                before_card, after_card = _parse_skill(name[7:-3], texts[name]), _parse_skill(name[7:-3], text)
+                if before_card.tools != after_card.tools:
+                    raise SelfError('A skill\'s tools cannot change through a self edit.')
+            if kind == 'apply' and change_records.section(texts[name]) != change_records.section(text):
+                owned[name] = None
+                resolved_owned[name] = None
+        changed = {name: text for name, text in files.items() if text != texts[name]}
+        if not changed:
+            raise SelfError('The proposed text is already active.')
+        candidate = dict(texts)
+        candidate.update(changed)
+        if any(len(text.encode('utf-8')) > history.MAX_FILE_BYTES for text in candidate.values()):
+            raise SelfError('A self file exceeds the active file size limit.')
+        built = runtime.snapshot.built_text
+        built_raw = built.encode('utf-8')
+        with history.ActivationView(home, held_home=parent, held_live=live) as view:
+            number = change_records.highest_number(view) + 1
+        for name in changed:
+            if kind == 'change':
+                owned[name] = number
+                resolved_owned[name] = number
+        # Use exactly the notes-separated prompt that the loader will pin.
+        checked_owned = {name: owner if change_records.section(candidate[name]) else None for name, owner in resolved_owned.items()}
+        next_snapshot = officer_self.snapshot_from_verified(number, '0' * 64, candidate, built, owned=checked_owned, home=home)
+        manifest = {'schema': 1, 'generation': number, 'roster': [{'name': name, 'sha256': history.sha256(text)}
+                    for name, text in sorted(candidate.items())], 'built_sha256': history.digest(built_raw), 'built_release': active_manifest['built_release']}
+        manifest_data = history.canonical(manifest) + b'\n'
+        manifest_sha = history.digest(manifest_data)
+        record = {'schema': 1, 'generation': number, 'kind': kind, 'manifest_sha256': manifest_sha, 'base': base,
+                  'request_id': request_id, 'op_id': op_id, 'card_id': card_id,
+                  'files': {name: {'from': history.sha256(texts[name]), 'to': history.sha256(text),
+                            'notes_sha256': history.sha256(change_records.section(text)) if checked_owned[name] is not None and change_records.section(text) else None}
+                            for name, text in changed.items()}}
+        sealed_data = {history.sha256(text) + '.json': history.canonical({'schema': 1, 'sha256': history.sha256(text), 'content': text}) + b'\n' for text in candidate.values()}
+        owned_data = history.canonical({'schema': 1, 'generation': number, 'owned': owned}) + b'\n'
+        if any(len(data) > history.MAX_RECORD_BYTES for data in (*sealed_data.values(), manifest_data, history.canonical(record) + b'\n', owned_data)):
+            raise SelfError('The self-change exceeds the managed record size limit.')
+        for name, data in sealed_data.items():
+            _publish(sealed, name, data, '.motet-sealed-')
+        _change_record(hist, 'g', number, record)
+        _publish_owned(hist, number, owned)
+        _publish(manifests, 'm%d.json' % number, manifest_data, '.motet-manifest-')
+        _sync_chain(*held)
+        checkpoint = history.canonical({'generation': number, 'manifest_sha256': manifest_sha}) + b'\n'
+        durable = _activation(held, checkpoint)
+        if not durable:
+            return dict(record, durable=False, replay=False)
+        with history.ActivationView(home, held_home=parent, held_live=live) as view:
+            _marker(held, view, number)
+        next_snapshot = officer_self.snapshot_from_verified(number, manifest_sha, candidate, built, owned=checked_owned, home=home)
+        if settle is not None:
+            settle([record], next_snapshot)
+        if runtime.pin_verified(next_snapshot, record) is not True:
+            raise SelfError('The running self changed before it could be pinned.')
+        return dict(record, durable=True, replay=False)
+
+
+def _activation(held, data):
+    parent, live, root, hist, sealed, manifests = held
+    fd, temporary = storage.create_temp(live, '.motet-activation-')
+    try:
+        try:
+            history.binary(fd)
+            view = memoryview(data)
+            while view: view = view[os.write(fd, view):]
+            storage.sync_file(fd)
+        finally:
+            os.close(fd)
+        storage.replace_child(live, temporary, live, CHECKPOINT)
+        temporary = None
+        try:
+            live.sync()
+        except OSError:
+            return False
+        return True
+    finally:
+        if temporary is not None:
+            _remove(live, temporary)
+
+
+def sync_preview(*, home=None, release_root=None):
+    from motet_self_sync import preview
+    return preview(home=home, release_root=release_root)
+
+
+def sync_confirm(plan_id, *, home=None, release_root=None):
+    from motet_self_sync import confirm
+    return confirm(plan_id, home=home, release_root=release_root)
