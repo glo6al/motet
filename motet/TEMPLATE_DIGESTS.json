@@ -3,7 +3,7 @@
   "release": "0.3.2",
   "current": {
     "ASKING_MOTET.md": "a11875f5ff077073deb02379ebb2d5dd1016f6f2908f90e285ca8111767b201a",
-    "IDENTITY.md": "c872cce68e37feeac5f5c21b394a02b53823a92d7a50ac1645c942e700c9bcdc",
+    "IDENTITY.md": "c09c33a6a78dcf561b0748aacdb203e792d0e2611c07cc499cf7d75cffa155fb",
     "RULES.md": "ed6d1ec294ac5264b2a242e52a52c5753adca8103af4af7a8312cf31fc38b350",
     "SOUL.md": "c41197d2639ec0e6eb503fe8de368f32eb185316ca870d54a708a11d7c7543a2",
     "VOCABULARY.md": "13c999f40173bc904e0efebfb76dd86bb70912915df4e348abbc3a126741d5ab",
@@ -32,7 +32,8 @@
     ],
     "IDENTITY.md": [
       "5e76062d0f474f630d5e8d9254a83d301294d3541b18434e3f012dd43001c16d",
-      "c872cce68e37feeac5f5c21b394a02b53823a92d7a50ac1645c942e700c9bcdc"
+      "c872cce68e37feeac5f5c21b394a02b53823a92d7a50ac1645c942e700c9bcdc",
+      "c09c33a6a78dcf561b0748aacdb203e792d0e2611c07cc499cf7d75cffa155fb"
     ],
     "RULES.md": [
       "ed6d1ec294ac5264b2a242e52a52c5753adca8103af4af7a8312cf31fc38b350"

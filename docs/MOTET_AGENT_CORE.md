@@ -769,8 +769,7 @@ the tool list is checked at each start; usage is recorded every cycle.
 **1. Agenda and morning brief, read-only.** The goal and promise store, the "you came back" wake-up and the brief.
 Nothing is sent. The owner-managed self switch and BUILT.md are the separate step 1b; Motet refining its own
 files remains a later step. Acceptance: the brief uses only reliable signals, labelled honestly; the
-owner-activity record ignores hook traffic; the switch happens behind the "built so far" note; every write is
-repeat-safe.
+owner-activity record ignores hook traffic; every write is repeat-safe.
 
 **2. Heartbeat, one-click proposals and help requests.** Event wake-ups, the cycle, Next up with its count and answer
 buttons, the approval path, and `ask_motet` with "can't reach an agent", "did it arrive, has it

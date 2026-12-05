@@ -422,8 +422,13 @@ class ReleaseTemplateTests(unittest.TestCase):
 
     def test_release_catalog_covers_current_legacy_and_active_cards(self):
         self.assert_catalog(ROOT)
-        self.assertIn((ROOT / 'motet/legacy/INSTRUCTIONS.md').read_bytes(),
-                      (ROOT / 'motet/IDENTITY.md').read_bytes())
+        frozen = (ROOT / 'motet/legacy/INSTRUCTIONS.md').read_bytes()
+        identity = (ROOT / 'motet/IDENTITY.md').read_bytes()
+        self.assertTrue(frozen.startswith(b'\n\n'))
+        self.assertTrue(identity.endswith(frozen), 'All frozen instructions must remain verbatim at the end')
+        prefix = identity[:-len(frozen)]
+        self.assertEqual(prefix, prefix.rstrip(), 'The frozen leading newlines supply the joining paragraph gap')
+        self.assertRegex(prefix, rb'[^\n]\n\n### Existing stage-answer contract\n\n[^\n]')
 
     def test_actual_release_installs_and_validates_both_platform_renderings(self):
         catalog, built, cards = self.assert_catalog(ROOT)
