@@ -425,7 +425,11 @@ class HeadTests(unittest.TestCase):
             if valid is True:
                 break
         self.assertTrue(valid)
-        self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.stat(path)))
+        fd, _ = opener(path)
+        try:
+            self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.fstat(fd)))
+        finally:
+            os.close(fd)
 
     def test_preconversation_metadata_with_uuid_or_foreign_session_waits_for_real_message(self):
         examples = [attachment(NEW),
@@ -591,7 +595,11 @@ class HeadTests(unittest.TestCase):
         self.assertEqual(self.heads.proof(path), proof)
         self.assertEqual(self.heads.decision(path, proof), decision)
         self.assertTrue(self.heads.verify(path, proof, 4096)[1])
-        self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.stat(path)))
+        fd, _ = opener(path)
+        try:
+            self.assertEqual(self.heads.verified_stamp(path, proof), cc.file_stamp(os.fstat(fd)))
+        finally:
+            os.close(fd)
 
     def test_partial_malformed_or_overlimit_heads_before_first_decision_never_expose_scope(self):
         metadata = {'type': 'queue-operation', 'operation': 'enqueue'}
