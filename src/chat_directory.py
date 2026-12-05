@@ -413,16 +413,17 @@ class ChatDirectory:
             raise DirectoryError(409, 'The selected chat identity is ambiguous, so nothing was sent.')
         path = next(iter(paths))
         with self._file_lock(path):
-            # Reuse completed identity parsing only for a cold selected cache. The
-            # normal fresh open/stat/tail read below still validates this snapshot.
+            # A broad parser checkpoint is progress, not permission to send.
+            # Copy its partial record and any known contradictions unchanged;
+            # the fresh selected read and completion checks still decide.
             broad = self._files.get(path)
             if (path not in self._claude_selected and len(self._claude_selected) < self.max_entries
-                    and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident
-                    and broad.get('done') and broad.get('native_id_verified')
-                    and not any(broad.get(k) for k in ('invalid', 'uncertain', 'partial', 'pending', 'skip'))):
+                    and broad and broad.get('provider') == 'claude' and broad.get('ident') == ident):
                 self._claude_selected[path] = copy.deepcopy(broad)
             # Progress for this selected path cannot depend on broad provider traversal.
-            _, done = self._read_chat_locked('claude', path, ident, self.max_bytes, self._claude_selected, True)
+            deadline = time.monotonic() + self.max_scan_seconds
+            _, done = self._read_chat_locked('claude', path, ident, self.max_bytes, self._claude_selected, True,
+                                             selected_deadline=deadline)
             state = self._claude_selected.get(path)
             if (state and broad and broad.get('stamp') == state.get('stamp')
                     and any(broad.get(k) for k in ('invalid', 'uncertain', 'skip'))):
@@ -476,7 +477,7 @@ class ChatDirectory:
     def _file_lock(self, path):
         return self.file_locks[hash(path) % len(self.file_locks)]
 
-    def _state(self, root, path, states=None):
+    def _state(self, root, path, states=None, *, claude=False):
         states = self._files if states is None else states
         fd, st = _open(root, path)
         state = states.get(path)
@@ -485,8 +486,13 @@ class ChatDirectory:
             raise OSError('Metadata cache entry limit reached')
         token = (st.st_dev, st.st_ino)
         stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        # A Claude checkpoint can lag an unread suffix. Detect shrink/rewrite
+        # against its observed size before either cache can reuse that prefix.
         if (not state or state['token'] != token or st.st_size < state['offset']
-                or (st.st_size == state['offset'] and st.st_mtime_ns != state['mtime'])):
+                or (st.st_size == state['offset'] and st.st_mtime_ns != state['mtime'])
+                or (claude
+                    and (st.st_size < state['size']
+                         or st.st_size == state['size'] and st.st_mtime_ns != state['mtime']))):
             state = {'token': token, 'offset': 0, 'pending': b'', 'skip': False,
                      'uncertain': False, 'meta': {}, 'invalid': False, 'done': False}
             states[path] = state
@@ -568,11 +574,12 @@ class ChatDirectory:
         with self._file_lock(path):
             return self._read_chat_locked(provider, path, ident, budget)
 
-    def _read_chat_locked(self, provider, path, ident, budget, states=None, force_head=False):
+    def _read_chat_locked(self, provider, path, ident, budget, states=None, force_head=False,
+                          selected_deadline=None):
         states = self._files if states is None else states
         root = self.codex_sessions if provider == 'codex' else self.claude_root
         try:
-            fd, st, s = self._state(root, path, states)
+            fd, st, s = self._state(root, path, states, claude=provider == 'claude')
         except OSError:
             states.pop(path, None)
             if os.path.lexists(path):
@@ -621,8 +628,6 @@ class ChatDirectory:
                 s.pop('head', None)
                 return budget, True
             os.lseek(fd, s['offset'], os.SEEK_SET)
-            raw = os.read(fd, min(budget, 524288, max(0, st.st_size - s['offset'])))
-            s['offset'] += len(raw)
             def consume(d):
                 if d is None:
                     s['uncertain'] = True
@@ -639,10 +644,19 @@ class ChatDirectory:
                 if isinstance(d.get('cwd'), str) and 'project' not in s['meta']:
                     s['meta']['project'] = d['cwd']
             parser = s.setdefault('parser', _MetadataRecord())
-            parser.feed(raw, consume)
-            s['done'] = s['offset'] >= st.st_size
-            s['partial'] = s['done'] and parser.active
-            return budget - len(raw), s['done']
+            while True:
+                raw = os.read(fd, min(budget, 524288, max(0, st.st_size - s['offset'])))
+                s['offset'] += len(raw)
+                budget -= len(raw)
+                parser.feed(raw, consume)
+                s['done'] = s['offset'] >= st.st_size
+                s['partial'] = s['done'] and parser.active
+                # Broad discovery keeps its one-chunk scheduling. Only the
+                # selected call may spend the remaining budget on this snapshot.
+                # Read once even if its deadline expired while opening the file.
+                if (selected_deadline is None or not raw or s['done'] or budget <= 0
+                        or time.monotonic() >= selected_deadline):
+                    return budget, s['done']
         finally:
             os.close(fd)
 

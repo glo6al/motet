@@ -644,10 +644,13 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual(broad['offset'],offset,'selected parsing must not advance the broad cache')
         with self.assertRaises(d.DirectoryError):directory.claude_metadata(aid,self.root+'/wrong-expected')
 
-    def test_cold_seed_preserves_unsafe_broad_full_cache_and_existing_selected_veto(self):
+    def test_cold_seed_requires_matching_identity_and_preserves_existing_selected_veto(self):
         directory,aid,path=self.large_cold_claude();broad=directory._files[path]
-        for field,value in [('provider','codex'),('ident',uid()),('done',False),('native_id_verified',False),
-                            ('invalid',True),('uncertain',True),('partial',True),('pending',b'{'),('skip',True)]:
+        # Keep a full restart larger than one selected-call budget: a refusal
+        # here proves these mismatched checkpoints were not adopted. Unsafe
+        # flags and real partial records now have separate preservation tests.
+        directory.max_bytes=524288
+        for field,value in [('provider','codex'),('ident',uid())]:
             with self.subTest(field=field):
                 previous=broad.get(field);broad[field]=value;directory._claude_selected.clear()
                 with self.assertRaises(d.DirectoryError):directory.claude_metadata(aid,self.root)
