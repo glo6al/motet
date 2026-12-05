@@ -6,3 +6,9 @@
 *.mjs text eol=lf
 *.cjs text eol=lf
 *.py text eol=lf
+
+# Digested self templates and the frozen legacy bundle have stable checkout bytes.
+motet/*.md text eol=lf
+motet/skills/*.md text eol=lf
+motet/TEMPLATE_DIGESTS.json text eol=lf
+motet/legacy/** text eol=lf

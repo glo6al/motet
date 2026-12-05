@@ -24,6 +24,10 @@ class InstructionFixture(unittest.TestCase):
         self.plain = instructions.BUILTIN_PLAIN_ENGLISH
         self.officer = instructions.BUILTIN_OFFICER_SYSTEM[len(self.plain):]
         self.write_core()
+        (self.root / 'TEMPLATE_DIGESTS.json').write_text(json.dumps({
+            'schema': 1, 'release': 'fictional', 'current': {},
+            'shipped': {n: ['0' * 64] for n in ['INSTRUCTIONS.md', 'VOCABULARY.md',
+                        *['skills/' + k + '.md' for k in instructions._SKILL_FILES]]}}))
         self.patcher = patch.object(instructions, '_OFFICER_DIR', self.root)
         self.patcher.start()
 
@@ -84,6 +88,7 @@ class CoreInstructionsTests(InstructionFixture):
         self.assert_fallback()
         path.unlink()
         (self.root / 'VOCABULARY.md').unlink()
+        (self.root / 'TEMPLATE_DIGESTS.json').unlink()
         self.root.rmdir()
         self.root.symlink_to(target.parent, target_is_directory=True)
         self.assert_fallback()
@@ -193,7 +198,7 @@ class SkillInstructionsTests(InstructionFixture):
         real = Path(instructions.__file__).resolve().parents[1] / 'motet'
         with patch.object(instructions, '_OFFICER_DIR', real):
             bundle = instructions.load_instructions()
-        live = (real / 'VOCABULARY.md').read_text(encoding='utf-8') + (real / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
+        live = (real / 'VOCABULARY.md').read_text(encoding='utf-8') + (real / 'legacy' / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
         self.assertEqual(bundle.system, live + instructions.CORE_AUTHORITY)
         templates = ['SOUL.md', 'RULES.md', 'IDENTITY.md', 'VOCABULARY.next.md', 'ASKING_MOTET.md']
         templates += ['skills/' + name + '.md' for name in (
@@ -253,7 +258,7 @@ class SkillInstructionsTests(InstructionFixture):
 
     def test_messaging_paragraph_is_identical_in_all_three_sources(self):
         """The shipped core file and both built-in copies keep the same messaging rules and guards."""
-        shipped = (Path(__file__).resolve().parents[1] / 'motet' / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
+        shipped = (Path(__file__).resolve().parents[1] / 'motet' / 'legacy' / 'INSTRUCTIONS.md').read_text(encoding='utf-8')
         start = 'Explicit requests to ask an agent are handled separately'
         end = 'subject to availability and delivery checks.'
         def paragraph(text):

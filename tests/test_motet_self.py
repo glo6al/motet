@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Motet's self folder and its version history, against a temporary home only. Fictional file text."""
-import ast
+"""Self publication and consent against fictional releases and temporary homes."""
+import copy
+import json
 import os
 from pathlib import Path
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,454 +12,374 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-import motet_self
+import motet_self as writer
 import motet_self_history as history
-import private_storage
+import private_storage as storage
 
-FILES = {
-    'SOUL.md': '## You are becoming someone.\n\nDefer to the owner.\n',
-    'RULES.md': '## These are your rules.\n\n- Only the owner changes these rules.\n',
-    'IDENTITY.md': '## You are Motet.\n',
-    'VOCABULARY.md': '## How you speak\n\nShort sentences.\n',
-    'ASKING_MOTET.md': '**Asking Motet**\n\nAsk once.\n',
-    'skills/kick-off.md': '**Name:** Kick off a goal\n\n1. Hand it to Ada.\n',
-}
-POSIX = os.name != 'nt'
+FILES = {'SOUL.md': 'Fictional soul.\n', 'RULES.md': 'Fictional rules.\n',
+         'IDENTITY.md': 'Fictional identity.\n', 'VOCABULARY.md': 'Fictional vocabulary.\n',
+         'ASKING_MOTET.md': 'Fictional help.\n',
+         'skills/shift-report.md': 'Name: Shift report\nUse when: A fictional update is wanted.\nTools: room_snapshot\n\nRead the stage.\n'}
+BUILT = 'Fictional built powers.\nActive cards: shift-report\n'
 
 
-class SelfFolderTests(unittest.TestCase):
+class WriterTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        base = Path(os.path.realpath(self.tmp.name))
-        self.home = str(base / 'home')
-        os.mkdir(self.home)
-        self.source = base / 'prepared'
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(os.path.realpath(self.temp.name))
+        self.home = self.directory / 'home'; self.home.mkdir()
+        self.release = self.directory / 'release'; self.source = self.release / 'motet'
         (self.source / 'skills').mkdir(parents=True)
-        for name, text in FILES.items():
-            (self.source / name).write_bytes(text.encode('utf-8'))   # bytes: no newline translation
-        self.root = Path(history.self_folder(self.home))
-        self.pending = self.root / '.history' / history.PENDING
+        self.files = dict(FILES)
+        self.catalog = {'schema': 1, 'release': 'fictional-1',
+                        'current': {n: history.sha256(t) for n, t in self.files.items()},
+                        'shipped': {n: [history.sha256(t)] for n, t in self.files.items()}}
+        self.write_release()
+        self.live = self.home / '.live-room'; self.root = self.live / 'motet-self'
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def write_release(self):
+        for name, text in self.files.items():
+            path = self.source / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(text.encode())
+        (self.source / 'BUILT.md').write_text(BUILT)
+        (self.source / 'TEMPLATE_DIGESTS.json').write_text(json.dumps(self.catalog))
+
+    def plan(self, operation='install', args=None):
+        return writer.preview(operation, args if args is not None else {'source': str(self.source)},
+                              home=str(self.home), release_root=str(self.release))
+
+    def confirm(self, plan):
+        return writer.confirm(plan.operation, plan.args, plan.id, home=str(self.home), release_root=str(self.release))
 
     def install(self):
-        return motet_self.init(str(self.source), home=self.home)
-
-    def versions(self, name):
-        return history.list_history(self.home, name)[name]
+        plan = self.plan(); self.assertEqual(plan.refusals, []); return self.confirm(plan)
 
     def edit(self, name, text):
-        # Rewrite in place, byte for byte, as an editor that keeps the file's permissions does.
-        with open(self.root / name, 'r+b') as f:
-            f.truncate(0)
-            f.write(text.encode('utf-8'))
+        (self.root / name).write_bytes(text.encode())
 
-    def history_bytes(self):
-        return {p: p.read_bytes() for p in (self.root / '.history').rglob('v*.json')}
+    def scan(self):
+        return writer.scan(home=str(self.home))
 
-    def text(self, name):
-        return (self.root / name).read_bytes().decode('utf-8')
+    def tree(self):
+        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob('*') if p.is_file()}
 
-    # -- init ---------------------------------------------------------------------------------------------------
+    def manifest(self, n):
+        return self.root / '.history' / 'manifests' / ('m%d.json' % n)
 
-    def test_init_installs_each_copy_as_version_one_and_refuses_an_existing_folder(self):
-        self.assertEqual(sorted(self.install()), sorted(FILES))
+    def activation(self):
+        return json.loads((self.live / writer.CHECKPOINT).read_bytes())
+
+    def refresh(self, name='RULES.md', text='Fictional refreshed rules.\n'):
+        self.files[name] = text; self.catalog['current'][name] = history.sha256(text)
+        self.catalog['shipped'].setdefault(name, []).append(history.sha256(text)); self.write_release()
+
+    def test_preview_is_read_only_and_id_is_canonical(self):
+        before = self.tree(); plan = self.plan(); self.assertEqual(self.tree(), before)
+        self.assertFalse(self.live.exists())
+        data = plan.to_dict(); claimed = data.pop('id'); data.pop('refusals')
+        self.assertEqual(claimed, history.digest(history.canonical(data)))
+        self.assertEqual(plan.id, self.plan().id)
+        data['roster'].clear(); self.assertTrue(plan.roster)
+
+    def test_fresh_install_publishes_private_tree_history_and_checkpoint(self):
+        result = self.install(); self.assertEqual(result.generation, 1); self.assertTrue(result.durable)
+        self.assertIsNone(result.previous_generation); self.assertEqual(result.previous_state, 'absent')
+        self.assertEqual(self.activation()['manifest_sha256'], history.digest(self.manifest(1).read_bytes()))
         for name, text in FILES.items():
-            self.assertEqual(self.text(name), text)
-            rows = self.versions(name)
-            self.assertEqual([(r['version'], r['author'], r['reason']) for r in rows], [(1, 'owner', 'installed by init')])
-        before = self.history_bytes()
-        with self.assertRaisesRegex(history.SelfError, 'already exists'):
-            self.install()
-        self.assertEqual(self.history_bytes(), before)
-        self.assertEqual(self.text('SOUL.md'), FILES['SOUL.md'])
-        self.assertEqual([p.name for p in self.root.parent.iterdir()], ['motet-self'], 'no half-built folder is left')
+            self.assertEqual((self.root / name).read_bytes(), text.encode())
+            records = history.load_history(str(self.root), name)
+            self.assertEqual(records[0][0]['version'], 1); self.assertEqual(records[0][0]['content'], text)
+        if os.name != 'nt':
+            for p in self.live.rglob('*'):
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o700 if p.is_dir() else 0o600)
 
-    def test_init_needs_every_core_file_and_refuses_the_repository_templates(self):
-        (self.source / 'RULES.md').unlink()
-        with self.assertRaisesRegex(history.SelfError, 'RULES.md'):
-            self.install()
-        self.assertFalse(self.root.exists())
-        (self.source / 'RULES.md').write_bytes(FILES['RULES.md'].encode('utf-8'))
-        for marker in motet_self.TEMPLATE_ONLY:
-            with self.subTest(marker=marker):
-                (self.source / marker).write_text('template\n', encoding='utf-8')
-                with self.assertRaisesRegex(history.SelfError, 'prepared copies'):
-                    self.install()
-                self.assertFalse(self.root.exists())
-                (self.source / marker).unlink()
-        with self.assertRaisesRegex(history.SelfError, 'INSTRUCTIONS.md'):
-            motet_self.init(str(ROOT / 'motet'), home=self.home)
-        self.assertFalse(self.root.exists())
+    def test_stale_id_is_refused_without_records_or_working_replacement(self):
+        self.install(); plan = self.plan(); self.edit('RULES.md', 'An unscanned fictional owner edit.\n')
+        before = self.tree()
+        with self.assertRaises(writer.PlanRefused) as error: self.confirm(plan)
+        self.assertTrue(any('RULES.md' in sentence for sentence in error.exception.refusals))
+        self.assertEqual(error.exception.refusals, tuple(error.exception.plan.refusals))
+        self.assertEqual(self.tree(), before)
 
-    def test_folder_and_files_are_private_from_the_start(self):
+    def test_modified_source_is_refused_before_comparing_working_copies(self):
+        (self.source / 'RULES.md').write_text('A fictional changed source.\n')
+        plan = self.plan(); self.assertTrue(any("isn't this release" in x for x in plan.refusals))
+        self.assertFalse(self.live.exists())
+
+    def test_older_source_matching_working_copies_is_still_refused(self):
+        self.install(); self.refresh(); (self.source / 'RULES.md').write_bytes(FILES['RULES.md'].encode())
+        self.assertTrue(self.plan().refusals)
+
+    def test_first_cutover_existing_home_requires_exact_working_and_latest(self):
+        self.install(); (self.live / writer.CHECKPOINT).unlink(); self.manifest(1).unlink()
+        self.edit('RULES.md', 'Fictional owner version.\n'); self.scan()
+        plan = self.plan(); self.assertTrue(any('RULES.md differs' in x for x in plan.refusals))
+
+    def test_scanning_does_not_change_manifests_or_checkpoint(self):
+        self.install(); checkpoint = (self.live / writer.CHECKPOINT).read_bytes(); manifest = self.manifest(1).read_bytes()
+        self.edit('RULES.md', 'Fictional owner edit.\n')
+        self.assertIn(('RULES.md', 'recorded v2'), self.scan())
+        self.assertEqual(self.manifest(1).read_bytes(), manifest)
+        self.assertEqual((self.live / writer.CHECKPOINT).read_bytes(), checkpoint)
+        self.assertFalse(self.manifest(2).exists())
+
+    def test_named_activation_changes_only_named_entry(self):
+        self.install(); self.edit('IDENTITY.md', 'An edited fictional identity.\n'); self.scan()
+        plan = self.plan('activate', {'changes': {'IDENTITY.md': 2}})
+        self.assertEqual([x['name'] for x in plan.changes], ['IDENTITY.md']); self.assertEqual(plan.refusals, [])
+        result = self.confirm(plan); self.assertEqual(result.previous_generation, 1)
+        manifest = json.loads(self.manifest(2).read_bytes())
+        self.assertEqual(next(x for x in manifest['roster'] if x['name'] == 'RULES.md')['sha256'], history.sha256(FILES['RULES.md']))
+
+    def test_named_activation_after_refresh_keeps_refreshed_unnamed_text(self):
+        self.install(); self.refresh(); self.confirm(self.plan())
+        self.edit('IDENTITY.md', 'Fictional identity after refresh.\n'); self.scan()
+        plan = self.plan('activate', {'changes': {'IDENTITY.md': 2}})
+        self.assertEqual([x['name'] for x in plan.changes], ['IDENTITY.md'])
+        self.confirm(plan)
+        data = json.loads(self.manifest(3).read_bytes())
+        self.assertEqual(next(x for x in data['roster'] if x['name'] == 'RULES.md')['sha256'], self.catalog['current']['RULES.md'])
+        self.assertEqual((self.root / 'RULES.md').read_text(), FILES['RULES.md'])
+
+    def test_scanned_owner_edit_blocks_refresh_even_when_active_is_template(self):
+        self.install(); self.edit('RULES.md', 'Fictional scanned custom rules.\n'); self.scan(); self.refresh()
+        self.assertTrue(any('RULES.md holds an owner edit' in x for x in self.plan().refusals))
+
+    def test_activate_refuses_empty_outside_missing_version_and_unscanned(self):
         self.install()
-        for path in [self.root.parent, self.root, *self.root.rglob('*')]:
-            with self.subTest(path=path.name):
-                private_storage.check_private(str(path), directory=path.is_dir(), single_link=not path.is_dir())
-                if POSIX:
-                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
+        for changes in ({}, {'skills/new.md': 1}, {'RULES.md': 99}):
+            with self.subTest(changes=changes): self.assertTrue(self.plan('activate', {'changes': changes}).refusals)
+        self.edit('RULES.md', 'Fictional unscanned rules.\n')
+        self.assertTrue(any('unscanned' in x for x in self.plan('activate', {'changes': {'RULES.md': 1}}).refusals))
 
-    @unittest.skipUnless(POSIX, 'POSIX modes')
-    def test_a_folder_or_file_that_is_not_private_is_refused_not_repaired(self):
-        live = Path(self.home) / '.live-room'
-        live.mkdir()
-        live.chmod(0o755)
-        with self.assertRaisesRegex(history.SelfError, 'not a private folder'):
-            self.install()
-        self.assertFalse(self.root.exists())
-        live.chmod(0o700)
-        self.install()
-        (self.root / 'SOUL.md').chmod(0o644)
-        with self.assertRaises(history.SelfError):
-            motet_self.scan(self.home)
-        self.assertEqual(stat.S_IMODE((self.root / 'SOUL.md').stat().st_mode), 0o644)
-        (self.root / 'SOUL.md').chmod(0o600)
-        (self.root / 'SOUL.md').unlink()
-        os.symlink(self.source / 'SOUL.md', self.root / 'SOUL.md')
-        with self.assertRaises(history.SelfError):
-            motet_self.scan(self.home)
+    def test_missing_working_file_stays_missing_after_refresh_and_repair(self):
+        self.install(); (self.root / 'RULES.md').unlink(); self.confirm(self.plan())
+        self.assertFalse((self.root / 'RULES.md').exists())
+        self.confirm(self.plan('repair', {'to': 1})); self.assertFalse((self.root / 'RULES.md').exists())
 
-    # -- scan, save, restore --------------------------------------------------------------------------------------
+    def test_repair_ignores_pending_and_damaged_latest_history(self):
+        self.install(); pending = self.root / '.history' / history.PENDING
+        fd = storage.create_private_file(str(pending)); os.write(fd, b'broken'); os.close(fd)
+        (self.root / '.history' / 'RULES.md' / history.LATEST).write_bytes(b'broken')
+        self.assertTrue(any('scan first' in x for x in self.plan().refusals))
+        plan = self.plan('repair', {'to': 1}); self.assertEqual(plan.refusals, [])
+        self.assertEqual(self.confirm(plan).generation, 2); self.assertEqual(pending.read_bytes(), b'broken')
 
-    def test_scan_records_a_direct_edit_once_and_finds_a_new_skill(self):
-        self.install()
-        self.edit('SOUL.md', FILES['SOUL.md'] + '\n- Be brief.\n')
-        statuses = dict(motet_self.scan(self.home))
-        self.assertEqual(statuses['SOUL.md'], 'recorded v2')
-        self.assertEqual(statuses['RULES.md'], 'unchanged')
-        rows = self.versions('SOUL.md')
-        self.assertEqual((rows[-1]['author'], rows[-1]['reason']), ('owner', 'edited directly by the owner'))
-        self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'unchanged')
-        fd = private_storage.create_private_file(str(self.root / 'skills' / 'review-loop.md'))
-        os.write(fd, b'**Name:** Review loop\n')
-        os.close(fd)
-        self.assertEqual(dict(motet_self.scan(self.home))['skills/review-loop.md'], 'new v1')
+    def test_repair_accepts_malformed_plain_checkpoint_but_binds_its_bytes(self):
+        self.install(); cp = self.live / writer.CHECKPOINT; cp.write_bytes(b'broken')
+        plan = self.plan('repair', {'to': 1})
+        self.assertEqual(plan.base_checkpoint, {'kind': 'file', 'sha256': history.digest(b'broken')})
+        result = self.confirm(plan); self.assertEqual(result.previous_state, 'unreadable')
+        self.assertIsNone(result.previous_generation)
 
-    @unittest.skipUnless(POSIX, 'POSIX modes')
-    def test_scan_checks_every_file_before_recording_any(self):
-        self.install()
-        self.edit('SOUL.md', 'edited\n')
-        self.edit('VOCABULARY.md', 'edited too\n')
-        (self.root / 'VOCABULARY.md').chmod(0o644)
-        before = self.history_bytes()
-        with self.assertRaises(history.SelfError):
-            motet_self.scan(self.home)
-        self.assertEqual(self.history_bytes(), before, 'a refusal records nothing')
-        (self.root / 'VOCABULARY.md').chmod(0o600)
-        self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'recorded v2')
+    def test_plan_id_changes_when_checkpoint_bytes_change(self):
+        self.install(); plan = self.plan('repair', {'to': 1}); (self.live / writer.CHECKPOINT).write_bytes(b'broken')
+        with self.assertRaisesRegex(history.SelfError, 'preview changed'): self.confirm(plan)
+        self.assertFalse(self.manifest(2).exists())
 
-    def test_restore_round_trips_and_keeps_an_unrecorded_edit_first(self):
-        self.install()
-        motet_self.save('RULES.md', 'second\n', 'owner', 'tightened a rule', home=self.home)
-        self.edit('RULES.md', 'third, typed by hand\n')
-        self.assertEqual(motet_self.restore('RULES.md', 1, home=self.home), 4)
-        self.assertEqual(self.text('RULES.md'), FILES['RULES.md'])
-        rows = self.versions('RULES.md')
-        self.assertEqual([r['reason'] for r in rows],
-                         ['installed by init', 'tightened a rule', 'edited directly by the owner', 'restored from v1'])
-        root = str(self.root)
-        self.assertEqual(history.read_version(root, 'RULES.md', 3)['content'], 'third, typed by hand\n')
-        self.assertEqual(history.read_version(root, 'RULES.md', 4)['content'], FILES['RULES.md'])
-        motet_self.restore('RULES.md', 3, home=self.home)
-        self.assertEqual(self.text('RULES.md'), 'third, typed by hand\n')
-        with self.assertRaisesRegex(history.SelfError, 'no version 9'):
-            motet_self.restore('RULES.md', 9, home=self.home)
+    def test_orphan_first_manifest_requires_exact_repair_sequence(self):
+        original = storage.replace_child
+        def stop(parent, name, target, final):
+            if final == writer.CHECKPOINT: raise OSError('fictional interrupted checkpoint')
+            return original(parent, name, target, final)
+        plan = self.plan()
+        with patch.object(storage, 'replace_child', stop):
+            with self.assertRaisesRegex(history.SelfError, 'repair --to 1'): self.confirm(plan)
+        self.assertTrue(self.manifest(1).exists()); self.assertFalse((self.live / writer.CHECKPOINT).exists())
+        self.assertIn(writer.ORPHAN, self.plan().refusals)
+        repair = self.plan('repair', {'to': 1}); self.assertEqual(repair.refusals, [])
+        self.assertEqual(self.confirm(repair).generation, 2)
 
-    def test_crlf_and_lf_round_trip_byte_for_byte(self):
-        crlf = '## Rules\r\n\r\n- Ask the owner first.\r\n'
-        (self.source / 'RULES.md').write_bytes(crlf.encode('utf-8'))
-        self.install()
-        root = str(self.root)
-        self.assertEqual((self.root / 'RULES.md').read_bytes(), crlf.encode('utf-8'))
-        self.assertEqual((self.root / 'SOUL.md').read_bytes(), FILES['SOUL.md'].encode('utf-8'))
-        self.assertEqual(history.read_version(root, 'RULES.md', 1)['content'], crlf)
-        # A save keeps whichever line endings it is given.
-        mixed = 'lf line\ncrlf line\r\nlone cr\rend'
-        motet_self.save('RULES.md', mixed, 'owner', 'mixed endings', home=self.home)
-        self.assertEqual((self.root / 'RULES.md').read_bytes(), mixed.encode('utf-8'))
-        self.assertEqual(history.read_version(root, 'RULES.md', 2)['content'], mixed)
-        # An editor that saves with CRLF is a genuine edit, recorded as it is.
-        self.edit('SOUL.md', FILES['SOUL.md'].replace('\n', '\r\n'))
-        self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'recorded v2')
-        self.assertEqual(history.read_version(root, 'SOUL.md', 2)['content'], FILES['SOUL.md'].replace('\n', '\r\n'))
-        # Restores reproduce the recorded bytes exactly, in both directions.
-        motet_self.restore('SOUL.md', 1, home=self.home)
-        self.assertEqual((self.root / 'SOUL.md').read_bytes(), FILES['SOUL.md'].encode('utf-8'))
-        motet_self.restore('SOUL.md', 2, home=self.home)
-        self.assertEqual((self.root / 'SOUL.md').read_bytes(), FILES['SOUL.md'].replace('\n', '\r\n').encode('utf-8'))
-        motet_self.restore('RULES.md', 1, home=self.home)
-        self.assertEqual((self.root / 'RULES.md').read_bytes(), crlf.encode('utf-8'))
-        self.assertEqual(history.read_version(root, 'RULES.md', 3)['content'], crlf)
-        self.assertEqual(dict(motet_self.scan(self.home))['RULES.md'], 'unchanged')
-        self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'unchanged')
-        # Version records and the latest marker are written byte for byte too.
-        for path in (self.root / '.history').rglob('*.json'):
-            with self.subTest(record=path.name):
-                self.assertNotIn(b'\r\n', path.read_bytes().replace(b'\\r\\n', b''))
+    def test_rerun_refresh_uses_integrity_base_despite_a_newer_orphan(self):
+        self.install(); self.refresh(); original = storage.replace_child
+        def stop(parent, name, target, final):
+            if final == writer.CHECKPOINT: raise OSError('fictional interrupted checkpoint')
+            return original(parent, name, target, final)
+        with patch.object(storage, 'replace_child', stop):
+            with self.assertRaises(history.SelfError): self.confirm(self.plan())
+        self.assertEqual(self.activation()['generation'], 1); self.assertTrue(self.manifest(2).exists())
+        rerun = self.plan(); self.assertEqual(rerun.refusals, []); self.assertEqual(rerun.highest_manifest, 2)
+        self.assertEqual(self.confirm(rerun).generation, 3)
 
-    def test_names_and_versions_are_strict(self):
-        self.install()
-        for name in ('../outside.md', 'skills/../SOUL.md', 'notes.md', '/etc/passwd', 'skills/Bad.md',
-                     'skills/con.md', 'skills/nul.md', 'skills/com1.md', 'skills/lpt9.md', 'skills/aux.md'):
-            with self.subTest(name=name), self.assertRaises(history.SelfError):
-                motet_self.save(name, 'x', 'owner', 'no', home=self.home)
-        self.assertTrue(history.skill_name('console.md'))
-        self.assertEqual([history.parse_version(v) for v in ('3', 'v3', 'V12')], [3, 3, 12])
-        for value in ('٣', '²', 'v', '0', '-1', '3.0', 'v1234567', ' 3'):
-            with self.subTest(value=value), self.assertRaises(history.SelfError):
-                history.parse_version(value)
+    def test_final_flush_failure_returns_durability_unknown_only_after_rename(self):
+        original_sync, original_replace = storage.NoLinkFolder.sync, storage.replace_child
+        renamed = [False]
+        def replace(*args):
+            result = original_replace(*args)
+            if args[-1] == writer.CHECKPOINT: renamed[0] = True
+            return result
+        def sync(folder):
+            if renamed[0]: raise OSError('fictional final flush failure')
+            return original_sync(folder)
+        plan = self.plan()
+        with patch.object(storage, 'replace_child', replace), patch.object(storage.NoLinkFolder, 'sync', sync):
+            result = self.confirm(plan)
+        self.assertFalse(result.durable); self.assertEqual(self.activation()['generation'], result.generation)
 
-    # -- append-only history and its chain ----------------------------------------------------------------------
-
-    def test_history_is_append_only(self):
-        self.install()
-        before = self.history_bytes()
-        motet_self.save('SOUL.md', 'v2\n', 'owner', 'a change', home=self.home)
-        motet_self.restore('SOUL.md', 1, home=self.home)
-        self.edit('IDENTITY.md', 'edited\n')
-        motet_self.scan(self.home)
-        after = self.history_bytes()
-        for path, data in before.items():
-            self.assertEqual(after[path], data)
-        self.assertEqual([r['version'] for r in self.versions('SOUL.md')], [1, 2, 3])
-        with self.assertRaisesRegex(history.SelfError, 'never rewritten'):
-            motet_self._write(str(self.root / '.history' / 'SOUL.md'), 'v000001.json', b'{}', new=True)
-        self.assertEqual(self.history_bytes(), after)
-
-    def test_a_missing_or_changed_record_is_refused(self):
-        self.install()
-        motet_self.save('SOUL.md', 'v2\n', 'owner', 'a change', home=self.home)
-        motet_self.save('SOUL.md', 'v3\n', 'owner', 'another', home=self.home)
-        folder = self.root / '.history' / 'SOUL.md'
-        newest = (folder / 'v000003.json').read_bytes()
-        (folder / 'v000003.json').unlink()
-        for attempt in (lambda: motet_self.save('SOUL.md', 'v4\n', 'owner', 'x', home=self.home),
-                        lambda: motet_self.scan(self.home),
-                        lambda: history.list_history(self.home, 'SOUL.md'),
-                        lambda: motet_self.restore('SOUL.md', 1, home=self.home)):
-            with self.subTest(attempt=attempt), self.assertRaisesRegex(history.SelfError, 'does not match'):
-                attempt()
-        self.assertEqual(self.text('SOUL.md'), 'v3\n')
-        self.assertFalse((folder / 'v000003.json').exists(), 'nothing was rebuilt behind the owner')
-        fd = private_storage.create_private_file(str(folder / 'v000003.json'))
-        os.write(fd, newest)
-        os.close(fd)
-        self.assertEqual(len(self.versions('SOUL.md')), 3)
-        # A middle record changed by hand breaks the chain even when it still parses.
-        middle = folder / 'v000002.json'
-        changed = middle.read_bytes().replace(b'a change', b'b change')
-        middle.unlink()
-        fd = private_storage.create_private_file(str(middle))
-        os.write(fd, changed)
-        os.close(fd)
-        with self.assertRaisesRegex(history.SelfError, 'does not match'):
-            history.list_history(self.home, 'SOUL.md')
-        (self.root / '.history' / 'IDENTITY.md' / 'latest.json').unlink()
-        with self.assertRaisesRegex(history.SelfError, 'does not match'):
-            history.list_history(self.home, 'IDENTITY.md')
-
-    # -- interrupted saves ----------------------------------------------------------------------------------------
-
-    def interrupted(self, fail_on):
-        """Run a save whose fail_on-th file write (1 pending, 2 working file, 3 record, 4 latest marker) stops it."""
-        real, calls = motet_self._write, []
-
-        def write(*args, **kwargs):
-            calls.append(args[1])
-            if len(calls) == fail_on:
-                raise KeyboardInterrupt('stopped here')
-            return real(*args, **kwargs)
-
-        with patch.object(motet_self, '_write', write), self.assertRaises(KeyboardInterrupt):
-            motet_self.save('SOUL.md', 'new text\n', 'owner', 'a careful change', home=self.home)
-        shape = [c if c in (history.PENDING, 'SOUL.md', history.LATEST) else 'record' for c in calls]
-        self.assertEqual(shape, [history.PENDING, 'SOUL.md', 'record', history.LATEST][:fail_on])
-
-    def test_a_save_stopped_before_it_happens_leaves_the_previous_version_intact(self):
-        for fail_on in (1, 2):
-            with self.subTest(fail_on=fail_on):
-                self.tearDown()
-                self.setUp()
-                self.install()
-                before = self.history_bytes()
-                self.interrupted(fail_on)
-                self.assertEqual(self.pending.exists(), fail_on == 2)
-                self.assertEqual(self.text('SOUL.md'), FILES['SOUL.md'])
-                self.assertEqual(self.history_bytes(), before)
-                self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'unchanged')
-                self.assertFalse(self.pending.exists())
-                self.assertEqual(len(self.versions('SOUL.md')), 1)
-                self.assertEqual([p.name for p in self.root.rglob('.tmp-*')], [])
-
-    def test_a_save_stopped_after_it_happens_is_finished_by_the_next_change(self):
-        for fail_on in (3, 4):
-            with self.subTest(fail_on=fail_on):
-                self.tearDown()
-                self.setUp()
-                self.install()
-                self.interrupted(fail_on)
-                self.assertTrue(self.pending.exists())
-                self.assertEqual(self.text('SOUL.md'), 'new text\n')
-                with self.assertRaisesRegex(history.SelfError, 'pending'):
-                    history.list_history(self.home, 'SOUL.md')
-                self.assertEqual(dict(motet_self.scan(self.home))['SOUL.md'], 'unchanged')
-                rows = self.versions('SOUL.md')
-                self.assertEqual([(r['version'], r['reason']) for r in rows],
-                                 [(1, 'installed by init'), (2, 'a careful change')])
-
-    def test_a_save_whose_last_cleanup_fails_still_reports_success(self):
-        self.install()
-        real = os.unlink
-
-        def unlink(path, *args, **kwargs):
-            if os.path.basename(path) == history.PENDING:
-                raise PermissionError('held by another program')
-            return real(path, *args, **kwargs)
-
-        with patch.object(motet_self.os, 'unlink', unlink):
-            self.assertEqual(motet_self.save('SOUL.md', 'saved\n', 'owner', 'a change', home=self.home), 2)
-        self.assertTrue(self.pending.exists())
-        motet_self.settle(self.home)
-        self.assertFalse(self.pending.exists())
-        self.assertEqual([r['version'] for r in self.versions('SOUL.md')], [1, 2])
-        self.assertEqual(self.text('SOUL.md'), 'saved\n')
-
-    def test_a_failed_rename_leaves_the_working_file_and_no_temporary_file(self):
-        self.install()
-        real = os.replace
-
-        def replace(source, target):
-            if os.path.basename(target) == 'SOUL.md':
-                raise OSError('disk full')
-            return real(source, target)
-
-        with patch.object(motet_self.os, 'replace', replace), self.assertRaises(OSError):
-            motet_self.save('SOUL.md', 'new text\n', 'owner', 'a change', home=self.home)
-        self.assertEqual(self.text('SOUL.md'), FILES['SOUL.md'])
-        self.assertEqual([p.name for p in self.root.rglob('.tmp-*')], [])
-        motet_self.scan(self.home)
-        self.assertEqual(len(self.versions('SOUL.md')), 1)
-
-    def test_an_odd_pending_file_is_refused_not_removed(self):
-        self.install()
-        self.pending.mkdir()
-        with self.assertRaisesRegex(history.SelfError, 'folder sits where'):
-            motet_self.scan(self.home)
-        self.assertTrue(self.pending.is_dir())
-        self.pending.rmdir()
-        if POSIX:
-            outside = Path(self.tmp.name) / 'elsewhere.json'
-            outside.write_text('{}')
-            os.symlink(outside, self.pending)
-            with self.assertRaisesRegex(history.SelfError, 'link or not private'):
-                motet_self.scan(self.home)
-            self.assertTrue(self.pending.is_symlink())
-            self.pending.unlink()
-        fd = private_storage.create_private_file(str(self.pending))
-        os.write(fd, b'not a record')
-        os.close(fd)
-        with self.assertRaisesRegex(history.SelfError, 'damaged.*aside by hand'):
-            motet_self.scan(self.home)
-        with self.assertRaisesRegex(history.SelfError, 'pending.*aside by hand'):
-            history.list_history(self.home)
-        self.assertTrue(self.pending.exists())
-
-    def test_a_pending_record_left_in_the_same_run_is_named_plainly(self):
-        self.install()
-        self.edit('SOUL.md', 'one\n')
-        self.edit('VOCABULARY.md', 'two\n')
-        real = os.unlink
-
-        def unlink(path, *args, **kwargs):
-            if os.path.basename(path) == history.PENDING:
-                raise PermissionError('held by another program')
-            return real(path, *args, **kwargs)
-
-        with patch.object(motet_self.os, 'unlink', unlink):
-            with self.assertRaisesRegex(history.SelfError, 'could not be cleared.*Recorded before it stopped: SOUL.md'):
-                motet_self.scan(self.home)
-        statuses = dict(motet_self.scan(self.home))
-        self.assertEqual((statuses['SOUL.md'], statuses['VOCABULARY.md']), ('unchanged', 'recorded v2'))
-        self.assertEqual([r['version'] for r in self.versions('SOUL.md')], [1, 2])
-
-    def test_one_change_at_a_time_across_processes(self):
-        self.install()
-        holder = subprocess.Popen(
-            [sys.executable, '-c',
-             'import sys; sys.path.insert(0, sys.argv[1]); import private_storage as p\n'
-             'fd = p.open_lock_file(sys.argv[2]); assert p.try_lock(fd); print("held", flush=True); sys.stdin.read()',
-             str(ROOT / 'src'), str(self.root / '.history' / motet_self.LOCK)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def test_lock_is_exclusive_before_any_publication(self):
+        self.install(); fd = storage.open_lock_file(str(self.live / writer.LOCK))
         try:
-            self.assertEqual(holder.stdout.readline().strip(), 'held')
-            with self.assertRaisesRegex(history.SelfError, 'in progress'):
-                motet_self.save('SOUL.md', 'x\n', 'owner', 'a change', home=self.home)
-        finally:
-            holder.stdin.close()
-            holder.wait(timeout=30)
-            holder.stdout.close()
-        self.assertEqual(self.text('SOUL.md'), FILES['SOUL.md'])
-        self.assertEqual(motet_self.save('SOUL.md', 'x\n', 'owner', 'a change', home=self.home), 2)
+            self.assertTrue(storage.try_lock(fd)); before = self.tree()
+            with self.assertRaisesRegex(history.SelfError, 'Another self-file command'): self.confirm(self.plan())
+            self.assertEqual(self.tree(), before)
+        finally: storage.close_lock(fd)
 
-    # -- no write path for the server -----------------------------------------------------------------------------
+    def test_old_history_lock_is_also_respected(self):
+        self.install(); fd = storage.open_lock_file(str(self.root / '.history' / '.lock'))
+        try:
+            self.assertTrue(storage.try_lock(fd))
+            with self.assertRaisesRegex(history.SelfError, 'Another self-file command'): self.scan()
+        finally: storage.close_lock(fd)
 
-    def test_server_side_reading_has_no_write_path(self):
-        tree = ast.parse((ROOT / 'src' / 'motet_self_history.py').read_text(encoding='utf-8'))
-        modules = {n.func.value.id + '.' + n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call)
-                   and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
-                   and n.func.value.id in ('os', 'shutil', 'private_storage')}
-        self.assertLessEqual(modules, {'os.read', 'os.close', 'os.listdir', 'private_storage.check_private',
-                                       'private_storage.open_private_file'})
-        called = {getattr(n.func, 'attr', getattr(n.func, 'id', None)) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-        for name in ('open', 'write', 'write_text', 'write_bytes', 'rename', 'unlink', 'mkdir'):
-            self.assertNotIn(name, called)
-        for path in (ROOT / 'src').rglob('*.py'):
-            if path.name == 'motet_self.py':
-                continue
-            with self.subTest(module=str(path.relative_to(ROOT))):
-                tree = ast.parse(path.read_text(encoding='utf-8'))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        self.assertNotIn('motet_self', [a.name.split('.')[0] for a in node.names])
-                    elif isinstance(node, ast.ImportFrom):
-                        self.assertNotEqual((node.module or '').split('.')[0], 'motet_self')
-                    elif isinstance(node, ast.Call):
-                        func = getattr(node.func, 'attr', getattr(node.func, 'id', None))
-                        if func in ('import_module', '__import__', 'spec_from_file_location', 'run_path'):
-                            literals = [a.value for a in ast.walk(node) if isinstance(a, ast.Constant)
-                                        and isinstance(a.value, str)]
-                            self.assertFalse([v for v in literals if 'motet_self' in v and 'motet_self_history' not in v])
+    def test_crashed_staging_is_cleaned_under_lock_then_fresh_install_succeeds(self):
+        original = storage.publish_no_replace
+        def stop(source, temporary, target, final):
+            if final == 'motet-self': raise OSError('fictional crash before fresh-tree publication')
+            return original(source, temporary, target, final)
+        with patch.object(storage, 'publish_no_replace', stop):
+            with self.assertRaises(history.SelfError): self.confirm(self.plan())
+        self.assertFalse(self.root.exists()); self.assertTrue(list(self.live.glob('.motet-self-install-*')))
+        self.assertEqual(self.install().generation, 1); self.assertFalse(list(self.live.glob('.motet-self-install-*')))
+
+    def test_new_card_refresh_is_added_and_custom_copy_refuses(self):
+        self.install(); name = 'skills/watch-rule.md'; text = FILES['skills/shift-report.md'].replace('Shift report', 'Watch rule')
+        self.refresh(name, text)
+        plan = self.plan(); self.assertEqual(next(x for x in plan.changes if x['name'] == name)['kind'], 'added')
+        self.confirm(plan); self.assertFalse((self.root / name).exists())
+        fd = storage.create_private_file(str(self.root / name)); os.close(fd)
+        self.edit(name, 'Name: Custom rule\nUse when: A custom rule.\nTools: room_snapshot\n\nFictional custom method.\n')
+        self.scan(); self.assertTrue(any(name in x for x in self.plan().refusals))
+
+    def test_refusal_validation_always_has_the_fixed_shape(self):
+        plan = self.plan('activate', {'changes': {}})
+        self.assertFalse(plan.validation['ok']); self.assertEqual(set(plan.validation), {'ok','platform','codex','claude','api','cards'})
+        self.assertIsNone(plan.validation['codex']['developer_arg_bytes'])
+
+    def test_refresh_refuses_serialized_sealed_text_larger_than_reader_limit(self):
+        self.install(); self.refresh('ASKING_MOTET.md', '\x01' * (history.MAX_RECORD_BYTES // 6))
+        plan = self.plan()
+        self.assertTrue(any('ASKING_MOTET.md exceeds the sealed-record' in x for x in plan.refusals))
+        with self.assertRaises(writer.PlanRefused): self.confirm(plan)
+        self.assertEqual(self.activation()['generation'], 1)
+
+    def test_removed_working_write_apis_are_not_available(self):
+        for name in ('init', 'save', 'restore'):
+            self.assertFalse(hasattr(writer, name))
+
+    def test_aliases_normalize_and_bool_versions_are_refused(self):
         self.install()
-        listed = history.list_history(self.home)
-        self.assertEqual(list(listed)[:5], list(history.CORE_FILES))
-        self.assertNotIn('content', listed['SOUL.md'][0])
+        args = {'changes': {'skills\\shift-report.md': 'V1'}}
+        self.assertEqual(self.plan('activate', args).args, {'changes': {'skills/shift-report.md': 1}})
+        with self.assertRaises(history.SelfError): self.plan('activate', {'changes': {'RULES.md': True}})
 
-    def test_owner_command_against_a_temporary_home(self):
-        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
-        script = str(ROOT / 'scripts' / 'motet_self.py')
+    def test_scan_recovers_version_published_before_latest_replacement(self):
+        self.install(); self.edit('RULES.md', 'Fictional scan crash text.\n')
+        original = storage.replace_child
+        def stop(*args):
+            if args[-1] == history.LATEST: raise OSError('fictional marker crash')
+            return original(*args)
+        with patch.object(storage, 'replace_child', stop):
+            with self.assertRaises(history.SelfError): self.scan()
+        self.assertTrue((self.root / '.history' / history.PENDING).exists())
+        self.scan(); records = history.load_history(str(self.root), 'RULES.md')
+        self.assertEqual(len(records), 2); self.assertEqual(records[-1][0]['content'], 'Fictional scan crash text.\n')
+        self.assertFalse((self.root / '.history' / history.PENDING).exists())
 
-        def run(*args):
-            return subprocess.run([sys.executable, script, *args], env=env, capture_output=True, text=True, timeout=60)
+    def test_scan_recovers_pending_record_before_version_publication(self):
+        self.install(); self.edit('RULES.md', 'Fictional pending scan text.\n')
+        original = storage.publish_no_replace
+        def stop(*args):
+            if args[-1] == 'v000002.json': raise OSError('fictional version crash')
+            return original(*args)
+        with patch.object(storage, 'publish_no_replace', stop):
+            with self.assertRaises(history.SelfError): self.scan()
+        self.scan(); self.assertEqual(len(history.load_history(str(self.root), 'RULES.md')), 2)
 
-        self.assertEqual(run('init', '--from', str(ROOT / 'motet')).returncode, 1)
-        done = run('init', '--from', str(self.source))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn('each as version 1', done.stdout)
-        self.assertEqual(run('init', '--from', str(self.source)).returncode, 1)
-        self.edit('SOUL.md', 'by hand\n')
-        self.assertIn('recorded v2', run('scan').stdout)
-        self.assertIn('Restored SOUL.md from v1 as v3.', run('restore', 'SOUL.md', 'v1').stdout)
-        self.assertIn('restored from v1', run('history', 'SOUL.md').stdout)
-        shown = subprocess.run([sys.executable, script, 'show', 'SOUL.md', '2'], env=env, capture_output=True, timeout=60)
-        self.assertEqual(shown.stdout, b'by hand\n')
-        self.assertEqual(run('show', 'notes.md', '1').returncode, 1)
-        self.interrupted(4)
-        listing = run('history', 'SOUL.md')
-        self.assertEqual(listing.returncode, 0, listing.stderr)
-        self.assertIn('a careful change', listing.stdout, 'history settles a pending change first')
+    def test_scan_checks_all_working_inputs_before_recording_any(self):
+        self.install(); self.edit('IDENTITY.md', 'Fictional valid edit.\n')
+        (self.root / 'RULES.md').write_bytes(b'fictional\x00invalid')
+        before = {p: p.read_bytes() for p in (self.root / '.history').rglob('v*.json')}
+        with self.assertRaises(history.SelfError): self.scan()
+        self.assertEqual({p: p.read_bytes() for p in (self.root / '.history').rglob('v*.json')}, before)
+
+    def test_repair_does_not_parse_working_owner_text(self):
+        self.install(); (self.root / 'RULES.md').write_bytes(b'fictional\x00invalid')
+        plan = self.plan('repair', {'to': 1}); self.assertEqual(plan.refusals, [])
+        self.assertEqual(self.confirm(plan).generation, 2)
+        self.assertEqual((self.root / 'RULES.md').read_bytes(), b'fictional\x00invalid')
+
+    def test_checkpoint_name_missing_manifest_can_be_repaired(self):
+        self.install(); cp = self.live / writer.CHECKPOINT
+        cp.write_bytes(history.canonical({'generation': 99, 'manifest_sha256': 'a' * 64}) + b'\n')
+        result = self.confirm(self.plan('repair', {'to': 1}))
+        self.assertEqual(result.previous_generation, 99); self.assertEqual(result.previous_state, 'unreadable')
+
+    def test_missing_sealed_target_is_not_repaired_from_working_copy(self):
+        self.install(); digest = history.sha256(FILES['RULES.md'])
+        (self.root / '.history' / 'sealed' / (digest + '.json')).unlink()
+        plan = self.plan('repair', {'to': 1}); self.assertTrue(plan.refusals)
+        with self.assertRaises(writer.PlanRefused): self.confirm(plan)
+
+    def test_corrupt_existing_candidate_sealed_record_is_named_and_kept(self):
+        self.install(); self.edit('RULES.md', 'Fictional candidate rules.\n'); self.scan()
+        sha = history.sha256('Fictional candidate rules.\n')
+        target = self.root / '.history' / 'sealed' / (sha + '.json')
+        fd = storage.create_private_file(str(target)); os.write(fd, b'broken'); os.close(fd)
+        plan = self.plan('activate', {'changes': {'RULES.md': 2}})
+        with self.assertRaisesRegex(history.SelfError, r'\.history/sealed/' + sha): self.confirm(plan)
+        self.assertEqual(target.read_bytes(), b'broken'); self.assertEqual(self.activation()['generation'], 1)
+
+    def test_source_aliases_have_identical_normalized_args_and_id(self):
+        a = self.plan()
+        b = self.plan('install', {'source': str(self.source / '..' / 'motet')})
+        self.assertEqual(a.args, b.args); self.assertEqual(a.id, b.id)
+
+    def test_manifest_number_change_invalidates_prior_preview(self):
+        self.install(); plan = self.plan('repair', {'to': 1})
+        fd = storage.create_private_file(str(self.manifest(9))); os.write(fd, b'broken'); os.close(fd)
+        with self.assertRaisesRegex(history.SelfError, 'preview changed'): self.confirm(plan)
+        self.assertEqual(self.activation()['generation'], 1)
+
+    def test_hardlinked_checkpoint_refuses_before_publication(self):
+        self.install(); cp = self.live / writer.CHECKPOINT
+        try: os.link(cp, self.live / 'fictional-second-name')
+        except OSError: self.skipTest('This filesystem cannot create a hard link')
+        with self.assertRaisesRegex(history.SelfError, 'Move .*motet-activation.json'):
+            self.plan('repair', {'to': 1})
+
+    def test_cleanup_ignores_unrelated_self_init_folder(self):
+        self.install(); unrelated = self.live / '.motet-self-init-fictional'; unrelated.mkdir()
+        (unrelated / 'keep').write_text('keep')
+        self.confirm(self.plan('repair', {'to': 1}))
+        self.assertEqual((unrelated / 'keep').read_text(), 'keep')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX parent rename race; Windows holds can deny the rename')
+    def test_moved_sealed_parent_never_redirects_a_record_or_checkpoint(self):
+        self.install(); self.edit('RULES.md', 'Fictional parent-race rules.\n'); self.scan()
+        plan = self.plan('activate', {'changes': {'RULES.md': 2}})
+        original = storage.publish_no_replace; moved = [False]
+        sealed = self.root / '.history' / 'sealed'; displaced = self.root / '.history' / 'fictional-displaced'
+        def move(source, temporary, target, final):
+            if source.path == str(sealed) and not moved[0]:
+                moved[0] = True; sealed.rename(displaced); sealed.mkdir(mode=0o700)
+            return original(source, temporary, target, final)
+        with patch.object(storage, 'publish_no_replace', move):
+            with self.assertRaises(history.SelfError): self.confirm(plan)
+        self.assertTrue(moved[0]); self.assertEqual(list(sealed.iterdir()), [])
+        self.assertEqual(self.activation()['generation'], 1)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX synthetic link fixture')
+    def test_checkpoint_link_is_refused_with_move_aside_instruction(self):
+        self.install(); cp = self.live / writer.CHECKPOINT; backup = self.live / 'fictional-backup'
+        cp.rename(backup); cp.symlink_to(backup)
+        with self.assertRaisesRegex(history.SelfError, 'Move .*motet-activation.json'): self.plan('repair', {'to': 1})
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX synthetic link fixture')
+    def test_temp_link_is_not_cleaned_or_followed(self):
+        self.install(); outside = self.home / 'fictional-outside'; outside.write_text('keep')
+        temp = self.live / '.motet-activation-fake'; temp.symlink_to(outside)
+        with self.assertRaises(history.SelfError): self.confirm(self.plan('repair', {'to': 1}))
+        self.assertTrue(temp.is_symlink()); self.assertEqual(outside.read_text(), 'keep')
 
 
-if __name__ == '__main__':
-    unittest.main()
+if __name__ == '__main__': unittest.main()

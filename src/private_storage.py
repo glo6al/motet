@@ -209,6 +209,8 @@ def _win_api():
     nt.NtCreateFile.restype = ctypes.c_int32
     nt.NtQueryInformationFile.argtypes = [w.HANDLE, ctypes.POINTER(IO_STATUS_BLOCK), ctypes.c_void_p, u32, ctypes.c_int]
     nt.NtQueryInformationFile.restype = ctypes.c_int32
+    nt.NtSetInformationFile.argtypes = [w.HANDLE, ctypes.POINTER(IO_STATUS_BLOCK), ctypes.c_void_p, u32, ctypes.c_int]
+    nt.NtSetInformationFile.restype = ctypes.c_int32
     nt.structures = (UNICODE_STRING, OBJECT_ATTRIBUTES, IO_STATUS_BLOCK)
     _API = (adv, kernel, w, SA, FILEINFO, nt)
     return _API
@@ -1553,6 +1555,22 @@ class NoLinkFolder:
         finally:
             os.close(fd)
 
+    def rmdir(self, name):
+        """Remove an empty private child folder through this held parent, without following a link."""
+        self._changeable(name, 'folder')
+        if not self._windows:
+            info = self.child_stat(name)
+            posix_verdict(info, True, subject='folder')
+            return os.rmdir(name, dir_fd=self._fd)
+        handle = _win_child(self._handles[-1], name, _HOLD_ACCESS | _DELETE,
+                            _SHARE_READ | _SHARE_WRITE, True)
+        try:
+            _win_kind(_win_facts(handle), True, 'folder')
+            _win_private(handle, True, 'folder')
+            _win_set_delete(handle)
+        finally:
+            _win_close(handle)
+
     def child_stat(self, name):
         """The stat result of the name ``name`` here, not following it (a link is reported as itself). A missing name
         raises FileNotFoundError. POSIX: ``os.stat(name, dir_fd=, follow_symlinks=False)``. Windows: the name is
@@ -2230,3 +2248,127 @@ def windows_handle_unwritable(handle, system_owned=False):
             acl_write_verdict(_sid_text(owner), bool(adv.EqualSid(owner, user.sid)), bool(dacl), aces, system_owned)
         finally:
             kernel.LocalFree(sd)
+
+
+# Publication names are always relative to the held source and destination folders.
+# No path fallback is safe after a held folder has moved.
+def create_temp(parent, prefix):
+    """Create a private temporary file in a held writable folder; return (fd, child_name)."""
+    if not isinstance(parent, NoLinkFolder) or not isinstance(prefix, str) or not prefix:
+        raise _refuse('unavailable', 'folder')
+    parent._changeable(prefix + 'probe')
+    for attempt in range(20):
+        name = prefix + secrets.token_hex(12)
+        try:
+            return parent.create(name), name
+        except FileExistsError:
+            continue
+    raise _refuse('unavailable', message='a private temporary file could not be created')
+
+
+def _publication_unsupported():
+    error = OSError(errno.EOPNOTSUPP, 'publication is unsupported on this filesystem')
+    return error
+
+
+def _posix_rename_at(source_parent, temporary_name, target_parent, final_name, replace):
+    """The actual platform primitive; both arguments remain directory-relative."""
+    library = ctypes.CDLL(None, use_errno=True)
+    symbol = 'renameatx_np' if sys.platform == 'darwin' else 'renameat2' if sys.platform.startswith('linux') else None
+    if symbol is None:
+        raise _publication_unsupported()
+    try:
+        rename = getattr(library, symbol)
+    except AttributeError:
+        raise _publication_unsupported() from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    # Darwin RENAME_EXCL is 4; Linux RENAME_NOREPLACE is 1.
+    flags = 0 if replace else 4 if sys.platform == 'darwin' else 1
+    if rename(source_parent._fd, os.fsencode(temporary_name), target_parent._fd, os.fsencode(final_name), flags):
+        code = ctypes.get_errno()
+        if code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            raise _publication_unsupported()
+        if code == errno.EEXIST:
+            raise FileExistsError(code, 'publication target already exists')
+        raise OSError(code, 'publication rename failed')
+
+
+class _WinRenameInfoEx(ctypes.Structure):
+    _fields_ = [('Flags', ctypes.c_uint32), ('RootDirectory', ctypes.c_void_p),
+                ('FileNameLength', ctypes.c_uint32), ('FileName', ctypes.c_uint16 * 1)]
+
+
+def _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace):
+    """NtSetInformationFile renames the opened source into the held target parent."""
+    handle = _win_child(source_parent._handles[-1], temporary_name,
+                        _DELETE | _READ_CONTROL | _FILE_READ_ATTRIBUTES,
+                        _SHARE_READ | _SHARE_WRITE | _SHARE_DELETE, None)
+    try:
+        facts = _win_facts(handle)
+        directory = bool(facts[0] & DIRECTORY)
+        _win_kind(facts, directory, 'folder' if directory else 'file', single_link=not directory)
+        _win_private(handle, directory, 'folder' if directory else 'file')
+        if replace and directory:
+            raise _refuse('not_regular')
+        raw = final_name.encode('utf-16-le')
+        length = _WinRenameInfoEx.FileName.offset + len(raw)
+        buffer = ctypes.create_string_buffer(max(ctypes.sizeof(_WinRenameInfoEx), length))
+        info = _WinRenameInfoEx.from_buffer(buffer)
+        info.Flags = 3 if replace else 0    # REPLACE_IF_EXISTS | POSIX_SEMANTICS, or no replace
+        info.RootDirectory = target_parent._handles[-1]
+        info.FileNameLength = len(raw)
+        ctypes.memmove(ctypes.addressof(buffer) + _WinRenameInfoEx.FileName.offset, raw, len(raw))
+        nt = _win_api()[5]
+        IO_STATUS_BLOCK = nt.structures[2]
+        status_block = IO_STATUS_BLOCK()
+        status = nt.NtSetInformationFile(handle, ctypes.byref(status_block), buffer, length, 65) & 0xFFFFFFFF
+        if status >= 0x80000000:
+            if status == _NT_COLLISION:
+                raise FileExistsError(errno.EEXIST, 'publication target already exists')
+            if status in (0xC0000002, 0xC0000003, 0xC000000D, 0xC00000BB):
+                raise _publication_unsupported()
+            error = OSError('publication rename failed')
+            error.ntstatus = status
+            raise error
+    finally:
+        _win_close(handle)
+
+
+def _publish(source_parent, temporary_name, target_parent, final_name, replace):
+    for parent, name in ((source_parent, temporary_name), (target_parent, final_name)):
+        if not isinstance(parent, NoLinkFolder):
+            raise _refuse('unavailable', 'folder')
+        parent._changeable(name)
+    if source_parent._windows != target_parent._windows:
+        raise _refuse('unavailable', 'folder')
+    if replace:
+        try:
+            fd = target_parent.open(final_name, single_link=True, private=True)
+        except FileNotFoundError:
+            pass
+        else:
+            os.close(fd)
+    if source_parent._windows:
+        return _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace)
+    info = source_parent.child_stat(temporary_name)
+    directory = stat.S_ISDIR(info.st_mode)
+    posix_verdict(info, directory, single_link=not directory, subject='folder' if directory else 'file')
+    if replace and directory:
+        raise _refuse('not_regular')
+    return _posix_rename_at(source_parent, temporary_name, target_parent, final_name, replace)
+
+
+def publish_no_replace(source_parent, temporary_name, target_parent, final_name):
+    """Publish by one no-replace rename; an existing destination raises FileExistsError.
+
+    Both parents must be held writable folders. Close the temporary descriptor
+    and every handle into a staged tree before publishing. This performs no sync;
+    the caller flushes records and the containing folders in the required order.
+    """
+    return _publish(source_parent, temporary_name, target_parent, final_name, False)
+
+
+def replace_child(source_parent, temporary_name, target_parent, final_name):
+    """Replace a checkpoint atomically through held parents, retaining open readers' old bytes."""
+    return _publish(source_parent, temporary_name, target_parent, final_name, True)

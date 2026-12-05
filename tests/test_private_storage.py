@@ -2892,5 +2892,228 @@ def _forbid_open_stat_call(name):
     return forbidden
 
 
+
+class HeldPublication(unittest.TestCase):
+    """Atomic publication and temp creation through held folders, using only synthetic state."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.realpath(self.tmp.name)
+        self.path = os.path.join(self.base, 'state')
+        ps.make_private_folder(self.path)
+        self.held = ps.open_folder(self.path, private=True, listing=True, writable=True)
+        self.addCleanup(self.held.close)
+
+    def temp(self, data=b'fictional data', prefix='.motet-sealed-'):
+        fd, name = ps.create_temp(self.held, prefix)
+        try:
+            os.write(fd, data)
+            ps.sync_file(fd)
+        finally:
+            os.close(fd)
+        return name
+
+    def read(self, name):
+        fd = self.held.open(name, single_link=True, private=True)
+        try:
+            return os.read(fd, 4096)
+        finally:
+            os.close(fd)
+
+    def test_temp_is_created_private_in_the_held_folder(self):
+        name = self.temp()
+        self.assertTrue(name.startswith('.motet-sealed-'))
+        self.assertEqual(self.read(name), b'fictional data')
+        self.assertEqual(self.held.names(), [name])
+
+    def test_no_replace_keeps_the_existing_file_and_temporary(self):
+        first, second = self.temp(b'first'), self.temp(b'second')
+        ps.publish_no_replace(self.held, first, self.held, 'record')
+        with self.assertRaises(FileExistsError):
+            ps.publish_no_replace(self.held, second, self.held, 'record')
+        self.assertEqual(self.read('record'), b'first')
+        self.assertEqual(self.read(second), b'second')
+        self.assertNotIn(first, self.held.names())
+
+    def test_no_replace_never_replaces_a_directory(self):
+        self.held.mkdir('record')
+        name = self.temp()
+        with self.assertRaises(FileExistsError):
+            ps.publish_no_replace(self.held, name, self.held, 'record')
+        self.assertEqual(self.read(name), b'fictional data')
+        self.assertTrue(stat.S_ISDIR(self.held.child_stat('record').st_mode))
+
+    def test_fresh_tree_is_published_with_no_replace(self):
+        self.held.mkdir('stage')
+        with self.held.folder('stage', private=True, writable=True) as stage:
+            fd = stage.create('working')
+            os.write(fd, b'fictional working text'); os.close(fd)
+            stage.sync()
+        # No handle into the staging tree survives the rename.
+        ps.publish_no_replace(self.held, 'stage', self.held, 'motet-self')
+        self.held.sync()
+        with self.held.folder('motet-self', private=True) as final:
+            fd = final.open('working', private=True, single_link=True)
+            self.assertEqual(os.read(fd, 4096), b'fictional working text'); os.close(fd)
+        self.assertNotIn('stage', self.held.names())
+
+    def test_checkpoint_replacement_preserves_the_open_readers_snapshot(self):
+        first = self.temp(b'old checkpoint')
+        ps.replace_child(self.held, first, self.held, 'checkpoint')
+        reader = self.held.open('checkpoint', private=True, single_link=True)
+        try:
+            second = self.temp(b'new checkpoint')
+            ps.replace_child(self.held, second, self.held, 'checkpoint')
+            self.held.sync()
+            self.assertEqual(os.read(reader, 4096), b'old checkpoint')
+            self.assertEqual(self.read('checkpoint'), b'new checkpoint')
+        finally:
+            os.close(reader)
+
+    def test_invalid_names_or_closed_parents_refuse_without_writing(self):
+        name = self.temp()
+        for bad in ('../outside', 'nested/name', '', '/outside'):
+            with self.subTest(name=bad), self.assertRaises(OSError):
+                ps.publish_no_replace(self.held, name, self.held, bad)
+        with self.assertRaises(OSError): ps.create_temp(self.held, '../temp-')
+        self.assertEqual(self.read(name), b'fictional data')
+        self.held.close()
+        with self.assertRaises(OSError): ps.create_temp(self.held, '.motet-')
+
+    def test_empty_folder_removal_is_relative_and_refuses_nonempty(self):
+        self.held.mkdir('empty'); self.held.rmdir('empty')
+        self.assertNotIn('empty', self.held.names())
+        self.held.mkdir('full')
+        with self.held.folder('full', private=True, writable=True) as child:
+            fd = child.create('keep'); os.close(fd)
+        with self.assertRaises(OSError): self.held.rmdir('full')
+        self.assertTrue(stat.S_ISDIR(self.held.child_stat('full').st_mode))
+
+    def test_moved_parent_does_not_redirect_temp_or_publication(self):
+        # Windows holds may refuse the move; that refusal is the expected safe outcome.
+        name = self.temp(b'kept in held parent')
+        self.held.mkdir('stage')
+        moved = self.path + '-moved'
+        try:
+            os.rename(self.path, moved)
+        except PermissionError:
+            if os.name != 'nt': raise
+            self.assertEqual(self.read(name), b'kept in held parent')
+            return
+        ps.make_private_folder(self.path)
+        self.temp(b'new temp after move')
+        ps.publish_no_replace(self.held, name, self.held, 'record')
+        ps.publish_no_replace(self.held, 'stage', self.held, 'motet-self')
+        replacement = self.temp(b'replaced checkpoint')
+        ps.replace_child(self.held, replacement, self.held, 'checkpoint')
+        self.assertEqual(os.listdir(self.path), [])
+        self.assertEqual(self.read('record'), b'kept in held parent')
+        self.assertEqual(self.read('checkpoint'), b'replaced checkpoint')
+        self.assertIn('motet-self', os.listdir(moved))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX link fixture')
+    def test_publication_refuses_a_link_or_nonprivate_source(self):
+        name = self.temp()
+        os.symlink(name, os.path.join(self.path, 'link'))
+        with self.assertRaises(OSError):
+            ps.publish_no_replace(self.held, 'link', self.held, 'record')
+        os.chmod(os.path.join(self.path, name), 0o644)
+        with self.assertRaises(OSError):
+            ps.publish_no_replace(self.held, name, self.held, 'record')
+        self.assertNotIn('record', self.held.names())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX primitive injection')
+    def test_unsupported_posix_rename_refuses_without_a_fallback(self):
+        name = self.temp()
+        class Rename:
+            def __call__(self, *args):
+                ctypes.set_errno(errno.EINVAL)
+                return -1
+        library = SimpleNamespace(renameatx_np=Rename(), renameat2=Rename())
+        for code in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            with self.subTest(code=code), patch.object(ps.ctypes, 'CDLL', return_value=library), \
+                 patch.object(ps.ctypes, 'get_errno', return_value=code):
+                with self.assertRaisesRegex(OSError, 'publication is unsupported') as raised:
+                    ps.publish_no_replace(self.held, name, self.held, 'record')
+            self.assertEqual(raised.exception.errno, errno.EOPNOTSUPP)
+            self.assertEqual(self.read(name), b'fictional data')
+            self.assertNotIn('record', self.held.names())
+
+
+class PosixRenameContract(unittest.TestCase):
+    def test_darwin_and_linux_flags_and_directory_descriptors(self):
+        source, target = SimpleNamespace(_fd=41), SimpleNamespace(_fd=73)
+        for platform, symbol, exclusive in (('darwin', 'renameatx_np', 4), ('linux', 'renameat2', 1)):
+            for replace in (False, True):
+                calls = []
+                class Rename:
+                    def __call__(self, *args):
+                        calls.append(args)
+                        return 0
+                library = SimpleNamespace(**{symbol: Rename()})
+                with self.subTest(platform=platform, replace=replace), \
+                     patch.object(ps.sys, 'platform', platform), patch.object(ps.ctypes, 'CDLL', return_value=library):
+                    ps._posix_rename_at(source, 'temporary', target, 'record', replace)
+                self.assertEqual(calls, [(41, b'temporary', 73, b'record', 0 if replace else exclusive)])
+
+
+class WindowsRenameContract(unittest.TestCase):
+    """Native request buffers and outcomes are checked on every OS; Windows CI runs the primitive too."""
+
+    @contextmanager
+    def native(self, status=0, attributes=0x20):
+        calls, closed = [], []
+        source = ps.NoLinkFolder('not reopened', True, handles=[41], writable=True)
+        target = ps.NoLinkFolder('not reopened either', True, handles=[73], writable=True)
+        def rename(handle, iosb, buffer, length, info_class):
+            info = ps._WinRenameInfoEx.from_buffer(buffer)
+            raw = ctypes.string_at(ctypes.addressof(buffer) + ps._WinRenameInfoEx.FileName.offset,
+                                   info.FileNameLength)
+            calls.append((handle, info_class, info.Flags, info.RootDirectory, raw.decode('utf-16-le'), length))
+            return status
+        nt = SimpleNamespace(NtSetInformationFile=rename, structures=ps._nt_structures())
+        api = (None, None, None, None, None, nt)
+        with patch.object(ps, '_win_api', return_value=api), patch.object(ps, '_win_child', return_value=97) as child, \
+             patch.object(ps, '_win_facts', return_value=(attributes, 1, 1)), \
+             patch.object(ps, '_win_private') as private, patch.object(ps, '_win_close', side_effect=closed.append):
+            yield SimpleNamespace(source=source, target=target, calls=calls, closed=closed, child=child, private=private)
+
+    def test_replace_uses_file_rename_information_ex_posix_flags_and_held_root(self):
+        with self.native() as f:
+            ps._win_rename_at(f.source, 'temporary', f.target, 'checkpoint', True)
+            self.assertEqual(f.calls[0][:5], (97, 65, 3, 73, 'checkpoint'))
+            self.assertEqual(f.closed, [97])
+            self.assertEqual(f.child.call_args.args[0], 41)
+            self.assertTrue(f.child.call_args.args[3] & ps._SHARE_DELETE)
+            f.private.assert_called_once_with(97, False, 'file')
+
+    def test_no_replace_never_sets_replace_flags(self):
+        with self.native(attributes=ps.DIRECTORY) as f:
+            ps._win_rename_at(f.source, 'stage', f.target, 'motet-self', False)
+            self.assertEqual(f.calls[0][:5], (97, 65, 0, 73, 'motet-self'))
+            f.private.assert_called_once_with(97, True, 'folder')
+
+    def test_unsupported_ex_rename_is_refused_and_source_handle_closes(self):
+        for status in (0xC0000002, 0xC0000003, 0xC000000D, 0xC00000BB):
+            with self.subTest(status=status), self.native(status=status) as f:
+                with self.assertRaisesRegex(OSError, 'publication is unsupported'):
+                    ps._win_rename_at(f.source, 'temp', f.target, 'checkpoint', True)
+                self.assertEqual(len(f.calls), 1)
+                self.assertEqual(f.closed, [97])
+
+    def test_name_collision_is_file_exists_error_not_replacement(self):
+        with self.native(status=ps._NT_COLLISION) as f:
+            with self.assertRaises(FileExistsError):
+                ps._win_rename_at(f.source, 'temp', f.target, 'record', False)
+            self.assertEqual(f.closed, [97])
+
+    def test_reparse_source_is_refused_before_the_native_rename(self):
+        with self.native(attributes=ps.REPARSE_POINT) as f:
+            with self.assertRaises(OSError):
+                ps._win_rename_at(f.source, 'temp', f.target, 'record', False)
+            self.assertEqual(f.calls, [])
+            self.assertEqual(f.closed, [97])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

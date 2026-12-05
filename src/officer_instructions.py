@@ -1,5 +1,6 @@
 """Bounded, repository-owned Motet instructions with an atomic built-in fallback."""
 import json
+import hashlib
 import os
 import re
 import stat
@@ -29,7 +30,9 @@ _EXISTING_TOOLS = frozenset((
     'search_events', 'events_since', 'draft_watch_rule', 'open_session_link',
     'room_filter', 'room_go_to', 'room_dismiss', 'draft_to_clipboard',
 ))
-_FIXED_FILES = frozenset((('INSTRUCTIONS.md',), ('VOCABULARY.md',), *_SKILL_FILES.values()))
+_LEGACY_FILES = (('INSTRUCTIONS.md',), ('VOCABULARY.md',), *_SKILL_FILES.values())
+_FIXED_FILES = frozenset((*_LEGACY_FILES, *(('legacy', *p) for p in _LEGACY_FILES), ('TEMPLATE_DIGESTS.json',)))
+CORE_AUTHORITY_ACTIVE = CORE_AUTHORITY + '\nBUILT.md decides which powers exist; if anything above describes one it doesn\'t list, say it isn\'t built yet.\nQuestions about Motet itself are answered from the self files and BUILT.md above, as your own knowledge, without a log citation. Anything about the stage still needs its evidence.'
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class InstructionBundle:
     system: str
     packaged: bool = False
     skills: tuple = ()
+    active: bool = False
+    reason: str = ''
 
 
 def _plain_file(info):
@@ -54,7 +59,7 @@ def _plain_file(info):
     return stat.S_ISREG(info.st_mode) and not (getattr(info, 'st_file_attributes', 0) & 0x400)
 
 
-def _read_text(parts, limit):
+def _read_text(parts, limit, *, with_size=False):
     """Only fixed package paths are accepted; never follow a link or special file."""
     if parts not in _FIXED_FILES:
         raise ValueError('Unknown instruction file')
@@ -86,7 +91,7 @@ def _read_text(parts, limit):
     text = raw.decode('utf-8').replace('\r\n', '\n')
     if not text.strip() or '\x00' in text or '\r' in text:
         raise ValueError('Invalid instruction text')
-    return text
+    return (text, len(raw)) if with_size else text
 
 
 def _parse_skill(skill, text):
@@ -111,24 +116,64 @@ def _parse_skill(skill, text):
     return Skill(skill, name, use_when, tools, body)
 
 
-def load_instructions():
+def legacy_catalog():
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value: raise ValueError('Duplicate release catalog key')
+            value[key] = item
+        return value
+    value = json.loads(_read_text(('TEMPLATE_DIGESTS.json',), 1024 * 1024), object_pairs_hook=pairs)
+    if (set(value) != {'schema', 'release', 'current', 'shipped'} or type(value['schema']) is not int
+            or value['schema'] != 1 or not isinstance(value['release'], str) or not value['release'].strip()
+            or not isinstance(value['current'], dict) or not isinstance(value['shipped'], dict)):
+        raise ValueError('Invalid release catalog')
+    for name, hashes in value['shipped'].items():
+        if (not isinstance(hashes, list) or not hashes or any(not isinstance(h, str) or not re.fullmatch(r'[0-9a-f]{64}', h) for h in hashes)):
+            raise ValueError('Invalid release catalog')
+    if any(not isinstance(h, str) or not re.fullmatch(r'[0-9a-f]{64}', h)
+           or h not in value['shipped'].get(n, ()) for n, h in value['current'].items()):
+        raise ValueError('Invalid release catalog')
+    if any('/'.join(p) not in value['shipped'] for p in _LEGACY_FILES):
+        raise ValueError('Missing legacy release digest')
+    return value
+
+
+def _legacy_text(parts, limit, catalog):
+    try:
+        text, raw_size = _read_text(parts, 256 * 1024, with_size=True)
+    except FileNotFoundError:
+        if parts != ('INSTRUCTIONS.md',):
+            raise
+        return _read_text(('legacy', *parts), limit)
+    normalized_hash = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    if normalized_hash in catalog['shipped']['/'.join(parts)]:
+        return _read_text(('legacy', *parts), limit)
+    if raw_size > limit:
+        raise ValueError('Legacy override is too large')
+    return text
+
+
+def load_instructions(catalog=None):
     """Snapshot the small local bundle once per ask; deliver full cards only on request.
 
     There is no cross-ask cache: each ask sees edits on disk, while all of its tool
     rounds use the same immutable text. An invalid core disables every method.
     """
     try:
-        plain = _read_text(('VOCABULARY.md',), _MAX_CORE_BYTES)
-        officer = _read_text(('INSTRUCTIONS.md',), _MAX_CORE_BYTES)
+        catalog = legacy_catalog() if catalog is None else catalog
+        if isinstance(catalog, Exception): raise ValueError('Legacy catalog unavailable')
+        plain = _legacy_text(('VOCABULARY.md',), _MAX_CORE_BYTES, catalog)
+        officer = _legacy_text(('INSTRUCTIONS.md',), _MAX_CORE_BYTES, catalog)
     except (OSError, ValueError, UnicodeError):
-        return InstructionBundle(BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM + CORE_AUTHORITY)
+        return InstructionBundle(BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM + CORE_AUTHORITY, reason='Legacy inputs could not be preserved or read; using the built-in prompt.')
     skills = []
     for skill, parts in _SKILL_FILES.items():
         try:
-            skills.append(_parse_skill(skill, _read_text(parts, _MAX_SKILL_BYTES)))
+            skills.append(_parse_skill(skill, _legacy_text(parts, _MAX_SKILL_BYTES, catalog)))
         except (OSError, ValueError, UnicodeError):
             continue
-    return InstructionBundle(plain, plain + officer + CORE_AUTHORITY, True, tuple(skills))
+    return InstructionBundle(plain, plain + officer + CORE_AUTHORITY, True, tuple(skills), reason='' if len(skills) == len(_SKILL_FILES) else 'Some legacy cards are unavailable.')
 
 
 def skill_menu(bundle):

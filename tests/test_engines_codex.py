@@ -710,7 +710,7 @@ class CodexOfficerTests(unittest.TestCase):
         self.assertEqual(self.ask(lambda *a, **kw: {'result': 'Next fictional answer.'})['text'], 'Next fictional answer.')
 
     def test_too_long_rules_show_an_instruction_error_without_holding_question(self):
-        with patch.object(server, 'OFFICER_CONTEXT_SYSTEM', 'x' * (100 * 1024)), \
+        with patch.object(server.officer_prompt, 'OFFICER_CONTEXT_SYSTEM', 'x' * (100 * 1024)), \
              patch.object(engines, 'Process') as launch, self.assertLogs(engines.LOG, 'WARNING'):
             out = server.officer_ask(self.turns, context={'scope': 'room'})
         launch.assert_not_called()

@@ -1438,11 +1438,21 @@ def codex_data(prompt, context):
             '<motet_data>\n' + payload + '\n</motet_data>').encode('utf-8')
 
 
+def developer_arg_size(system, identity=''):
+    return len(('developer_instructions=' + toml_string(system + identity)).encode('utf-8')) + 1
+
+
+def system_file_size(system, *, windows=None):
+    if os.name == 'nt' if windows is None else windows:
+        system = system.replace('\n', '\r\n')
+    return len(system.encode('utf-8'))
+
+
 def run_codex(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None, context=None):
     if os.name == 'nt':
         raise EngineFailure('windows')
     developer_arg = 'developer_instructions=' + toml_string(system + choice_identity(choice))
-    developer_arg_bytes = len(os.fsencode(developer_arg)) + 1  # Include the terminating NUL.
+    developer_arg_bytes = developer_arg_size(system, choice_identity(choice))  # Include the terminating NUL.
     if developer_arg_bytes > MAX_DEVELOPER_ARG_BYTES:
         LOG.warning("Motet's instructions are too long for this engine (Codex argument: %d bytes, limit: %d)",
                     developer_arg_bytes, MAX_DEVELOPER_ARG_BYTES)
@@ -1579,7 +1589,7 @@ def run_codex(provider, keys, generation, choice, system, prompt, schema, tools,
 def run_claude(provider, keys, generation, choice, system, prompt, schema, tools, call, *, port, timeout=120, usage_sink=None):
     system += choice_identity(choice)
     user_input = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': prompt}}, ensure_ascii=True) + '\n').encode()
-    if len(user_input) > MAX_INPUT or len(system.encode('utf-8')) > MAX_INPUT:
+    if len(user_input) > MAX_INPUT or system_file_size(system) > MAX_INPUT:
         raise EngineFailure('input_too_long')
     binary = provider.command()
     started = time.monotonic()
