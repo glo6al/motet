@@ -17,6 +17,7 @@ import motet_self_gate as gate
 import officer_self
 import officer_self_control as control
 import officer_self_store as cards
+import private_storage as storage
 import server
 import test_motet_self as fixtures
 
@@ -486,8 +487,13 @@ class SelfHttpTests(unittest.TestCase):
                 place.unlink()
                 self.assertEqual(self.read_self_history(request_id), (200, {'entries': []}))
             finally:
-                place.write_bytes(original)
-                place.chmod(0o600)
+                if place.exists():
+                    place.unlink()
+                # chmod cannot restore a protected Windows DACL after deletion.
+                with os.fdopen(storage.create_private_file(str(place)), 'wb') as restored:
+                    restored.write(original)
+                storage.check_private(str(place), single_link=True)
+                self.assertEqual(place.read_bytes(), original)
         self.assertEqual(len(self.read_self_history(request_id)[1]['entries']), 1)
 
     def test_history_uses_actual_request_binding_and_omits_duplicate_bindings(self):
