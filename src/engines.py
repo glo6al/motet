@@ -859,7 +859,7 @@ class Provider:
                             if 'error' in event:
                                 raise ValueError('app-server failed')
                             return event['result']
-                rpc(1, 'initialize', {'clientInfo': {'name': 'motet', 'version': '0.3.2'}, 'capabilities': {}})
+                rpc(1, 'initialize', {'clientInfo': {'name': 'motet', 'version': '0.4.0'}, 'capabilities': {}})
                 proc.send(dict(jsonrpc='2.0', method='initialized', params={}))
                 rows, cursor, cursors = [], None, set()
                 for i in range(20):
