@@ -4247,14 +4247,22 @@ def officer_route_capture(request_id=None, reply=None):
 def officer_publish_answer(out):
     """The shared final boundary for fresh, manually resumed and automatic answers."""
     out = dict(out)
+    if SELF_SERVICE is not None:
+        try:
+            SELF_SERVICE.recover_if_pending()
+        except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+            out['self_notice'] = 'Self changes are unavailable; the confirmed running self has been kept. Run motet_self.py check.'
     capture = out.pop('_self_capture', None)
     selection = out.pop('_self_selection', capture.selection if capture is not None else None)
+    fallback = out.pop('_self_fallback', False) or out.get('verification') == 'filtered'
+    has_staged = bool(capture is not None and capture.stage is not None and capture.stage.items)
     begun = False
     with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
-        if selection is not None and tuple(selection) != officer_selection():
+        if has_staged and not fallback and selection is not None and tuple(selection) != officer_selection():
             return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
         if out.get('receipt'):
             publication = officer_publication(out['receipt'], out.get('text', ''))
+            fallback = fallback or publication.get('status') == 'filtered'
             if publication.get('answer'):
                 out.update(publication['answer'])
             else:
@@ -4262,7 +4270,7 @@ def officer_publish_answer(out):
                            identity=publication.get('identity'), erasure_generation=publication.get('erasure_generation'))
                 out.pop('receipt', None); out['cites'] = []
             out['publication'] = {key: value for key, value in publication.items() if key not in ('answer', '_check_failure')}
-        if out.get('receipt') and capture is not None and capture.stage is not None and SELF_SERVICE is not None:
+        if out.get('receipt') and has_staged and not fallback and SELF_SERVICE is not None:
             SELF_GATE.begin()
             begun = True
     if begun:
@@ -4325,11 +4333,18 @@ def start_officer_self():
     SELF_SNAPSHOT = officer_self.load(home=HOME)
     SELF_SERVICE = None
     if SELF_SNAPSHOT.state == 'active':
+        store = None
         try:
             store = SelfStore(os.path.join(HOME, '.live-room', 'self-changes.sqlite3'))
             SELF_SERVICE = officer_self_control.Service(SELF_SNAPSHOT, store, home=HOME)
-        except (OSError, ValueError, sqlite3.Error):
-            SELF_SNAPSHOT = officer_self.Snapshot('suspended', 'The self-change store could not be opened safely.', _home=HOME)
+        except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            from dataclasses import replace
+            SELF_SNAPSHOT = replace(SELF_SNAPSHOT, reason='Self changes are unavailable; the confirmed running self has been kept. Run motet_self.py check.')
     if SELF_SNAPSHOT.state == 'legacy':
         LEGACY_REASON = load_instructions(LEGACY_CATALOG).reason
 
@@ -5559,7 +5574,7 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
     self_problem = None
     if SELF_SERVICE is not None:
         try:
-            SELF_SERVICE.recover()
+            SELF_SERVICE.recover_if_pending()
             self_problem = SELF_SERVICE.notice or None
         except (OSError, ValueError, sqlite3.Error, SelfChangeError):
             self_problem = 'Self changes are unavailable; the confirmed running self has been kept. Run motet_self.py check.'
@@ -6016,7 +6031,8 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     out = _officer_exchange_live(turns, call, context=context, model_snapshot=model_snapshot, budget=budget,
                                  broad=broad, history_request_id=history_request_id, engine=engine,
                                  resume_history=resume_history, _self_capture=_self_capture)
-    if isinstance(out, dict) and out.get('receipt'):
+    if (isinstance(out, dict) and out.get('receipt') and not out.get('_self_fallback')
+            and out.get('verification') != 'filtered'):
         out['_self_selection'] = _self_capture.selection
         if _self_capture.stage is not None:
             out['_self_capture'] = _self_capture
@@ -6089,7 +6105,9 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
             return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
         # An actual erasure ends the opaque model context. No paid retry or
         # further model call can replay possibly erased intermediate prose.
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason=reason or failure_reason[0])
+        result = officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason=reason or failure_reason[0])
+        result['_self_fallback'] = True
+        return result
     def current():
         if not engine_resume_available(resume_history):
             return False
@@ -6935,8 +6953,13 @@ class H(BaseHTTPRequestHandler):
                 if current:
                     original = completed[1]
                     result = officer_publish_answer(original)
-                    if not result.get('receipt') and not result.get('question_refused') and not result.get('instructions_refused'):
-                        result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
+                    if not result.get('receipt'):
+                        if result.get('question_refused'):
+                            result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
+                        elif result.get('instructions_refused'):
+                            result = dict(error=result['error'], instructions_refused=True, actions=[], cites=[])
+                        else:
+                            result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
                     result.update({key: original.get(key) for key in ('request_id', 'context')})
                     out['answer'] = result
                 return answer(200, out)

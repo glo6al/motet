@@ -48,9 +48,10 @@ class StoreTests(unittest.TestCase):
                 'card_id': card['id'] if kind == 'apply' else None, 'op_id': op,
                 'files': {card['file']: {'from': card['base_digest'], 'to': card['sha256'], 'notes_sha256': None}}}
 
-    def reserve(self, card, op='fictional-op', snapshot=None, files=None):
+    def reserve(self, card, op='fictional-op', snapshot=None, files=None, *, publication_absent=lambda: True):
         return self.store.reservation(card['id'], card['sha256'], op, snapshot or self.snapshot,
-                                      files if files is not None else {card['file']: card['text']})
+                                      files if files is not None else {card['file']: card['text']},
+                                      publication_absent=publication_absent)
 
     def test_card_records_are_exact_copies_and_store_never_writes_working_files(self):
         working = self.root / 'fictional-owner-rules.md'
@@ -264,6 +265,15 @@ class StoreTests(unittest.TestCase):
                 self.fail('The actual pinned digest must be checked as well as the stored revision')
         self.assertEqual(self.store.get(card['id'])['status'], 'open')
 
+    def test_default_missing_publication_proof_never_reopens_a_failed_reservation(self):
+        card = self.admit()
+        with self.assertRaises(cards.StoreError) as error:
+            with self.store.reservation(card['id'], card['sha256'], 'fictional-op', self.snapshot,
+                                        {card['file']: card['text']}):
+                raise history.SelfError('Fictional failure with no publication proof.')
+        self.assertEqual((error.exception.status, str(error.exception)), (503, cards.UNCONFIRMED))
+        self.assertEqual(self.store.get(card['id'])['status'], 'applying')
+
     def test_definite_refusal_reopens_reservation_before_returning(self):
         card = self.admit()
         with self.assertRaises(history.SelfError):
@@ -284,9 +294,10 @@ class StoreTests(unittest.TestCase):
 
     def test_unknown_outcome_stays_reserved_until_reconcile_and_counts_against_capacity(self):
         card = self.admit()
-        with self.assertRaises(OSError):
-            with self.reserve(card):
+        with self.assertRaises(cards.StoreError) as error:
+            with self.reserve(card, publication_absent=lambda: False):
                 raise OSError('Fictional interrupted save with unknown outcome')
+        self.assertEqual((error.exception.status, str(error.exception)), (503, cards.UNCONFIRMED))
         self.assertEqual(self.store.get(card['id'])['status'], 'applying')
         self.store.admit([self.item('Fictional more %d.\n' % n) for n in range(4)], self.snapshot)
         with self.assertRaises(cards.StoreError):
@@ -298,10 +309,11 @@ class StoreTests(unittest.TestCase):
     def test_committed_settlement_wins_during_reservation_unwind_and_replays(self):
         card = self.admit()
         record = self.record(card)
-        with self.assertRaises(history.SelfError):
-            with self.reserve(card):
+        with self.assertRaises(cards.StoreError) as error:
+            with self.reserve(card, publication_absent=lambda: False):
                 self.store.settle([record], self.snap(card['text'], 2))
                 raise history.SelfError('Fictional failure after the committed outcome was saved.')
+        self.assertEqual(error.exception.status, 503)
         saved = self.store.get(card['id'])
         self.assertEqual((saved['status'], saved['op_id'], saved['generation']), ('applied', 'fictional-op', 2))
         replay = self.store.replay('fictional-op')

@@ -19,6 +19,7 @@ import private_storage
 
 MAX_OPEN = 5
 STALE = 'That suggestion has changed; look at it again.'
+UNCONFIRMED = "The change's outcome isn't confirmed yet; Motet will settle it before the next answer."
 
 
 class StoreError(ValueError):
@@ -302,7 +303,7 @@ class Store:
             return result
 
     @contextmanager
-    def reservation(self, card_id, sha, op_id, snapshot, expected_files):
+    def reservation(self, card_id, sha, op_id, snapshot, expected_files, *, publication_absent=None):
         if not _id(op_id):
             raise StoreError('The operation identifier is invalid.')
         hashes = _hashes(snapshot)
@@ -318,7 +319,17 @@ class Store:
             self.db.execute("UPDATE cards SET status='applying',op_id=? WHERE id=?", (op_id, card_id))
         try:
             yield True
-        except (history.SelfError, ValueError):
+        except (history.SelfError, ValueError, OSError, sqlite3.Error):
+            # The callback runs under the caller's still-held activation writer
+            # locks, before taking our database lock. Exception type alone does
+            # not prove that a checkpoint or change record was never published.
+            absent = False
+            try:
+                absent = callable(publication_absent) and publication_absent() is True
+            except Exception:
+                pass                         # An unreadable proof is an unknown outcome.
+            if not absent:
+                raise StoreError(UNCONFIRMED, 503) from None
             with self._transaction():
                 current = self._card(self.db.execute('SELECT * FROM cards WHERE id=?', (card_id,)).fetchone())
                 if current and current['status'] == 'applying' and current['op_id'] == op_id:

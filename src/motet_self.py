@@ -890,11 +890,94 @@ def _base_identity(base):
     return dict(base)
 
 
+def publication_absent(op_id, base, *, home=None, held=None):
+    """Read only the failed writer's original held chain; never trust a replacement.
+
+    The seventh member is the pre-authorization changes hold, or an explicit
+    None proving that directory was absent. Without this authority, fail closed.
+    """
+    try:
+        base = _base_identity(base)
+        if not change_records._id(op_id) or held is None or len(held) != 7:
+            return False
+        parent, live, root, hist, sealed, manifests, changes = held
+        if any(folder is None for folder in (parent, live, root, hist, sealed, manifests)):
+            return False
+        chain = ((parent, '.live-room', live), (live, 'motet-self', root),
+                 (root, '.history', hist), (hist, 'sealed', sealed),
+                 (hist, 'manifests', manifests), (hist, 'changes', changes))
+        def unchanged():
+            for owner, name, child in chain:
+                if child is None:
+                    if _exists(owner, name):
+                        return False
+                elif not os.path.samestat(owner.child_stat(name), child.stat()):
+                    return False
+            return True
+        if not unchanged():
+            return False
+        with history.ActivationView(home, held_home=parent, held_live=live) as view:
+            # A transient pathname replacement must not become read authority,
+            # even if the original names are restored before the final check.
+            for opened, original in ((view.self_folder, root), (view.history, hist),
+                                     (view.sealed, sealed), (view.manifests, manifests)):
+                if opened is None or not os.path.samestat(opened.stat(), original.stat()):
+                    return False
+            view.refresh_checkpoint()
+            if view.checkpoint_value != base:
+                return False
+            _, manifest_sha, _ = history.read_manifest(manifests, sealed, base['generation'])
+            if manifest_sha != base['manifest_sha256']:
+                return False
+            if changes is not None:
+                history.verify_leftovers(changes, ('.motet-change-',))
+                keys = {'schema', 'generation', 'kind', 'manifest_sha256', 'base', 'request_id', 'card_id', 'op_id', 'files'}
+                for name in changes.names():
+                    if history._temp_name(name, ('.motet-change-',)):
+                        continue
+                    match = re.fullmatch(r'([gco])([1-9][0-9]*)\.json', name)
+                    if match is None:
+                        return False
+                    if match.group(1) != 'g':
+                        descriptor = changes.open(name, private=True, single_link=True)
+                        os.close(descriptor)
+                        continue
+                    # Read the captured changes descriptor, never reopen its name.
+                    value = history.parse_json(history.read_at(changes, name))
+                    generation = int(match.group(2))
+                    if (not isinstance(value, dict) or set(value) != keys
+                            or type(value['schema']) is not int or value['schema'] != 1
+                            or type(value['generation']) is not int or value['generation'] != generation
+                            or value['kind'] not in ('change', 'apply', 'undo')
+                            or not change_records._sha(value['manifest_sha256'])
+                            or not change_records._id(value['request_id']) or not change_records._id(value['op_id'])
+                            or not change_records._id(value['card_id'], True)
+                            or not isinstance(value['base'], dict)
+                            or set(value['base']) != {'generation', 'manifest_sha256'}
+                            or type(value['base']['generation']) is not int
+                            or not 0 < value['base']['generation'] < generation
+                            or not change_records._sha(value['base']['manifest_sha256'])
+                            or not isinstance(value['files'], dict) or not value['files']):
+                        return False
+                    for file, entry in value['files'].items():
+                        if (history.check_name(file) != file or not isinstance(entry, dict)
+                                or set(entry) != {'from', 'to', 'notes_sha256'}
+                                or not change_records._sha(entry['from']) or not change_records._sha(entry['to'])
+                                or entry['notes_sha256'] is not None and not change_records._sha(entry['notes_sha256'])):
+                            return False
+                    if value['op_id'] == op_id:
+                        return False
+            return unchanged()
+    except (OSError, SelfError, ValueError, TypeError, UnicodeError):
+        return False
+
+
 def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=None,
-                generation=None, conflicts=(), home=None, release_root=None, settle=None, authorize=None):
+                generation=None, conflicts=(), home=None, release_root=None, settle=None, authorize=None, authorize_locked=None):
     """Publish one server transition; the owner-authenticated server supplies Apply consent.
 
-    ``authorize`` returns a reservation context manager yielding True for Apply.
+    ``authorize_locked`` receives an absence-proof callback bound to these holds.
+    Legacy ``authorize`` returns a reservation context manager yielding True for Apply.
     Its exit settles a definite refusal before the writer locks are released.
     It is the package-2 card reservation/validity boundary, not a model callback.
     ``settle`` atomically settles card/revision/unseen rows before a runtime pin.
@@ -945,9 +1028,16 @@ def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=N
         if not isinstance(files, dict) or not files or len(files) > len(texts):
             raise SelfError('Name the files and exact replacement text.')
         if kind == 'apply':
-            if len(files) != 1 or not card_id or authorize is None:
+            if len(files) != 1 or not card_id or (authorize is None and authorize_locked is None):
                 raise SelfError('This suggestion needs the owner\'s current Apply confirmation.')
-            consent = authorize()
+            if authorize_locked is not None:
+                if not callable(authorize_locked):
+                    raise SelfError('This suggestion needs the owner\'s current Apply confirmation.')
+                changes_hold = _folder(reservation, hist, 'changes')
+                proof_held = (*held, changes_hold)
+                consent = authorize_locked(lambda: publication_absent(op_id, base, home=home, held=proof_held))
+            else:
+                consent = authorize()
             if not hasattr(consent, '__enter__') or reservation.enter_context(consent) is not True:
                 raise SelfError('This suggestion needs the owner\'s current Apply confirmation.')
         for name, text in files.items():

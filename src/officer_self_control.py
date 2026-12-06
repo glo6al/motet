@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import threading
 import sqlite3
+import copy
 
 import motet_self
 import motet_self_changes
@@ -77,20 +78,49 @@ class Service:
         self.runtime = officer_self.Runtime(snapshot)
         self.store = store
         self.home, self.release_root = home, release_root
+        self._recovery_pending = True
+        self._verified_records = {}
         self.writable, self.notice = False, ''
-        self.store.pin(snapshot)
-        self.recover()
+        try:
+            self.store.pin(snapshot)
+            self.recover()
+        except BaseException:
+            try:
+                self.store.close()
+            except Exception:
+                pass
+            raise
 
     @property
     def snapshot(self):
         with self.lock:
             return self.runtime.snapshot
 
+    def recover_if_pending(self):
+        with self.lock:
+            return self.recover() if self._recovery_pending else None
+
+    def _settle(self, records, snapshot=None):
+        self.store.settle(records, snapshot)
+        for record in records:
+            self._verified_records[record['op_id']] = copy.deepcopy(record)
+
+    def _run_change(self, kind, files, **kwargs):
+        # A failed attempt may already have published a checkpoint or commit.
+        # Keep recovery armed until a successful write/reconcile settles it.
+        self._recovery_pending = True
+        result = motet_self.self_change(kind, files, base=self.runtime.snapshot, runtime=self.runtime,
+                                       home=self.home, release_root=self.release_root, settle=self._settle, **kwargs)
+        self._recovery_pending = not result.get('durable', True)
+        return result
+
     def recover(self):
         with self.lock:
+            self._recovery_pending = True
             try:
                 report = motet_self.reconcile(home=self.home, release_root=self.release_root,
-                                             runtime=self.runtime, settle=self.store.settle)
+                                             runtime=self.runtime, settle=self._settle)
+                self._recovery_pending = False
                 self.writable = report['valid_active'] and report.get('generation') == self.runtime.snapshot.running_generation and report.get('manifest_sha256') == self.runtime.snapshot.manifest_sha256
                 self.notice = '' if self.writable else report.get('reason') or 'A command-line self change is waiting for restart.'
                 return report
@@ -106,16 +136,18 @@ class Service:
 
     def publish(self, stage):
         with self.lock:
-            previous = self.replay_request(stage.request_id)
+            if not stage.items:
+                self.recover_if_pending()
+                return {}
+            previous = self.replay_request(stage.request_id, verify_history=True)
             if previous is not None:
                 return previous
             if dict(stage.base) != identity(self.runtime.snapshot):
                 raise history.SelfError('The self-change base moved; ask again before saving it.')
             result = {}
             if stage.direct_files:
-                record = motet_self.self_change('change', dict(stage.direct_files), base=dict(stage.base), runtime=self.runtime,
-                                               request_id=stage.request_id, op_id=stage.request_id,
-                                               home=self.home, release_root=self.release_root, settle=self.store.settle)
+                record = self._run_change('change', dict(stage.direct_files),
+                                          request_id=stage.request_id, op_id=stage.request_id)
                 result['self_change'] = self.describe(record)
                 if not record.get('durable', True):
                     return result
@@ -149,9 +181,15 @@ class Service:
                     return dict(record, durable=True, replay=True)
         return None
 
-    def replay_request(self, request_id):
+    def replay_request(self, request_id, *, verify_history=False):
         with self.lock:
-            saved = self.replay(request_id)
+            # Ordinary questions use durable DB outcomes plus the verified
+            # startup/settlement index, never a scan of every historical record.
+            # Actual writes retain the strict fresh-history replay check.
+            saved = self.replay(request_id) if verify_history else self.store.replay(request_id)
+            if saved is None and not verify_history:
+                known = self._verified_records.get(request_id)
+                saved = dict(copy.deepcopy(known), durable=True, replay=True) if known is not None else None
             admission = self.store.admission(request_id)
             if saved is None and admission is None:
                 return None
@@ -215,20 +253,18 @@ class Service:
                     raise StoreError('That suggestion has changed; look at it again.')
                 resolved.update({row['file']: row['text']})
                 return dict(resolved)
-            def authorize():
-                return self.store.reservation(card_id, sha256, op_id, self.runtime.snapshot, dict(resolved))
-            return motet_self.self_change('apply', files, base=self.runtime.snapshot, runtime=self.runtime,
-                                          request_id=op_id, op_id=op_id, card_id=card_id, authorize=authorize,
-                                          home=self.home, release_root=self.release_root, settle=self.store.settle)
+            def authorize_locked(proof):
+                return self.store.reservation(card_id, sha256, op_id, self.runtime.snapshot, dict(resolved),
+                                              publication_absent=proof)
+            return self._run_change('apply', files, request_id=op_id, op_id=op_id,
+                                    card_id=card_id, authorize_locked=authorize_locked)
 
     def undo(self, generation, op_id):
         with self.lock:
             saved = self.replay(op_id)
             if saved is not None:
                 return saved
-            return motet_self.self_change('undo', {}, generation=generation, base=self.runtime.snapshot,
-                                          runtime=self.runtime, request_id=op_id, op_id=op_id,
-                                          home=self.home, release_root=self.release_root, settle=self.store.settle)
+            return self._run_change('undo', {}, generation=generation, request_id=op_id, op_id=op_id)
 
     def status(self):
         with self.lock:

@@ -221,6 +221,18 @@ jobs:
       - run: python tests/test_self_recovery_boundaries.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      - run: python tests/test_self_apply_outcome.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_answer_publication.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_startup_unavailable.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_idle_path.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_self_definition_boundaries.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5

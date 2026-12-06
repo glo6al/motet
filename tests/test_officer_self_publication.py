@@ -221,6 +221,7 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(len(self.store.active_cards()),1)
 
     def test_storage_refusal_keeps_pinned_answers_and_tell_available_without_self_tool(self):
+        self.service._recovery_pending = True  # Exercise a required recovery, not the ordinary idle fast path.
         with patch.object(self.store,'settle',side_effect=OSError('Fictional recovery failure')), \
                 patch.object(server,'_officer_ask_live',return_value={'text':'The existing checked dispatch result.'}) as ask:
             result=server.officer_ask([{'role':'user','content':'A fictional ordinary question.'}],request_id=str(uuid.uuid4()))
