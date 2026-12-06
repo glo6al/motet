@@ -290,6 +290,7 @@ class SelfHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(value['self_change']['generation'], 2)
         self.assertEqual(value['self_change']['files'], ['RULES.md'])
+        self.assertIs(value['self_change']['undo_available'], True)
         self.assertEqual(self.service.snapshot.texts['RULES.md'], card['text'])
         self.assertEqual(self.store.get(card['id'])['status'], 'applied')
         self.assertFalse(self.gate.in_flight)
@@ -370,12 +371,31 @@ class SelfHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(value['cards'], [])
         self.assertEqual(value['unseen'][0]['generation'], 2)
+        self.assertIs(value['unseen'][0]['undo_available'], True)
         self.assertIn('not in your copy yet', value['unseen'][0]['line'])
         self.assertEqual(self.request('POST', '/officer/self/seen', {'generation': 2}, key=HOOK_KEY)[0], 403)
         self.assertTrue(self.store.unseen())
         self.assertEqual(self.request('POST', '/officer/self/seen', {'generation': 2}), (200, {'seen': True}))
         self.assertEqual(self.request('GET', '/officer/self')[1]['unseen'], [])
         self.assertEqual(self.service.snapshot.running_generation, 2)
+
+    def test_undo_offer_in_apply_and_unseen_tracks_later_changes_to_the_same_file(self):
+        status, first = self.action(self.card())
+        self.assertEqual(status, 200)
+        self.assertIs(first['self_change']['undo_available'], True)
+        status, current = self.request('GET', '/officer/self')
+        self.assertEqual(status, 200)
+        self.assertIs(current['unseen'][0]['undo_available'], True)
+
+        status, later = self.action(self.card(text='A later owner-approved fictional rule.\n'))
+        self.assertEqual(status, 200)
+        self.assertIs(later['self_change']['undo_available'], True)
+        status, current = self.request('GET', '/officer/self')
+        self.assertEqual(status, 200)
+        offers = {row['generation']: row['undo_available'] for row in current['unseen']}
+        self.assertIs(offers[first['self_change']['generation']], False)
+        self.assertIs(offers[later['self_change']['generation']], True)
+        self.model.assert_not_called()
 
     def test_owner_undo_restores_committed_text_and_replays(self):
         original = self.service.snapshot.texts['RULES.md']

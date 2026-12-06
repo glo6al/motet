@@ -226,6 +226,7 @@ class Service:
                 return value
             try:
                 with history.ActivationView(self.home) as view:
+                    view.refresh_checkpoint()
                     if view.checkpoint_value != identity(self.runtime.snapshot):
                         return value
                     verified = motet_self_changes.verify_change(view, record['generation'], committed=True)

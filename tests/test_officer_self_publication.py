@@ -73,6 +73,41 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(self.gate.in_flight)
         self.assertNotIn('_self_capture', result)
 
+    def test_confirmed_change_offers_undo_until_its_affected_file_moves(self):
+        first = self.publish(self.staged())['self_change']
+        record = self.store.unseen()[0]
+        self.assertIs(first['undo_available'], True)
+        self.assertIs(self.service.describe(record)['undo_available'], True)
+        self.assertIs(self.service.describe(dict(record, durable=False))['undo_available'], False)
+
+        self.publish(self.staged(file='VOCABULARY.md', sentence='Keep my answers short.'))
+        self.assertIs(self.service.describe(record)['undo_available'], True,
+                      'A later unrelated file change must not remove this Undo')
+        card = self.card(file='SOUL.md', text='A later owner-approved fictional self description.\n')
+        server.officer_owner_self_action('apply', {'id': card['id'], 'sha256': card['sha256'],
+                                                 'op_id': str(uuid.uuid4())})
+        self.assertIs(self.service.describe(record)['undo_available'], False)
+
+    def test_undo_is_withheld_when_an_external_checkpoint_outpaces_the_running_pin(self):
+        self.publish(self.staged())
+        record = self.store.unseen()[0]
+        self.assertIs(self.service.describe(record)['undo_available'], True)
+        pinned = self.service.snapshot
+        other_store = Store(self.case.live / 'fictional-self-changes.sqlite3')
+        self.addCleanup(other_store.close)
+        other = control.Service(officer_self.load(str(self.case.home), str(self.case.release)), other_store,
+                                home=str(self.case.home), release_root=str(self.case.release))
+        card = other_store.admit([{'file': 'RULES.md', 'text': 'A later unrelated fictional rule.\n',
+                                   'reason': 'A fictional proposal.', 'conflicts': []}], other.snapshot)[0]
+        other.apply(card['id'], card['sha256'], str(uuid.uuid4()))
+        self.assertEqual(other.snapshot.running_generation, pinned.running_generation + 1)
+        self.assertIs(self.service.snapshot, pinned)
+        self.assertEqual(other.snapshot.texts['SOUL.md'], pinned.texts['SOUL.md'])
+        self.assertIs(self.service.describe(record)['undo_available'], False)
+        status = self.service.status()
+        self.assertIs(next(row for row in status['unseen'] if row['generation'] == record['generation'])[
+            'undo_available'], False)
+
     def test_changed_selection_discards_before_any_self_publication(self):
         for change in ('routing', 'engine'):
             with self.subTest(change=change):
