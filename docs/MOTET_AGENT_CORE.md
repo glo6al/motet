@@ -2,7 +2,7 @@
 
 How Motet could keep agreed work moving between the owner's questions: its goals, wake-ups, permissions and limits.
 
-> **A design, with owner-managed self files built separately.** The install, activate and repair workflow is described in [Motet](MOTET.md). Current powers are listed in [BUILT.md](../motet/BUILT.md); the autonomous core described below is not enabled by installing its templates.
+> **A design, with self management built separately.** The install, activate, repair and side-by-side sync workflow is described in [Managing Motet's self](MOTET_SELF.md). Current powers are listed in [BUILT.md](../motet/BUILT.md); bounded self changes and installed templates do not enable the autonomous core described below.
 
 Part of the [Motet README](../README.md).
 
@@ -531,13 +531,16 @@ database holds the agenda and the record. `motet/` is the template that ships to
 settings (`MODEL_POLICY.md`, `PRICING.json`), which are not part of the self.
 
 **Change history.** The owner records working-file edits with `scan` and reads them with `history` and `show`.
+Motet-authored server changes have separate generation records, not invented owner file versions.
 `scripts/motet_self.py` previews `install`, explicit `activate FILE=VERSION` and whole-manifest `repair --to N`;
-each requires the fresh preview ID with `--confirm`, then a restart to apply (see [Motet](MOTET.md)). `check`
-is read-only. Neither Motet nor its answer engine can call this writer, and no command silently restores a working file.
+each requires the fresh preview ID with `--confirm`, then a restart to apply. Server changes instead pass a checked
+publication boundary and pin verified instructions for the next question. `history` and `check` remain read-only.
+Side-by-side `sync` exports active text to a new `.history/sync/` folder; it never overwrites or recreates working files.
+The owner can manually copy from an export, then scan. See [Managing Motet's self](MOTET_SELF.md).
 
 **Owner-managed self** ships at step 1b: after confirmed installation and restart, the pinned private IDENTITY,
 SOUL, RULES and VOCABULARY replace legacy instructions. BUILT.md limits the available powers and active cards.
-Motet refining its own files is a later step, not a power granted by this workflow or these templates.
+Bounded Motet-authored changes use the separate staged server workflow; installing templates alone grants no such authority.
 
 **Backups.**
 
@@ -752,7 +755,8 @@ of suggested goals, passing work along, and Wake and deliver.
 **Templates and owner-managed self (in place).** Self templates in `motet/`, settings in `config/`, and the
 private self folder with its change history and confirmed manifest workflow. Until installation and restart,
 legacy preserves its effective instructions and local overrides. First cutover requires exact release templates.
-The workflow does not start autonomous cycles, enable dormant cards, edit Motet's self or wake agents.
+The command-line activation workflow does not start autonomous cycles, enable dormant cards or wake agents.
+Bounded self changes use their separate server publication and owner-approval checks.
 
 **Engines.** Entry conditions: the provider-terms recheck; the owner's dedicated sign-in per engine, through the
 provider's own sign-in; on Windows, the owner's native install of Claude Code; then the engine investigation rerun on

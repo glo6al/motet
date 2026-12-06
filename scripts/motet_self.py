@@ -8,8 +8,14 @@
 Repeat the same command with --confirm PLAN_ID to publish its checked preview.
 Restart Motet afterwards to apply it. Existing working files are never replaced.
 
+  sync                        preview separate copies of differing active text
+  sync --confirm PLAN_ID      save those copies under .history/sync/ only
+
+Read the copies and copy over what you choose, then run scan. Sync does not
+change the active self and does not replace or recreate any working file.
+
   scan                        record direct edits; does not activate them
-  history [FILE]              list recorded versions without changing anything
+  history [FILE]              list versions and server changes without writes
   show FILE VERSION           print exact stored UTF-8 bytes, with no added newline
   check                       inspect disk eligibility, not the running process
 
@@ -27,7 +33,9 @@ import sys
 RELEASE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RELEASE_ROOT / 'src'))
 import motet_self
+import motet_self_changes
 import motet_self_history as history
+import motet_self_inspect
 import officer_self
 
 
@@ -86,7 +94,8 @@ def _parser():
     activate.add_argument('changes', nargs='+', type=_assignment, metavar='FILE=N')
     repair = commands.add_parser('repair', help='preview a saved manifest as a new generation')
     repair.add_argument('--to', required=True, type=_generation, metavar='N')
-    for command in (install, activate, repair):
+    sync = commands.add_parser('sync', help='preview separate copies of differing active self text')
+    for command in (install, activate, repair, sync):
         command.add_argument('--confirm', type=_plan_id, metavar='PLAN_ID',
                              help='publish only if the rebuilt preview still has this ID')
     commands.add_parser('scan', help='record direct edits without activating them')
@@ -103,17 +112,44 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _preview(plan):
+def _preview(plan, *, home=None):
     data = plan.to_dict()
+    committed = set()
+    if data['operation'] == 'activate':
+        try:
+            with history.ActivationView(home) as view:
+                view.refresh_checkpoint()
+                expected = data['base_checkpoint']
+                if (expected.get('kind') == 'file' and view.checkpoint['kind'] == 'file'
+                        and view.checkpoint['sha256'] == expected.get('sha256')
+                        and view.checkpoint_value is not None):
+                    generation = view.checkpoint_value['generation']
+                    record = motet_self_changes.verify_change(view, generation, committed=True, payload=False)
+                    raw = history.read_at(view.manifests, 'm%d.json' % generation)
+                    manifest = history.parse_manifest(raw, generation)
+                    if (history.digest(raw) == record['manifest_sha256']
+                            == view.checkpoint_value['manifest_sha256']):
+                        roster = {item['name']: item['sha256'] for item in manifest['roster']}
+                        committed = {(item['name'], item['sha256'], generation) for item in data['roster']
+                                     if roster.get(item['name']) == item['sha256']}
+                    view.refresh_checkpoint()
+                    if view.checkpoint['kind'] != 'file' or view.checkpoint['sha256'] != expected['sha256']:
+                        committed.clear()
+        except (OSError, history.SelfError, ValueError, TypeError):
+            committed.clear()  # Historical metadata alone cannot label current manifest bytes.
     print('Preview: ' + data['operation'])
     print('Plan ID: ' + data['id'])
     print('Arguments: ' + _json(data['args']))
     print('Base checkpoint: ' + _json(data['base_checkpoint']))
-    print('Highest manifest: ' + str(data['highest_manifest']))
+    print('Highest number: ' + str(data['highest_number']))
     print('BUILT.md SHA-256: ' + data['built_sha256'])
     print('Roster:')
     for item in data['roster']:
-        print('  %s  %s  %s' % (item['name'], item['sha256'], item['source']))
+        source = item['source']
+        match = re.fullmatch(r'manifest ([1-9][0-9]*)', source)
+        if match and (item['name'], item['sha256'], int(match.group(1))) in committed:
+            source = 'generation %s (Motet)' % match.group(1)
+        print('  %s  %s  %s' % (item['name'], item['sha256'], source))
     print('Changes:')
     if not data['changes']:
         print('  None.')
@@ -128,6 +164,8 @@ def _preview(plan):
     print(json.dumps(data['validation'], ensure_ascii=False, sort_keys=True, indent=2))
     for note in data['notes']:
         print(note)
+    if data['operation'] == 'install':
+        print('Active Motet changes block refresh; use Undo before refreshing. Your own edits are also preserved.')
     if data['refusals']:
         for refusal in data['refusals']:
             print(refusal, file=sys.stderr)
@@ -188,19 +226,87 @@ def _show(name, version, *, home):
     output.flush()
 
 
+def _sync_preview(plan):
+    data = plan.to_dict()
+    print('Preview: sync')
+    print('Plan ID: ' + data['id'])
+    print('Active self generation: ' + str(data['generation']))
+    print('Manifest SHA-256: ' + data['manifest_sha256'])
+    print('Unused copy folder: ' + data['folder'])
+    print('Differing working copies:')
+    if not data['files']:
+        print('  None.')
+    for item in data['files']:
+        print('  %s  active: %s  working: %s' % (item['name'], item['sha256'], item['working']))
+    print('Your working files will be left untouched.')
+    print('To confirm, repeat sync with --confirm ' + data['id'])
+    return 0
+
+
+def _sync_result(result):
+    data = result.to_dict()
+    print('Copy folder: ' + data['folder'])
+    print('Files written:')
+    for name in data['files']:
+        print('  ' + name)
+    if not data['files']:
+        print('  None.')
+    print('Your working files were left untouched.')
+    print('Read these copies and copy over only what you choose. Then run scan to record your edits.')
+    if not data['durable']:
+        print("The disk did not confirm the copies. Preview sync again before repeating it.")
+    return 0 if data['durable'] else 3
+
+
+def _history(data):
+    for name, rows in data['versions'].items():
+        print(name)
+        for row in rows:
+            print('  v%-5d %s  %-5s  %s' % (row['version'], row['at'], row['author'], row['reason']))
+    print('Motet changes:')
+    if not data['changes']:
+        print('  None.')
+    for row in data['changes']:
+        label = 'Generation %d' % row['generation']
+        if row['status'] != 'unavailable':
+            label += ' (Motet)'
+        print('  %s: %s  %s' % (label, row['kind'] or 'self change', row['status']))
+        print('    Files: ' + (', '.join(row['files']) or 'unavailable'))
+        if row['reason']:
+            print('    ' + row['reason'])
+
+
 def _check(*, home, release_root):
-    data = officer_self.check(home=home, release_root=release_root)
+    data = motet_self_inspect.check(home=home, release_root=release_root)
     print('Disk state: ' + data['disk_state'])
     if data['reason']:
         print(data['reason'])
     print('Checkpoint: ' + _json(data['checkpoint']))
     print('Highest manifest: ' + str(data['highest_manifest']))
+    print('Highest number: ' + str(data['highest_number']))
     for item in data['manifests']:
         print('Manifest %d: %s' % (item['generation'], 'valid' if item['valid'] else 'unavailable'))
         print('  SHA-256: ' + str(item['manifest_sha256']))
         if item['reason']:
             print(item['reason'])
         print('  Validation: ' + _json(item['validation']))
+    print('Working copies differing from active text:')
+    if not data['working_differences']:
+        print('  None.')
+    for row in data['working_differences']:
+        print('  %s  %s' % (row['name'], row['status']))
+        if row['reason']:
+            print('    ' + row['reason'])
+    print('Sync folders:')
+    for folder in data['sync_folders']:
+        print('  ' + folder)
+    if not data['sync_folders']:
+        print('  None.')
+    print('Unfinished saves:')
+    for row in data['unfinished_changes']:
+        print('  Generation %d: %s' % (row['generation'], row['reason']))
+    if not data['unfinished_changes']:
+        print('  None.')
     print(data['runtime_state'])
     return 1 if data['disk_state'] == 'suspended' else 0
 
@@ -223,18 +329,19 @@ def main(argv=None, *, home=None, release_root=None):
     try:
         if args.command in ('install', 'activate', 'repair'):
             if args.confirm is None:
-                return _preview(motet_self.preview(args.command, operation_args, home=home, release_root=release_root))
+                return _preview(motet_self.preview(args.command, operation_args, home=home, release_root=release_root), home=home)
             return _result(motet_self.confirm(args.command, operation_args, args.confirm,
                                               home=home, release_root=release_root),
                            home=home, release_root=release_root)
+        if args.command == 'sync':
+            if args.confirm is None:
+                return _sync_preview(motet_self.sync_preview(home=home, release_root=release_root))
+            return _sync_result(motet_self.sync_confirm(args.confirm, home=home, release_root=release_root))
         if args.command == 'scan':
             for name, status in motet_self.scan(home=home):
                 print('%-32s %s' % (name, status))
         elif args.command == 'history':
-            for name, rows in history.list_history(home=home, name=args.file).items():
-                print(name)
-                for row in rows:
-                    print('  v%-5d %s  %-5s  %s' % (row['version'], row['at'], row['author'], row['reason']))
+            _history(motet_self_inspect.list_history(home=home, name=args.file))
         elif args.command == 'show':
             _show(args.file, args.version, home=home)
         elif args.command == 'check':
