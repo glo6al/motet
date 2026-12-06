@@ -237,4 +237,4 @@ def confirm(plan_id, *, home=None, release_root=None):
     except SelfError:
         raise
     except (OSError, ValueError, TypeError):
-        raise SelfError('The sync copies could not be completed; working files were not changed. Preview sync again.') from None
+        raise SelfError('The sync copies could not be completed; working files were not changed. Please preview sync again.') from None

@@ -128,6 +128,24 @@ class GateTests(unittest.TestCase):
         self.assertFalse(self.check_sentence('Use plain words in my replies.', file='VOCABULARY.md',
                                             vocabulary=vocabulary))
 
+    def test_markdown_definition_labels_cannot_hide_output_or_unit_terms(self):
+        for term in gate.OUT + gate.UNIT:
+            sentence = ('Keep my ' + term + ' short.' if term in gate.OUT
+                        else 'Use plain ' + term + ' in my answers.')
+            for label in ('- **%s:**', '__%s:__', '*%s*:', '> %s:',
+                          '_%s_:', '> - **%s:**', '1. __%s:__',
+                          '- > *%s*:', '>> %s means', '**%s** means'):
+                vocabulary = (label % term.capitalize()) + ' a fictional report.\n'
+                with self.subTest(term=term, vocabulary=vocabulary):
+                    self.assertFalse(self.check_sentence(sentence, file='VOCABULARY.md', vocabulary=vocabulary))
+        # The exclusion follows the terms actually used by the style sentence.
+        self.assertTrue(self.check_sentence('Use plain words in my answers.', file='VOCABULARY.md',
+                                           vocabulary='> **Replies:** a fictional report.\n'))
+        self.assertTrue(self.check_sentence('Use plain words in my replies.', file='VOCABULARY.md',
+                                           vocabulary='*reply*: a different word.\n'))
+        self.assertTrue(self.check_sentence('Use plain words in my replies.', file='VOCABULARY.md',
+                                           vocabulary='plain words means using passed for every check'))
+
     def test_ownership_is_required_even_for_identical_section_bytes(self):
         old = notes(BODY, 'I am calm.')
         new = notes(BODY, 'I am direct.')

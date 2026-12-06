@@ -112,6 +112,42 @@ class ChangeTests(unittest.TestCase):
             self.assertEqual(runtime.snapshot.texts['SOUL.md'], original)
             self.assertIsNone(runtime.snapshot.owned['SOUL.md'])
 
+    def test_apply_of_body_without_notes_separator_keeps_whole_approved_text_unowned(self):
+        from officer_instructions import load_skill
+        for name in ('SOUL.md', 'skills/shift-report.md'):
+            with self.subTest(file=name), fictional_home() as case:
+                case.install()
+                runtime = self.runtime(case)
+                proposed = runtime.snapshot.texts[name] + "\n## Motet's own notes\n- I am calm.\n"
+                self.change(case, runtime, {name: proposed})
+                self.assertEqual(runtime.snapshot.owned[name], 2)
+                approved_text = proposed.replace("\n\n## Motet's own notes", "\n## Motet's own notes", 1)
+                self.assertNotEqual(approved_text, proposed)
+                working = case.root / name
+                before = (working.read_bytes(), working.stat().st_mtime_ns)
+                with self.assertRaises(history.SelfError):
+                    self.change(case, runtime, {name: approved_text}, op_id='direct-layout-change')
+                self.assertFalse(self.record(case, 'g', 3).exists())
+                result = self.change(case, runtime, {name: approved_text}, kind='apply',
+                                     card_id='fictional-layout-card', authorize=approved, op_id='approved-layout-change')
+                self.assertEqual(result['generation'], 3)
+                self.assertIsNone(runtime.snapshot.owned[name])
+                self.assertNotIn(name, runtime.snapshot.notes)
+                self.assertEqual(runtime.snapshot.texts[name], approved_text)
+                self.assertEqual(runtime.snapshot.bodies[name], approved_text)
+                self.assertIsNone(json.loads(self.record(case, 'o', 3).read_bytes())['owned'][name])
+                self.assertIsNone(json.loads(self.record(case, 'g', 3).read_bytes())['files'][name]['notes_sha256'])
+                restarted = self.runtime(case).snapshot
+                self.assertEqual(restarted.texts[name], approved_text)
+                self.assertEqual(restarted.bodies[name], approved_text)
+                self.assertIsNone(restarted.owned[name])
+                if name.startswith('skills/'):
+                    self.assertIn("## Motet's own notes\n- I am calm.",
+                                  load_skill(restarted.bundle, {'skill': 'shift-report'})['instructions'])
+                else:
+                    self.assertIn(approved_text, restarted.bundle.system)
+                self.assertEqual((working.read_bytes(), working.stat().st_mtime_ns), before)
+
     def test_undo_refuses_orphan_or_corrupt_from_even_if_another_sealed_record_exists(self):
         with fictional_home() as case:
             case.install(); runtime = self.runtime(case)
@@ -266,15 +302,17 @@ class ChangeTests(unittest.TestCase):
                 case.install()
                 if prefix == 'w':
                     place = case.root / '.history' / 'writethrough'
-                    place.mkdir(mode=0o700); (place / '7').mkdir(mode=0o700)
+                    storage.make_private_folder(str(place))
+                    storage.make_private_folder(str(place / '7'))
                 else:
                     path = self.record(case, prefix, 7)
                     fd = storage.create_private_file(str(path)); os.write(fd, b'{}'); os.close(fd)
                 self.assertEqual(case.plan().highest_number, 7)
-                if prefix == 'c':
-                    continue  # damaged committed outcomes refuse repair until investigated
+                # Unrelated damaged historical records are report-only; all reserved numbers still count.
                 self.assertEqual(case.confirm(case.plan('activate', {'changes': {'SOUL.md': 1}})).generation, 8)
+                self.assertEqual(self.runtime(case).snapshot.running_generation, 8)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows held folder handles prevent this POSIX replacement fixture')
     def test_change_folder_move_does_not_redirect_publication(self):
         with fictional_home() as case:
             case.install(); runtime = self.runtime(case)

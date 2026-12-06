@@ -54,9 +54,18 @@ _S2 = re.compile(r'Use ' + _ADJ + r'(?: ' + _ADJ + r')? ' + _UNIT + r' in my ' +
 _HEADING = re.compile(r'^' + re.escape(NOTES_HEADING) + r'(?:\r?\n|\Z)', re.MULTILINE)
 _TERMS = '|'.join(OUT + UNIT)
 _QUOTED_TERM = re.compile(r"[\"'\u2018\u201c`][ \t]*(" + _TERMS + r")[ \t]*[\"'\u2019\u201d`]", re.IGNORECASE)
-_BOLD_TERM = re.compile(r'(?:\*\*|__)[ \t]*(' + _TERMS + r')[ \t]*(?:\*\*|__)', re.IGNORECASE)
-_DEFINED_TERM = re.compile(r'^[ \t]*(?:(?:[-+*]|[0-9]+[.)])[ \t]+)?(' + _TERMS
-                           + r')(?:[ \t]*:|[ \t]+means\b)', re.IGNORECASE | re.MULTILINE)
+# Markdown may put the definition colon inside emphasis, and a label may be
+# nested in list/blockquote prefixes. These are conservative label recognizers,
+# not a Markdown renderer: formatting cannot make a defined output term safe.
+_EMPHASIS = r'(?:\*{1,3}|_{1,3})'
+_BOLD_TERM = re.compile(r'(?:\*\*|__)[ \t]*(' + _TERMS
+                        + r')[ \t]*:?[ \t]*(?:\*\*|__)', re.IGNORECASE)
+_DEFINED_TERM = re.compile(
+    r'^[ \t]*(?:(?:>[ \t]*)|(?:(?:[-+*]|[0-9]+[.)])[ \t]+))*'
+    + _EMPHASIS + r'?(' + _TERMS + r')'
+    + r'(?:[ \t]*:[ \t]*' + _EMPHASIS + r'?|'
+    + _EMPHASIS + r'?(?:[ \t]*:|[ \t]+means\b))',
+    re.IGNORECASE | re.MULTILINE)
 
 
 def _text(value):

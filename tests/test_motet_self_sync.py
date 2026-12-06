@@ -115,9 +115,26 @@ class SelfSyncTests(unittest.TestCase):
         output.parent.mkdir(mode=0o700)
         output.mkdir(mode=0o700)
         marker = output / 'owner-copy'; marker.write_bytes(b'Fictional existing copy.\n')
+        before = self.tree()
         with self.assertRaisesRegex(history.SelfError, 'preview'):
             self.export(plan)
         self.assertEqual(marker.read_bytes(), b'Fictional existing copy.\n')
+        self.assertEqual(self.tree(), before)
+
+    def test_occupied_output_and_generic_storage_refusal_both_require_a_new_preview(self):
+        self.prepare()
+        plan = self.preview()
+        output = self.output(plan)
+        output.parent.mkdir(mode=0o700)
+        output.mkdir(mode=0o700)
+        marker = output / 'owner-copy'; marker.write_bytes(b'Fictional existing copy.\n')
+        before = self.tree()
+        with patch.object(writer, '_reconcile_held', side_effect=OSError('Fictional storage refusal')) as failure:
+            with self.assertRaisesRegex(history.SelfError, 'Please preview sync again'):
+                self.export(plan)
+        failure.assert_called_once()
+        self.assertEqual(marker.read_bytes(), b'Fictional existing copy.\n')
+        self.assertEqual(self.tree(), before)
 
     def test_interrupted_copy_keeps_prior_flushed_file_and_retry_cleans_only_temporary(self):
         self.prepare()

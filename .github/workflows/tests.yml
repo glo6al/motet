@@ -218,6 +218,15 @@ jobs:
       - run: python tests/test_officer_self_store.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      - run: python tests/test_self_recovery_boundaries.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_definition_boundaries.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_library_boundaries.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_officer_self_staging.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5

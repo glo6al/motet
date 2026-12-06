@@ -778,11 +778,21 @@ def _marker(held, view, generation):
     return change
 
 
-def _committed_records(view):
+def _committed_records(view, damaged=None):
     with change_records.folder(view) as place:
         numbers = [] if place is None else sorted(int(name[1:-5]) for name in place.names()
                                                  if re.fullmatch(r'c[1-9][0-9]*\.json', name))
-    return [change_records.committed_binding(view, number) for number in numbers]
+    records = []
+    for number in numbers:
+        try:
+            records.append(change_records.committed_binding(view, number))
+        except (SelfError, OSError, ValueError, UnicodeError):
+            if damaged is None:
+                raise  # Replay callers still need complete historical outcome proof.
+            # Historical outcomes are not activation proof. A damaged entry
+            # must not block a confirmed repair of an unrelated generation.
+            damaged.append(number)
+    return records
 
 
 def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=None):
@@ -790,7 +800,7 @@ def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=
     import officer_self
     parent, live, root, hist, sealed, manifests = held
     report = {'valid': False, 'valid_active': False, 'snapshot': None, 'generation': None,
-              'manifest_sha256': None, 'committed': [], 'orphans': [], 'reason': ''}
+              'manifest_sha256': None, 'committed': [], 'damaged_committed': [], 'orphans': [], 'reason': ''}
     _clean(live, PREFIXES['live'])
     _sync_chain(*held)
     if hist is not None:
@@ -808,6 +818,7 @@ def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=
             report.update(snapshot=officer_self.Snapshot('legacy', _home=home))
             return report
         checkpoint = view.checkpoint_value
+        pinnable = False
         try:
             if checkpoint is None:
                 raise SelfError(view.checkpoint['reason'] or 'An activation manifest exists without its checkpoint; run repair.')
@@ -816,6 +827,10 @@ def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=
             if manifest_sha != checkpoint['manifest_sha256']:
                 raise SelfError('The checkpoint does not match its manifest; run repair.')
             g = change_records.read(view, 'g', generation, optional=True)
+            if g is None:
+                with change_records.folder(view) as place:
+                    if place is not None and any(_exists(place, '%s%d.json' % (prefix, generation)) for prefix in ('g', 'c')):
+                        raise SelfError('The current self-change record is missing or damaged; run repair.')
             recovered = None
             needs_marker = False
             if g is not None:
@@ -836,24 +851,22 @@ def _reconcile_held(held, *, home=None, release_root=None, runtime=None, settle=
                 _marker(held, view, generation)
             report.update(valid=True, valid_active=True, generation=generation, manifest_sha256=manifest_sha,
                           snapshot=snapshot, orphans=list(orphans))
-            # Recover committed results from exact g/c bindings, even when a later CLI repair is active.
-            report['committed'] = _committed_records(view)
             pinnable = (runtime is not None and recovered is not None and
                         (_base_identity(runtime.snapshot) == recovered['base'] or
                          _base_identity(runtime.snapshot) == checkpoint))
-            if settle is not None:
-                settle(report['committed'], snapshot if pinnable else None)
-            if pinnable:
-                runtime.pin_verified(snapshot, recovered)
-            return report
         except (SelfError, FileNotFoundError, ValueError, UnicodeError) as error:
             report.update(valid=False, valid_active=False, snapshot=None)
-            report['committed'] = _committed_records(view)
-            if settle is not None:
-                settle(report['committed'], None)
+            pinnable = False
             # Report-only states preserve 1b repair: no marker or pin is made for an invalid checkpoint.
             report['reason'] = str(error)
-            return report
+        # Gather each historical proof once, after recovering any current marker.
+        # Invalid history is reported, never supplied to settlement or used to pin.
+        report['committed'] = _committed_records(view, report['damaged_committed'])
+        if settle is not None:
+            settle(report['committed'], report['snapshot'] if pinnable else None)
+        if pinnable:
+            runtime.pin_verified(report['snapshot'], recovered)
+        return report
 
 
 def reconcile(*, home=None, release_root=None, runtime=None, settle=None):
@@ -950,9 +963,18 @@ def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=N
                 before_card, after_card = _parse_skill(name[7:-3], texts[name]), _parse_skill(name[7:-3], text)
                 if before_card.tools != after_card.tools:
                     raise SelfError('A skill\'s tools cannot change through a self edit.')
-            if kind == 'apply' and change_records.section(texts[name]) != change_records.section(text):
-                owned[name] = None
-                resolved_owned[name] = None
+            if kind == 'apply':
+                try:
+                    old_body, _ = gate.split_notes(texts[name])
+                    new_body, _ = gate.split_notes(text)
+                    same_notes = texts[name][len(old_body):] == text[len(new_body):]
+                except ValueError:
+                    # The approved text remains body text when its layout is no
+                    # longer a notes section; Apply must not acquire direct ownership.
+                    same_notes = False
+                if not same_notes:
+                    owned[name] = None
+                    resolved_owned[name] = None
         changed = {name: text for name, text in files.items() if text != texts[name]}
         if not changed:
             raise SelfError('The proposed text is already active.')
@@ -969,7 +991,8 @@ def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=N
                 owned[name] = number
                 resolved_owned[name] = number
         # Use exactly the notes-separated prompt that the loader will pin.
-        checked_owned = {name: owner if change_records.section(candidate[name]) else None for name, owner in resolved_owned.items()}
+        checked_owned = {name: owner if owner is not None and change_records.section(candidate[name]) else None
+                         for name, owner in resolved_owned.items()}
         next_snapshot = officer_self.snapshot_from_verified(number, '0' * 64, candidate, built, owned=checked_owned, home=home)
         manifest = {'schema': 1, 'generation': number, 'roster': [{'name': name, 'sha256': history.sha256(text)}
                     for name, text in sorted(candidate.items())], 'built_sha256': history.digest(built_raw), 'built_release': active_manifest['built_release']}

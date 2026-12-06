@@ -304,4 +304,7 @@ def load(home=None, release_root=None):
         return Snapshot('suspended', _runtime_reason(report.get('reason') or
                         'The installed self records could not be read; run motet_self.py check.'), _home=home)
     except (OSError, SelfError, ValueError, TypeError, UnicodeError) as error:
-        return Snapshot('suspended', _runtime_reason(_reason(error)), _home=home)
+        reason = _reason(error)
+        if reason == 'Another self-file command is running.':
+            reason = 'A self-file command was running at start-up; restart Motet when it finishes.'
+        return Snapshot('suspended', _runtime_reason(reason), _home=home)

@@ -80,6 +80,20 @@ class StageTests(unittest.TestCase):
                 self.stage.stage('SOUL.md', append_note(self.base, 'SOUL.md'), 'Reason', value,
                                  current_snapshot=self.base)
 
+    def test_markdown_defined_output_terms_are_cards_at_the_staging_boundary(self):
+        for definition in ('- **Replies:** a fictional report.', '__Replies:__ a fictional report.',
+                           '*replies*: a fictional report.', '> replies: a fictional report.'):
+            texts = dict(self.base.texts)
+            texts['VOCABULARY.md'] = definition + '\n'
+            base = officer_self.snapshot_from_verified(2, 'a' * 64, texts, self.base.built_text)
+            stage = staging.Stage(base, 'fictional-definition-question')
+            text = append_note(base, 'VOCABULARY.md', 'Use plain words in my replies.')
+            with self.subTest(definition=definition):
+                item = stage.stage('VOCABULARY.md', text, 'A fictional style reason.', [], current_snapshot=base)
+                self.assertEqual(item.route, 'card')
+                self.assertEqual(dict(stage.direct_files), {})
+                self.assertEqual(stage.cards, (item,))
+
     def test_direct_and_three_cards_can_coexist_fourth_card_refused_atomically(self):
         self.add('SOUL.md', append_note(self.base, 'SOUL.md'))
         for name in ('RULES.md', 'IDENTITY.md', 'ASKING_MOTET.md'):
