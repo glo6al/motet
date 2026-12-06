@@ -76,7 +76,11 @@ class Store:
                     id TEXT PRIMARY KEY, file TEXT NOT NULL, status TEXT NOT NULL,
                     text TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
                     conflicts TEXT NOT NULL, base_digest TEXT NOT NULL, base_revision INTEGER NOT NULL,
-                    op_id TEXT, generation INTEGER, created REAL NOT NULL)''')
+                    op_id TEXT, generation INTEGER, created REAL NOT NULL, base_text TEXT)''')
+                # Display-only history: old cards remain usable even when their
+                # original base was not retained by the earlier schema.
+                if 'base_text' not in {row['name'] for row in self.db.execute('PRAGMA table_info(cards)')}:
+                    self.db.execute('ALTER TABLE cards ADD COLUMN base_text TEXT')
                 self.db.execute('CREATE INDEX IF NOT EXISTS cards_status_created ON cards(status,created,id)')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS outcomes (
                     op_id TEXT PRIMARY KEY, data TEXT NOT NULL)''')
@@ -153,6 +157,11 @@ class Store:
 
     def _pin(self, snapshot):
         hashes = _hashes(snapshot)
+        # Recover the display base for pre-migration cards only while the
+        # running snapshot still proves their exact original bytes.
+        for name, digest in hashes.items():
+            self.db.execute('UPDATE cards SET base_text=? WHERE file=? AND base_digest=? AND base_text IS NULL',
+                            (snapshot.texts[name], name, digest))
         current = {row['file']: row for row in self.db.execute('SELECT * FROM activated')}
         for name in sorted(set(current) | set(hashes)):
             digest = hashes.get(name)
@@ -228,9 +237,9 @@ class Store:
                         if active is None or active['sha256'] != hashes[name]:
                             raise StoreError(STALE)
                         card_id = str(uuid.uuid4())
-                        self.db.execute('INSERT INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                        self.db.execute('INSERT INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (card_id, name, 'open', text, history.sha256(text), reason, history.canonical(conflicts).decode(),
-                             active['sha256'], active['revision'], None, None, time.time()))
+                             active['sha256'], active['revision'], None, None, time.time(), snapshot.texts[name]))
                         admitted.append(card_id)
                     outcome = {'status': 'admitted', 'card_ids': admitted}
                 if request_id is not None:

@@ -306,9 +306,17 @@ class SelfHttpTests(unittest.TestCase):
         self.assertFalse(self.gate.in_flight)
 
     def test_stale_card_cannot_be_applied_after_another_change(self):
+        original = self.service.snapshot.texts['RULES.md']
         first = self.card('Fictional first replacement rules.\n')
         second = self.card('Fictional second replacement rules.\n')
         self.assertEqual(self.action(first)[0], 200)
+        status, value = self.request('GET', '/officer/self')
+        self.assertEqual(status, 200)
+        stale = next(row for row in value['cards'] if row['id'] == second['id'])
+        self.assertEqual(stale['status'], 'stale')
+        self.assertEqual(stale['base_text'], original)
+        self.assertIs(stale['base_available'], True)
+        self.assertEqual(stale['text'], second['text'])
         self.assertEqual(self.action(second)[0], 409)
         self.assertEqual(self.service.snapshot.running_generation, 2)
         self.assertFalse(self.gate.in_flight)

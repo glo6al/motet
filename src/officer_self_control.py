@@ -213,7 +213,11 @@ class Service:
     def card_view(self, row):
         with self.lock:
             value = dict(row)
-            text = self.runtime.snapshot.texts.get(row['file'])
+            text = value.get('base_text')
+            if not isinstance(text, str) or history.sha256(text) != row['base_digest']:
+                # Earlier cards have no saved display base. Never substitute a
+                # newer active text for the original marked-line comparison.
+                text = self.runtime.snapshot.texts.get(row['file'])
             value['base_text'] = text if text is not None and history.sha256(text) == row['base_digest'] else None
             value['base_available'] = value['base_text'] is not None
             return value

@@ -87,6 +87,48 @@ class StoreTests(unittest.TestCase):
             self.admit('Fictional sixth.\n')
         self.assertEqual(len(self.store.list_cards()), 5)
 
+    def test_original_base_text_survives_staleness_and_restart(self):
+        card = self.admit()
+        original = self.snapshot.texts['RULES.md']
+        self.store.pin(self.snap('Fictional later rules.\n', 2))
+        self.store.close()
+        self.store = cards.Store(self.path)
+        self.addCleanup(self.store.close)
+        saved = self.store.get(card['id'])
+        self.assertEqual(saved['status'], 'stale')
+        self.assertEqual(saved['base_text'], original)
+        self.assertEqual(history.sha256(saved['base_text']), saved['base_digest'])
+        with self.assertRaises(cards.StoreError):
+            with self.reserve(saved, snapshot=self.snap('Fictional later rules.\n', 2)):
+                self.fail('The saved display base must not authorize a stale Apply')
+
+    def test_old_card_schema_is_migrated_without_rewriting_existing_cards(self):
+        card = self.admit()
+        # Reproduce the shipped schema, which did not retain a display base.
+        self.store.db.execute('''CREATE TABLE old_cards (
+            id TEXT PRIMARY KEY, file TEXT NOT NULL, status TEXT NOT NULL,
+            text TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
+            conflicts TEXT NOT NULL, base_digest TEXT NOT NULL, base_revision INTEGER NOT NULL,
+            op_id TEXT, generation INTEGER, created REAL NOT NULL)''')
+        names = 'id,file,status,text,sha256,reason,conflicts,base_digest,base_revision,op_id,generation,created'
+        self.store.db.execute('INSERT INTO old_cards SELECT ' + names + ' FROM cards')
+        self.store.db.execute('DROP TABLE cards')
+        self.store.db.execute('ALTER TABLE old_cards RENAME TO cards')
+        self.store.close()
+        self.store = cards.Store(self.path)
+        self.addCleanup(self.store.close)
+        saved = self.store.get(card['id'])
+        self.assertEqual({name: value for name, value in saved.items() if name != 'base_text'},
+                         {name: value for name, value in card.items() if name != 'base_text'})
+        self.assertIsNone(saved['base_text'])
+        self.store.pin(self.snapshot)
+        self.assertEqual(self.store.get(card['id'])['base_text'], self.snapshot.texts['RULES.md'])
+        self.store.pin(self.snap('Fictional later rules.\n', 2))
+        self.assertEqual(self.store.get(card['id'])['base_text'], self.snapshot.texts['RULES.md'])
+        self.store.pin(self.snapshot)
+        new = self.admit('Fictional later proposal.\n')
+        self.assertEqual(new['base_text'], self.snapshot.texts['RULES.md'])
+
     def test_two_connections_cannot_admit_a_sixth_open_card(self):
         self.store.admit([self.item('Fictional existing %d.\n' % n) for n in range(4)], self.snapshot)
         other = cards.Store(self.path)

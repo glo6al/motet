@@ -522,3 +522,55 @@ test('failed seen retains locally viewed history while later polls prune never-v
   assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 4]);
   assert.equal(f.client.snapshot().notice, '');
 });
+
+test('a page-owned stale Reply notice survives successful empty polls and background acknowledgements', async () => {
+  const f = fixture(), saved = { ...f.draft };
+  f.client.beginReply('card-a'); f.draft.value = 'Unsent reply';
+  f.respond(async path => path.endsWith('/seen') ? { seen: true } : { cards: [], unseen: [], notice: '' });
+  await f.client.refresh();
+  assert.equal(f.client.snapshot().notice, CHANGED);
+  assert.equal(f.client.isReply(), false);
+  assert.deepEqual(f.draft, saved);
+  for (let n = 0; n < 3; n++) {
+    await f.client.refresh();
+    assert.equal(f.client.snapshot().notice, CHANGED);
+  }
+  await f.client.seen(2);
+  f.scope = 'desk'; f.client.snapshot();
+  await f.client.refresh();
+  assert.equal(f.client.snapshot().notice, CHANGED);
+  assert.equal(f.client.takeApproval(), null);
+});
+
+test('the next owner action or Reply retires only the page-owned notice', async () => {
+  for (const action of ['owner', 'reply', 'apply', 'dismiss', 'undo', 'cancel', 'suggestion', 'control']) {
+    const f = fixture();
+    f.client.beginReply('card-a'); f.client.accept({ cards: [], notice: '' });
+    f.client.accept({ cards: [card()], notice: '' });
+    assert.equal(f.client.snapshot().notice, CHANGED);
+    f.respond(async path => path.endsWith('/seen') ? { seen: true } : { self_change: change(3, action === 'undo' ? 'undo' : 'apply') });
+    if (action === 'owner') f.client.ownerAction();
+    else if (action === 'reply') f.client.beginReply('card-a');
+    else if (['cancel', 'suggestion', 'control'].includes(action)) f.client.endReply(action);
+    else await f.client[action](action === 'undo' ? 2 : 'card-a');
+    assert.equal(f.client.snapshot().notice, '', action);
+  }
+  const f = fixture();
+  f.client.accept({ notice: 'An unfinished change by Motet was left out.' });
+  f.client.ownerAction();
+  assert.equal(f.client.snapshot().notice, 'An unfinished change by Motet was left out.');
+  const emissions = f.states.length;
+  f.client.ownerAction();
+  assert.equal(f.states.length, emissions, 'an empty page notice must not cause a repaint');
+});
+
+test('passive Reply retirement does not clear the page-owned notice, but owner reset does', () => {
+  for (const reason of ['scope', 'hidden', 'closed', 'restore', 'reload']) {
+    const f = fixture(); f.client.beginReply('card-a');
+    f.client.accept({ cards: [], notice: '' });
+    f.client.endReply(reason);
+    assert.equal(f.client.snapshot().notice, CHANGED, reason);
+    f.key = 'different-fictional-owner';
+    assert.equal(f.client.snapshot().notice, '');
+  }
+});

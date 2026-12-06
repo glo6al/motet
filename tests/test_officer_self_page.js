@@ -107,3 +107,44 @@ test('background page reads never create a transport notice and can retry',async
   const h=harness();let reads=0;h.c.fetch=async()=>{reads++;throw Error(message);};await h.c.workspaceSelfRefresh();await h.c.workspaceSelfRefresh();assert.equal(reads,2);assert.equal(h.api.snapshot().notice,'');assert.equal(h.c.workspaceSelfState().view.notice,'');
  }
 });
+
+function visibilityHarness(){
+ const h=harness(),frames=[],requests=[],row={hidden:false,isConnected:true,getClientRects:()=>[{}],getBoundingClientRect:()=>({top:100,bottom:120,left:10,right:400})};
+ const c=h.c;c.innerHeight=900;c.innerWidth=1440;c.requestAnimationFrame=fn=>frames.push(fn);c.getComputedStyle=()=>({visibility:'visible',display:'block',opacity:'1'});
+ c.ofLog={insertBefore(){},getClientRects:()=>[{}],getBoundingClientRect:()=>({top:80,bottom:300,left:0,right:700})};c.WSO={active:false,historyOpen:false};
+ c.fetch=async(url,options)=>{requests.push([url,options?.body&&JSON.parse(options.body)]);return {ok:true,json:async()=>({seen:true})};};
+ h.api.accept({unseen:[change()]});c.workspaceSelfState().lines.set(2,{el:row});
+ return {...h,row,frames,requests,async frame(){for(const fn of frames.splice(0))fn();for(let n=0;n<12;n++)await Promise.resolve();}};
+}
+test('closed change waits without seen; opening actually visible history acknowledges once',async()=>{
+ for(const wide of [false,true]){
+  const h=visibilityHarness();let folded=!wide;h.c.ofEl.classList.contains=name=>name==='fold'&&folded;h.c.WSO={active:wide,historyOpen:false};
+  h.c.workspaceSelfPaintRows();await h.frame();assert.equal(h.requests.length,0);assert.equal(h.api.snapshot().changes[0].unseen,true);
+  folded=false;h.c.WSO.historyOpen=true;h.c.workspaceSelfPaintRows();h.c.workspaceSelfPaintRows();await h.frame();
+  assert.deepEqual(h.requests.map(([url,body])=>[url,body.generation]),[['/officer/self/seen',2]]);assert.equal(h.api.snapshot().changes[0].unseen,false);
+  h.c.workspaceSelfPaintRows();await h.frame();assert.equal(h.requests.length,1);
+ }
+});
+test('queued seen rechecks closing, owner, visibility and scroll before posting',async()=>{
+ for(const retire of ['closed','owner','hidden','scrolled','motion','transparent']){
+  const h=visibilityHarness();h.c.workspaceSelfPaintRows();assert.equal(h.frames.length,1);
+  if(retire==='closed')h.c.WSO={active:true,historyOpen:false};
+  if(retire==='owner'){h.c.KEY='another-fictional-owner';h.c.keyChecked=h.c.KEY;}
+  if(retire==='hidden')h.c.document.hidden=true;
+  if(retire==='scrolled')h.row.getBoundingClientRect=()=>({top:310,bottom:330,left:10,right:400});
+  if(retire==='motion')h.c.workspaceOfficerMotionBefore={current:{}};
+  if(retire==='transparent')h.c.getComputedStyle=()=>({visibility:'visible',display:'block',opacity:'0'});
+  await h.frame();assert.equal(h.requests.length,0,retire);assert.equal(h.c.workspaceSelfState().seen.has(2),false,retire);
+ }
+});
+test('using Undo in a closed box acknowledges the original without waiting for opening',async()=>{
+ const h=visibilityHarness();h.c.ofEl.classList.contains=name=>name==='fold';let undone=null;h.c.workspaceSelfState().client.undo=async g=>{undone=g;};
+ h.c.workspaceSelfUndo(2);await h.frame();assert.equal(undone,2);assert.deepEqual(h.requests.map(([url,body])=>[url,body.generation]),[['/officer/self/seen',2]]);
+});
+test('Undo promotes a queued visibility check even if the box closes before its frame',async()=>{
+ const h=visibilityHarness();h.c.workspaceSelfPaintRows();assert.equal(h.frames.length,1);h.c.ofEl.classList.contains=name=>name==='fold';h.c.workspaceSelfState().client.undo=async()=>{};
+ h.c.workspaceSelfUndo(2);await h.frame();assert.deepEqual(h.requests.map(([url,body])=>[url,body.generation]),[['/officer/self/seen',2]]);assert.equal(h.api.snapshot().changes[0].unseen,false);
+});
+test('sending a new ordinary question clears the page-owned stale Reply notice',async()=>{
+ const h=harness();h.begin();h.api.accept({cards:[],notice:''});assert.equal(h.api.snapshot().notice,client.CHANGED);h.input.value='A new ordinary question';await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().notice,'');assert.equal(h.payload().approve,undefined);
+});

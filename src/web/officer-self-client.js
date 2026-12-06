@@ -19,12 +19,12 @@
     const request = options.request;
     const newOpId = options.newOpId || (() => globalThis.crypto.randomUUID());
     let key = owner(), scope = context(), epoch = 0, refreshId = 0;
-    let cards = [], changes = [], reply = null, ordinary = null, notice = '', writable = false;
+    let cards = [], changes = [], reply = null, ordinary = null, notice = '', pageNotice = '', writable = false;
     const pending = new Map(), pendingActions = new Map(), operations = new Map(), acknowledgements = new Map();
     const hiddenUndos = new Set(), statusOnlyChanges = new Set(), refusedUndos = new Set();
     const sentBindings = new WeakMap();
     function snapshot() {
-      return copy({ cards, changes, reply, notice, writable, pending: Array.from(pending.keys()) });
+      return copy({ cards, changes, reply, notice: pageNotice || notice, writable, pending: Array.from(pending.keys()) });
     }
     function emit() { notify(snapshot()); }
     function finishReply() {
@@ -39,7 +39,7 @@
       epoch++;
       refreshId++;
       finishReply();
-      cards = []; changes = []; notice = ''; writable = false;
+      cards = []; changes = []; notice = ''; pageNotice = ''; writable = false;
       pending.clear(); pendingActions.clear(); operations.clear(); acknowledgements.clear(); hiddenUndos.clear();
       statusOnlyChanges.clear(); refusedUndos.clear();
       key = owner(); scope = context();
@@ -60,11 +60,20 @@
       emit();
     }
     function live(token) { sync(); return token === epoch; }
+    // A poll owns only its server notice. Reply invalidation belongs to the
+    // page and remains readable until the owner next acts.
+    function ownerAction() {
+      sync();
+      if (!pageNotice) return;
+      pageNotice = '';
+      emit();
+    }
     function endReply(reason) {
       sync();
       const active = !!reply;
       finishReply();
-      if (reason === 'stale' && active) notice = CHANGED;
+      if (['cancel', 'suggestion', 'control'].includes(reason)) ownerAction();
+      if (reason === 'stale' && active) pageNotice = CHANGED;
       emit();
     }
     function currentCard(id) { return cards.find(card => card.id === id); }
@@ -72,7 +81,7 @@
       if (!reply) return;
       const card = currentCard(reply.card_id);
       if (!card || card.status !== 'open' || card.sha256 !== reply.sha256) {
-        finishReply(); notice = CHANGED;
+        finishReply(); pageNotice = CHANGED;
       }
     }
     function addChange(change, unseen) {
@@ -145,9 +154,9 @@
       }
     }
     function beginReply(id) {
-      sync();
+      sync(); ownerAction();
       const card = currentCard(id);
-      if (!card || card.status !== 'open') { notice = CHANGED; emit(); return false; }
+      if (!card || card.status !== 'open') { pageNotice = CHANGED; emit(); return false; }
       if (!reply) ordinary = copy(readDraft());
       reply = { card_id: card.id, sha256: card.sha256, file: card.file };
       notice = '';
@@ -155,7 +164,7 @@
       emit(); return true;
     }
     function takeApproval() {
-      sync(); validateReply();
+      sync(); ownerAction(); validateReply();
       const approval = reply ? { card_id: reply.card_id, sha256: reply.sha256 } : null;
       if (approval) sentBindings.set(approval, epoch);
       finishReply(); emit(); return approval;
@@ -223,12 +232,12 @@
       return work;
     }
     async function mutate(action, id) {
-      sync();
+      sync(); ownerAction();
       const slot = action === 'undo' ? 'undo:' + id : 'card:' + id;
       if (pending.has(slot)) return pending.get(slot);
       const card = action === 'undo' ? null : currentCard(id);
       if (action !== 'undo' && (!card || (action === 'apply' ? card.status !== 'open' : !['open', 'stale'].includes(card.status)))) {
-        notice = CHANGED; emit(); return null;
+        pageNotice = CHANGED; emit(); return null;
       }
       const token = epoch;
       // A transport failure retains this exact operation for an explicit retry.
@@ -313,7 +322,7 @@
     }
     return {
       snapshot: () => { sync(); return snapshot(); }, refresh, accept, beginReply, endReply,
-      takeApproval, replyResult, isReply, clear: reset,
+      takeApproval, replyResult, isReply, ownerAction, clear: reset,
       apply: id => mutate('apply', id), dismiss: id => mutate('dismiss', id),
       undo: generation => mutate('undo', generation), seen
     };

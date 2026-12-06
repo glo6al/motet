@@ -6304,6 +6304,7 @@ async function ofSendOrdinary(suggestion=null){
   const hadReply=suggestion===null&&typeof workspaceSelfState==='function'&&!!workspaceSelfState.value?.view?.reply;
   const replyApproval=suggestion===null&&typeof workspaceSelfTakeApproval==='function'?workspaceSelfTakeApproval():null;
   if(hadReply&&!replyApproval)return;
+  if(typeof workspaceSelfState==='function')workspaceSelfState.value?.client?.ownerAction();
   const ownerTicket=typeof WORKSPACE!=='undefined'&&WORKSPACE&&typeof workspaceQuietRelayTicket==='function'?workspaceQuietRelayTicket():null;
   ofDay();const request=suggestion===null?ofCurrent():ofSnapshot('room',null,A,OFUI.epoch),requestKey=typeof KEY==='undefined'?null:KEY,turn={role:'user',content:q,context:request.history,ui:cuTurnMeta()};
   OF.turns.push(turn);ofAdd('you',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup('user',request.history,turn.ui.ts,esc(q)):ofAttributed(request.history,'<b>You → Motet</b><p>'+esc(q)+'</p>')),{...turn.ui,context:request.history},true);if(suggestion===null&&!replyApproval){ofIn.value='';cuDraftSave();}OF.busy=true;OF.pending=request;request.ownerTicket=ownerTicket;request.userUI=turn.ui;request.userRow=typeof CU!=='undefined'?CU.nodes?.get(turn.ui.id):null;request.userEl=request.userRow?.el;ofContextPaint();if(typeof ofProgressPaint==='function')ofProgressPaint(true);ofStatus('thinking…');if(typeof workspaceOfficerShowHistory==='function')workspaceOfficerShowHistory();
@@ -6385,7 +6386,7 @@ function ofDemoAnswer(q,request){      /* the demo's Officer: four scripted answ
     return {text:`## Shift report · ${clock(nowS)}\n| Agent | Project | Last recorded | When |\n|---|---|---|---|\n${rows}\n\n## Waiting on you\n${list}${quote}`,cites,actions}}
   return {text:'In this demo I answer four questions from a script: **What did I miss?**, **Anything stuck?**, **Who is waiting on me?**, and a request to **draft a Watch rule**. Outside the demo, ask anything about what the logs record.',cites,actions}
 }
-function ofToggle(on){if(!on&&typeof workspaceSelfEndReply==='function')workspaceSelfEndReply('closed');const opening=on&&(ofEl.classList.contains('fold')||typeof WSO!=='undefined'&&WSO.active&&!WSO.historyOpen&&!WSO.activating);const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(on):null;if(typeof workspaceOfficerHistoryIntent==='function')workspaceOfficerHistoryIntent(on);if(!on&&typeof officerModelClose==='function')officerModelClose(false);if(OFUI.docked){if(on){ofTab('officer');ofInit();ofIn.focus()}return}ofEl.classList.toggle('fold',!on);$('#ofB').setAttribute('aria-expanded',String(on));if(on){ofInit();ofContextPaint();if(!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable()))ofStatus(DEMO?'demo · scripted answers':'listening');ofIn.focus()}else{$('#ofSuggestions').open=false;$('#ofB').focus();OFUI.epoch++}if(typeof workspaceOfficerHistoryPaint==='function')workspaceOfficerHistoryPaint();if(opening)ofScrollToLatest();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,on);if(on&&!(typeof WSO!=='undefined'&&WSO.activating)&&typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen()}
+function ofToggle(on){if(!on&&typeof workspaceSelfEndReply==='function')workspaceSelfEndReply('closed');const opening=on&&(ofEl.classList.contains('fold')||typeof WSO!=='undefined'&&WSO.active&&!WSO.historyOpen&&!WSO.activating);const motion=typeof workspaceOfficerMotionBefore==='function'?workspaceOfficerMotionBefore(on):null;if(typeof workspaceOfficerHistoryIntent==='function')workspaceOfficerHistoryIntent(on);if(!on&&typeof officerModelClose==='function')officerModelClose(false);if(OFUI.docked){if(on){ofTab('officer');ofInit();ofIn.focus()}return}ofEl.classList.toggle('fold',!on);$('#ofB').setAttribute('aria-expanded',String(on));if(on){ofInit();ofContextPaint();if(!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable()))ofStatus(DEMO?'demo · scripted answers':'listening');ofIn.focus()}else{$('#ofSuggestions').open=false;$('#ofB').focus();OFUI.epoch++}if(typeof workspaceOfficerHistoryPaint==='function')workspaceOfficerHistoryPaint();if(opening)ofScrollToLatest();if(typeof workspaceOfficerMotionAfter==='function')workspaceOfficerMotionAfter(motion,on);if(on&&!(typeof WSO!=='undefined'&&WSO.activating)&&typeof workspaceQuietRelaySeen==='function')workspaceQuietRelaySeen();if(on&&typeof workspaceSelfPaintRows==='function')requestAnimationFrame(workspaceSelfPaintRows)}
 setInterval(()=>{ofMessagePoll();if(OFUI.recipient==='agent'&&String(cuTarget()).startsWith('c:'))ofContextPaint()},3000);
 $('#ofB').onclick=()=>{if(typeof workspaceOfficerToggleHistory==='function'&&workspaceOfficerToggleHistory())return;ofToggle(ofEl.classList.contains('fold'))}; $('#ofSend').onclick=cuSend;
 $('#ofQuick').onclick=ev=>{if(typeof workspaceSelfEndReply==='function')workspaceSelfEndReply('suggestion');const b=ev.target.closest('[data-q]');if(b&&typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend(); if(b&&typeof workspaceLiveDocumentsSuggest==='function'&&workspaceLiveDocumentsSuggest(b.dataset.q))return;if(b&&typeof workspaceAttachmentsInterceptSuggestion==='function'&&workspaceAttachmentsInterceptSuggestion(b.dataset.q))return;if(b&&!OF.busy&&!(typeof workspaceOfficerUnavailable==='function'&&workspaceOfficerUnavailable())){$('#ofSuggestions').open=false;if(OFUI.recipient!=='watch'){cuDraftSave();OFUI.recipient='watch';OFUI.epoch++;cuDraftRestore();ofContextPaint()}ofIn.value=b.dataset.q; ofSend()}};      /* the three questions you ask most, one tap each */
@@ -9432,7 +9433,7 @@ function workspaceOfficerMotionAfter(run,on){
   if(prompts&&!prompts.hidden)run.animations.push(prompts.animate([{opacity:run.opacity},{opacity:on?0:1}],options));
   const log=$('#ofLog');if(log.getClientRects().length)run.animations.push(log.animate([{opacity:on?0:1},{opacity:on?1:0}],options));
   for(const animation of run.animations)animation.finished.catch(()=>{});
-  const finish=()=>{if(workspaceOfficerMotionBefore.current!==run)return;workspaceOfficerMotionBefore.current=null;run.inner.style.overflow=run.overflow;delete ofEl.dataset.workspaceHistoryMotion;if(WSO.desktop===run.desktop||WSO.narrow===run.desktop){run.desktop.promptMotion=null;workspaceOfficerDesktopHistoryPaint();if(typeof workspaceOfficerNarrowHistoryPaint==='function')workspaceOfficerNarrowHistoryPaint()}for(const animation of run.animations)animation.cancel()};
+  const finish=()=>{if(workspaceOfficerMotionBefore.current!==run)return;workspaceOfficerMotionBefore.current=null;run.inner.style.overflow=run.overflow;delete ofEl.dataset.workspaceHistoryMotion;if(WSO.desktop===run.desktop||WSO.narrow===run.desktop){run.desktop.promptMotion=null;workspaceOfficerDesktopHistoryPaint();if(typeof workspaceOfficerNarrowHistoryPaint==='function')workspaceOfficerNarrowHistoryPaint()}for(const animation of run.animations)animation.cancel();if(typeof workspaceSelfPaintRows==='function')workspaceSelfPaintRows()};
   height.finished.then(finish,finish);
 }
 function workspaceOfficerDesktopRestore(){
@@ -11100,7 +11101,7 @@ workspaceDictationInit();
 /* End optional local dictation page wiring. */
 
 /* Owner self-change page: ephemeral Reply binding, separate from every saved draft. */
-function workspaceSelfState(){return workspaceSelfState.value||(workspaceSelfState.value={client:null,view:null,cards:new Map(),lines:new Map(),placement:new Map(),notice:null,painting:false,seen:new Set(),reading:false});}
+function workspaceSelfState(){return workspaceSelfState.value||(workspaceSelfState.value={client:null,view:null,cards:new Map(),lines:new Map(),placement:new Map(),notice:null,painting:false,seen:new Set(),seenFrames:new Map(),reading:false});}
 function workspaceSelfOwner(){return !DEMO&&KEY&&KEY===keyChecked&&!locked&&!claiming?KEY:'';}
 function workspaceSelfReplyActive(){return !!workspaceSelfState.value?.view?.reply;}
 function workspaceSelfClient(){
@@ -11121,7 +11122,7 @@ function workspaceSelfClient(){
 }
 function workspaceSelfEndReply(reason){const c=workspaceSelfState.value?.client;if(!c||!c.isReply())return;if(typeof workspaceDictationContextChanging==='function')workspaceDictationContextChanging('unavailable');c.endReply(reason);}
 function workspaceSelfTakeApproval(){const c=workspaceSelfState.value?.client;if(!c?.isReply())return null;const chip=ofEl.querySelector('.motet-self-reply');if(!chip?.isConnected||!chip.getClientRects().length){workspaceSelfEndReply('hidden');return null;}return c.takeApproval();}
-function workspaceSelfReset(){const s=workspaceSelfState.value;if(!s)return;workspaceSelfEndReply('owner');s.client?.clear();s.placement.clear();s.seen.clear();for(const r of s.lines.values()){CU.nodes.delete(r.id);r.el.remove();}s.lines.clear();for(const r of s.cards.values())r.el.remove();s.cards.clear();s.notice?.remove();s.notice=null;}
+function workspaceSelfReset(){const s=workspaceSelfState.value;if(!s)return;workspaceSelfEndReply('owner');s.client?.clear();s.placement.clear();s.seen.clear();s.seenFrames.clear();for(const r of s.lines.values()){CU.nodes.delete(r.id);r.el.remove();}s.lines.clear();for(const r of s.cards.values())r.el.remove();s.cards.clear();s.notice?.remove();s.notice=null;}
 async function workspaceSelfRefresh(){
   const s=workspaceSelfState();if(!workspaceSelfOwner()){if(s.client)workspaceSelfReset();return;}if(s.reading||document.hidden)return;
   const c=workspaceSelfClient();if(!c)return;s.reading=true;try{await c.refresh();}finally{s.reading=false;}
@@ -11157,7 +11158,7 @@ function workspaceSelfPaint(){
     for(const change of v.changes){
       const metadata={...change,global_notice:change.generation===newest,busy:v.pending.includes('undo:'+change.generation)},signature=JSON.stringify(metadata),old=s.lines.get(change.generation);
       if(old?.signature===signature)continue;
-      const el=MotetSelfView.change(document,metadata,{undo:item=>{workspaceSelfEndReply('undo');void s.client.undo(item.generation);}}),id='self:change:'+change.generation,p=s.placement.get(change.generation)||{context:null,ts:Date.now()/1000};
+      const el=MotetSelfView.change(document,metadata,{undo:item=>workspaceSelfUndo(item.generation)}),id='self:change:'+change.generation,p=s.placement.get(change.generation)||{context:null,ts:Date.now()/1000};
       if(old)old.el.replaceWith(el);s.lines.set(change.generation,{el,id,signature});CU.nodes.set(id,{el,...p,kind:'watch',global:metadata.global_notice});
     }
     if(!s.notice){s.notice=document.createElement('div');s.notice.className='k motet-self-change';}
@@ -11176,14 +11177,31 @@ function workspaceSelfPaint(){
     cuPaint();
   }finally{s.painting=false;}
 }
+function workspaceSelfLineVisible(s,generation){
+  if(workspaceSelfState.value!==s||!workspaceSelfOwner()||document.hidden||ofEl.classList.contains('fold')||typeof WSO!=='undefined'&&WSO.active&&!WSO.historyOpen)return false;
+  if(typeof workspaceOfficerMotionBefore!=='undefined'&&workspaceOfficerMotionBefore.current)return false;
+  const row=s.lines.get(generation);if(!row||row.el.hidden||!row.el.isConnected||!row.el.getClientRects().length||!ofLog.getClientRects().length)return false;
+  for(const el of [row.el,ofLog]){const style=getComputedStyle(el);if(style.visibility!=='visible'||style.display==='none'||Number(style.opacity)===0)return false;}
+  const r=row.el.getBoundingClientRect(),p=ofLog.getBoundingClientRect();
+  return r.bottom>Math.max(0,p.top)&&r.top<Math.min(innerHeight,p.bottom)&&r.right>Math.max(0,p.left)&&r.left<Math.min(innerWidth,p.right);
+}
+function workspaceSelfAcknowledge(s,generation){
+  s.seenFrames.delete(generation);if(s.seen.has(generation))return;s.seen.add(generation);
+  void s.client.seen(generation).then(result=>{if(!result?.seen)s.seen.delete(generation);});
+}
+function workspaceSelfUndo(generation){
+  const s=workspaceSelfState.value;if(!s?.client||!workspaceSelfOwner())return;
+  workspaceSelfEndReply('undo');workspaceSelfAcknowledge(s,generation);void s.client.undo(generation);
+}
 function workspaceSelfPaintRows(){
   const s=workspaceSelfState.value;if(!s?.view)return;
   let at=null;for(const row of [...s.cards.values()].reverse()){row.el.hidden=OFUI.recipient!=='watch';if(row.el.parentNode!==ofLog||row.el.nextSibling!==at)ofLog.insertBefore(row.el,at);at=row.el;}
-  const visible=workspaceSelfOwner()&&!document.hidden;
-  if(visible)for(const change of s.view.changes){const row=s.lines.get(change.generation);if(!row||s.seen.has(change.generation)||row.el.hidden||!row.el.getClientRects().length)continue;
-    const r=row.el.getBoundingClientRect(),p=ofLog.getBoundingClientRect(),folded=ofEl.classList.contains('fold')||typeof WSO!=='undefined'&&WSO.active&&!WSO.historyOpen;
-    if((!folded&&(r.bottom<=p.top||r.top>=p.bottom))||r.bottom<=0||r.top>=innerHeight)continue;
-    s.seen.add(change.generation);requestAnimationFrame(()=>{if(!workspaceSelfOwner()||document.hidden){s.seen.delete(change.generation);return;}void s.client.seen(change.generation).then(result=>{if(!result?.seen)s.seen.delete(change.generation);});});
+  for(const change of s.view.changes){const generation=change.generation;if(s.seen.has(generation)||s.seenFrames.has(generation)||!workspaceSelfLineVisible(s,generation))continue;
+    const owner=workspaceSelfOwner(),ticket={};s.seenFrames.set(generation,ticket);requestAnimationFrame(()=>{
+      if(s.seenFrames.get(generation)!==ticket)return;s.seenFrames.delete(generation);
+      if(owner!==workspaceSelfOwner()||!workspaceSelfLineVisible(s,generation))return;
+      workspaceSelfAcknowledge(s,generation);
+    });
   }
 }
 if(typeof addEventListener==='function'){
