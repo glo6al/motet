@@ -97,7 +97,7 @@ test('key and scope changes drop binding and ignore delayed responses', async ()
     wait.resolve({ cards: [card('late')] });
     assert.equal(await refresh, null);
     assert.equal(f.client.takeApproval(), null);
-    assert.deepEqual(f.client.snapshot().cards, []);
+    assert.deepEqual(f.client.snapshot().cards, property === 'key' ? [] : [card()]);
   }
 });
 
@@ -135,7 +135,7 @@ test('network failure keeps card and reuses operation ID on an explicit retry', 
   f.respond(async () => { if (fail) throw new Error('Connection lost'); return { self_change: change() }; });
   await f.client.apply('card-a');
   assert.equal(f.client.snapshot().cards.length, 1);
-  assert.equal(f.client.snapshot().notice, 'Connection lost');
+  assert.equal(f.client.snapshot().notice, 'The self change could not be confirmed.');
   assert.equal(f.client.snapshot().cards[0].status, 'applying');
   await f.client.dismiss('card-a');
   assert.equal(f.calls.length, 1);
@@ -195,7 +195,7 @@ test('failed Undo keeps original available and publishes no fictional Undone lin
   await f.client.undo(2);
   assert.equal(f.client.snapshot().changes[0].undone, undefined);
   assert.equal(f.client.snapshot().changes[0].undo_available, true);
-  assert.equal(f.client.snapshot().changes[0].notice, 'Undo unavailable');
+  assert.equal(f.client.snapshot().changes[0].notice, 'The self change could not be confirmed.');
   assert.equal(f.client.snapshot().changes[0].error, true);
 });
 
@@ -213,7 +213,7 @@ test('seen is explicit, coalesces concurrent calls and a failure remains retryab
   const a = f.client.seen(2), b = f.client.seen(2);
   await Promise.resolve(); assert.equal(f.calls.length, 1);
   wait.reject(new Error('Seen unavailable')); await Promise.all([a, b]);
-  assert.equal(f.client.snapshot().notice, 'Seen unavailable');
+  assert.equal(f.client.snapshot().notice, '');
   f.respond(async () => ({ seen: true })); await f.client.seen(2);
   assert.equal(f.calls.length, 2);
 });
@@ -349,4 +349,176 @@ test('successful seen acknowledgement wins over a previously started unseen GET'
   old.resolve({ cards: [card()], unseen: [change()] });
   assert.equal(await refresh, null);
   assert.equal(f.client.snapshot().changes[0].unseen, false);
+});
+
+
+test('context switches retain seen answer lines, Undone and cards while retiring only Reply', async () => {
+  const f = fixture(), saved = { ...f.draft };
+  f.client.accept({ self_change: change(2), self_proposals: [card('card-b', 'digest-b')] });
+  f.respond(async path => path.endsWith('/seen') ? { seen: true } : { self_change: change(4, 'undo') });
+  await f.client.seen(2);
+  f.client.accept({ self_change: change(3) });
+  await f.client.undo(3);
+  const before = f.client.snapshot();
+  f.client.beginReply('card-a'); f.draft.value = 'private Reply';
+  f.scope = 'agent:fictional'; const away = f.client.snapshot();
+  assert.equal(away.reply, null); assert.deepEqual(f.draft, saved);
+  assert.deepEqual(away.cards, before.cards); assert.deepEqual(away.changes, before.changes);
+  f.scope = 'stage'; const back = f.client.snapshot();
+  assert.deepEqual(back.cards, before.cards); assert.deepEqual(back.changes, before.changes);
+  assert.equal(back.changes.find(row => row.generation === 3).undone, true);
+  f.key = 'different-owner'; const reset = f.client.snapshot();
+  assert.deepEqual(reset.cards, []); assert.deepEqual(reset.changes, []);
+});
+
+test('context switch fences a late GET without wiping the retained owner records', async () => {
+  const f = fixture(), wait = deferred();
+  f.client.accept({ self_change: change() });
+  f.respond(() => wait.promise); const reading = f.client.refresh();
+  f.scope = 'agent:fictional'; const retained = f.client.snapshot();
+  wait.resolve({ cards: [], unseen: [change(9)] });
+  assert.equal(await reading, null);
+  assert.deepEqual(f.client.snapshot().cards, retained.cards);
+  assert.deepEqual(f.client.snapshot().changes, retained.changes);
+});
+
+test('scope retirement keeps an uncertain Apply disabled and retains its operation for a fresh retry', async () => {
+  const f = fixture(), old = deferred(), next = deferred(); let phase = 0;
+  f.respond(path => path === '/officer/self' ? Promise.resolve({ cards: [card()] }) : ++phase === 1 ? old.promise : next.promise);
+  const first = f.client.apply('card-a'); await Promise.resolve();
+  const op = f.calls[0].body.op_id;
+  f.scope = 'agent:fictional'; const retired = f.client.snapshot();
+  assert.equal(retired.cards[0].status, 'applying'); assert.deepEqual(retired.pending, []);
+  await f.client.dismiss('card-a'); assert.equal(f.calls.length, 1);
+  await f.client.refresh();
+  const second = f.client.apply('card-a'); await Promise.resolve();
+  assert.equal(f.calls.at(-1).body.op_id, op);
+  old.resolve({ self_change: change(2) }); await first;
+  assert.equal(f.client.snapshot().changes.length, 0);
+  assert.deepEqual(f.client.snapshot().pending, ['card:card-a'], 'old finally erased the new operation');
+  next.resolve({ self_change: change(3) }); await second;
+  assert.equal(f.client.snapshot().changes[0].generation, 3);
+  assert.deepEqual(f.client.snapshot().pending, []);
+});
+
+test('queued Apply retired by context never sends and Undo retry retains its operation ID', async () => {
+  const f = fixture();
+  const apply = f.client.apply('card-a'); f.scope = 'away'; await apply;
+  assert.equal(f.calls.length, 0);
+  const old = deferred();
+  f.client.accept({ self_change: change() });
+  f.respond(() => old.promise); const undo = f.client.undo(2); await Promise.resolve();
+  const op = f.calls[0].body.op_id;
+  f.scope = 'back'; f.client.snapshot();
+  f.respond(async path => path.endsWith('/seen') ? { seen: true } : { self_change: change(3, 'undo') });
+  await f.client.undo(2); assert.equal(f.calls[1].body.op_id, op);
+  old.resolve({ self_change: change(4, 'undo') }); await undo;
+  assert.equal(f.client.snapshot().changes[0].undone, true);
+  assert(!f.client.snapshot().changes.some(row => row.generation === 4));
+});
+
+test('background GET and seen failures are silent, preserve owner notice, and retry', async () => {
+  for (const message of ['Failed to fetch', 'Load failed', 'signal timed out']) {
+    const f = fixture(); f.client.accept({ self_change: change(), self_notice: CHANGED });
+    const before = f.client.snapshot(); f.respond(async () => { throw new Error(message); });
+    const emissions = f.states.length;
+    await f.client.refresh(); await f.client.seen(2);
+    assert.equal(f.client.snapshot().notice, CHANGED);
+    assert.deepEqual(f.client.snapshot().cards, before.cards); assert.deepEqual(f.client.snapshot().changes, before.changes);
+    assert.equal(f.states.length, emissions, 'background failure repainted a global notice');
+    assert.equal(JSON.stringify(f.states).includes(message), false);
+    f.respond(async path => path.endsWith('/seen') ? { seen: true } : { cards: [card()], notice: '' });
+    await f.client.refresh(); await f.client.seen(2);
+    assert.equal(f.client.snapshot().changes[0].unseen, false);
+    assert.equal(f.calls.filter(call => call.path.endsWith('/seen')).length, 2);
+  }
+});
+
+test('retired seen completion cannot erase a newer acknowledgement or mark an unseen line', async () => {
+  const f = fixture(), old = deferred(), next = deferred(); let n = 0;
+  f.client.accept({ unseen: [change()] }); f.respond(() => ++n === 1 ? old.promise : next.promise);
+  const first = f.client.seen(2); await Promise.resolve();
+  f.scope = 'away'; f.client.snapshot();
+  const second = f.client.seen(2); await Promise.resolve();
+  old.resolve({ seen: true }); await first;
+  assert.equal(f.client.snapshot().changes[0].unseen, true);
+  const coalesced = f.client.seen(2); await Promise.resolve(); assert.equal(f.calls.length, 2);
+  next.resolve({ seen: true }); await Promise.all([second, coalesced]);
+  assert.equal(f.client.snapshot().changes[0].unseen, false);
+});
+
+test('definite Undo refusal removes Undo permanently while a transport failure keeps retry', async () => {
+  const f = fixture(); f.client.accept({ self_change: change() });
+  const refusal = 'That change has moved; nothing was undone.';
+  f.respond(async () => { throw Object.assign(new Error(refusal), { status: 409 }); });
+  await f.client.undo(2);
+  assert.equal(f.client.snapshot().changes[0].undo_available, false);
+  assert.equal(f.client.snapshot().changes[0].notice, refusal);
+  f.client.accept({ unseen: [change()] });
+  assert.equal(f.client.snapshot().changes[0].undo_available, false);
+  const g = fixture(); g.client.accept({ self_change: change() });
+  g.respond(async () => { throw new Error('Failed to fetch'); }); await g.client.undo(2);
+  assert.equal(g.client.snapshot().changes[0].undo_available, true);
+  assert.equal(g.client.snapshot().changes[0].notice, 'The self change could not be confirmed.');
+});
+
+test('only newest status-only unseen is shown while answer, seen and Undone lines persist', async () => {
+  const f = fixture(); f.client.accept({ self_change: change(2) });
+  f.respond(async path => path.endsWith('/seen') ? { seen: true } : { self_change: change(5, 'undo') });
+  f.client.accept({ unseen: [change(4), change(3), change(1)] });
+  assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 4]);
+  await f.client.seen(4);
+  await f.client.undo(2);
+  f.client.accept({ unseen: [change(7), change(6), change(8, 'undo')] });
+  await new Promise(resolve => setImmediate(resolve));
+  let state = f.client.snapshot();
+  assert.deepEqual(state.changes.map(row => row.generation), [2, 4, 7]);
+  assert.equal(state.changes[0].undone, true);
+  assert.equal(state.changes.find(row => row.generation === 4).unseen, false);
+  assert(f.calls.some(call => call.path.endsWith('/seen') && call.body.generation === 8));
+  f.client.accept({ unseen: [change(9)] });
+  assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 4, 9]);
+  f.client.accept({ unseen: [] });
+  assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 4]);
+});
+
+test('owner action transport errors use existing server wording while HTTP refusals stay exact', async () => {
+  for (const action of ['apply', 'dismiss', 'undo', 'reply']) {
+    const f = fixture(); f.client.accept({ self_change: change() });
+    f.respond(async () => { throw new Error('Load failed'); });
+    if (action === 'reply') { f.client.beginReply('card-a'); const b = f.client.takeApproval(); f.client.replyResult(b, null, new Error('Load failed')); }
+    else await f.client[action](action === 'undo' ? 2 : 'card-a');
+    assert.equal(f.client.snapshot().notice, 'The self change could not be confirmed.');
+    assert.equal(JSON.stringify(f.client.snapshot()).includes('Load failed'), false);
+  }
+});
+
+
+test('a rendered status line survives context fencing of its in-flight seen acknowledgement', async () => {
+  const f = fixture(), old = deferred(), next = deferred(); let calls = 0;
+  f.client.accept({ unseen: [change()] });
+  f.respond(() => ++calls === 1 ? old.promise : next.promise);
+  const acknowledging = f.client.seen(2); await Promise.resolve();
+  f.scope = 'away'; f.client.snapshot();
+  const second = f.client.seen(2); await Promise.resolve();
+  old.resolve({ seen: true }); assert.equal(await acknowledging, null);
+  f.client.accept({ unseen: [] });
+  const retained = f.client.snapshot();
+  assert.deepEqual(retained.cards, [card()]); assert.equal(retained.changes.length, 1);
+  assert.equal(retained.changes[0].generation, 2); assert.equal(retained.changes[0].undo_available, true);
+  assert.equal(retained.changes[0].unseen, true);
+  const coalesced = f.client.seen(2); await Promise.resolve(); assert.equal(calls, 2);
+  next.resolve({ seen: true }); await Promise.all([second, coalesced]);
+  assert.equal(f.client.snapshot().changes[0].unseen, false);
+  f.scope = 'stage'; assert.equal(f.client.snapshot().changes.length, 1);
+});
+
+test('failed seen retains locally viewed history while later polls prune never-viewed status rows', async () => {
+  const f = fixture(); f.client.accept({ unseen: [change(2)] });
+  f.respond(async () => { throw new Error('Load failed'); }); await f.client.seen(2);
+  f.client.accept({ unseen: [change(3), change(2)] });
+  assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 3]);
+  f.client.accept({ unseen: [change(4)] });
+  assert.deepEqual(f.client.snapshot().changes.map(row => row.generation), [2, 4]);
+  assert.equal(f.client.snapshot().notice, '');
 });

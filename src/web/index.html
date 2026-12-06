@@ -6253,9 +6253,9 @@ function ofAct(x,request){      /* [done, words]: done only when the screen actu
   return [false,'']}
 /* Direct sending is an explicit transport choice; it never passes through the Officer. */
 async function cuSend(){
-  if(typeof workspaceSelfReplyActive==='function'&&workspaceSelfReplyActive())return ofSendOrdinary();
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
   if(typeof officerEngineBlocksAsk==='function'&&OFUI.recipient==='watch'&&(officerEngineBlocksAsk()||OMODEL.saving))return;
+  if(typeof workspaceSelfReplyActive==='function'&&workspaceSelfReplyActive())return ofSendOrdinary();
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   if(typeof workspaceNativeAttachments==='function'&&workspaceNativeAttachments()?.blocksSend())return;
@@ -6289,9 +6289,9 @@ async function cuSend(){
   finally{CU.busy.delete(id);ofMessageSave();ofContextPaint()}
 }
 async function ofSend(){
-  if(typeof workspaceSelfReplyActive==='function'&&workspaceSelfReplyActive())return ofSendOrdinary();
   if(typeof workspaceDictationBeforeSend==='function')workspaceDictationBeforeSend();
   if(typeof officerEngineBlocksAsk==='function'&&OFUI.recipient==='watch'&&(officerEngineBlocksAsk()||OMODEL.saving))return;
+  if(typeof workspaceSelfReplyActive==='function'&&workspaceSelfReplyActive())return ofSendOrdinary();
   if(typeof workspaceLiveDocumentsSend==='function'&&workspaceLiveDocumentsSend())return;
   if(typeof workspaceAttachmentsInterceptSend==='function'&&workspaceAttachmentsInterceptSend())return;
   return ofSendOrdinary();
@@ -6313,8 +6313,8 @@ async function ofSendOrdinary(suggestion=null){
     const request_id=globalThis.crypto?.randomUUID?.();request.dispatchId=request_id;if(ownerTicket&&request_id)WQR.live.add(request_id);
     request.evidenceEpoch=OFE.eraseEpoch;
     const res=await post('/ask',{turns:ofRequestHistory(OF.turns.filter(t=>cuVisible(t.context,request.context.scope==='station'?request.context.agent:null))),context:request.context,...(request_id?{request_id}:{}),...(replyApproval?{approve:replyApproval}:{})});
-    if(!res.ok){let t=await res.text();if(replyApproval){try{t=JSON.parse(t).error||t;}catch(_){}if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,null,Object.assign(Error(t),{status:res.status}),request);}ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(t||('Motet could not answer ('+res.status+').'))}</p>`),{context:request.history,ts:Date.now()/1000});if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&res.status===503&&!replyApproval){if(requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')workspaceOfficerReportOff(t||'Motet could not answer (503).',requestKey)}else ofStatus(res.status===503?'off':'listening');return}
-    const answer=await res.json();if(requestKey!==KEY||locked||claiming)return;if(replyApproval&&answer?.self_change&&typeof answer.text!=='string'){request.replyUI=cuTurnMeta();if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,answer,null,request);ofSave();return;}if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){if(typeof officerEngineHeld==='function')officerEngineHeld(answer,request);ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
+    if(!res.ok){let t=await res.text();if(replyApproval){try{const failure=JSON.parse(t);t=typeof failure?.error==='string'?failure.error:'The self change could not be confirmed.';}catch(_){t='The self change could not be confirmed.';}if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,null,Object.assign(Error(t),{status:res.status}),request);}ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(t||('Motet could not answer ('+res.status+').'))}</p>`),{context:request.history,ts:Date.now()/1000});if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&res.status===503&&!replyApproval){if(requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')workspaceOfficerReportOff(t||'Motet could not answer (503).',requestKey)}else ofStatus(res.status===503?'off':'listening');return}
+    const answer=await res.json();if(replyApproval&&(requestKey!==KEY||locked||claiming))return;if(replyApproval&&answer?.self_change&&typeof answer.text!=='string'){request.replyUI=cuTurnMeta();if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,answer,null,request);ofSave();return;}if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){if(typeof officerEngineHeld==='function')officerEngineHeld(answer,request);ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
     const r=await ofAcceptEvidence(answer,request.evidenceEpoch);if(!r){ofSave();return}
     request.replyUI=cuTurnMeta();OF.turns.push({role:'assistant',content:String(r.text||'').slice(0,12000),context:request.history,ui:request.replyUI,...(r.receipt&&ofReceipt(r.receipt)?{receipt:ofReceipt(r.receipt)}:{}),...(ofVerification(r.verification)?{verification:r.verification}:{}),...(ofWarnings(r.warnings).length?{warnings:ofWarnings(r.warnings)}:{})});OF.turns=OF.turns.slice(-40);ofShow(r,request);ofSave();
   }catch(err){if(replyApproval&&typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,null,err,request);/* workspace reachability notice */ const workspaceFailure=typeof WORKSPACE!=='undefined'&&WORKSPACE;ofSave();ofAdd('of',ofAttributed(request.history,workspaceFailure?'<p class="k workspace-unreachable"><b>Motet could not be reached.</b> <span>If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</span></p>':'<p class="k">Motet could not be reached. If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</p>'),{context:request.history,ts:Date.now()/1000});if(workspaceFailure&&requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')ofStatus('could not be reached')}
@@ -11111,10 +11111,10 @@ function workspaceSelfClient(){
     readDraft:()=>({value:ofIn.value,start:ofIn.selectionStart,end:ofIn.selectionEnd,direction:ofIn.selectionDirection}),
     writeDraft:d=>{ofIn.value=d.value;if(Number.isInteger(d.start)&&Number.isInteger(d.end))ofIn.setSelectionRange(d.start,d.end,d.direction);},
     request:async(path,body)=>{
-      const key=workspaceSelfOwner();if(!key)throw Error('Unlock the stage before changing a suggestion.');
+      const key=workspaceSelfOwner();if(!key)throw Error('Active self changes are unavailable.');
       const response=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Live-Room-Key':key,...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)}),cache:'no-store',signal:AbortSignal.timeout(10000)});
-      let value;try{value=await response.json();}catch(_){throw Object.assign(Error('The self-change outcome could not be confirmed.'),{status:response.status});}
-      if(!response.ok){if(body===undefined&&response.status===503&&value.error==='Active self changes are unavailable.')return {cards:[],unseen:[],writable:false,notice:''};throw Object.assign(Error(value.error||'The self-change outcome could not be confirmed.'),{status:response.status});}
+      let value;try{value=await response.json();}catch(_){throw Object.assign(Error('The self change could not be confirmed.'),{status:response.status});}
+      if(!response.ok){if(body===undefined&&response.status===503&&value?.error==='Active self changes are unavailable.')return {cards:[],unseen:[],writable:false,notice:''};throw Object.assign(Error(typeof value?.error==='string'?value.error:'The self change could not be confirmed.'),{status:response.status});}
       return value;
     },onChange:view=>{s.view=view;workspaceSelfPaint();}
   });return s.client;

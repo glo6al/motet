@@ -1913,7 +1913,9 @@ console.log('ok actual apply commits achieved zoom, preserves requested refit an
 
 /* Actual Officer memory controls and direct citations, with local deferred transport only. */
 async function memoryHandlerChecks(){
-  const code=html.slice(html.indexOf('/* deck log helpers:'),html.lastIndexOf('</script>'));
+  const start=html.indexOf('/* deck log helpers:'),end=html.indexOf('/* Workspace attachments controller:',start);
+  assert(start>=0&&end>start,'memory-handler fixture has its own source boundary');
+  const code=html.slice(start,end);
   const nodes=new Map(),listeners=[],doc={activeElement:null};
   function make(){return {hidden:false,value:'',textContent:'',disabled:false,children:[],handlers:{},setAttribute(k,v){this[k]=v},getClientRects:()=>[{}],focus(){doc.activeElement=this},replaceChildren(...children){this.children=children},appendChild(n){this.children.push(n)},append(...items){this.children.push(...items)},addEventListener(k,fn){this.handlers[k]=fn},querySelectorAll(){return []}}}
   const node=id=>{if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)};
@@ -4418,9 +4420,10 @@ async function unlockStartupChecks(mutate=x=>x,path='claim'){
 }
 (async()=>{
   for(const path of ['cached','claim','claim after check','expired'])await unlockStartupChecks(x=>x,path);
-  const guard="function ofInit(){if(!DEMO&&!(KEY&&KEY===keyChecked&&!claiming&&!locked))return;";
+  const guard="if(!DEMO&&!(KEY&&KEY===keyChecked&&!claiming&&!locked))return;";
+  assert(html.includes(guard),'checked-key startup causal target');
   for(const [name,edit,paths] of [
-    ['no guard',s=>s.replace(guard,'function ofInit(){'),['claim','claim after check','expired']],
+    ['no guard',s=>s.replace(guard,''),['claim','claim after check','expired']],
     ['no check needed',s=>s.replace('KEY&&KEY===keyChecked&&','KEY&&'),['claim','claim after check']],
     ['claim ignored',s=>s.replace('&&!claiming&&!locked))return;','&&!locked))return;'),['claim after check']],
     ['check result not kept',s=>s.replace('if(r.ok){keyChecked=k;','if(r.ok){'),['cached','claim','expired']]])
@@ -4580,7 +4583,7 @@ let quietProofDeadline;(async()=>{
   ["&&!WSO.activating","",quietAttentionChecks],
 
   ["WQR.unseen.delete(id)","void 0",quietAttentionChecks],
-  ["const answer=await res.json();if(answer&&","const answer=await res.json();if(KEY!==requestKey||locked||claiming)return;if(answer&&",quietOwnershipChecks],
+  ["const answer=await res.json();","const answer=await res.json();if(KEY!==requestKey||locked||claiming)return;",quietOwnershipChecks],
   ["finally{OF.busy=false;OF.pending=null;","finally{if(KEY!==requestKey||locked||claiming)return;OF.busy=false;OF.pending=null;",quietOwnershipChecks],
   ["WQR.snapshot=false;\n  workspaceQuietRelayAttention();","WQR.snapshot=false;\n  OF.busy=false;OF.pending=null;OFM.polling=false;workspaceQuietRelayAttention();",quietOwnershipChecks],
   ["OFM.available=v.available; OFM.reason=String(v.reason||'');","if(quietOwner&&!workspaceQuietRelayOwned(quietOwner))return;OFM.available=v.available; OFM.reason=String(v.reason||'');",quietOwnershipChecks],

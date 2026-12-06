@@ -63,3 +63,47 @@ test('both outer Send entries abort a latent context change before sending the r
 test('inline refusal and uncertainty messages are not repeated as global notices',()=>{
  const h=harness(),message="The change's outcome isn't confirmed yet; Motet will settle it before the next answer.";assert.equal(h.c.workspaceSelfNotice({notice:message,cards:[{status:'applying',notice:message}],changes:[]}), '');const saved="Saved, but the disk didn't confirm it. Restart Motet; check shows which version is in use.";assert.equal(h.c.workspaceSelfNotice({notice:saved,cards:[{status:'applying',notice:saved}],changes:[]}),saved);assert.equal(h.c.workspaceSelfNotice({notice:'That change has moved; nothing was undone.',cards:[],changes:[{notice:'That change has moved; nothing was undone.'}]}), '');assert.equal(h.c.workspaceSelfNotice({notice:'An unfinished change by Motet was left out.',cards:[],changes:[]}), 'An unfinished change by Motet was left out.');
 });
+
+test('Reply outer entries check the engine and model save before entering the ordinary path',async()=>{
+ for(const entry of ['cuSend','ofSend'])for(const blocked of ['engine','saving']){
+  const h=harness();h.begin();h.input.value='Why this rule?';const order=[];
+  h.c.officerEngineBlocksAsk=()=>{order.push('engine');return blocked==='engine';};h.c.OMODEL.saving=blocked==='saving';
+  h.c.ofSendOrdinary=()=>{order.push('ordinary');};
+  await h.c[entry]();assert.deepEqual(order,['engine']);assert.equal(h.api.isReply(),true);assert.equal(h.input.value,'Why this rule?');assert.equal(h.payload(),undefined);
+ }
+ for(const entry of ['cuSend','ofSend']){
+  const h=harness();h.begin();const order=[];h.c.officerEngineBlocksAsk=()=>{order.push('engine');return false;};h.c.ofSendOrdinary=()=>{order.push('ordinary');};
+  h.c.workspaceLiveDocumentsSend=()=>{throw Error('Reply was routed to files');};await h.c[entry]();assert.deepEqual(order,['engine','ordinary']);
+ }
+});
+
+test('ordinary historical answers retain the existing remove and save path during owner retirement',async()=>{
+ for(const reason of ['key','lock','claim']){
+  const h=harness();h.input.value='An ordinary question';let finish,saves=0;h.c.ofSave=()=>saves++;h.c.post=()=>new Promise(r=>finish=r);
+  const sent=h.c.ofSendOrdinary();if(reason==='key')h.c.KEY='another-fictional-owner';else if(reason==='lock')h.c.locked=true;else h.c.claiming=true;
+  finish({ok:true,json:async()=>({historical:true,text:'Earlier retained answer.'})});await sent;
+  assert.equal(h.c.OF.turns.length,0,'The existing ordinary historical path must remove the user turn');assert(saves>0,'The existing path saves that removal');
+ }
+});
+
+test('self action parse and transport failures use the existing server sentence',async()=>{
+ for(const phase of ['transport','json','missing-error']){
+  const h=harness();h.c.fetch=async()=>{
+   if(phase==='transport')throw new TypeError('Failed to fetch');
+   return {ok:false,status:503,json:async()=>{if(phase==='json')throw Error('Load failed');return {};}};
+  };
+  await h.api.apply(card().id);assert.equal(h.api.snapshot().notice,'The self change could not be confirmed.');assert.equal(h.input.value,h.original.value);
+ }
+ assert(!html.includes('Unlock the stage before changing a suggestion.'));assert(!html.includes('The self-change outcome could not be confirmed.'));
+});
+
+test('a Reply failure without a server JSON error never renders raw transport text',async()=>{
+ const h=harness();h.begin();h.input.value='apply';h.c.post=async()=>({ok:false,status:503,text:async()=>'<html>Load failed</html>'});
+ await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().notice,'The self change could not be confirmed.');assert(h.calls.some(x=>x[0]==='row'&&x[2].includes('The self change could not be confirmed.')));assert(!h.calls.some(x=>x[0]==='row'&&x[2].includes('Load failed')));
+});
+
+test('background page reads never create a transport notice and can retry',async()=>{
+ for(const message of ['Failed to fetch','Load failed','signal timed out']){
+  const h=harness();let reads=0;h.c.fetch=async()=>{reads++;throw Error(message);};await h.c.workspaceSelfRefresh();await h.c.workspaceSelfRefresh();assert.equal(reads,2);assert.equal(h.api.snapshot().notice,'');assert.equal(h.c.workspaceSelfState().view.notice,'');
+ }
+});

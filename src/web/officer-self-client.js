@@ -6,6 +6,9 @@
 }(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
   const CHANGED = 'That suggestion has changed; look at it again.';
+  const UNCONFIRMED = 'The self change could not be confirmed.';
+  const refusal = error => error && Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+    && typeof error.message === 'string' && error.message ? error.message : UNCONFIRMED;
   const copy = value => value == null ? value : JSON.parse(JSON.stringify(value));
   function create(options) {
     const readDraft = options.readDraft;
@@ -17,8 +20,8 @@
     const newOpId = options.newOpId || (() => globalThis.crypto.randomUUID());
     let key = owner(), scope = context(), epoch = 0, refreshId = 0;
     let cards = [], changes = [], reply = null, ordinary = null, notice = '', writable = false;
-    const pending = new Map(), operations = new Map(), acknowledgements = new Map();
-    const hiddenUndos = new Set();
+    const pending = new Map(), pendingActions = new Map(), operations = new Map(), acknowledgements = new Map();
+    const hiddenUndos = new Set(), statusOnlyChanges = new Set(), refusedUndos = new Set();
     const sentBindings = new WeakMap();
     function snapshot() {
       return copy({ cards, changes, reply, notice, writable, pending: Array.from(pending.keys()) });
@@ -37,12 +40,24 @@
       refreshId++;
       finishReply();
       cards = []; changes = []; notice = ''; writable = false;
-      pending.clear(); operations.clear(); acknowledgements.clear(); hiddenUndos.clear();
+      pending.clear(); pendingActions.clear(); operations.clear(); acknowledgements.clear(); hiddenUndos.clear();
+      statusOnlyChanges.clear(); refusedUndos.clear();
       key = owner(); scope = context();
       emit();
     }
     function sync() {
-      if (key !== owner() || scope !== context()) reset();
+      if (key !== owner()) { reset(); return; }
+      if (scope === context()) return;
+      // These records belong to the owner, not to the current composer lane.
+      // Only the ephemeral Reply proof and old async work depend on its context.
+      epoch++; refreshId++; scope = context(); finishReply();
+      for (const item of pendingActions.values()) {
+        if (item.action !== 'apply') continue;
+        const card = currentCard(item.id);
+        if (card && card.sha256 === item.sha256 && ['open', 'applying'].includes(card.status)) card.status = 'applying';
+      }
+      pending.clear(); pendingActions.clear(); acknowledgements.clear();
+      emit();
     }
     function live(token) { sync(); return token === epoch; }
     function endReply(reason) {
@@ -71,12 +86,16 @@
         return;
       }
       if (hiddenUndos.has(change.generation)) return;
+      if (!unseen) statusOnlyChanges.delete(change.generation);
       const existing = changes.find(item => item.generation === change.generation);
       if (existing) {
         Object.assign(existing, copy(change));
         if (unseen) existing.unseen = true;
-        if (existing.undone) existing.undo_available = false;
-      } else changes.push(Object.assign(copy(change), { unseen: !!unseen }));
+        if (existing.undone || refusedUndos.has(change.generation)) existing.undo_available = false;
+      } else {
+        changes.push(Object.assign(copy(change), { unseen: !!unseen }));
+        if (unseen) statusOnlyChanges.add(change.generation);
+      }
       changes.sort((a, b) => a.generation - b.generation);
     }
     function accept(packet) {
@@ -84,7 +103,21 @@
       if (!packet || typeof packet !== 'object') return snapshot();
       const value = packet.self && typeof packet.self === 'object' ? packet.self : packet;
       if (Array.isArray(value.cards)) cards = copy(value.cards);
-      if (Array.isArray(value.unseen)) value.unseen.forEach(change => addChange(change, true));
+      if (Array.isArray(value.unseen)) {
+        // Undo outcomes are never lines of their own, but still need their seen
+        // acknowledgement. Of the remaining status rows, show only the newest.
+        const rows = value.unseen.filter(change => change && Number.isSafeInteger(change.generation));
+        for (const change of rows) if (change.kind === 'undo') addChange(change, true);
+        const newest = rows.filter(change => change.kind !== 'undo')
+          .reduce((latest, change) => !latest || change.generation > latest.generation ? change : latest, null);
+        changes = changes.filter(change => {
+          const remove = statusOnlyChanges.has(change.generation) && change.unseen && !change.undone
+            && change.generation !== (newest && newest.generation);
+          if (remove) statusOnlyChanges.delete(change.generation);
+          return !remove;
+        });
+        if (newest) addChange(newest, true);
+      }
       if (Array.isArray(packet.self_proposals)) {
         for (const card of packet.self_proposals) {
           cards = cards.filter(item => item.id !== card.id);
@@ -105,9 +138,10 @@
         const packet = await request('/officer/self');
         if (!live(token) || serial !== refreshId) return null;
         return accept(packet);
-      } catch (error) {
-        if (live(token) && serial === refreshId) { notice = String(error.message || error); emit(); }
-        return null;
+      } catch (_) {
+        // Polling is background work. Keep the last confirmed view and retry
+        // through the next poll, without inventing a visible transport notice.
+        sync(); return null;
       }
     }
     function beginReply(id) {
@@ -153,7 +187,7 @@
       if (error) {
         if (!card) return false;
         refreshId++;
-        notice = String(error.message || error);
+        notice = refusal(error);
         if (error.status === 409 && notice === CHANGED) card.status = 'stale';
         else if (error.status == null || error.status >= 500) {
           card.status = 'applying'; card.notice = notice;
@@ -165,6 +199,9 @@
     function isReply() { sync(); return !!reply; }
     async function seen(generation) {
       sync();
+      // The page calls this only after rendering the line. Its local history
+      // survives even if the acknowledgement is lost or its context is retired.
+      statusOnlyChanges.delete(generation);
       if (acknowledgements.has(generation)) return acknowledgements.get(generation);
       const token = epoch;
       const work = Promise.resolve().then(() => live(token) ? request('/officer/self/seen', { generation }) : null)
@@ -175,14 +212,13 @@
             refreshId++;
             const change = changes.find(item => item.generation === generation);
             if (change) change.unseen = false;
+            statusOnlyChanges.delete(generation);
             emit();
           }
           return result;
         })
-        .catch(error => {
-          if (live(token)) { notice = String(error.message || error); emit(); }
-          return null;
-        }).finally(() => { if (token === epoch) acknowledgements.delete(generation); });
+        .catch(() => { sync(); return null; }) // A failed background acknowledgement retries silently.
+        .finally(() => { if (acknowledgements.get(generation) === work) acknowledgements.delete(generation); });
       acknowledgements.set(generation, work);
       return work;
     }
@@ -214,11 +250,12 @@
             const original = changes.find(item => item.generation === id);
             if (original && undo.durable !== false) {
               original.undone = true; original.undo_available = false;
+              statusOnlyChanges.delete(id);
               delete original.notice; delete original.error;
             }
             if (undo.durable === false) {
               notice = undo.line || 'The self change could not be confirmed.';
-              if (original) { original.notice = notice; original.error = true; }
+              if (original) { original.notice = notice; original.error = true; statusOnlyChanges.delete(id); }
             }
             // The undo is acknowledged immediately and never gets a second line.
             const acknowledged = await seen(undo.generation);
@@ -245,10 +282,13 @@
       }).catch(error => {
         if (live(token)) {
           refreshId++; // Also discard GETs begun during a failed mutation.
-          notice = String(error.message || error);
+          notice = refusal(error);
           if (action === 'undo') {
             const original = changes.find(item => item.generation === id);
-            if (original) { original.notice = notice; original.error = true; }
+            if (original) {
+              original.notice = notice; original.error = true; statusOnlyChanges.delete(id);
+              if (error.status === 409) { original.undo_available = false; refusedUndos.add(id); }
+            }
           } else if (action === 'apply' && error.status !== 409 && card) {
             // A lost response may follow a committed checkpoint. Only a fresh
             // authoritative GET may reopen this card; neither button is safe.
@@ -267,9 +307,9 @@
         }
         return null;
       }).finally(() => {
-        if (token === epoch) { pending.delete(slot); emit(); }
+        if (pending.get(slot) === work) { pending.delete(slot); pendingActions.delete(slot); emit(); }
       });
-      pending.set(slot, work); emit(); return work;
+      pending.set(slot, work); pendingActions.set(slot, { action, id, sha256: card && card.sha256 }); emit(); return work;
     }
     return {
       snapshot: () => { sync(); return snapshot(); }, refresh, accept, beginReply, endReply,
