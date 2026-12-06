@@ -148,3 +148,39 @@ test('Undo promotes a queued visibility check even if the box closes before its 
 test('sending a new ordinary question clears the page-owned stale Reply notice',async()=>{
  const h=harness();h.begin();h.api.accept({cards:[],notice:''});assert.equal(h.api.snapshot().notice,client.CHANGED);h.input.value='A new ordinary question';await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().notice,'');assert.equal(h.payload().approve,undefined);
 });
+
+const savedHistory=between('function ofSave(){','function ofSavedSources(');
+const historyLine=html.split('\n').find(line=>line.startsWith('function ofHistory('));
+const requestHistoryLine=html.split('\n').find(line=>line.startsWith('function ofRequestHistory('));
+const historyId='11111111-1111-4111-8111-111111111111';
+function reloadHarness(saved,descriptor={...change(2,'change'),request_id:historyId}){
+ const h=harness(),cache=new Map(),c=h.c,posts=[];let finish;
+ c.ofLog={};c.store={getItem:key=>cache.get(key),setItem:(key,value)=>cache.set(key,value)};c.OF.day=new Date().toDateString();c.cuMeta=value=>value;c.ofContextValid=value=>value;c.ofReceipt=value=>value;c.ofVerification=value=>value;c.ofWarnings=value=>value||[];c.nearEnd=()=>true;c.OF_SCROLL_TOLERANCE=8;c.ofScrollToLatest=()=>{};c.ofSavedSources=()=>{};c.ofParas=value=>value;c.ofWarningMarkup=()=>'';c.clock=String;
+ c.ofAdd=(role,body,meta)=>{const row={el:{},context:meta.context,ts:meta.ts};c.CU.nodes.set(meta.id,row);h.calls.push(['loaded',role,body,meta]);return row.el;};
+ c.fetch=async(url,options)=>{posts.push([url,options?.body&&JSON.parse(options.body)]);if(url==='/officer/self/history')return new Promise(resolve=>{finish=()=>resolve({ok:true,json:async()=>({entries:descriptor?[{request_id:historyId,self_change:descriptor}]:[]})});});return {ok:true,json:async()=>({seen:true})};};
+ vm.runInContext(historyLine+'\n'+requestHistoryLine+'\n'+savedHistory,c);
+ cache.set('liveRoomShift',JSON.stringify(saved||{day:c.OF.day,turns:[{role:'assistant',content:'An earlier fictional answer',context:{scope:'room'},self_request_id:historyId}],ui:[{id:'turn:saved-answer',ts:42}]}));
+ return {...h,cache,posts,finish:()=>finish(),async settle(){for(let n=0;n<16;n++)await Promise.resolve();}};
+}
+test('save and real reload restore the authoritative change under its original answer',async()=>{
+ const h=reloadHarness();h.c.ofLoad();await h.settle();assert.deepEqual(h.posts.map(([url,body])=>[url,plain(body)]),[['/officer/self/history',{request_ids:[historyId]}]]);assert.equal(h.api.snapshot().changes.length,0,'cached claims never paint an action before the record read');h.finish();await h.settle();
+ assert.equal(h.api.snapshot().changes[0].generation,2);assert.equal(h.api.snapshot().changes[0].undo_available,true);assert.deepEqual(plain(h.c.workspaceSelfState().placement.get(2)),{context:{scope:'room'},ts:42.00001});assert.equal(h.posts.filter(([url])=>url.endsWith('/seen')).length,0,'restoring is not seeing');
+ h.c.ofSave();const saved=JSON.parse(h.cache.get('liveRoomShift'));assert.equal(saved.turns[0].self_request_id,historyId);assert.equal(saved.turns[0].self_change,undefined);
+ h.c.workspaceSelfUndo(2);await h.settle();assert(h.posts.some(([url,body])=>url==='/officer/self/undo'&&body.generation===2));
+});
+test('old receipt request IDs restore safely, while refs stay out of ordinary model turns',()=>{
+ const h=reloadHarness();const source=[{role:'assistant',content:'Earlier answer',receipt:{payload:{evidence:{history_request_id:historyId}}}},{role:'user',content:'Question',self_request_id:historyId},{role:'assistant',content:'Invalid reference',self_request_id:'not-an-id',self_change:change()}];
+ const saved=h.c.ofHistory(source);assert.equal(saved[0].self_request_id,historyId);assert.equal(saved[1].self_request_id,undefined);assert.equal(saved[2].self_request_id,undefined);assert.equal(saved[2].self_change,undefined);assert(!JSON.stringify(h.c.ofRequestHistory(source)).includes('self_request_id'));
+});
+test('restored Undone is retained and an unreadable record adds no line',async()=>{
+ for(const descriptor of [{...change(2,'change'),request_id:historyId,undone:true,undo_available:false},null]){
+  const h=reloadHarness(undefined,descriptor);h.c.ofLoad();await h.settle();h.finish();await h.settle();
+  if(descriptor){assert.equal(h.api.snapshot().changes[0].undone,true);assert.equal(h.api.snapshot().changes[0].undo_available,false);}else assert.equal(h.api.snapshot().changes.length,0);
+ }
+});
+test('history restore ignores a late response after owner change or answer removal',async()=>{
+ for(const retired of ['owner','answer']){const h=reloadHarness();h.c.ofLoad();await h.settle();if(retired==='owner'){h.c.KEY='another-fictional-owner';h.c.keyChecked=h.c.KEY;}else h.c.OF.turns=[];h.finish();await h.settle();assert.equal(h.api.snapshot().changes.length,0,retired);}
+});
+test('live change binds its request ID only to the exact saved assistant row',()=>{
+ const h=harness(),ui={id:'turn:answer',ts:75},turn={role:'assistant',content:'Fictional answer',ui};h.c.OF.turns.push(turn);h.c.workspaceSelfAccept({self_change:{...change(2,'change'),request_id:historyId}},{replyUI:ui,history:{scope:'room'}});assert.equal(turn.self_request_id,historyId);
+});

@@ -53,6 +53,7 @@
         "/officer/model-selection",
         "/officer/models",
         "/officer/self",
+        "/officer/self/history",
         "/officer/self/proposal",
         "/officer/self/proposals",
         "/officer/self/seen",
@@ -72,7 +73,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "5a1c614bf70082a8c419cf571704fd20d0704e652eb74c5437e44d284bda6dc8"
+      "dispatch": "97e80a995caf99c880c131c6deae3c6c5db68d59a3147e06e0d172699d64f1b6"
     },
     "attachments_http": {
       "route_strings": [
@@ -721,6 +722,11 @@
       "server",
       "POST",
       "/officer/model"
+    ],
+    [
+      "server",
+      "POST",
+      "/officer/self/history"
     ],
     [
       "server",
@@ -1484,6 +1490,11 @@
       "page",
       "POST",
       "/officer/model"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/self/history"
     ],
     [
       "page",

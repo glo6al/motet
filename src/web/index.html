@@ -5408,8 +5408,8 @@ function ofReceipt(value){try{if(!value||typeof value!=='object'||typeof value.s
 function ofVerification(value){return ['supported','stale','unavailable','filtered','invalid'].includes(value)?value:null}
 function ofWarnings(value){return Array.isArray(value)?value.filter(x=>typeof x==='string'&&x.trim()).slice(0,4).map(x=>x.slice(0,300)):[]}
 function ofWarningMarkup(value){return ofWarnings(value).map(x=>'<p class="k">'+esc(x)+'</p>').join('')}
-function ofHistory(rows){return (Array.isArray(rows)?rows:[]).filter(t=>t&&(t.historical===undefined||t.historical===false)&&(t.read_only===undefined||t.read_only===false)&&(t.role==='user'||t.role==='assistant')&&typeof t.content==='string').map(t=>{const context=ofContextValid(t.context),verification=t.role==='assistant'?ofVerification(t.verification):null,warnings=t.role==='assistant'?ofWarnings(t.warnings):[],receipt=t.role==='assistant'&&!['unavailable','invalid'].includes(verification)?ofReceipt(t.receipt):null;return {role:t.role,content:t.content.slice(0,t.role==='assistant'?12000:4000),...(context?{context}:{}),...(receipt?{receipt}:{}),...(verification?{verification}:{}),...(warnings.length?{warnings}:{})}}).slice(-40)}
-function ofRequestHistory(rows){const turns=ofHistory(rows).filter(t=>t.role!=='assistant'||!!t.receipt||!['stale','unavailable','invalid'].includes(t.verification)).slice(-20),kept=[];let bytes=0;for(const turn of turns.reverse()){const text=JSON.stringify(turn),size=typeof TextEncoder==='function'?new TextEncoder().encode(text).length:text.length*3;if(bytes+size>150000)break;bytes+=size;kept.unshift(turn)}return kept}
+function ofHistory(rows){return (Array.isArray(rows)?rows:[]).filter(t=>t&&(t.historical===undefined||t.historical===false)&&(t.read_only===undefined||t.read_only===false)&&(t.role==='user'||t.role==='assistant')&&typeof t.content==='string').map(t=>{const context=ofContextValid(t.context),verification=t.role==='assistant'?ofVerification(t.verification):null,warnings=t.role==='assistant'?ofWarnings(t.warnings):[],receipt=t.role==='assistant'&&!['unavailable','invalid'].includes(verification)?ofReceipt(t.receipt):null;return {role:t.role,content:t.content.slice(0,t.role==='assistant'?12000:4000),...(context?{context}:{}),...(receipt?{receipt}:{}),...(verification?{verification}:{}),...(warnings.length?{warnings}:{}),...(()=>{const id=t.role==='assistant'?(t.self_request_id||t.receipt?.payload?.evidence?.history_request_id):null;return typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)?{self_request_id:id}:{}})()}}).slice(-40)}
+function ofRequestHistory(rows){const turns=ofHistory(rows).map(({self_request_id,...turn})=>turn).filter(t=>t.role!=='assistant'||!!t.receipt||!['stale','unavailable','invalid'].includes(t.verification)).slice(-20),kept=[];let bytes=0;for(const turn of turns.reverse()){const text=JSON.stringify(turn),size=typeof TextEncoder==='function'?new TextEncoder().encode(text).length:text.length*3;if(bytes+size>150000)break;bytes+=size;kept.unshift(turn)}return kept}
 function ofSnapshot(scope,id,agents,epoch){const context=scope==='station'&&id?{scope:'station',agent:id}:{scope:'room'};return {context:Object.freeze(context),history:Object.freeze({...context,...(context.scope==='station'?{name:[...String(agents[id]?.name||id)].slice(0,120).join('')}:{})}),epoch}}
 function ofMayAct(request,epoch,active){return !request||(request.epoch===epoch&&active)}
 /* end officer context helpers */
@@ -6048,6 +6048,7 @@ function ofLoad(){
       const d=ofAdd(t.role==='user'?'you':'of',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup(t.role,t.context,t.ui?.ts,t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)):ofAttributed(t.context,(t.role==='user'?'<b>You → Motet</b>':'<b>Motet</b>')+'<small class="turn-context">'+(t.ui?clock(t.ui.ts):'Earlier history · time not recorded')+'</small>'+(t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)))),{...t.ui,context:t.context});
       ofSavedSources(t,d);
     }
+    if(typeof workspaceSelfRestoreHistory==='function')void workspaceSelfRestoreHistory(OF.turns);
     if(followRestored&&OF.turns.length)ofScrollToLatest();
   }catch(err){}
 }
@@ -11127,9 +11128,33 @@ async function workspaceSelfRefresh(){
   const s=workspaceSelfState();if(!workspaceSelfOwner()){if(s.client)workspaceSelfReset();return;}if(s.reading||document.hidden)return;
   const c=workspaceSelfClient();if(!c)return;s.reading=true;try{await c.refresh();}finally{s.reading=false;}
 }
+async function workspaceSelfRestoreHistory(turns){
+  const owner=workspaceSelfOwner();if(!owner||!Array.isArray(turns))return;
+  const s=workspaceSelfState(),c=workspaceSelfClient();if(!c)return;
+  const references=new Map(),duplicates=new Set();
+  for(const turn of turns){
+    const id=turn.self_request_id,ui=cuMeta(turn.ui),row=ui&&CU.nodes.get(ui.id);
+    if(turn.role!=='assistant'||typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)||!row)continue;
+    if(references.has(id)){duplicates.add(id);continue;}references.set(id,{turn,ui,row});
+  }
+  for(const id of duplicates)references.delete(id);if(!references.size)return;
+  const entries=await c.history([...references.keys()].slice(-40));
+  if(owner!==workspaceSelfOwner()||workspaceSelfState.value!==s||!Array.isArray(entries))return;
+  const counts=new Map();for(const entry of entries)counts.set(entry?.request_id,(counts.get(entry?.request_id)||0)+1);
+  for(const entry of entries){
+    const ref=references.get(entry?.request_id),change=entry?.self_change;
+    if(!ref||counts.get(entry.request_id)!==1||!OF.turns.includes(ref.turn)||ref.turn.self_request_id!==entry.request_id||CU.nodes.get(ref.ui.id)!==ref.row)continue;
+    if(!change||change.request_id!==entry.request_id||!Number.isSafeInteger(change.generation)||change.generation<1||!['change','apply'].includes(change.kind))continue;
+    workspaceSelfAccept({self_change:change},{history:ref.turn.context,replyUI:ref.ui});
+  }
+}
 function workspaceSelfAccept(packet,request){
   if(DEMO||!workspaceSelfOwner()||!packet)return;const s=workspaceSelfState(),c=workspaceSelfClient();if(!c)return;
-  const g=packet.self_change?.generation;if(Number.isSafeInteger(g))s.placement.set(g,{context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001});
+  const g=packet.self_change?.generation;if(Number.isSafeInteger(g)){
+    s.placement.set(g,{context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001});
+    const id=packet.self_change.request_id,turn=request?.replyUI&&OF.turns.find(t=>t.role==='assistant'&&t.ui?.id===request.replyUI.id);
+    if(turn&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))turn.self_request_id=id;
+  }
   c.accept(packet);
 }
 function workspaceSelfReplyResult(binding,packet,error,request){const s=workspaceSelfState.value;if(!s?.client)return;const g=packet?.self_change?.generation;if(Number.isSafeInteger(g))s.placement.set(g,{context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001});s.client.replyResult(binding,packet,error);}

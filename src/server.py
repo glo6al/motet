@@ -6904,6 +6904,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(503, b'{"error":"Active self changes are unavailable."}', 'application/json')
             if method == 'GET' and self.path in ('/officer/self', '/officer/self/proposals'):
                 value = SELF_SERVICE.status()
+            elif method == 'POST' and self.path == '/officer/self/history':
+                data = self.body()
+                if not isinstance(data, dict) or set(data) != {'request_ids'}:
+                    raise ValueError('Name the saved answer request identifiers.')
+                value = {'entries': SELF_SERVICE.history_entries(data['request_ids'])}
             elif method == 'POST' and self.path == '/officer/self/proposal':
                 data = self.body()
                 if not isinstance(data, dict) or set(data) != {'id','sha256','op_id','action'} or data['action'] not in ('apply','dismiss'):

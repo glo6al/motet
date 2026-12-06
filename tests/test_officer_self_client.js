@@ -574,3 +574,60 @@ test('passive Reply retirement does not clear the page-owned notice, but owner r
     assert.equal(f.client.snapshot().notice, '');
   }
 });
+
+const historyId = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
+test('history batches at most forty distinct canonical request UUIDs without ingesting metadata', async () => {
+  const f = fixture(), before = f.client.snapshot(), emissions = f.states.length;
+  const entries = [{ request_id: historyId(1), self_change: change() }];
+  f.respond(async () => ({ entries, cards: [], unseen: [change()], self_change: change(), notice: 'Not history data' }));
+  const ids = [null, '', {}, 'not-a-uuid', historyId(1), historyId(1), ...Array.from({ length: 44 }, (_, n) => historyId(n + 2))];
+  const result = await f.client.history(ids);
+  assert.deepEqual(f.calls, [{ path: '/officer/self/history', body: { request_ids: Array.from({ length: 40 }, (_, n) => historyId(n + 1)) } }]);
+  assert.deepEqual(result, entries);
+  assert.notEqual(result, entries);
+  assert.deepEqual(f.client.snapshot(), before);
+  assert.equal(f.states.length, emissions);
+  assert.equal(f.calls.some(call => call.path.endsWith('/seen')), false);
+});
+
+test('empty, malformed and failed background history reads remain silent and never act', async () => {
+  const f = fixture(), before = f.client.snapshot(), emissions = f.states.length;
+  for (const input of [undefined, null, {}, [], ['', 'bad-id', 42]]) assert.deepEqual(await f.client.history(input), []);
+  assert.equal(f.calls.length, 0);
+  for (const response of [null, {}, { entries: 'not an array' }]) {
+    f.respond(async () => response);
+    assert.equal(await f.client.history([historyId(1)]), null);
+  }
+  f.respond(async () => { throw new Error('Failed to fetch'); });
+  assert.equal(await f.client.history([historyId(1)]), null);
+  assert.deepEqual(f.client.snapshot(), before);
+  assert.equal(f.states.length, emissions);
+  assert.equal(f.calls.every(call => call.path === '/officer/self/history'), true);
+});
+
+test('history results from an old owner, an owner ABA or a same-owner reset are fenced', async () => {
+  for (const retirement of ['owner', 'aba', 'clear']) {
+    const f = fixture(), wait = deferred(); f.respond(() => wait.promise);
+    const reading = f.client.history([historyId(1)]);
+    if (retirement === 'clear') f.client.clear();
+    else {
+      f.key = 'different-fictional-owner';
+      if (retirement === 'aba') { f.client.snapshot(); f.key = 'fictional-owner'; }
+    }
+    wait.resolve({ entries: [{ request_id: historyId(1), self_change: change() }] });
+    assert.equal(await reading, null, retirement);
+    assert.deepEqual(f.client.snapshot().changes, []);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('history belongs to the owner and survives passive composer context changes', async () => {
+  const f = fixture(), wait = deferred(), entries = [{ request_id: historyId(1), self_change: change() }];
+  f.respond(() => wait.promise);
+  const reading = f.client.history([historyId(1)]);
+  f.scope = 'another-fictional-desk'; f.client.snapshot();
+  wait.resolve({ entries });
+  assert.deepEqual(await reading, entries);
+  assert.deepEqual(f.client.snapshot().changes, []);
+  assert.equal(f.calls.length, 1);
+});

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import threading
 import sqlite3
 import copy
+import uuid
 
 import motet_self
 import motet_self_changes
@@ -205,6 +206,64 @@ class Service:
                 else:
                     result['self_notice'] = admission.get('error', 'The earlier suggestions were recorded but are unavailable.')
             return result
+
+    def history_entries(self, request_ids):
+        """Rebuild display-only outcomes from fresh committed records, never the DB cache."""
+        if not isinstance(request_ids, list) or len(request_ids) > 40:
+            raise ValueError('Name at most 40 distinct request identifiers.')
+        identifiers = []
+        for value in request_ids:
+            if not isinstance(value, str):
+                raise ValueError('Name valid request identifiers.')
+            try:
+                normalized = str(uuid.UUID(value))
+            except ValueError:
+                raise ValueError('Name valid request identifiers.') from None
+            if normalized != value.lower() or normalized in identifiers:
+                raise ValueError('Name distinct valid request identifiers.')
+            identifiers.append(normalized)
+        if not identifiers:
+            return []
+        with self.lock:
+            try:
+                with history.ActivationView(self.home) as view:
+                    records = motet_self._committed_records(view)
+                    with motet_self_changes.folder(view) as held:
+                        names = [] if held is None else held.names()
+                    raw_generations = {int(match.group(2)) for name in names
+                        for match in [motet_self_changes._RECORD.fullmatch(name)]
+                        if match and match.group(1) == 'g'}
+                    complete = raw_generations <= {record['generation'] for record in records}
+                # An unreadable committed record may hide a binding or an Undo.
+                # The strict read therefore omits the batch instead of guessing.
+                bindings = {}
+                for record in records:
+                    bindings.setdefault(record['request_id'].lower(), []).append(record)
+                undone, earlier = set(), {}
+                for record in sorted(records, key=lambda item: item['generation']):
+                    if complete and record['kind'] == 'undo':
+                        inverse = tuple((name, entry['to'], entry['from'])
+                                        for name, entry in sorted(record['files'].items()))
+                        matches = earlier.get(inverse, [])
+                        # Old records do not name the Undo target. Every earlier
+                        # transition, including an Undo, is a possible target.
+                        if len(matches) == 1 and matches[0]['kind'] != 'undo':
+                            undone.add(matches[0]['generation'])
+                    signature = tuple((name, entry['from'], entry['to'])
+                                      for name, entry in sorted(record['files'].items()))
+                    earlier.setdefault(signature, []).append(record)
+                entries = []
+                for requested, identifier in zip(request_ids, identifiers):
+                    matches = bindings.get(identifier, [])
+                    if len(matches) != 1 or matches[0]['kind'] == 'undo':
+                        continue
+                    change = self.describe(matches[0])
+                    if change['generation'] in undone:
+                        change.update(undone=True, undo_available=False)
+                    entries.append({'request_id': requested, 'self_change': change})
+                return entries
+            except (OSError, ValueError, history.SelfError):
+                return []
 
     def result_for_request(self, request_id):
         saved = self.replay(request_id)

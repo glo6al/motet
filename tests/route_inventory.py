@@ -104,7 +104,7 @@ def owner_cases():
     add('server', 'GET', '/officer/models', '/officer/model-selection', '/officer/engines')
     add('server', 'POST', '/officer/model', '/officer/engines/choice', '/officer/engines/retry')
     add('server', 'GET', '/officer/self', '/officer/self/proposals')
-    add('server', 'POST', '/officer/self/proposal', '/officer/self/undo', '/officer/self/seen')
+    add('server', 'POST', '/officer/self/history', '/officer/self/proposal', '/officer/self/undo', '/officer/self/seen')
     for module in ('new_chat_http', 'managed_claude_http'):
         tree = ast.parse((ROOT / 'src' / (module + '.py')).read_text(encoding='utf-8'))
         for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'handle_http']:

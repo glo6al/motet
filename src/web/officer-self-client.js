@@ -18,7 +18,7 @@
     const owner = options.owner || (() => '');
     const request = options.request;
     const newOpId = options.newOpId || (() => globalThis.crypto.randomUUID());
-    let key = owner(), scope = context(), epoch = 0, refreshId = 0;
+    let key = owner(), scope = context(), epoch = 0, ownerEpoch = 0, refreshId = 0;
     let cards = [], changes = [], reply = null, ordinary = null, notice = '', pageNotice = '', writable = false;
     const pending = new Map(), pendingActions = new Map(), operations = new Map(), acknowledgements = new Map();
     const hiddenUndos = new Set(), statusOnlyChanges = new Set(), refusedUndos = new Set();
@@ -37,6 +37,7 @@
     }
     function reset() {
       epoch++;
+      ownerEpoch++;
       refreshId++;
       finishReply();
       cards = []; changes = []; notice = ''; pageNotice = ''; writable = false;
@@ -150,6 +151,29 @@
       } catch (_) {
         // Polling is background work. Keep the last confirmed view and retry
         // through the next poll, without inventing a visible transport notice.
+        sync(); return null;
+      }
+    }
+    async function history(requestIds) {
+      sync();
+      const ids = [], unique = new Set();
+      for (const id of Array.isArray(requestIds) ? requestIds : []) {
+        if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) || unique.has(id)) continue;
+        unique.add(id); ids.push(id);
+        if (ids.length === 40) break;
+      }
+      if (!ids.length) return [];
+      // Restored records belong to the owner, not to the current composer.
+      // A reset fences even an owner key that changes away and back again.
+      const token = ownerEpoch, requestedOwner = key;
+      try {
+        const packet = await request('/officer/self/history', { request_ids: ids });
+        sync();
+        if (token !== ownerEpoch || requestedOwner !== key) return null;
+        // Placement and ingestion are the page's job. Reading never acknowledges
+        // a change or grants authority from any other metadata in the response.
+        return packet && Array.isArray(packet.entries) ? copy(packet.entries) : null;
+      } catch (_) {
         sync(); return null;
       }
     }
@@ -321,7 +345,7 @@
       pending.set(slot, work); pendingActions.set(slot, { action, id, sha256: card && card.sha256 }); emit(); return work;
     }
     return {
-      snapshot: () => { sync(); return snapshot(); }, refresh, accept, beginReply, endReply,
+      snapshot: () => { sync(); return snapshot(); }, refresh, history, accept, beginReply, endReply,
       takeApproval, replyResult, isReply, ownerAction, clear: reset,
       apply: id => mutate('apply', id), dismiss: id => mutate('dismiss', id),
       undo: generation => mutate('undo', generation), seen

@@ -257,11 +257,13 @@ class SelfHttpTests(unittest.TestCase):
                   ('POST', '/officer/self/proposal', {'id': 'fictional-card', 'sha256': '0' * 64,
                                                        'op_id': 'fictional-op', 'action': 'apply'}),
                   ('POST', '/officer/self/undo', {'generation': 1, 'op_id': 'fictional-op'}),
-                  ('POST', '/officer/self/seen', {'generation': 1})]
+                  ('POST', '/officer/self/seen', {'generation': 1}),
+                  ('POST', '/officer/self/history', {'request_ids': [str(uuid.uuid4())]})]
         with patch.object(self.service, 'status', side_effect=AssertionError('Unauthorized status lookup')), \
                 patch.object(self.service, 'apply', side_effect=AssertionError('Unauthorized Apply')), \
                 patch.object(self.service, 'undo', side_effect=AssertionError('Unauthorized Undo')), \
-                patch.object(self.store, 'seen', side_effect=AssertionError('Unauthorized acknowledgement')):
+                patch.object(self.store, 'seen', side_effect=AssertionError('Unauthorized acknowledgement')), \
+                patch.object(self.service, 'history_entries', side_effect=AssertionError('Unauthorized history lookup')):
             for method, route, body in routes:
                 for key in (None, 'fictional-wrong-key', HOOK_KEY):
                     with self.subTest(method=method, route=route, key=key):
@@ -427,6 +429,160 @@ class SelfHttpTests(unittest.TestCase):
                 self.assertFalse(self.gate.in_flight)
         self.assertEqual(self.action(card)[0], 200)
         self.assertFalse(self.gate.in_flight)
+
+    def direct_history_change(self, request_id=None):
+        request_id = request_id or str(uuid.uuid4())
+        stage = self.service.stage(request_id)
+        stage.stage('SOUL.md', self.service.snapshot.texts['SOUL.md'] + '\n' + gate.NOTES_HEADING +
+                    '\n- I am curious.\n', 'A fictional description.', [], current_snapshot=self.service.snapshot)
+        return request_id, self.service.publish(stage)['self_change']
+
+    def read_self_history(self, *request_ids):
+        return self.request('POST', '/officer/self/history', {'request_ids': list(request_ids)})
+
+    def test_history_restores_direct_change_without_writing_seen_or_using_cached_outcomes(self):
+        request_id, first = self.direct_history_change()
+        before = self.store.unseen()
+        with patch.object(self.store, 'replay', side_effect=AssertionError('History is not a cached outcome')), \
+                patch.object(self.service, 'recover', side_effect=AssertionError('History never reconciles')), \
+                patch.object(self.gate, 'begin', side_effect=AssertionError('History is read-only')):
+            status, value = self.read_self_history(request_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(value['entries'][0]['request_id'], request_id)
+        restored = value['entries'][0]['self_change']
+        self.assertEqual(restored['generation'], first['generation'])
+        self.assertEqual(restored['files'], first['files'])
+        self.assertIs(restored['undo_available'], True)
+        self.assertEqual(self.store.unseen(), before)
+        self.assertEqual(self.service.snapshot.running_generation, 2)
+
+    def test_history_restored_apply_can_be_undone_and_returns_undone_afterward(self):
+        op = str(uuid.uuid4())
+        self.assertEqual(self.action(self.card(), op=op)[0], 200)
+        restored = self.read_self_history(op)[1]['entries'][0]['self_change']
+        self.assertIs(restored['undo_available'], True)
+        undo_op = str(uuid.uuid4())
+        status, value = self.request('POST', '/officer/self/undo',
+                                     {'generation': restored['generation'], 'op_id': undo_op})
+        self.assertEqual(status, 200)
+        self.assertEqual(value['self_change']['kind'], 'undo')
+        status, value = self.read_self_history(op, undo_op)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(value['entries']), 1, 'Undo never becomes a second change line')
+        self.assertEqual(value['entries'][0]['request_id'], op)
+        self.assertIs(value['entries'][0]['self_change']['undone'], True)
+        self.assertIs(value['entries'][0]['self_change']['undo_available'], False)
+
+    def test_history_ignores_damaged_or_missing_record_even_with_a_cached_outcome(self):
+        request_id, _ = self.direct_history_change()
+        changes = self.root / '.history' / 'changes'
+        self.assertIsNotNone(self.store.replay(request_id))
+        for name in ['g2.json', 'c2.json']:
+            place = changes / name
+            original = place.read_bytes()
+            try:
+                place.write_bytes(b'{')
+                self.assertEqual(self.read_self_history(request_id), (200, {'entries': []}))
+                place.unlink()
+                self.assertEqual(self.read_self_history(request_id), (200, {'entries': []}))
+            finally:
+                place.write_bytes(original)
+                place.chmod(0o600)
+        self.assertEqual(len(self.read_self_history(request_id)[1]['entries']), 1)
+
+    def test_history_uses_actual_request_binding_and_omits_duplicate_bindings(self):
+        request_id, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        text = self.service.snapshot.texts['SOUL.md'] + '\n' + gate.NOTES_HEADING + '\n- I am curious.\n'
+        first = self.service._run_change('change', {'SOUL.md': text}, request_id=request_id, op_id=operation)
+        status, value = self.read_self_history(request_id, operation)
+        self.assertEqual(status, 200)
+        self.assertEqual([row['request_id'] for row in value['entries']], [request_id])
+        other = dict(first, generation=3, op_id=str(uuid.uuid4()))
+        with patch.object(control.motet_self, '_committed_records', return_value=[first, other]):
+            self.assertEqual(self.read_self_history(request_id), (200, {'entries': []}))
+
+    def test_history_does_not_guess_which_repeated_change_was_undone(self):
+        op = str(uuid.uuid4())
+        self.assertEqual(self.action(self.card(), op=op)[0], 200)
+        record = self.service._verified_records[op]
+        repeated = dict(record, generation=4, request_id=str(uuid.uuid4()), op_id=str(uuid.uuid4()))
+        undo = dict(record, generation=5, kind='undo', request_id=str(uuid.uuid4()), op_id=str(uuid.uuid4()),
+                    files={name: dict(entry, **{'from': entry['to'], 'to': entry['from']})
+                           for name, entry in record['files'].items()})
+        with patch.object(control.motet_self, '_committed_records', return_value=[record, repeated, undo]):
+            status, value = self.read_self_history(op, repeated['request_id'])
+        self.assertEqual(status, 200)
+        self.assertEqual(len(value['entries']), 2)
+        self.assertTrue(all(not row['self_change'].get('undone') for row in value['entries']))
+
+    def test_history_does_not_guess_past_an_undo_of_undo(self):
+        op = str(uuid.uuid4())
+        self.assertEqual(self.action(self.card(), op=op)[0], 200)
+        first = self.service._verified_records[op]
+        def later(number, kind, reverse):
+            return dict(first, generation=number, kind=kind, request_id=str(uuid.uuid4()), op_id=str(uuid.uuid4()),
+                        files={name: dict(entry, **{'from': entry['to'], 'to': entry['from']})
+                               for name, entry in first['files'].items()} if reverse else first['files'])
+        # A->B, Undo to A, Undo that Undo to B, direct B->A, then Undo to B.
+        # The last record could have targeted the earlier Undo, not the direct change.
+        records = [first, later(3, 'undo', True), later(4, 'undo', False),
+                   later(5, 'change', True), later(6, 'undo', False)]
+        with patch.object(control.motet_self, '_committed_records', return_value=records):
+            status, value = self.read_self_history(records[3]['request_id'])
+        self.assertEqual(status, 200)
+        self.assertEqual(len(value['entries']), 1)
+        self.assertFalse(value['entries'][0]['self_change'].get('undone', False))
+
+    def test_history_missing_alternative_commit_cannot_make_another_change_undone(self):
+        before = self.service.snapshot.texts['RULES.md']
+        after = 'A fictional approved replacement.\n'
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        self.assertEqual(self.action(self.card(after), op=first)[0], 200)
+        self.assertEqual(self.action(self.card(before))[0], 200)
+        self.assertEqual(self.action(self.card(after), op=second)[0], 200)
+        self.assertEqual(self.request('POST', '/officer/self/undo',
+            {'generation': 2, 'op_id': str(uuid.uuid4())})[0], 200)
+        # g2 names the true target; removing only its c2 must not make g4
+        # appear to be the uniquely reversed target of the later Undo.
+        marker = self.root / '.history' / 'changes' / 'c2.json'
+        marker.unlink()
+        status, value = self.read_self_history(first, second)
+        self.assertEqual(status, 200)
+        self.assertEqual([row['request_id'] for row in value['entries']], [second])
+        self.assertFalse(value['entries'][0]['self_change'].get('undone', False))
+        self.assertIs(value['entries'][0]['self_change']['undo_available'], False)
+
+    def test_history_unconfirmed_raw_record_suppresses_only_derived_undo_claims(self):
+        operation = str(uuid.uuid4())
+        self.assertEqual(self.action(self.card(), op=operation)[0], 200)
+        self.assertEqual(self.request('POST', '/officer/self/undo',
+            {'generation': 2, 'op_id': str(uuid.uuid4())})[0], 200)
+        self.assertIs(self.read_self_history(operation)[1]['entries'][0]['self_change']['undone'], True)
+        # A staged g without a c may hide another possible historical target.
+        unfinished = self.root / '.history' / 'changes' / 'g4.json'
+        unfinished.write_bytes(b'fictional unfinished record')
+        unfinished.chmod(0o600)
+        status, value = self.read_self_history(operation)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(value['entries']), 1)
+        self.assertEqual(value['entries'][0]['self_change']['files'], ['RULES.md'])
+        self.assertFalse(value['entries'][0]['self_change'].get('undone', False))
+
+    def test_history_request_is_owner_only_and_bounded(self):
+        request_id, _ = self.direct_history_change()
+        for key in [None, HOOK_KEY, 'fictional-wrong-key']:
+            self.assertEqual(self.request('POST', '/officer/self/history', {'request_ids': [request_id]}, key=key)[0], 403)
+        for body in [{}, {'request_ids': 'not-a-list'}, {'request_ids': [request_id] * 2},
+                     {'request_ids': ['not-a-uuid']}, {'request_ids': [None]},
+                     {'request_ids': ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA']},
+                     {'request_ids': [str(uuid.uuid4()) for _ in range(41)]},
+                     {'request_ids': [request_id], 'seen': True}]:
+            with self.subTest(body=body):
+                self.assertIn(self.request('POST', '/officer/self/history', body)[0], (400, 409))
+        self.assertEqual(self.read_self_history(), (200, {'entries': []}))
+        self.assertEqual(self.request('POST', '/officer/self/history',
+            {'request_ids': [str(uuid.uuid4()) for _ in range(40)]}), (200, {'entries': []}))
+        self.model.assert_not_called()
 
     def test_owner_routes_refuse_extra_or_malformed_action_bodies(self):
         card = self.card()
