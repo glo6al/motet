@@ -991,6 +991,8 @@ def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=N
     with _writer(home, wait=True, cleanup=False) as held, ExitStack() as reservation:
         parent, live, root, hist, sealed, manifests = held
         report = _reconcile_held(held, home=home, release_root=release_root, runtime=runtime, settle=settle)
+        if report['damaged_committed']:
+            raise SelfError('The self-change history could not be verified; no change was made.')
         for record in report['committed']:
             if record['op_id'] == op_id:
                 return dict(record, durable=True, replay=True)

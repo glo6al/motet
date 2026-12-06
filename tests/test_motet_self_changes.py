@@ -161,6 +161,32 @@ class ChangeTests(unittest.TestCase):
                 self.change(case, runtime, {}, kind='undo', generation=2, op_id='undo-bad')
             self.assertEqual((case.live / writer.CHECKPOINT).read_bytes(), checkpoint)
 
+    def test_replayed_undo_with_damaged_own_commit_cannot_undo_a_later_identical_change(self):
+        with fictional_home() as case:
+            case.install()
+            runtime = self.runtime(case)
+            first = self.change(case, runtime, op_id='first-change', request_id='first-question')
+            self.assertEqual(first['generation'], 2)
+            first_text = runtime.snapshot.texts['SOUL.md']
+            undone = self.change(case, runtime, {}, kind='undo', generation=2,
+                                 op_id='same-undo', request_id='same-undo-question')
+            self.assertEqual(undone['generation'], 3)
+            later = self.change(case, runtime, {'SOUL.md': first_text},
+                                op_id='later-change', request_id='later-question')
+            self.assertEqual(later['generation'], 4)
+            self.assertEqual(runtime.snapshot.texts['SOUL.md'], first_text)
+            self.record(case, 'c', 3).write_bytes(b'{damaged commit marker')
+            before, pinned = case.tree(), runtime.snapshot
+            with self.assertRaisesRegex(history.SelfError, 'history.*could not be verified'):
+                self.change(case, runtime, {}, kind='undo', generation=2,
+                            op_id='same-undo', request_id='same-undo-question')
+            self.assertEqual(case.tree(), before)
+            self.assertIs(runtime.snapshot, pinned)
+            self.assertEqual(case.activation()['generation'], 4)
+            self.assertFalse(case.manifest(5).exists())
+            self.assertFalse(self.record(case, 'g', 5).exists())
+            self.assertFalse(self.record(case, 'c', 5).exists())
+
     def test_same_generation_wrong_digest_is_refused_before_any_publication(self):
         with fictional_home() as case:
             case.install(); runtime = self.runtime(case)
