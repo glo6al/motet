@@ -74,6 +74,14 @@ jobs:
         timeout-minutes: 5
       - run: python tests/test_officer_messaging.py
         if: ${{ !cancelled() }}
+      - name: Check self-change page controllers and safe rendering
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          node tests/test_officer_self_client.js
+          node tests/test_officer_self_view.js
+          node tests/test_officer_self_page.js
+          python tests/test_officer_self_page.py
       - name: Check who wrote each user-role message and each relayed message
         if: ${{ !cancelled() }}
         timeout-minutes: 5

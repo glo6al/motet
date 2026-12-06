@@ -1,0 +1,65 @@
+'use strict';
+// Execute the actual composer entry points with the real in-memory controller.
+// These fixtures contain no live server, provider, storage or microphone.
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict');
+const {test}=require('node:test');
+const client=require('../src/web/officer-self-client.js');
+const html=fs.readFileSync(path.join(__dirname,'../src/web/index.html'),'utf8').replace(/\r\n?/g,'\n');
+const between=(a,b)=>{assert(html.includes(a)&&html.includes(b));return html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));};
+const drafts=between('function cuDraftSave(){','function cuTurnMeta(){');
+const send=between('async function ofSendOrdinary(','/* officer evidence acceptance:');
+const entry=between('async function cuSend(){','async function ofSendOrdinary(');
+const self=between('/* Owner self-change page:','if(typeof addEventListener===\'function\'){\n  addEventListener(\'pagehide\',()=>workspaceSelfEndReply');
+const card=()=>({id:'a'.repeat(32),sha256:'b'.repeat(64),file:'RULES.md',status:'open',base_text:'Keep facts.\n',base_available:true,text:'Keep facts.\nAsk before a restart.\n',reason:'Fictional rule.',conflicts:[]});
+const change=(generation=2,kind='apply')=>({generation,kind,files:['RULES.md'],undo_available:true,durable:true});
+function harness(){
+  const input={value:'  Ordinary 😀 draft\nkeep trailing  ',selectionStart:3,selectionEnd:13,selectionDirection:'backward',readOnly:false,setSelectionRange(start,end,direction){Object.assign(this,{selectionStart:start,selectionEnd:end,selectionDirection:direction});},focus(){}};
+  const calls=[],nodes=new Map(),classes=new Set(),ofEl={classList:{contains:k=>classes.has(k)},querySelector:()=>chipVisible?chip:null},chip={isConnected:true,getClientRects:()=>chipVisible?[{}]:[]};let chipVisible=true;
+  const c={console,OfficerSelfClient:client,MotetSelfView:require('../src/web/officer-self-view.js'),crypto:require('node:crypto').webcrypto,AbortSignal,DEMO:false,KEY:'fictional-owner',keyChecked:'fictional-owner',locked:false,claiming:false,document:{hidden:false},ofIn:input,ofEl,CU:{drafts:new Map(),nodes,serial:0},OFUI:{recipient:'watch',scope:'room',epoch:1},OF:{turns:[],busy:false},OFE:{eraseEpoch:0},OMODEL:{saving:false},ofSt:{textContent:''},A:{},cuVisible:()=>true,cuTarget:()=>c.target||null,cuDraftKey:(target,recipient,scope)=>JSON.stringify([target,recipient,scope]),ofCurrent:()=>({context:{scope:c.OFUI.scope,agent:c.target},history:{scope:c.OFUI.scope,agent:c.target},epoch:c.OFUI.epoch}),cuTurnMeta:()=>({id:'turn:'+calls.length,ts:100}),ofDay(){},ofAdd:(...args)=>{calls.push(['row',...args]);return {};},ofContextPaint(){},ofProgressPaint(){},ofStatus(){},ofSave(){},ofReplyNotice(){},ofRequestHistory:turns=>turns,esc:s=>s,ofAttributed:(_,s)=>s,ofAcceptEvidence:async r=>r,ofReceipt:()=>null,ofVerification:()=>null,ofWarnings:()=>[],ofShow:(r)=>calls.push(['answer',r]),workspaceDictationBeforeSend:()=>calls.push(['dictation-stop']),workspaceDictationContextChanging:()=>calls.push(['dictation-retire']),workspaceDictationRefresh(){},workspaceLiveDocumentsController:Object.assign(()=>null,{current:null}),workspaceAttachmentsInstall:Object.assign(()=>null,{current:null}),workspaceLiveDocumentsOwnsInput:()=>false,workspaceLiveDocumentsRestore:()=>false,workspaceAttachmentsOwnsInput:()=>false,workspaceAttachmentsDraftRestore:()=>false,ofToggle(){},$:(id)=>({}),fetch:async()=>({ok:true,json:async()=>({cards:[],unseen:[],writable:true,notice:''})}),post:async(route,body)=>{calls.push(['post',route,body]);return {ok:true,json:async()=>({text:'Fictional answer.'})};}};
+  vm.createContext(c);vm.runInContext(self+'\n'+drafts+'\n'+entry+'\n'+send+'\nworkspaceSelfPaint=()=>{};',c);
+  const api=c.workspaceSelfClient();api.accept({cards:[card()],writable:true});
+  c.cuDraftSave();const original={value:input.value,start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection};
+  return {c,input,calls,api,original,begin(){c.workspaceSelfBeginReply(card());},hideChip(){chipVisible=false;},payload(){return calls.find(x=>x[0]==='post')?.[2];}};
+}
+const plain=v=>JSON.parse(JSON.stringify(v));
+test('actual save hook never writes a Reply draft, including file-owner hooks',()=>{
+  const h=harness();h.begin();h.input.value='PRIVATE REPLY';let fileReads=0;h.c.workspaceLiveDocumentsOwnsInput=()=>{fileReads++;return true;};h.c.cuDraftSave();assert.equal(fileReads,0);assert.deepEqual([...h.c.CU.drafts.values()],[h.original.value]);h.c.workspaceSelfEndReply('cancel');assert.equal(h.input.value,h.original.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,13,'backward']);
+});
+test('actual restore retires Reply before file draft owner reads the input',()=>{
+  const h=harness();h.begin();h.input.value='PRIVATE REPLY';h.c.workspaceLiveDocumentsRestore=()=>{assert.equal(h.api.isReply(),false);assert.equal(h.input.value,h.original.value);h.input.value='restored file draft';return true;};h.c.cuDraftRestore();assert.equal(h.input.value,'restored file draft');assert.equal(h.c.workspaceSelfTakeApproval(),null);
+});
+test('scope and recipient restoration preserve both ordinary drafts and never carry binding',()=>{
+  for(const recipient of ['watch','agent']){const h=harness();const dest=JSON.stringify(['fictional-agent',recipient,'station']);h.c.CU.drafts.set(dest,'Destination 😀 draft');h.begin();h.input.value='PRIVATE REPLY';h.c.cuDraftSave();h.c.target='fictional-agent';h.c.OFUI.recipient=recipient;h.c.OFUI.scope='station';h.c.cuDraftRestore();assert.equal(h.input.value,'Destination 😀 draft');assert.equal(h.api.isReply(),false);assert(![...h.c.CU.drafts.values()].includes('PRIVATE REPLY'));assert([...h.c.CU.drafts.values()].includes(h.original.value));}
+});
+test('actual ordinary yes sends no approve and clears only the ordinary draft',async()=>{
+  const h=harness();h.input.value='yes';await h.c.ofSendOrdinary();assert.equal(h.payload().approve,undefined);assert.equal(h.input.value,'');
+});
+test('actual bound Send captures reply words, restores ordinary bytes/caret, and routes no files',async()=>{
+  const h=harness();h.begin();h.input.value='yes, please add';let fileSends=0;h.c.workspaceLiveDocumentsSend=()=>{fileSends++;return true;};h.c.post=async(route,body)=>{h.calls.push(['post',route,body]);return {ok:true,json:async()=>({self_change:change()})};};await h.c.cuSend();assert.equal(fileSends,0);assert.deepEqual(plain(h.payload().approve),{card_id:card().id,sha256:card().sha256});assert.equal(h.payload().turns.at(-1).content,'yes, please add');assert.equal(h.input.value,h.original.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,13,'backward']);assert.equal(h.api.snapshot().cards.length,0);assert.equal(h.api.snapshot().changes.length,1);assert.equal(h.calls.filter(x=>x[0]==='answer').length,0,'Apply is a change line, never an empty answer');assert(![...h.c.CU.drafts.values()].includes('yes, please add'));
+});
+test('a non-yes Reply is an ordinary model answer, with the card still open',async()=>{
+  const h=harness();h.begin();h.input.value='Why this rule?';await h.c.ofSendOrdinary();assert(h.payload().approve);assert.equal(h.api.snapshot().cards[0].status,'open');assert.equal(h.calls.filter(x=>x[0]==='answer').length,1);assert.equal(h.input.value,h.original.value);
+});
+test('hidden chip aborts Send without losing the parked ordinary draft',async()=>{
+  const h=harness();h.begin();h.input.value='yes';h.hideChip();await h.c.ofSendOrdinary();assert.equal(h.payload(),undefined);assert.equal(h.api.isReply(),false);assert.equal(h.input.value,h.original.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,13,'backward']);assert.deepEqual([...h.c.CU.drafts.values()],[h.original.value]);
+});
+test('typed stale refusal uses the exact sentence, never raw JSON or an Apply POST',async()=>{
+  const h=harness();h.begin();h.input.value='yes';h.c.post=async(route,body)=>{h.calls.push(['post',route,body]);return {ok:false,status:409,text:async()=>JSON.stringify({error:client.CHANGED||'That suggestion has changed; look at it again.'})};};await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().cards[0].status,'stale');assert.equal(h.input.value,h.original.value);assert(h.calls.some(x=>x[0]==='row'&&x[2].includes('That suggestion has changed; look at it again.')));assert(!h.calls.some(x=>x[0]==='row'&&x[2].includes('{"error"')));assert.equal(h.calls.filter(x=>x[0]==='post').length,1);
+});
+test('typed uncertain and lost responses disable the same card and preserve ordinary draft',async()=>{
+  for(const network of [false,true]){const h=harness();h.begin();h.input.value='yes';h.c.post=async()=>{if(network)throw Error('fictional lost response');return {ok:false,status:503,text:async()=>JSON.stringify({error:"The change's outcome isn't confirmed yet; Motet will settle it before the next answer."})};};await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().cards[0].status,'applying');assert.equal(h.input.value,h.original.value);assert.equal(h.api.snapshot().changes.length,0);}
+});
+test('typed unconfirmed success retains the disabled card rather than inventing a settled line',async()=>{
+  const h=harness();h.begin();h.input.value='apply';h.c.post=async()=>({ok:true,json:async()=>({self_change:{...change(),durable:false}})});await h.c.ofSendOrdinary();assert.equal(h.api.snapshot().cards[0].status,'applying');assert.equal(h.api.snapshot().changes.length,0);assert.equal(h.calls.filter(x=>x[0]==='answer').length,0);
+});
+test('a response after owner change cannot change the new owner page',async()=>{
+  const h=harness();let finish;h.begin();h.input.value='yes';h.c.post=()=>new Promise(r=>finish=r);const sent=h.c.ofSendOrdinary();h.c.KEY='another-fictional-owner';finish({ok:true,json:async()=>({self_change:change()})});await sent;assert.equal(h.api.snapshot().changes.length,0);assert.equal(h.calls.filter(x=>x[0]==='answer').length,0);
+});
+
+test('both outer Send entries abort a latent context change before sending the restored draft',async()=>{
+  for(const entry of ['cuSend','ofSend']){const h=harness();h.begin();h.input.value='private reply';h.c.target='changed-fictional-station';h.c.OFUI.scope='station';await h.c[entry]();assert.equal(h.payload(),undefined);assert.equal(h.input.value,h.original.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,13,'backward']);assert(![...h.c.CU.drafts.values()].includes('private reply'));}
+});
+
+test('inline refusal and uncertainty messages are not repeated as global notices',()=>{
+ const h=harness(),message="The change's outcome isn't confirmed yet; Motet will settle it before the next answer.";assert.equal(h.c.workspaceSelfNotice({notice:message,cards:[{status:'applying',notice:message}],changes:[]}), '');const saved="Saved, but the disk didn't confirm it. Restart Motet; check shows which version is in use.";assert.equal(h.c.workspaceSelfNotice({notice:saved,cards:[{status:'applying',notice:saved}],changes:[]}),saved);assert.equal(h.c.workspaceSelfNotice({notice:'That change has moved; nothing was undone.',cards:[],changes:[{notice:'That change has moved; nothing was undone.'}]}), '');assert.equal(h.c.workspaceSelfNotice({notice:'An unfinished change by Motet was left out.',cards:[],changes:[]}), 'An unfinished change by Motet was left out.');
+});

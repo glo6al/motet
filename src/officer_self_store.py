@@ -18,6 +18,7 @@ import motet_self_history as history
 import private_storage
 
 MAX_OPEN = 5
+MAX_STALE_VISIBLE = 5
 STALE = 'That suggestion has changed; look at it again.'
 UNCONFIRMED = "The change's outcome isn't confirmed yet; Motet will settle it before the next answer."
 
@@ -76,6 +77,7 @@ class Store:
                     text TEXT NOT NULL, sha256 TEXT NOT NULL, reason TEXT NOT NULL,
                     conflicts TEXT NOT NULL, base_digest TEXT NOT NULL, base_revision INTEGER NOT NULL,
                     op_id TEXT, generation INTEGER, created REAL NOT NULL)''')
+                self.db.execute('CREATE INDEX IF NOT EXISTS cards_status_created ON cards(status,created,id)')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS outcomes (
                     op_id TEXT PRIMARY KEY, data TEXT NOT NULL)''')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS admissions (
@@ -259,12 +261,18 @@ class Store:
             return [self._card(row) for row in rows]
 
     def active_cards(self):
-        """Read only the bounded pending roster, never settled suggestion history."""
+        """Open/applying cards and a bounded window of stale cards still dismissible.
+
+        Dismissing a visible stale card lets an older stale card enter the next
+        reading. No suggestion history is removed to enforce the display bound.
+        """
         with self.lock:
             self._verify()
-            rows = self.db.execute(
-                "SELECT * FROM cards WHERE status IN ('open','applying') ORDER BY created,id LIMIT ?", (MAX_OPEN,))
-            return [self._card(row) for row in rows]
+            pending = self.db.execute(
+                "SELECT * FROM cards WHERE status IN ('open','applying') ORDER BY created,id LIMIT ?", (MAX_OPEN,)).fetchall()
+            stale = self.db.execute(
+                "SELECT * FROM cards WHERE status='stale' ORDER BY created DESC,id DESC LIMIT ?", (MAX_STALE_VISIBLE,)).fetchall()
+            return [self._card(row) for row in sorted(pending + stale, key=lambda row: (row['created'], row['id']))]
 
     cards = list_cards
 
@@ -294,7 +302,9 @@ class Store:
                     return previous
                 self._require_unreserved_operation(op_id)
             card = self._card(self.db.execute('SELECT * FROM cards WHERE id=?', (card_id,)).fetchone())
-            if card is None or card['status'] != 'open' or sha is not None and sha != card['sha256']:
+            if (card is None or card['status'] not in ('open', 'stale')
+                    or card['status'] == 'stale' and sha is None
+                    or sha is not None and sha != card['sha256']):
                 raise StoreError(STALE)
             self.db.execute("UPDATE cards SET status='dismissed',op_id=? WHERE id=?", (op_id, card_id))
             result = dict(card, status='dismissed', op_id=op_id)

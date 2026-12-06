@@ -210,7 +210,7 @@ class StoreTests(unittest.TestCase):
         versions = self.store.pin(dormant)
         self.assertEqual(versions[name], {'sha256': None, 'revision': 2})
         self.assertEqual(self.store.get(card['id'])['status'], 'stale')
-        self.assertEqual(self.store.active_cards(), [])
+        self.assertEqual([(row['id'], row['status']) for row in self.store.active_cards()], [(card['id'], 'stale')])
         with self.assertRaises(cards.StoreError):
             self.store.admit([item], dormant)
         reactivated = self.snap(generation=3)
@@ -222,7 +222,7 @@ class StoreTests(unittest.TestCase):
                 self.fail('A reactivated skill revived its old suggestion')
         self.assertEqual(self.store.admit([item], reactivated)[0]['base_revision'], 3)
 
-    def test_active_cards_selects_only_bounded_open_and_applying_rows(self):
+    def test_active_cards_reads_bounded_pending_and_stale_windows_without_settled_history(self):
         dismissed = self.admit('Fictional dismissed suggestion.\n')
         self.store.dismiss(dismissed['id'])
         applying = self.admit('Fictional applying suggestion.\n')
@@ -238,9 +238,11 @@ class StoreTests(unittest.TestCase):
         self.assertEqual({card['id'] for card in result}, {applying['id'], pending['id']})
         self.assertEqual({card['status'] for card in result}, {'open', 'applying'})
         queries = [statement.upper() for statement in statements if statement.lstrip().upper().startswith('SELECT')]
-        self.assertEqual(len(queries), 1)
+        self.assertEqual(len(queries), 2)
         self.assertIn("WHERE STATUS IN ('OPEN','APPLYING')", queries[0])
         self.assertIn('LIMIT 5', queries[0])
+        self.assertIn("WHERE STATUS='STALE'", queries[1])
+        self.assertIn('ORDER BY CREATED DESC,ID DESC LIMIT 5', queries[1])
 
     def test_admission_rejects_a_snapshot_that_was_not_pinned(self):
         with self.assertRaises(cards.StoreError):
@@ -369,13 +371,74 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.unseen(), [])
         self.assertEqual(self.store.replay('fictional-op')['request_id'], 'fictional-answer')
 
-    def test_dismiss_is_open_only_and_replays_before_card_lookup(self):
+    def test_dismiss_closes_open_card_and_replays_before_card_lookup(self):
         card = self.admit()
         result = self.store.dismiss(card['id'], card['sha256'], 'fictional-dismiss')
         self.assertEqual(result['status'], 'dismissed')
         self.assertEqual(self.store.dismiss('fictional-missing', '0' * 64, 'fictional-dismiss'), result)
         with self.assertRaises(cards.StoreError):
             self.store.dismiss(card['id'])
+
+    def test_stale_card_remains_visible_after_pin_and_restart_and_requires_exact_digest_to_dismiss(self):
+        card = self.admit()
+        self.store.pin(self.snap('Fictional changed rules.\n', 2))
+        self.store.close()
+        self.store = cards.Store(self.path)
+        self.addCleanup(self.store.close)
+        visible = self.store.active_cards()
+        self.assertEqual([(row['id'], row['status']) for row in visible], [(card['id'], 'stale')])
+        for digest in (None, '0' * 64):
+            with self.subTest(digest=digest), self.assertRaises(cards.StoreError):
+                self.store.dismiss(card['id'], digest, 'fictional-stale-dismiss')
+            self.assertEqual(self.store.get(card['id'])['status'], 'stale')
+            self.assertIsNone(self.store.replay('fictional-stale-dismiss'))
+        result = self.store.dismiss(card['id'], card['sha256'], 'fictional-stale-dismiss')
+        self.assertEqual(result['status'], 'dismissed')
+        self.assertEqual(self.store.active_cards(), [])
+        self.assertEqual(self.store.dismiss('fictional-missing', '0' * 64, 'fictional-stale-dismiss'), result)
+        self.assertEqual(self.store.get(card['id'])['status'], 'dismissed')
+
+    def test_visible_stale_window_is_bounded_without_consuming_open_capacity_or_deleting_history(self):
+        stale = []
+        for number in range(cards.MAX_STALE_VISIBLE + 2):
+            self.snapshot = self.snap('Fictional active rules %d.\n' % number, number + 1)
+            self.store.pin(self.snapshot)
+            card = self.admit('Fictional suggestion %d.\n' % number)
+            # Ordering is fixture data, independent of wall-clock resolution.
+            self.store.db.execute('UPDATE cards SET created=? WHERE id=?', (number, card['id']))
+            stale.append(card)
+        self.snapshot = self.snap('Fictional final active rules.\n', 10)
+        self.store.pin(self.snapshot)
+        pending = self.store.admit([self.item('Fictional open suggestion %d.\n' % number)
+                                   for number in range(cards.MAX_OPEN)], self.snapshot)
+        with self.reserve(pending[0]):
+            visible = self.store.active_cards()
+            self.assertEqual(len(visible), cards.MAX_OPEN + cards.MAX_STALE_VISIBLE)
+            self.assertEqual({row['id'] for row in visible if row['status'] in ('open', 'applying')},
+                             {row['id'] for row in pending})
+            self.assertEqual({row['id'] for row in visible if row['status'] == 'stale'},
+                             {row['id'] for row in stale[-cards.MAX_STALE_VISIBLE:]})
+            self.assertEqual(next(row['status'] for row in visible if row['id'] == pending[0]['id']), 'applying')
+            with self.assertRaises(cards.StoreError) as capacity:
+                self.admit('Fictional sixth pending suggestion.\n')
+            self.assertEqual(capacity.exception.status, 429)
+        latest = stale[-1]
+        self.store.dismiss(latest['id'], latest['sha256'], 'fictional-window-dismiss')
+        self.assertEqual({row['id'] for row in self.store.active_cards() if row['status'] == 'stale'},
+                         {row['id'] for row in stale[-cards.MAX_STALE_VISIBLE - 1:-1]})
+        self.assertEqual(len(self.store.list_cards(status='stale')), len(stale) - 1)
+        self.assertEqual(len(self.store.list_cards(status=None)), len(stale) + len(pending))
+
+    def test_exact_digest_cannot_dismiss_applying_or_applied_cards(self):
+        card = self.admit()
+        with self.reserve(card):
+            with self.assertRaises(cards.StoreError):
+                self.store.dismiss(card['id'], card['sha256'], 'fictional-overlapping-dismiss')
+            self.assertEqual(self.store.get(card['id'])['status'], 'applying')
+            self.store.settle([self.record(card)], self.snap(card['text'], 2))
+        with self.assertRaises(cards.StoreError):
+            self.store.dismiss(card['id'], card['sha256'], 'fictional-after-apply-dismiss')
+        self.assertEqual(self.store.get(card['id'])['status'], 'applied')
 
     def test_inflight_apply_operation_cannot_be_claimed_by_another_cards_dismiss(self):
         first = self.admit('Fictional first proposed rules.\n')

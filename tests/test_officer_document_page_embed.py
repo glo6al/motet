@@ -17,9 +17,15 @@ class EmbedTests(unittest.TestCase):
         self.html = self.root / 'web' / 'index.html'
         self.pending = self.root / 'web' / 'officer-document-pending.js'
         self.client = self.root / 'web' / 'officer-documents-client.js'
-        self.html.write_text('<html><script>const app = true;</script></html>')
+        self.html.write_text('<html><style>body{}</style><script>const app = true;</script></html>')
         self.pending.write_text('function createOfficerDocumentPending() { return {}; }')
         self.client.write_text('function createOfficerDocumentsClient() { return {}; }')
+        self.self_view = self.html.parent / 'officer-self-view.js'
+        self.self_client = self.html.parent / 'officer-self-client.js'
+        self.self_style = self.html.parent / 'officer-self.css'
+        self.self_view.write_text('const MotetSelfView = {};')
+        self.self_client.write_text('const OfficerSelfClient = {};')
+        self.self_style.write_text('.motet-self-card{}')
         source = Path(__file__).resolve().parents[1] / 'src' / 'server.py'
         module = ast.parse(source.read_text())
         method = next(n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == 'page_with_nonce')
@@ -38,13 +44,15 @@ class EmbedTests(unittest.TestCase):
         self.assertEqual(first.count(b'</script>'), 1)
         nonce = first.split(b'nonce="')[1].split(b'"')[0].decode()
         expected = (b'<script nonce="%s">\n' % nonce.encode() + self.pending.read_bytes() + b'\n;\n' +
-                    self.client.read_bytes() + b'\n;\n')
-        self.assertEqual(first, self.html.read_bytes().replace(b'<script>', expected))
+                    self.client.read_bytes() + b'\n;\n' + self.self_view.read_bytes() + b'\n;\n' +
+                    self.self_client.read_bytes() + b'\n;\n')
+        expected_page = self.html.read_bytes().replace(b'</style>', self.self_style.read_bytes() + b'\n</style>', 1)
+        self.assertEqual(first, expected_page.replace(b'<script>', expected))
         self.assertIn(nonce, policy)
         self.assertNotEqual(first, self.render()[0])
 
     def test_invalid_module_or_page_fails_closed(self):
-        for module in (self.pending, self.client):
+        for module in (self.pending, self.client, self.self_view, self.self_client):
             valid = module.read_bytes()
             for invalid in (b'// </script>', b'// </ScRiPt>', b'x' * 200001):
                 with self.subTest(module=module.name, size=len(invalid)):
@@ -52,6 +60,13 @@ class EmbedTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         self.render()
             module.write_bytes(valid)
+        valid_style = self.self_style.read_bytes()
+        for invalid in (b'/* </style> */', b'/* </StYlE> */', b'x' * 200001):
+            with self.subTest(style=self.self_style.name, size=len(invalid)):
+                self.self_style.write_bytes(invalid)
+                with self.assertRaises(RuntimeError):
+                    self.render()
+        self.self_style.write_bytes(valid_style)
         self.html.write_text('<script></script><script></script>')
         with self.assertRaises(RuntimeError): self.render()
 

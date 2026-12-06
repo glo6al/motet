@@ -25,7 +25,7 @@ class Node{
  contains(n){return n===this||this.childNodes.some(c=>c.contains(n))}all(){return this.childNodes.flatMap(n=>[n,...n.all()])}querySelectorAll(q){return this.all().filter(n=>q==='button'?n.tagName==='BUTTON':q.startsWith('.')?n.classList.contains(q.slice(1)):false)}querySelector(q){return this.querySelectorAll(q)[0]||null}closest(q){for(let n=this;n;n=n.parentNode)if(q.split(',').some(s=>n.tagName===s.toUpperCase()||s.startsWith('.')&&n.classList.contains(s.slice(1))))return n;return null}
  addEventListener(t,f){const a=this.handlers.get(t)||[];a.push(f);this.handlers.set(t,a)}removeEventListener(t,f){this.handlers.set(t,(this.handlers.get(t)||[]).filter(x=>x!==f))}event(t,extra={}){const e={target:this,preventDefault(){this.prevented=true},stopPropagation(){},stopImmediatePropagation(){},...extra};for(const f of this.handlers.get(t)||[])f(e);return e}click(){if(!this.disabled)this.onclick?.({target:this})}focus(){this.doc.activeElement=this}setSelectionRange(a,b,d){this.selectionStart=a;this.selectionEnd=b;this.selectionDirection=d}getClientRects(){return this.isConnected&&!this.hidden?[{}]:[]}getBoundingClientRect(){return {top:0,bottom:300,left:0,right:400,width:400,height:300}}showModal(){this.open=true}close(){this.open=false}
 }
-function harness({state=snapshot(),pendingState=null,pendingFailure=null,captureReceipt=true,gate={schemaVersion:1,selected_model:'claude-haiku-5-5',selection_available:true,attachments_enabled:true,documents_enabled:true},gateWait=null,gateFetch=null,runtime=null,mutate=x=>x}={}){
+function harness({state=snapshot(),pendingState=null,pendingFailure=null,captureReceipt=true,gate={schemaVersion:1,selected_model:'claude-haiku-5-5',selection_available:true,attachments_enabled:true,documents_enabled:true},gateWait=null,gateFetch=null,clientConnectWait=null,runtime=null,mutate=x=>x}={}){
  const doc={hidden:false,activeElement:null,createElement(t){return new Node(this,t)},createElementNS(_,t){return this.createElement(t)},createTextNode(t){const n=this.createElement('text');n.textContent=t;return n}};const events=new Node(doc);doc.addEventListener=events.addEventListener.bind(events);doc.removeEventListener=events.removeEventListener.bind(events);doc.event=events.event.bind(events);doc.documentElement=new Node(doc,'html');doc.body=new Node(doc,'body');doc.documentElement.append(doc.body);
  const log=new Node(doc),row=new Node(doc),compose=new Node(doc),input=new Node(doc,'textarea'),send=new Node(doc,'button');input.value='ordinary draft';input.selectionStart=3;input.selectionEnd=7;doc.body.append(log,row);row.append(compose,send);compose.append(input);const native=new Node(doc);native.textContent='Native approval';log.append(native);
  const scope=new Node(doc);doc.body.append(scope);
@@ -43,7 +43,7 @@ function harness({state=snapshot(),pendingState=null,pendingFailure=null,capture
  const placement={};const env={workspace:true,demo:false,key:runtime?.key||'fictional-owner',locked:false,claiming:false,recipient:'watch',scopeId:'room',hidden:false,history:false,modelBusy:false,surface:'room'},calls=[],clients=[],frames=new Map();let frame=0,time=0,timerSerial=0;const timers=new Map();
  const context={console,document:doc,URLSearchParams,AbortController,Date,WORKSPACE:true,DEMO:false,KEY:env.key,locked:false,claiming:false,OFUI:{recipient:'watch',scope:'room'},OFE:{eraseEpoch:0},OF:{turns:[],busy:false},CU:{drafts:new Map()},ofIn:input,ofLog:log,ofEl:doc.body,OFM:{records:new Map()},A:{},CU_NATIVE:0,ofCurrent:()=>({history:{scope:'room'},context:{scope:'room'}}),ofSnapshot:(scope)=>({history:{scope},context:{scope}}),ofDay(){calls.push('ofDay')},ofAdd(){calls.push('ofAdd')},ofAttributed:(_,v)=>v,ofContextPaint(){calls.push('nativePaint')},ofProgressPaint(){},ofStatus(){},ofRequestHistory:v=>v,ofSave(){calls.push('ofSave')},ofMessageSave(){calls.push('ofMessageSave')},ofReplyNotice(){},ofSt:{textContent:''},cuTarget:()=>null,cuTurnMeta:()=>({ts:1}),cuDraftKey:()=>env.scopeId,post(p,data){calls.push(['nativePost',p,data]);return Promise.resolve({ok:false,status:418,text:async()=>''})},crypto:runtime?.crypto||{randomUUID:()=> 'fictional'},setTimeout,clearTimeout};
  vm.createContext(context);vm.runInContext(html.split('\n').filter(line=>line.startsWith('const str=')||line.startsWith('const esc=')).join('\n')+'\n'+leaf+'\n'+mutate(region)+';this.api={merge:workspaceLiveDocumentsMergeRows,validate:workspaceLiveDocumentsSnapshot,bytes:workspaceLiveDocumentsBytes,outcome:workspaceLiveDocumentsOutcome,refusal:workspaceLiveDocumentsRefusal,sizeIssue:workspaceLiveDocumentsSizeIssue,sizeBlock:workspaceLiveDocumentsSizeBlock,create:createWorkspaceOfficerDocumentsController};',context);
- function factory(options){let value=copy(state),revision=0;const waits=new Map();const c={options,waits,emit(next=value){value=copy(next);value.revision=++revision;value.usableFileCount=value.complete&&value.documentsEnabled&&value.context?.modelId!=null?value.files.filter(f=>f.available).length:null;options.changed(copy(value));return copy(value)},snapshot:()=>copy(value),invalidate(){calls.push('invalidate');},dispose(){calls.push('dispose')},connect(selection){calls.push(['connect',selection]);value.context={scopeId:selection.scopeId,modelId:selection.modelId};if(typeof selection.documentsEnabled==='boolean')value.documentsEnabled=selection.documentsEnabled;if(!value.documentsEnabled||selection.modelId===null){value.available=false;value.limits=null;value.formats=[];value.files=[];value.requests=[];value.answers=[];value.draft=null;value.savedDrafts=[];value.complete=false;value.preview=null;}if(value.conversation)value.conversation.scopeId=selection.scopeId;return Promise.resolve(c.emit(value));}};
+ function factory(options){let value=copy(state),revision=0;const waits=new Map();const c={options,waits,emit(next=value){value=copy(next);value.revision=++revision;value.usableFileCount=value.complete&&value.documentsEnabled&&value.context?.modelId!=null?value.files.filter(f=>f.available).length:null;options.changed(copy(value));return copy(value)},snapshot:()=>copy(value),invalidate(){calls.push('invalidate');},dispose(){calls.push('dispose')},connect(selection){calls.push(['connect',selection]);value.context={scopeId:selection.scopeId,modelId:selection.modelId};if(typeof selection.documentsEnabled==='boolean')value.documentsEnabled=selection.documentsEnabled;if(!value.documentsEnabled||selection.modelId===null){value.available=false;value.limits=null;value.formats=[];value.files=[];value.requests=[];value.answers=[];value.draft=null;value.savedDrafts=[];value.complete=false;value.preview=null;}if(value.conversation)value.conversation.scopeId=selection.scopeId;return clientConnectWait?clientConnectWait.promise.then(()=>c.emit(value)):Promise.resolve(c.emit(value));}};
  for(const name of ['addFiles','addRefused','remove','removeUpload','editText','resume','send','abandon','refresh','preview','closePreview','managementPage','prepareDeletion','confirmDeletion','openDeletion'])c[name]=(...args)=>{calls.push([name,...args]);const d=defer();waits.set(name,d);if(['prepareDeletion','openDeletion','managementPage','confirmDeletion'].includes(name)){value.busy=true;if(name==='confirmDeletion'){value.complete=false;value.answers=[];value.preview=null;value.files.forEach(f=>f.previewHandle=null);if(value.deletion)value.deletion.confirmationHandle=null;}c.emit(value);}if(name==='send'){
   const [question,hooks]=args;
   if(captureReceipt&&hooks?.canCapture()){
@@ -79,6 +79,75 @@ if (vmOnly) console.log('Officer document page: VM-only requested; HTTP cases sk
 if (process.platform === 'win32') console.log('Officer document page: VM checks only on native Windows.');
 (async()=>{
  await ownerStartupChecks();
+ await test('Reply pauses the actual document controller without saving or restoring over either draft',async()=>{
+  const s=snapshot();s.draft=draft();
+  const h=await harness({state:s}).mount();
+  assert.equal(h.controller.routing,'documents');
+  const original=copy(h.clients[0].snapshot().draft);
+  h.input.value=original.text;h.input.setSelectionRange(3,7,'backward');
+  const parked={value:h.input.value,start:h.input.selectionStart,end:h.input.selectionEnd,direction:h.input.selectionDirection};
+  h.context.CU.drafts.set('room',parked.value);
+  h.context.workspaceSelfReplyActive=()=>h.env.selfReply===true;
+  const before=h.calls.length;
+  h.env.selfReply=true;h.input.value='yes, please add';h.input.setSelectionRange(1,5,'forward');
+  h.input.event('input');h.input.event('compositionstart');h.input.event('compositionend');h.input.event('input');
+  h.context.cuDraftSave();
+  h.controller.sync();
+  // A queued sync observes the pause even if the outer page has already begun
+  // changing context; it must not release/reconnect the document composer here.
+  h.env.scopeId='station:fictional-ada';h.controller.sync();
+  h.env.scopeId='room';h.controller.sync();await tick();
+  assert.equal(h.input.value,'yes, please add');
+  assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[1,5,'forward']);
+  assert.equal(h.calls.length,before,'Reply triggered document work or a saved-draft operation');
+  assert.deepEqual(copy(h.controller.state.draft),original);
+  assert.deepEqual(h.clients[0].snapshot().draft,original);
+  assert.equal(h.context.CU.drafts.get('room'),parked.value);
+  // The Reply controller restores its parked ordinary value/caret before
+  // releasing the pause. The document controller then resumes that same draft.
+  h.input.value=parked.value;h.input.setSelectionRange(parked.start,parked.end,parked.direction);
+  h.env.selfReply=false;h.controller.sync();await tick();
+  assert.equal(h.input.value,parked.value);
+  assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,7,'backward']);
+  assert.deepEqual(copy(h.controller.state.draft),original);
+  assert.deepEqual(h.clients[0].snapshot().draft,original);
+  assert.equal(h.calls.some(call=>Array.isArray(call)&&call[0]==='editText'),false);
+  assert.equal(h.context.CU.drafts.get('room'),parked.value);
+  h.input.value='A new ordinary file question after Reply.';h.input.event('input');await tick();
+  const edits=h.calls.filter(call=>Array.isArray(call)&&call[0]==='editText');
+  assert.deepEqual(edits,[['editText','A new ordinary file question after Reply.']]);
+  const resumed=h.clients[0].snapshot();resumed.draft.text=h.input.value;
+  await h.resolve('editText',resumed);
+  assert.equal(h.controller.state.draft.text,'A new ordinary file question after Reply.');
+ });
+ await test('cold document reads finishing during Reply resume with a fresh read after cancellation',async()=>{
+  for(const phase of ['capability','conversation']){
+   const wait=defer(),gate={schemaVersion:1,selected_model:'claude-haiku-5-5',selection_available:true,attachments_enabled:true,documents_enabled:true};
+   const state=snapshot();state.draft=draft();let fetches=0;
+   const h=harness({state,clientConnectWait:phase==='conversation'?wait:null,gateFetch:async()=>{
+    fetches++;if(phase==='capability'&&fetches===1)await wait.promise;
+    return {ok:true,json:async()=>copy(gate)};
+   }});
+   h.input.value=state.draft.text;h.input.setSelectionRange(2,8,'backward');
+   const saved={value:h.input.value,start:h.input.selectionStart,end:h.input.selectionEnd,direction:h.input.selectionDirection};
+   h.context.CU.drafts.set('room',saved.value);h.context.workspaceSelfReplyActive=()=>h.env.selfReply===true;
+   h.controller.sync();await tick();assert.equal(fetches,1);assert.equal(h.controller.state,null);
+   h.env.selfReply=true;h.input.value='yes, please add';h.input.setSelectionRange(1,5,'forward');
+   h.input.event('input');h.context.cuDraftSave();
+   wait.resolve();await tick();
+   assert.equal(h.input.value,'yes, please add');assert.deepEqual([h.input.selectionStart,h.input.selectionEnd],[1,5]);
+   assert.equal(h.calls.some(call=>Array.isArray(call)&&['editText','send'].includes(call[0])),false);
+   h.input.value=saved.value;h.input.setSelectionRange(saved.start,saved.end,saved.direction);
+   h.env.selfReply=false;h.controller.sync();await tick();await tick();
+   assert.equal(fetches,2,phase+' read did not re-arm after Reply');
+   assert.equal(h.controller.state.complete,true);assert.equal(h.controller.routing,'documents');
+   assert.deepEqual(copy(h.controller.state.draft),state.draft);
+   assert.equal(h.find('Files').disabled,false);
+   assert.equal(h.input.value,saved.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[2,8,'backward']);
+   assert.equal(h.context.CU.drafts.get('room'),saved.value);
+   assert.equal(h.calls.some(call=>Array.isArray(call)&&['editText','send'].includes(call[0])),false);
+  }
+ });
  await test('contract examples and malformed closed records',async()=>{const h=harness();assert.equal(h.api.validate(snapshot()),true);for(const change of [s=>s.secret='x',s=>s.context.extra=true,s=>s.files[0].capability='x',s=>s.requests[0].requestId='wrong',s=>s.answers[0].requestId='foreign',s=>s.answers[0].text=null,s=>s.files[0].progress=20,s=>s.requests[0].notAskedReason='no_question']){const s=snapshot();change(s);assert.equal(h.api.validate(s),false);}const s=snapshot();s.answers[0]={...s.answers[0],state:'source_unavailable',text:null,sourceValidation:'invalid',citations:[],suppliedFileIds:[]};assert.equal(h.api.validate(s),true);});
  async function routingProof(mutate=x=>x){
   const wait=defer(),h=harness({gateWait:wait,mutate});h.controller.sync();

@@ -1,0 +1,34 @@
+/* Measured light-theme self-change components. Every rule is component-scoped. */
+.motet-self-card,#officer #ofLog .motet-self-card{box-sizing:border-box;border:1px solid #e7e5e0;border-radius:16px;background:#fff;padding:12px 14px;margin:6px 0 2px;display:flex;flex-direction:column;gap:8px;color:#1c1b19;font:14px/1.45 system-ui;text-align:left}
+.motet-self-card .motet-self-file{font:600 14.5px/1.4 system-ui}
+.motet-self-card .motet-self-clash{color:#9b4b16;font:500 14px/1.45 system-ui;white-space:pre-wrap;overflow-wrap:anywhere}
+.motet-self-card .motet-self-diff{background:#f6f6f4;border:1px solid #e7e5e0;border-radius:10px;padding:6px 0;font:12.5px/1.6 ui-monospace,Menlo,monospace;overflow:auto;max-height:320px}
+.motet-self-card .motet-self-diff-line{padding:0 10px 0 28px;position:relative;white-space:pre-wrap;overflow-wrap:anywhere;min-height:20px}
+.motet-self-card .motet-self-context{color:#66635d}
+.motet-self-card .motet-self-add{background:rgba(35,122,67,.09);color:#1d6b39}
+.motet-self-card .motet-self-add::before{content:'+';position:absolute;left:11px}
+.motet-self-card .motet-self-remove{background:rgba(182,56,56,.08);color:#a83232}
+.motet-self-card .motet-self-remove::before{content:'\2212';position:absolute;left:11px}
+.motet-self-card .motet-self-reason{font:14px/1.45 system-ui;white-space:pre-wrap;overflow-wrap:anywhere}
+.motet-self-card .motet-self-actions{display:flex;align-items:center;gap:8px}
+.motet-self-card .motet-self-notice{color:#9b4b16;font:14px/1.45 system-ui;white-space:pre-wrap;overflow-wrap:anywhere}
+.motet-self-card button,#officer .motet-self-card button{appearance:none;cursor:pointer;margin:0!important;box-shadow:none!important;width:auto!important;height:auto!important;text-transform:none!important;letter-spacing:0!important}
+.motet-self-card .motet-self-apply,#officer .motet-self-card .motet-self-apply{box-sizing:border-box;background:#1c1b19!important;color:#fff!important;border:1px solid #1c1b19!important;border-radius:12px!important;font:600 14px/20px system-ui!important;padding:7px 16px!important;min-height:36px!important;min-width:73px}
+.motet-self-card .motet-self-dismiss,#officer .motet-self-card .motet-self-dismiss{box-sizing:border-box;background:#fff!important;color:#1c1b19!important;border:1px solid #d6d6d2!important;border-radius:12px!important;font:500 14px/20px system-ui!important;padding:7px 16px!important;min-height:36px!important;min-width:85.4px}
+.motet-self-card .motet-self-reply-action,#officer .motet-self-card .motet-self-reply-action{margin-left:auto!important;background:none!important;border:0!important;color:#66635d!important;font:500 13.5px/20px system-ui!important;padding:7px 10px!important;border-radius:8px!important;min-height:34px!important}
+.motet-self-card button:disabled,#officer .motet-self-card button:disabled{cursor:default;opacity:.55}
+.motet-self-card .motet-self-apply:is(:hover,:focus-visible):not(:disabled),#officer .motet-self-card .motet-self-apply:is(:hover,:focus-visible):not(:disabled){background:#33312d!important;border-color:#33312d!important;outline:none!important}
+.motet-self-card .motet-self-dismiss:is(:hover,:focus-visible):not(:disabled),#officer .motet-self-card .motet-self-dismiss:is(:hover,:focus-visible):not(:disabled){background:#f4f3f0!important;outline:none!important}
+.motet-self-card .motet-self-reply-action:is(:hover,:focus-visible):not(:disabled),#officer .motet-self-card .motet-self-reply-action:is(:hover,:focus-visible):not(:disabled){background:#f4f3f0!important;color:#1c1b19!important;outline:none!important}
+.motet-self-card button:focus-visible,#officer .motet-self-card button:focus-visible{outline:none!important}
+.motet-self-change,#officer #ofLog .k.motet-self-change{font:13px/1.5 system-ui;color:#66635d;text-align:left;margin:2px 0 0;border:0;padding:0;background:none;border-radius:0;white-space:normal;overflow-wrap:anywhere}
+.motet-self-change .motet-self-undo,#officer .motet-self-change .motet-self-undo{appearance:none;border:0!important;background:none!important;padding:1px 4px!important;margin:0 -2px!important;min-height:0!important;height:auto!important;width:auto!important;font:inherit!important;color:inherit!important;text-decoration:underline;text-decoration-color:#c9c6be;text-underline-offset:2px;cursor:pointer;border-radius:5px!important;box-shadow:none!important}
+.motet-self-change .motet-self-undo:is(:hover,:focus-visible):not(:disabled),#officer .motet-self-change .motet-self-undo:is(:hover,:focus-visible):not(:disabled){background:#f4f3f0!important;color:#1c1b19!important;outline:none!important}
+.motet-self-change .motet-self-undo:disabled{cursor:default;opacity:.55}
+.motet-self-change .motet-self-change-refusal{font:inherit;color:inherit;white-space:pre-wrap}
+.motet-self-reply{display:flex;margin:10px 0 -10px}
+.motet-self-reply .motet-self-reply-chip{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;height:30px;max-width:560px;min-width:0;padding:0 3px 0 10px;border:1px solid #d9d6cf;border-radius:10px;background:#fff;font:13px/1.45 system-ui;color:#1c1b19}
+.motet-self-reply .motet-self-reply-file{font-weight:600;flex:none}
+.motet-self-reply .motet-self-reply-first{color:#66635d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.motet-self-reply .motet-self-reply-cancel,#officer .motet-self-reply .motet-self-reply-cancel{appearance:none;flex:none;width:24px!important;height:24px!important;min-height:0!important;padding:0!important;margin:0!important;border:0!important;border-radius:7px!important;background:var(--workspace-close,url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2366635d' stroke-width='1.75' stroke-linecap='round'%3E%3Cpath d='m4 4 8 8M12 4l-8 8'/%3E%3C/svg%3E")) center/14px no-repeat!important;cursor:pointer;box-shadow:none!important}
+.motet-self-reply .motet-self-reply-cancel:is(:hover,:focus-visible),#officer .motet-self-reply .motet-self-reply-cancel:is(:hover,:focus-visible){background-color:#f4f3f0!important;outline:none!important}
