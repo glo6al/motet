@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 — 2026-12-06
+
+- **Motet can run from its own self files.** Once you install them, Motet takes its instructions from private files in `~/.live-room/motet-self/`: IDENTITY, SOUL, RULES and VOCABULARY, plus the skill cards listed in `motet/BUILT.md`. The release templates are in `motet/`. The files only instruct Motet: its tools, permissions and message dispatch are still decided in code.
+  - Until you install, Motet keeps using the release's instructions and any local edits it already honoured.
+  - `scripts/motet_self.py` installs, records and switches versions, and checks the folder. `install` replaces the old `init`, and `restore` is gone. The activation commands preview first and only publish with `--confirm` and the printed plan ID. Changes take effect when you restart Motet. The full steps and limits are in [docs/MOTET.md](docs/MOTET.md).
+  - First install refuses a folder that doesn't match this release's templates. **Back up or `scan` any edits of your own before you replace files with the templates.**
+  - If the installed files Motet starts with can't be read or don't match their record, Motet stops answering stage questions and says "Motet's self files can't be read. Run motet_self.py check." Messages to agents and questions about attached files keep working.
+  - This release adds no self-editing, Agenda, scheduled brief or automatic wake.
+- **More agent messages reach idle Codex chats.** In 0.3.1 and 0.3.2, a message through the bridge to a Codex chat outside Motet's active window could be refused with "The selected chat is unavailable or changed. List agents again." if the chat had been idle for less than about two hours. Motet can now hand such a message to Codex when its checks show the chat can take it.
+- **Known limits.**
+  - Codex may hold a message for a chat it hasn't loaded since it started until you open that chat. As in 0.3.1, if Motet hasn't seen the message start a minute after Codex accepts it, its box shows "‹Name› has a message waiting".
+  - Codex may still run a message it had already accepted before you stopped or archived the chat.
+  - With the paid API, each answer has a cumulative request allowance, so very large self files can cut a long answer short. Keep them moderate.
+
 ## 0.3.2 — 2026-12-05
 
 - **Claude hooks now have their own limited pass.** Hooks use it to report what an agent is doing and to pass permission prompts on to you; it cannot approve or deny a prompt. Owner actions (sending from your page, steering, approving, stopping, deleting and changing settings) now need the owner key that your Motet page and Motet's own command-line tools use.
