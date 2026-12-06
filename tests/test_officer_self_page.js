@@ -156,7 +156,7 @@ const historyId='11111111-1111-4111-8111-111111111111';
 function reloadHarness(saved,descriptor={...change(2,'change'),request_id:historyId}){
  const h=harness(),cache=new Map(),c=h.c,posts=[];let finish;
  c.ofLog={};c.store={getItem:key=>cache.get(key),setItem:(key,value)=>cache.set(key,value)};c.OF.day=new Date().toDateString();c.cuMeta=value=>value;c.ofContextValid=value=>value;c.ofReceipt=value=>value;c.ofVerification=value=>value;c.ofWarnings=value=>value||[];c.nearEnd=()=>true;c.OF_SCROLL_TOLERANCE=8;c.ofScrollToLatest=()=>{};c.ofSavedSources=()=>{};c.ofParas=value=>value;c.ofWarningMarkup=()=>'';c.clock=String;
- c.ofAdd=(role,body,meta)=>{const row={el:{},context:meta.context,ts:meta.ts};c.CU.nodes.set(meta.id,row);h.calls.push(['loaded',role,body,meta]);return row.el;};
+ c.ofAdd=(role,body,meta={})=>{const row={el:{},context:meta.context,ts:meta.ts};c.CU.nodes.set(meta.id,row);h.calls.push(['loaded',role,body,meta]);return row.el;};
  c.fetch=async(url,options)=>{posts.push([url,options?.body&&JSON.parse(options.body)]);if(url==='/officer/self/history')return new Promise(resolve=>{finish=()=>resolve({ok:true,json:async()=>({entries:descriptor?[{request_id:historyId,self_change:descriptor}]:[]})});});return {ok:true,json:async()=>({seen:true})};};
  vm.runInContext(historyLine+'\n'+requestHistoryLine+'\n'+savedHistory,c);
  cache.set('liveRoomShift',JSON.stringify(saved||{day:c.OF.day,turns:[{role:'assistant',content:'An earlier fictional answer',context:{scope:'room'},self_request_id:historyId}],ui:[{id:'turn:saved-answer',ts:42}]}));
@@ -182,5 +182,72 @@ test('history restore ignores a late response after owner change or answer remov
  for(const retired of ['owner','answer']){const h=reloadHarness();h.c.ofLoad();await h.settle();if(retired==='owner'){h.c.KEY='another-fictional-owner';h.c.keyChecked=h.c.KEY;}else h.c.OF.turns=[];h.finish();await h.settle();assert.equal(h.api.snapshot().changes.length,0,retired);}
 });
 test('live change binds its request ID only to the exact saved assistant row',()=>{
- const h=harness(),ui={id:'turn:answer',ts:75},turn={role:'assistant',content:'Fictional answer',ui};h.c.OF.turns.push(turn);h.c.workspaceSelfAccept({self_change:{...change(2,'change'),request_id:historyId}},{replyUI:ui,history:{scope:'room'}});assert.equal(turn.self_request_id,historyId);
+ const h=harness(),ui={id:'turn:answer',ts:75},turn={role:'assistant',content:'Fictional answer',ui};h.c.OF.turns.push(turn);h.c.workspaceSelfAccept({self_change:{...change(2,'change'),request_id:historyId}},{dispatchId:historyId,replyUI:ui,history:{scope:'room'}});assert.equal(turn.self_request_id,historyId);
+});
+
+test('a foreign unseen change cannot bind or move from its own answer to a later card answer',async()=>{
+ const h=reloadHarness(),uiA={id:'turn:answer-a',ts:10},uiB={id:'turn:answer-b',ts:20},other='22222222-2222-4222-8222-222222222222';
+ const a={role:'assistant',content:'Answer A',context:{scope:'room'},ui:uiA},b={role:'assistant',content:'Answer B proposes a card',context:{scope:'room'},ui:uiB};h.c.OF.turns=[a,b];
+ h.c.workspaceSelfAccept({self_change:{...change(2,'change'),request_id:historyId}},{dispatchId:historyId,replyUI:uiA,history:a.context});
+ h.c.workspaceSelfAccept({self_change:{...change(2,'change'),request_id:historyId},self_proposals:[card()]},{dispatchId:other,replyUI:uiB,history:b.context});
+ assert.equal(a.self_request_id,historyId);assert.equal(b.self_request_id,undefined);assert.equal(h.c.workspaceSelfState().placement.get(2).ts,10.00001);
+ h.c.ofSave();const saved=JSON.parse(h.cache.get('liveRoomShift')),again=reloadHarness(saved);again.c.ofLoad();await again.settle();assert.deepEqual(plain(again.posts[0][1]),{request_ids:[historyId]});again.finish();await again.settle();assert.equal(again.c.workspaceSelfState().placement.get(2).ts,10.00001);
+ h.c.OF.turns=[b];h.c.ofSave();const alone=reloadHarness(JSON.parse(h.cache.get('liveRoomShift')));alone.c.ofLoad();await alone.settle();assert.equal(alone.posts.length,0,'an evicted original must not make a foreign line appear under B');
+});
+test('a matching own receipt binds a change, and repairs an older conflicting saved reference',()=>{
+ const h=reloadHarness(),own='22222222-2222-4222-8222-222222222222',ui={id:'turn:receipt-answer',ts:12},receipt={payload:{evidence:{history_request_id:own}}},turn={role:'assistant',content:'Own answer',ui,receipt};h.c.OF.turns=[turn];
+ h.c.workspaceSelfAccept({self_change:{...change(3,'change'),request_id:own},receipt},{replyUI:ui,history:{scope:'room'}});assert.equal(turn.self_request_id,own);
+ const sanitized=h.c.ofHistory([{...turn,self_request_id:historyId}]);assert.equal(sanitized[0].self_request_id,own);
+});
+function restoredApplies(saved,descriptors){
+ const h=reloadHarness(saved);h.c.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body);h.posts.push([url,body]);return {ok:true,json:async()=>url==='/officer/self/history'?{entries:descriptors.filter(change=>body.request_ids.includes(change.request_id)).map(self_change=>({request_id:self_change.request_id,self_change}))}:url==='/officer/self/undo'?{self_change:{...change(20,'undo'),request_id:body.op_id}}:{seen:true}};};return h;
+}
+test('two confirmed button Applies survive save/reload at their original line positions and retain Undo',async()=>{
+ const h=reloadHarness(),ui={id:'turn:proposal',ts:10};h.c.OF.turns=[{role:'assistant',content:'A fictional proposal',ui,context:{scope:'room'}}];const confirmed=[];
+ h.c.fetch=async(url,options)=>{const body=JSON.parse(options.body);h.posts.push([url,body]);const descriptor={...change(5+confirmed.length,'apply'),request_id:body.op_id};confirmed.push(descriptor);return {ok:true,json:async()=>({self_change:descriptor})};};
+ await h.api.apply(card().id);h.api.accept({cards:[card()]});await h.api.apply(card().id);
+ const saved=JSON.parse(h.cache.get('liveRoomShift'));assert.equal(saved.self_changes.length,2);assert.equal(saved.turns[0].self_request_id,undefined);assert(saved.self_changes.every(ref=>Object.keys(ref).sort().join(',')==='context,request_id,ts'));
+ const again=restoredApplies(saved,confirmed);again.c.ofLoad();await again.settle();assert.deepEqual(again.api.snapshot().changes.map(x=>x.generation),[5,6]);
+ for(const descriptor of confirmed){const ref=saved.self_changes.find(x=>x.request_id===descriptor.request_id);assert.deepEqual(plain(again.c.workspaceSelfState().placement.get(descriptor.generation)),{context:ref.context,ts:ref.ts});}
+ again.c.workspaceSelfUndo(5);await again.settle();assert(again.posts.some(([url,body])=>url==='/officer/self/undo'&&body.generation===5));again.c.ofSave();assert.equal(JSON.parse(again.cache.get('liveRoomShift')).self_changes.length,2,'Undo creates no persisted second line');
+});
+test('typed yes saves its confirmed Apply without inventing an assistant turn or losing the ordinary draft',async()=>{
+ const h=reloadHarness();h.begin();h.input.value='yes, please add';let confirmed;
+ h.c.post=async(route,body)=>{h.calls.push(['post',route,body]);confirmed={...change(5,'apply'),request_id:body.request_id};return {ok:true,json:async()=>({self_change:confirmed})};};
+ await h.c.ofSendOrdinary();const saved=JSON.parse(h.cache.get('liveRoomShift'));assert.equal(saved.self_changes.length,1);assert.equal(saved.self_changes[0].request_id,confirmed.request_id);assert(h.c.OF.turns.every(turn=>turn.role==='user'));assert.equal(h.input.value,h.original.value);assert.deepEqual([h.input.selectionStart,h.input.selectionEnd,h.input.selectionDirection],[3,13,'backward']);
+ const again=restoredApplies(saved,[confirmed]);again.c.ofLoad();await again.settle();assert.equal(again.api.snapshot().changes[0].undo_available,true);assert.equal(again.c.workspaceSelfState().placement.get(5).ts,saved.self_changes[0].ts);
+ const undone=restoredApplies(saved,[{...confirmed,undone:true,undo_available:false}]);undone.c.ofLoad();await undone.settle();assert.equal(undone.api.snapshot().changes[0].undone,true);assert.equal(undone.api.snapshot().changes[0].undo_available,false);
+});
+test('uncertain or lost button Apply responses do not save a confirmed reference',async()=>{
+ for(const phase of ['lost','unconfirmed','foreign']){const h=reloadHarness();h.c.fetch=async(url,options)=>{if(phase==='lost')throw Error('Fictional lost response');const body=JSON.parse(options.body);return {ok:true,json:async()=>({self_change:{...change(5,'apply'),request_id:phase==='foreign'?historyId:body.op_id,durable:phase!=='unconfirmed'}})};};await h.api.apply(card().id);h.c.ofSave();assert(!JSON.parse(h.cache.get('liveRoomShift')).self_changes?.length,phase);}
+});
+test('saved Apply refs are bounded and contain no cached descriptor authority',()=>{
+ const h=reloadHarness();for(let n=1;n<=45;n++)h.c.workspaceSelfConfirmedApply({...change(n,'apply'),request_id:'33333333-3333-4333-8333-'+String(n).padStart(12,'0')},{source:'reply',placement:{context:{scope:'room'},ts:n}});
+ const saved=JSON.parse(h.cache.get('liveRoomShift'));assert.equal(saved.self_changes.length,40);assert.equal(saved.self_changes[0].ts,6);assert(saved.self_changes.every(ref=>Object.keys(ref).sort().join(',')==='context,request_id,ts'));
+ h.c.workspaceSelfConfirmedApply({...change(45,'apply'),request_id:saved.self_changes.at(-1).request_id},{source:'reply',placement:{context:{scope:'room'},ts:1000}});h.c.ofSave();assert.equal(JSON.parse(h.cache.get('liveRoomShift')).self_changes.at(-1).ts,45,'a replay preserves its first placement');
+});
+test('a confirmed button response after navigation is saved without reviving retired view or draft',async()=>{
+ const h=reloadHarness();let finish;h.c.fetch=async(url,options)=>new Promise(resolve=>{const body=JSON.parse(options.body);finish=()=>resolve({ok:true,json:async()=>({self_change:{...change(5,'apply'),request_id:body.op_id}})});});
+ const applying=h.api.apply(card().id);await h.settle();h.c.OFUI.scope='station';h.c.target='fictional-other-desk';h.api.snapshot();const draft=h.input.value;finish();await applying;
+ assert.equal(h.api.snapshot().changes.length,0);assert.equal(h.input.value,draft);assert.equal(JSON.parse(h.cache.get('liveRoomShift')).self_changes.length,1);
+});
+
+test('button Apply after midnight uses the existing new-day transition and restores its confirmed line',async()=>{
+ const h=reloadHarness();h.c.OF.day='Earlier fictional day';h.c.OF.turns=[{role:'assistant',content:'Yesterday',ui:{id:'turn:yesterday',ts:1}}];
+ vm.runInContext(html.split('\n').find(line=>line.startsWith('function ofDay(){')),h.c);
+ let confirmed;h.c.fetch=async(url,options)=>{const body=JSON.parse(options.body);confirmed={...change(5,'apply'),request_id:body.op_id};return {ok:true,json:async()=>({self_change:confirmed})};};
+ await h.api.apply(card().id);const saved=JSON.parse(h.cache.get('liveRoomShift'));assert.equal(saved.day,new Date().toDateString());assert.equal(saved.turns.length,0);assert.equal(saved.self_changes.length,1);
+ const again=restoredApplies(saved,[confirmed]);again.c.ofLoad();await again.settle();assert.equal(again.api.snapshot().changes[0].generation,5);
+});
+test('a new checked owner cannot serialize the previous owner\'s Apply references',()=>{
+ const h=reloadHarness();h.c.workspaceSelfConfirmedApply({...change(5,'apply'),request_id:historyId},{source:'reply',placement:{context:{scope:'room'},ts:10}});assert.equal(JSON.parse(h.cache.get('liveRoomShift')).self_changes.length,1);
+ h.c.KEY='another-fictional-owner';h.c.keyChecked=h.c.KEY;h.c.ofSave();assert(!JSON.parse(h.cache.get('liveRoomShift')).self_changes?.length);
+});
+test('authoritative placement updates the rendered CU row even when its change metadata is unchanged',()=>{
+ const h=harness(),c=h.c,node=()=>({remove(){},replaceWith(){},contains(){return false;}});c.document.createElement=node;c.ofEl.querySelector=()=>null;c.cuPaint=()=>{};c.MotetSelfView={...c.MotetSelfView,change:node};
+ vm.runInContext(between('function workspaceSelfPaint(){','function workspaceSelfLineVisible('),c);
+ h.api.accept({cards:[],unseen:[{...change(2,'change'),request_id:historyId}]});const row=c.CU.nodes.get('self:change:2'),el=row.el;
+ const placement={context:{scope:'station',agent:'c:11111111-1111-4111-8111-111111111111'},ts:12};c.workspaceSelfState().placement.set(2,placement);c.workspaceSelfPaint();
+ assert.equal(c.CU.nodes.get('self:change:2').el,el,'updating placement keeps the existing line node');assert.equal(row.ts,12);assert.deepEqual(plain(row.context),placement.context);
+ c.workspaceSelfPaint();assert.equal(row.ts,12,'a later poll does not move the line again');
 });

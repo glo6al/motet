@@ -9,7 +9,7 @@ const deferred = () => {
 };
 const card = (id = 'card-a', sha256 = 'digest-a') => ({ id, sha256, status: 'open', file: 'RULES.md', text: 'Approved body\n', reason: 'A fictional suggestion' });
 const change = (generation = 2, kind = 'apply') => ({ generation, kind, files: ['RULES.md'], durable: true, undo_available: true, line: 'Changed: RULES.md (not in your copy yet). Undo' });
-function fixture() {
+function fixture(onConfirmedApply) {
   let draft = { value: 'ordinary\r\n🪴 draft  ', start: 2, end: 9, direction: 'backward' };
   let key = 'fictional-owner', scope = 'stage', serial = 0;
   const calls = [], states = [];
@@ -18,6 +18,7 @@ function fixture() {
     readDraft: () => ({ ...draft }), writeDraft: value => { draft = { ...value }; },
     owner: () => key, context: () => scope, onChange: state => states.push(state),
     request: (path, body) => { calls.push({ path, body }); return transport(path, body); },
+    onConfirmedApply,
     newOpId: () => 'fictional-operation-' + ++serial
   });
   client.accept({ cards: [card()], writable: true });
@@ -630,4 +631,142 @@ test('history belongs to the owner and survives passive composer context changes
   assert.deepEqual(await reading, entries);
   assert.deepEqual(f.client.snapshot().changes, []);
   assert.equal(f.calls.length, 1);
+});
+
+
+const confirmedChange = (request_id, generation = 2) => ({ ...change(generation), request_id });
+test('confirmed button Apply notifies the submitted operation without exposing mutable view data', async () => {
+  const confirmations = [], f = fixture((item, context) => {
+    confirmations.push({ item: JSON.parse(JSON.stringify(item)), context: JSON.parse(JSON.stringify(context)) });
+    item.generation = 999; context.source = 'tampered';
+  });
+  f.respond(async (_path, body) => ({ self_change: confirmedChange(body.op_id) }));
+  await f.client.apply('card-a');
+  assert.deepEqual(confirmations, [{ item: confirmedChange('fictional-operation-1'), context: { source: 'button', op_id: 'fictional-operation-1' } }]);
+  assert.equal(f.client.snapshot().changes[0].generation, 2);
+  assert.deepEqual(f.client.snapshot().cards, []);
+});
+
+test('typed yes confirmation notifies only its submitted request and copied placement', () => {
+  const confirmations = [], f = fixture((item, context) => confirmations.push({ item, context }));
+  f.client.beginReply('card-a'); const binding = f.client.takeApproval();
+  const placement = { context: { scope: 'station', agent: 'fictional-agent' }, ts: 100 };
+  assert.equal(f.client.replyResult(binding, { self_change: confirmedChange(historyId(1)) }, null,
+    { request_id: historyId(1), placement }), true);
+  assert.deepEqual(confirmations, [{ item: confirmedChange(historyId(1)), context: { source: 'reply', placement } }]);
+  assert.notEqual(confirmations[0].context.placement, placement);
+  confirmations[0].context.placement.context.agent = 'changed';
+  assert.equal(placement.context.agent, 'fictional-agent');
+});
+
+test('errors, uncertain saves, foreign IDs and ordinary results never notify confirmation', async () => {
+  const variants = [
+    ['error', null], ['uncertain', { durable: false }], ['missing-durability', { durable: undefined }],
+    ['foreign', { request_id: 'another-operation' }], ['undo', { kind: 'undo' }],
+    ['zero', { generation: 0 }], ['unsafe', { generation: Number.MAX_SAFE_INTEGER + 1 }], ['noop', null]
+  ];
+  for (const [kind, patch] of variants) {
+    const confirmations = [], f = fixture((...args) => confirmations.push(args));
+    f.respond(async (_path, body) => {
+      if (kind === 'error') throw new Error('Fictional failure');
+      return kind === 'noop' ? {} : { self_change: { ...confirmedChange(body.op_id), ...patch } };
+    });
+    await f.client.apply('card-a');
+    assert.equal(confirmations.length, 0, 'button ' + kind);
+    const g = fixture((...args) => confirmations.push(args));
+    g.client.beginReply('card-a'); const binding = g.client.takeApproval();
+    const packet = kind === 'noop' ? {} : { self_change: { ...confirmedChange(historyId(1)), ...patch } };
+    g.client.replyResult(binding, packet, kind === 'error' ? new Error('Fictional failure') : null,
+      { request_id: historyId(1), placement: { ts: 1 } });
+    assert.equal(confirmations.length, 0, 'reply ' + kind);
+  }
+  for (const phase of ['ordinary', 'fabricated', 'no-publication', 'accept', 'history', 'undo']) {
+    const confirmations = [], f = fixture((...args) => confirmations.push(args));
+    const packet = { self_change: confirmedChange(historyId(1)) };
+    if (phase === 'accept') f.client.accept({ ...packet, unseen: [packet.self_change] });
+    else if (phase === 'history') { f.respond(async () => ({ entries: [{ request_id: historyId(1), self_change: packet.self_change }] })); await f.client.history([historyId(1)]); }
+    else if (phase === 'undo') { f.respond(async path => path.endsWith('/seen') ? { seen: true } : packet); await f.client.undo(2); }
+    else {
+      f.client.beginReply('card-a'); const binding = f.client.takeApproval();
+      f.client.replyResult(phase === 'fabricated' ? { ...binding } : binding,
+        phase === 'ordinary' ? { ...packet, text: 'A fictional explanation.' } : packet, null,
+        phase === 'no-publication' ? undefined : { request_id: historyId(1), placement: { ts: 1 } });
+    }
+    assert.equal(confirmations.length, 0, phase);
+  }
+});
+
+test('a late confirmed Apply survives context retirement only through the owner handoff', async () => {
+  const confirmations = [], f = fixture((...args) => confirmations.push(args)), wait = deferred();
+  const saved = { ...f.draft }; f.respond(() => wait.promise);
+  f.client.beginReply('card-a'); const applying = f.client.apply('card-a'); await Promise.resolve();
+  const op = f.calls[0].body.op_id;
+  f.scope = 'another-fictional-desk'; f.client.snapshot();
+  const before = f.client.snapshot();
+  wait.resolve({ self_change: confirmedChange(op) });
+  assert.equal(await applying, null);
+  assert.equal(confirmations.length, 1);
+  assert.deepEqual(confirmations[0], [confirmedChange(op), { source: 'button', op_id: op }]);
+  assert.deepEqual(f.client.snapshot(), before);
+  assert.deepEqual(f.draft, saved);
+  const g = fixture((...args) => confirmations.push(args));
+  g.client.beginReply('card-a'); const binding = g.client.takeApproval();
+  g.scope = 'new-fictional-context'; const prior = g.client.snapshot();
+  assert.equal(g.client.replyResult(binding, { self_change: confirmedChange(historyId(1)) }, null,
+    { request_id: historyId(1), placement: { ts: 10 } }), false);
+  assert.deepEqual(g.client.snapshot(), prior);
+  assert.equal(confirmations.length, 2);
+  assert.deepEqual(confirmations[1], [confirmedChange(historyId(1)), { source: 'reply', placement: { ts: 10 } }]);
+});
+
+test('owner change, observed ABA and full reset block both confirmed handoffs', async () => {
+  for (const retirement of ['owner', 'aba', 'clear']) {
+    for (const mode of ['button', 'reply']) {
+      const confirmations = [], f = fixture((...args) => confirmations.push(args)), wait = deferred();
+      f.respond(() => wait.promise); f.client.beginReply('card-a');
+      const binding = mode === 'reply' ? f.client.takeApproval() : null;
+      const applying = mode === 'button' ? f.client.apply('card-a') : null;
+      await Promise.resolve();
+      const op = mode === 'button' ? f.calls[0].body.op_id : historyId(1);
+      if (retirement === 'clear') f.client.clear();
+      else { f.key = 'different-fictional-owner'; if (retirement === 'aba') { f.client.snapshot(); f.key = 'fictional-owner'; } }
+      const packet = { self_change: confirmedChange(op) };
+      if (mode === 'button') { wait.resolve(packet); await applying; }
+      else f.client.replyResult(binding, packet, null, { request_id: op, placement: { ts: 1 } });
+      assert.equal(confirmations.length, 0, retirement + ' ' + mode);
+      assert.deepEqual(f.client.snapshot().changes, []);
+    }
+  }
+});
+
+test('confirmed operation replay notifies once and callback failure cannot fail Apply', async () => {
+  const confirmations = [], f = fixture((...args) => { confirmations.push(args); throw new Error('Fictional observer failure'); });
+  const wait = deferred(); f.respond(() => wait.promise);
+  const first = f.client.apply('card-a'); await Promise.resolve(); const op = f.calls[0].body.op_id;
+  f.scope = 'away'; f.client.snapshot(); wait.resolve({ self_change: confirmedChange(op) }); await first;
+  assert.equal(confirmations.length, 1);
+  f.client.accept({ cards: [card()] });
+  f.respond(async (_path, body) => ({ self_change: confirmedChange(body.op_id) }));
+  const result = await f.client.apply('card-a');
+  assert.equal(f.calls[1].body.op_id, op);
+  assert.equal(result.self_change.generation, 2);
+  assert.equal(confirmations.length, 1);
+  assert.equal(f.client.snapshot().notice, '');
+  assert.deepEqual(f.client.snapshot().cards, []);
+  const g = fixture((...args) => { confirmations.push(args); throw new Error('Fictional observer failure'); });
+  g.client.beginReply('card-a'); const binding = g.client.takeApproval();
+  const packet = { self_change: confirmedChange(historyId(1)) }, publication = { request_id: historyId(1), placement: { ts: 10 } };
+  assert.equal(g.client.replyResult(binding, packet, null, publication), true);
+  assert.equal(g.client.replyResult(binding, packet, null, publication), true);
+  assert.equal(confirmations.length, 2);
+  assert.equal(g.client.snapshot().notice, '');
+  let attempts = 0;
+  const h = fixture(() => { attempts++; throw new Error('Fictional observer failure'); });
+  h.respond(async (_path, body) => ({ self_change: confirmedChange(body.op_id) }));
+  const active = await h.client.apply('card-a');
+  assert.equal(attempts, 1);
+  assert.equal(active.self_change.generation, 2);
+  assert.deepEqual(h.client.snapshot().cards, []);
+  assert.equal(h.client.snapshot().changes[0].generation, 2);
+  assert.equal(h.client.snapshot().notice, '');
 });

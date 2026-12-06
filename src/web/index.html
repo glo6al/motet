@@ -5408,7 +5408,7 @@ function ofReceipt(value){try{if(!value||typeof value!=='object'||typeof value.s
 function ofVerification(value){return ['supported','stale','unavailable','filtered','invalid'].includes(value)?value:null}
 function ofWarnings(value){return Array.isArray(value)?value.filter(x=>typeof x==='string'&&x.trim()).slice(0,4).map(x=>x.slice(0,300)):[]}
 function ofWarningMarkup(value){return ofWarnings(value).map(x=>'<p class="k">'+esc(x)+'</p>').join('')}
-function ofHistory(rows){return (Array.isArray(rows)?rows:[]).filter(t=>t&&(t.historical===undefined||t.historical===false)&&(t.read_only===undefined||t.read_only===false)&&(t.role==='user'||t.role==='assistant')&&typeof t.content==='string').map(t=>{const context=ofContextValid(t.context),verification=t.role==='assistant'?ofVerification(t.verification):null,warnings=t.role==='assistant'?ofWarnings(t.warnings):[],receipt=t.role==='assistant'&&!['unavailable','invalid'].includes(verification)?ofReceipt(t.receipt):null;return {role:t.role,content:t.content.slice(0,t.role==='assistant'?12000:4000),...(context?{context}:{}),...(receipt?{receipt}:{}),...(verification?{verification}:{}),...(warnings.length?{warnings}:{}),...(()=>{const id=t.role==='assistant'?(t.self_request_id||t.receipt?.payload?.evidence?.history_request_id):null;return typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)?{self_request_id:id}:{}})()}}).slice(-40)}
+function ofHistory(rows){return (Array.isArray(rows)?rows:[]).filter(t=>t&&(t.historical===undefined||t.historical===false)&&(t.read_only===undefined||t.read_only===false)&&(t.role==='user'||t.role==='assistant')&&typeof t.content==='string').map(t=>{const context=ofContextValid(t.context),verification=t.role==='assistant'?ofVerification(t.verification):null,warnings=t.role==='assistant'?ofWarnings(t.warnings):[],receipt=t.role==='assistant'&&!['unavailable','invalid'].includes(verification)?ofReceipt(t.receipt):null;return {role:t.role,content:t.content.slice(0,t.role==='assistant'?12000:4000),...(context?{context}:{}),...(receipt?{receipt}:{}),...(verification?{verification}:{}),...(warnings.length?{warnings}:{}),...(()=>{const valid=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id),own=t.receipt?.payload?.evidence?.history_request_id,id=t.role==='assistant'?(valid(own)?own:t.self_request_id):null;return valid(id)?{self_request_id:id}:{}})()}}).slice(-40)}
 function ofRequestHistory(rows){const turns=ofHistory(rows).map(({self_request_id,...turn})=>turn).filter(t=>t.role!=='assistant'||!!t.receipt||!['stale','unavailable','invalid'].includes(t.verification)).slice(-20),kept=[];let bytes=0;for(const turn of turns.reverse()){const text=JSON.stringify(turn),size=typeof TextEncoder==='function'?new TextEncoder().encode(text).length:text.length*3;if(bytes+size>150000)break;bytes+=size;kept.unshift(turn)}return kept}
 function ofSnapshot(scope,id,agents,epoch){const context=scope==='station'&&id?{scope:'station',agent:id}:{scope:'room'};return {context:Object.freeze(context),history:Object.freeze({...context,...(context.scope==='station'?{name:[...String(agents[id]?.name||id)].slice(0,120).join('')}:{})}),epoch}}
 function ofMayAct(request,epoch,active){return !request||(request.epoch===epoch&&active)}
@@ -6034,7 +6034,7 @@ function ofParas(t,agent=false){
   return out||'<p class="k">(no words came back)</p>'}
 /* end answer markup */
 function ofDay(){const day=new Date().toDateString(); if(OF.day&&OF.day!==day){OF.turns=[]; OF.day=day; ofAdd('k','<span class="k">A new day: Motet starts a fresh conversation.</span>'); ofSave()} else if(!OF.day) OF.day=day}      /* a window left open overnight does not carry yesterday into today */
-function ofSave(){if(DEMO) return; try{const turns=OF.turns.filter(t=>ofHistory([t]).length).slice(-40);store.setItem('liveRoomShift',JSON.stringify({day:OF.day,turns:ofHistory(turns),ui:turns.map(t=>cuMeta(t.ui))}))}catch(err){}}
+function ofSave(){if(DEMO) return; try{const turns=OF.turns.filter(t=>ofHistory([t]).length).slice(-40),selfChanges=typeof workspaceSelfSavedChanges==='function'?workspaceSelfSavedChanges():[];store.setItem('liveRoomShift',JSON.stringify({day:OF.day,turns:ofHistory(turns),ui:turns.map(t=>cuMeta(t.ui)),...(selfChanges.length?{self_changes:selfChanges}:{})}))}catch(err){}}
 function ofLoad(){
   const day=new Date().toDateString();OF.day=day;if(DEMO)return;
   try{
@@ -6048,7 +6048,7 @@ function ofLoad(){
       const d=ofAdd(t.role==='user'?'you':'of',(typeof workspaceWatchOn==='function'&&workspaceWatchOn()?workspaceWatchMarkup(t.role,t.context,t.ui?.ts,t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)):ofAttributed(t.context,(t.role==='user'?'<b>You → Motet</b>':'<b>Motet</b>')+'<small class="turn-context">'+(t.ui?clock(t.ui.ts):'Earlier history · time not recorded')+'</small>'+(t.role==='user'?esc(t.content):ofParas(t.content)+ofWarningMarkup(t.warnings)))),{...t.ui,context:t.context});
       ofSavedSources(t,d);
     }
-    if(typeof workspaceSelfRestoreHistory==='function')void workspaceSelfRestoreHistory(OF.turns);
+    if(typeof workspaceSelfRestoreHistory==='function')void workspaceSelfRestoreHistory(OF.turns,v.self_changes);
     if(followRestored&&OF.turns.length)ofScrollToLatest();
   }catch(err){}
 }
@@ -11102,7 +11102,7 @@ workspaceDictationInit();
 /* End optional local dictation page wiring. */
 
 /* Owner self-change page: ephemeral Reply binding, separate from every saved draft. */
-function workspaceSelfState(){return workspaceSelfState.value||(workspaceSelfState.value={client:null,view:null,cards:new Map(),lines:new Map(),placement:new Map(),notice:null,painting:false,seen:new Set(),seenFrames:new Map(),reading:false});}
+function workspaceSelfState(){return workspaceSelfState.value||(workspaceSelfState.value={client:null,view:null,cards:new Map(),lines:new Map(),placement:new Map(),notice:null,painting:false,seen:new Set(),seenFrames:new Map(),applied:new Map(),appliedDay:'',appliedOwner:'',reading:false});}
 function workspaceSelfOwner(){return !DEMO&&KEY&&KEY===keyChecked&&!locked&&!claiming?KEY:'';}
 function workspaceSelfReplyActive(){return !!workspaceSelfState.value?.view?.reply;}
 function workspaceSelfClient(){
@@ -11118,46 +11118,82 @@ function workspaceSelfClient(){
       let value;try{value=await response.json();}catch(_){throw Object.assign(Error('The self change could not be confirmed.'),{status:response.status});}
       if(!response.ok){if(body===undefined&&response.status===503&&value?.error==='Active self changes are unavailable.')return {cards:[],unseen:[],writable:false,notice:''};throw Object.assign(Error(typeof value?.error==='string'?value.error:'The self change could not be confirmed.'),{status:response.status});}
       return value;
-    },onChange:view=>{s.view=view;workspaceSelfPaint();}
+    },onConfirmedApply:workspaceSelfConfirmedApply,onChange:view=>{s.view=view;workspaceSelfPaint();}
   });return s.client;
 }
 function workspaceSelfEndReply(reason){const c=workspaceSelfState.value?.client;if(!c||!c.isReply())return;if(typeof workspaceDictationContextChanging==='function')workspaceDictationContextChanging('unavailable');c.endReply(reason);}
 function workspaceSelfTakeApproval(){const c=workspaceSelfState.value?.client;if(!c?.isReply())return null;const chip=ofEl.querySelector('.motet-self-reply');if(!chip?.isConnected||!chip.getClientRects().length){workspaceSelfEndReply('hidden');return null;}return c.takeApproval();}
-function workspaceSelfReset(){const s=workspaceSelfState.value;if(!s)return;workspaceSelfEndReply('owner');s.client?.clear();s.placement.clear();s.seen.clear();s.seenFrames.clear();for(const r of s.lines.values()){CU.nodes.delete(r.id);r.el.remove();}s.lines.clear();for(const r of s.cards.values())r.el.remove();s.cards.clear();s.notice?.remove();s.notice=null;}
+function workspaceSelfReset(){const s=workspaceSelfState.value;if(!s)return;workspaceSelfEndReply('owner');s.client?.clear();s.placement.clear();s.seen.clear();s.seenFrames.clear();s.applied.clear();s.appliedDay='';s.appliedOwner='';for(const r of s.lines.values()){CU.nodes.delete(r.id);r.el.remove();}s.lines.clear();for(const r of s.cards.values())r.el.remove();s.cards.clear();s.notice?.remove();s.notice=null;}
 async function workspaceSelfRefresh(){
   const s=workspaceSelfState();if(!workspaceSelfOwner()){if(s.client)workspaceSelfReset();return;}if(s.reading||document.hidden)return;
   const c=workspaceSelfClient();if(!c)return;s.reading=true;try{await c.refresh();}finally{s.reading=false;}
 }
-async function workspaceSelfRestoreHistory(turns){
+function workspaceSelfReference(value){
+  if(!value||typeof value!=='object'||Array.isArray(value)||typeof value.request_id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value.request_id)||typeof value.ts!=='number'||!Number.isFinite(value.ts)||value.ts<=0)return null;
+  const context=value.context===null?null:ofContextValid(value.context);if(value.context!==null&&!context)return null;
+  return {request_id:value.request_id,context,ts:value.ts};
+}
+function workspaceSelfSavedChanges(){
+  const s=workspaceSelfState.value;if(!s||!workspaceSelfOwner())return [];
+  if(s.appliedDay!==OF.day||s.appliedOwner!==workspaceSelfOwner()){s.applied.clear();s.appliedDay=OF.day;s.appliedOwner=workspaceSelfOwner();}
+  const refs=[...s.applied.values()].map(workspaceSelfReference).filter(Boolean).sort((a,b)=>a.ts-b.ts).slice(-40);
+  const kept=new Set(refs.map(ref=>ref.request_id));for(const id of s.applied.keys())if(!kept.has(id))s.applied.delete(id);
+  return refs;
+}
+function workspaceSelfConfirmedApply(change,publication){
+  const s=workspaceSelfState.value;if(!s?.client||!workspaceSelfOwner()||change?.kind!=='apply'||change.durable!==true||!Number.isSafeInteger(change.generation)||change.generation<1)return;
+  ofDay();
+  if(s.appliedDay!==OF.day||s.appliedOwner!==workspaceSelfOwner()){s.applied.clear();s.appliedDay=OF.day;s.appliedOwner=workspaceSelfOwner();}
+  if(s.applied.has(change.request_id))return;
+  const row=CU.nodes.get('self:change:'+change.generation),placement=publication?.source==='reply'?publication.placement:s.placement.get(change.generation)||(row?{context:row.context??null,ts:row.ts}:{context:null,ts:Date.now()/1000});
+  const ref=workspaceSelfReference({request_id:change.request_id,...placement});if(!ref)return;
+  s.applied.set(ref.request_id,ref);s.placement.set(change.generation,{context:ref.context,ts:ref.ts});ofSave();
+}
+async function workspaceSelfRestoreHistory(turns,stored=[]){
   const owner=workspaceSelfOwner();if(!owner||!Array.isArray(turns))return;
   const s=workspaceSelfState(),c=workspaceSelfClient();if(!c)return;
-  const references=new Map(),duplicates=new Set();
+  s.applied.clear();s.appliedDay=OF.day;s.appliedOwner=owner;
+  const duplicates=new Set();for(const raw of Array.isArray(stored)?stored.slice(-40):[]){const ref=workspaceSelfReference(raw);if(!ref)continue;if(s.applied.has(ref.request_id))duplicates.add(ref.request_id);else s.applied.set(ref.request_id,ref);}
+  for(const id of duplicates)s.applied.delete(id);duplicates.clear();
+  const references=new Map(),day=OF.day;
   for(const turn of turns){
     const id=turn.self_request_id,ui=cuMeta(turn.ui),row=ui&&CU.nodes.get(ui.id);
-    if(turn.role!=='assistant'||typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)||!row)continue;
-    if(references.has(id)){duplicates.add(id);continue;}references.set(id,{turn,ui,row});
+    if(turn.role!=='assistant'||typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)||!row)continue;
+    if(references.has(id)){duplicates.add(id);continue;}references.set(id,{turn,ui,row,ts:ui.ts});
   }
+  for(const ref of s.applied.values()){if(references.has(ref.request_id))duplicates.add(ref.request_id);else references.set(ref.request_id,{event:ref,ts:ref.ts});}
   for(const id of duplicates)references.delete(id);if(!references.size)return;
-  const entries=await c.history([...references.keys()].slice(-40));
-  if(owner!==workspaceSelfOwner()||workspaceSelfState.value!==s||!Array.isArray(entries))return;
-  const counts=new Map();for(const entry of entries)counts.set(entry?.request_id,(counts.get(entry?.request_id)||0)+1);
+  const requested=[...references].sort((a,b)=>a[1].ts-b[1].ts).slice(-40).map(([id])=>id),entries=await c.history(requested);
+  if(owner!==workspaceSelfOwner()||workspaceSelfState.value!==s||OF.day!==day||!Array.isArray(entries))return;
+  const wanted=new Set(requested),counts=new Map();for(const entry of entries)counts.set(entry?.request_id,(counts.get(entry?.request_id)||0)+1);
   for(const entry of entries){
     const ref=references.get(entry?.request_id),change=entry?.self_change;
-    if(!ref||counts.get(entry.request_id)!==1||!OF.turns.includes(ref.turn)||ref.turn.self_request_id!==entry.request_id||CU.nodes.get(ref.ui.id)!==ref.row)continue;
+    if(!ref||!wanted.has(entry.request_id)||counts.get(entry.request_id)!==1)continue;
     if(!change||change.request_id!==entry.request_id||!Number.isSafeInteger(change.generation)||change.generation<1||!['change','apply'].includes(change.kind))continue;
-    workspaceSelfAccept({self_change:change},{history:ref.turn.context,replyUI:ref.ui});
+    if(ref.event){
+      if(change.kind!=='apply'||s.applied.get(entry.request_id)!==ref.event)continue;
+      s.placement.set(change.generation,{context:ref.event.context,ts:ref.event.ts});c.accept({self_change:change});
+    }else{
+      if(!OF.turns.includes(ref.turn)||ref.turn.self_request_id!==entry.request_id||CU.nodes.get(ref.ui.id)!==ref.row)continue;
+      workspaceSelfAccept({self_change:change},{dispatchId:entry.request_id,history:ref.turn.context,replyUI:ref.ui});
+    }
   }
 }
 function workspaceSelfAccept(packet,request){
   if(DEMO||!workspaceSelfOwner()||!packet)return;const s=workspaceSelfState(),c=workspaceSelfClient();if(!c)return;
-  const g=packet.self_change?.generation;if(Number.isSafeInteger(g)){
+  const change=packet.self_change,g=change?.generation,turn=request?.replyUI&&OF.turns.find(t=>t.role==='assistant'&&t.ui?.id===request.replyUI.id),own=request?.dispatchId||packet.receipt?.payload?.evidence?.history_request_id||turn?.receipt?.payload?.evidence?.history_request_id;
+  if(Number.isSafeInteger(g)&&change.request_id===own){
     s.placement.set(g,{context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001});
-    const id=packet.self_change.request_id,turn=request?.replyUI&&OF.turns.find(t=>t.role==='assistant'&&t.ui?.id===request.replyUI.id);
-    if(turn&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))turn.self_request_id=id;
+    if(turn&&typeof own==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(own))turn.self_request_id=own;
   }
   c.accept(packet);
 }
-function workspaceSelfReplyResult(binding,packet,error,request){const s=workspaceSelfState.value;if(!s?.client)return;const g=packet?.self_change?.generation;if(Number.isSafeInteger(g))s.placement.set(g,{context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001});s.client.replyResult(binding,packet,error);}
+function workspaceSelfReplyResult(binding,packet,error,request){
+  const s=workspaceSelfState.value;if(!s?.client)return;
+  const placement={context:request?.history||null,ts:(request?.replyUI?.ts||Date.now()/1000)+0.00001},change=packet?.self_change;
+  if(Number.isSafeInteger(change?.generation)&&change.request_id===request?.dispatchId)s.placement.set(change.generation,placement);
+  s.client.replyResult(binding,packet,error,{request_id:request?.dispatchId,placement});
+}
 function workspaceSelfBeginReply(card){
   if(OFUI.recipient!=='watch'||OF.busy||locked||claiming||ofIn.readOnly)return;
   // Finish any dictation before parking its ordinary words. File owners retain
@@ -11182,7 +11218,7 @@ function workspaceSelfPaint(){
     const generations=new Set(v.changes.map(c=>c.generation));for(const [g,row]of s.lines)if(!generations.has(g)){CU.nodes.delete(row.id);row.el.remove();s.lines.delete(g);}
     for(const change of v.changes){
       const metadata={...change,global_notice:change.generation===newest,busy:v.pending.includes('undo:'+change.generation)},signature=JSON.stringify(metadata),old=s.lines.get(change.generation);
-      if(old?.signature===signature)continue;
+      if(old?.signature===signature){const row=CU.nodes.get(old.id),placement=s.placement.get(change.generation);if(row&&placement)Object.assign(row,placement);continue;}
       const el=MotetSelfView.change(document,metadata,{undo:item=>workspaceSelfUndo(item.generation)}),id='self:change:'+change.generation,p=s.placement.get(change.generation)||{context:null,ts:Date.now()/1000};
       if(old)old.el.replaceWith(el);s.lines.set(change.generation,{el,id,signature});CU.nodes.set(id,{el,...p,kind:'watch',global:metadata.global_notice});
     }

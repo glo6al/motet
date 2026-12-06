@@ -14,6 +14,7 @@
     const readDraft = options.readDraft;
     const writeDraft = options.writeDraft;
     const notify = options.onChange || function () {};
+    const onConfirmedApply = typeof options.onConfirmedApply === 'function' ? options.onConfirmedApply : null;
     const context = options.context || (() => '');
     const owner = options.owner || (() => '');
     const request = options.request;
@@ -22,7 +23,7 @@
     let cards = [], changes = [], reply = null, ordinary = null, notice = '', pageNotice = '', writable = false;
     const pending = new Map(), pendingActions = new Map(), operations = new Map(), acknowledgements = new Map();
     const hiddenUndos = new Set(), statusOnlyChanges = new Set(), refusedUndos = new Set();
-    const sentBindings = new WeakMap();
+    const sentBindings = new WeakMap(), confirmedOperations = new Set();
     function snapshot() {
       return copy({ cards, changes, reply, notice: pageNotice || notice, writable, pending: Array.from(pending.keys()) });
     }
@@ -42,7 +43,7 @@
       finishReply();
       cards = []; changes = []; notice = ''; pageNotice = ''; writable = false;
       pending.clear(); pendingActions.clear(); operations.clear(); acknowledgements.clear(); hiddenUndos.clear();
-      statusOnlyChanges.clear(); refusedUndos.clear();
+      statusOnlyChanges.clear(); refusedUndos.clear(); confirmedOperations.clear();
       key = owner(); scope = context();
       emit();
     }
@@ -141,6 +142,17 @@
       if (typeof value.notice === 'string') notice = value.notice;
       validateReply(); emit(); return snapshot();
     }
+    function confirmedApply(change, requestId, ownerToken, context) {
+      sync();
+      if (!onConfirmedApply || ownerToken !== ownerEpoch || typeof requestId !== 'string' || !requestId
+          || !change || change.durable !== true || change.kind !== 'apply'
+          || !Number.isSafeInteger(change.generation) || change.generation <= 0
+          || change.request_id !== requestId || confirmedOperations.has(requestId)) return;
+      confirmedOperations.add(requestId);
+      // This owner-level publication survives passive context retirement. The
+      // observer cannot mutate the response or turn a confirmed save into error.
+      try { onConfirmedApply(copy(change), copy(context)); } catch (_) {}
+    }
     async function refresh() {
       sync();
       const token = epoch, serial = ++refreshId;
@@ -190,12 +202,18 @@
     function takeApproval() {
       sync(); ownerAction(); validateReply();
       const approval = reply ? { card_id: reply.card_id, sha256: reply.sha256 } : null;
-      if (approval) sentBindings.set(approval, epoch);
+      if (approval) sentBindings.set(approval, { epoch, ownerEpoch });
       finishReply(); emit(); return approval;
     }
-    function replyResult(binding, packet, error) {
+    function replyResult(binding, packet, error, publication) {
       sync();
-      if (!binding || sentBindings.get(binding) !== epoch) return false;
+      const submitted = binding && sentBindings.get(binding);
+      if (!submitted || submitted.ownerEpoch !== ownerEpoch) return false;
+      if (!error && !(packet && typeof packet.text === 'string' && packet.text.length) && publication) {
+        confirmedApply(packet && packet.self_change, publication.request_id, submitted.ownerEpoch,
+          { source: 'reply', placement: publication.placement });
+      }
+      if (!live(submitted.epoch)) return false;
       const current = currentCard(binding.card_id);
       const card = current && current.sha256 === binding.sha256 ? current : null;
       if (packet && typeof packet.text === 'string' && packet.text.length) return false;
@@ -263,7 +281,7 @@
       if (action !== 'undo' && (!card || (action === 'apply' ? card.status !== 'open' : !['open', 'stale'].includes(card.status)))) {
         pageNotice = CHANGED; emit(); return null;
       }
-      const token = epoch;
+      const token = epoch, ownerToken = ownerEpoch;
       // A transport failure retains this exact operation for an explicit retry.
       const identity = slot + ':' + action + ':' + (card ? card.sha256 : '');
       let op = operations.get(identity);
@@ -273,6 +291,7 @@
       const path = action === 'undo' ? '/officer/self/undo' : '/officer/self/proposal';
       refreshId++; // A GET started before this mutation cannot resurrect its card.
       const work = Promise.resolve().then(() => live(token) ? request(path, body) : null).then(async packet => {
+        if (action === 'apply') confirmedApply(packet && packet.self_change, op, ownerToken, { source: 'button', op_id: op });
         if (!live(token)) return null;
         refreshId++;
         if (action === 'undo') {
