@@ -20,6 +20,7 @@ class AnswerCapture:
     snapshot: object = None
     stage: object = None
     reply: object = None
+    bug_stage: object = None
 
 
 class PublicationGate:

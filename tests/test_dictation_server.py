@@ -28,6 +28,7 @@ import urllib.parse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import dictation_proxy
+import motet_faults
 
 OWNER = 'fictional-dictation-server-owner'
 SERVER_SOURCE = (ROOT / 'src/server.py').read_text(encoding='utf-8')
@@ -49,7 +50,7 @@ def actual_scope(mutate=lambda source: source):
              're': re, 'secrets': secrets, 'gzip': gzip, 'urllib': urllib,
              'HERE': str(ROOT / 'src'), 'KEY': OWNER, 'PORT': 0,
              'ATTACHMENTS_ENABLED': False, 'NATIVE_AGENT_ATTACHMENTS_ENABLED': False, 'MAX_BODY': 200_000,
-             'DICTATION_PROXY': None}
+             'DICTATION_PROXY': None, 'FAULT_CAPTURE': motet_faults.Capture(), 'sys': sys}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / 'src/server.py'), 'exec'), scope)
     return scope
 

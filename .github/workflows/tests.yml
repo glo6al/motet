@@ -74,6 +74,15 @@ jobs:
         timeout-minutes: 5
       - run: python tests/test_officer_messaging.py
         if: ${{ !cancelled() }}
+      - name: Check private fault reports and fix scanners
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          python tests/test_motet_fix_store.py
+          python tests/test_motet_faults.py
+          python tests/test_motet_fix_reporting.py
+          python tests/test_check_privacy.py
+          python tests/test_check_secrets.py
       - name: Check self-change page controllers and safe rendering
         if: ${{ !cancelled() }}
         timeout-minutes: 5

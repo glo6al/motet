@@ -13,6 +13,8 @@ A finding is reported by its type and location only, so the report never republi
 --show prints the matched text as well, on a local terminal only; it is ignored under CI.
 To check private names locally, put one UTF-8 word per line in motet-private-names in the
 directory printed by git rev-parse --git-common-dir. Use a regular file. Blank lines are ignored.
+--repo selects another repository (including a bare one); --names-file selects the regular word
+list from the owner's chosen checkout instead of the scanned repository's Git metadata.
 """
 
 import argparse
@@ -284,14 +286,30 @@ def git(*args, data=None):
                           input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
 
 
-def load_private_names():
-    """Read the optional local word list from Git metadata shared by linked worktrees."""
-    directory = os.fsdecode(git('rev-parse', '--git-common-dir')).rstrip('\r\n')
-    path = os.path.join(ROOT, directory, PRIVATE_NAMES_FILE)
+def verify_repository_root():
+    """An explicit repository must name its root, never a subfolder's discovered parent."""
+    if not stat.S_ISDIR(os.lstat(ROOT).st_mode):
+        raise ValueError
+    bare = git('rev-parse', '--is-bare-repository').strip()
+    if bare not in (b'true', b'false'):
+        raise ValueError
+    selected = os.fsdecode(git('rev-parse', '--absolute-git-dir' if bare == b'true' else '--show-toplevel')).rstrip('\r\n')
+    if os.path.normcase(os.path.realpath(selected)) != os.path.normcase(os.path.realpath(ROOT)):
+        raise ValueError
+
+
+def load_private_names(path=None):
+    """Read a regular word list; only the default Git-local list may be absent."""
+    optional = path is None
+    if optional:
+        directory = os.fsdecode(git('rev-parse', '--git-common-dir')).rstrip('\r\n')
+        path = os.path.join(ROOT, directory, PRIVATE_NAMES_FILE)
     try:
         entry = os.lstat(path)
     except FileNotFoundError:
-        return []
+        if optional:
+            return []
+        raise
     if not stat.S_ISREG(entry.st_mode):
         raise ValueError
 
@@ -516,6 +534,7 @@ def stored_ref(ref):
 
 
 def main():
+    global ROOT
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(errors='backslashreplace')
@@ -524,7 +543,17 @@ def main():
     parser.add_argument('--range', dest='rev_range', help='Scan each commit in a revision range (e.g. origin/main..HEAD)')
     parser.add_argument('--all', action='store_true', help='Scan all tracked files in repository')
     parser.add_argument('--show', action='store_true', help='Also print the matched text (local terminal only; ignored under CI)')
+    parser.add_argument('--repo', help='Scan this repository or bare repository with this release checker')
+    parser.add_argument('--names-file', help='Read private words from this regular UTF-8 file instead of Git metadata')
     args = parser.parse_args()
+
+    if args.repo is not None:
+        ROOT = os.path.abspath(args.repo)
+        try:
+            verify_repository_root()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print('PRIVACY CHECK FAILED: --repo must name a readable repository root or bare repository.', file=sys.stderr)
+            sys.exit(1)
 
     show = args.show
     if show and (os.environ.get('CI') or os.environ.get('GITHUB_ACTIONS')):
@@ -532,7 +561,7 @@ def main():
         show = False
 
     try:
-        private_names = load_private_names()
+        private_names = load_private_names(args.names_file)
     except subprocess.SubprocessError:
         print('PRIVACY CHECK FAILED: could not locate Git metadata.', file=sys.stderr)
         sys.exit(1)

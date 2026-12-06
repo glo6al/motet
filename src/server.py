@@ -64,11 +64,30 @@ import officer_prompt
 import officer_self
 import officer_self_control
 import officer_self_staging
+import motet_faults
+import motet_fix_reporting
 from officer_self_store import Store as SelfStore, StoreError as SelfStoreError
 from motet_self_history import SelfError as SelfChangeError
 from officer_prompt import (OFFICER_TOOLS, OFFICER_LOAD_SKILL_TOOL, OFFICER_USAGE_TOOL,
                             OFFICER_ANTHROPIC_USAGE_TOOL, ANTHROPIC_REPORTING_SYSTEM, OFFICER_CONTEXT_SYSTEM)
 import antigravity_open
+
+FIX_SERVICE = None              # package 2 configures this only with a chosen code folder
+FAULT_CAPTURE = motet_faults.Capture(lambda fault: FIX_SERVICE.record_fault(fault) if FIX_SERVICE is not None else None)
+
+
+def install_fault_hooks():
+    previous = threading.excepthook
+    if getattr(previous, '_motet_fault_hook', False) is True:
+        return
+    def hook(args):
+        try:
+            FAULT_CAPTURE.record_thread(args)
+        finally:
+            previous(args)
+    hook._motet_fault_hook = True
+    threading.excepthook = hook
+
 
 SELF_SNAPSHOT = None
 SELF_SERVICE = None
@@ -4227,15 +4246,17 @@ def officer_selection_context():
 
 
 def officer_answer_capture(request_id=None, reply=None):
+    request_id = request_id or str(uuid.uuid4())
+    bug_stage = FIX_SERVICE.capture(request_id) if FIX_SERVICE is not None else None
     with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
         if SELF_SERVICE is not None:
             with SELF_SERVICE.lock:
                 snapshot = SELF_SERVICE.snapshot
                 stage = SELF_SERVICE.stage(request_id or str(uuid.uuid4())) if snapshot.state == 'active' else None
-                return officer_self_control.AnswerCapture(officer_selection(), snapshot if snapshot.state == 'active' else None, stage, reply)
+                return officer_self_control.AnswerCapture(officer_selection(), snapshot if snapshot.state == 'active' else None, stage, reply, bug_stage)
         snapshot = SELF_SNAPSHOT
         active = snapshot if getattr(snapshot, 'state', None) == 'active' else None
-        return officer_self_control.AnswerCapture(officer_selection(), active, None, reply)
+        return officer_self_control.AnswerCapture(officer_selection(), active, None, reply, bug_stage)
 
 
 def officer_route_capture(request_id=None, reply=None):
@@ -4255,7 +4276,10 @@ def officer_publish_answer(out):
     capture = out.pop('_self_capture', None)
     selection = out.pop('_self_selection', capture.selection if capture is not None else None)
     fallback = out.pop('_self_fallback', False) or out.get('verification') == 'filtered'
-    has_staged = bool(capture is not None and capture.stage is not None and capture.stage.items)
+    bug_stage = getattr(capture, 'bug_stage', None)
+    has_bug = bool(bug_stage is not None and bug_stage.items)
+    has_self = bool(capture is not None and capture.stage is not None and capture.stage.items)
+    has_staged = has_self or has_bug
     begun = False
     with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
         if has_staged and not fallback and selection is not None and tuple(selection) != officer_selection():
@@ -4270,9 +4294,14 @@ def officer_publish_answer(out):
                            identity=publication.get('identity'), erasure_generation=publication.get('erasure_generation'))
                 out.pop('receipt', None); out['cites'] = []
             out['publication'] = {key: value for key, value in publication.items() if key not in ('answer', '_check_failure')}
-        if out.get('receipt') and has_staged and not fallback and SELF_SERVICE is not None:
+        if out.get('receipt') and has_self and not fallback and SELF_SERVICE is not None:
             SELF_GATE.begin()
             begun = True
+        if out.get('receipt') and has_bug and not fallback and FIX_SERVICE is bug_stage.service:
+            try:
+                FIX_SERVICE.publish(bug_stage)
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # A report failure never replaces the owner's checked answer.
     if begun:
         try:
             out.update(SELF_SERVICE.publish(capture.stage))
@@ -5933,6 +5962,16 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
         results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps({
             'partial': True, 'error': 'The round evidence allowance is exhausted. This read was not executed; answer only from supplied evidence.'})})
         return results[0], round_items, evidence_used, None
+    if name == 'report_bug':
+        capture = getattr(evidence, '_officer_self_capture', None)
+        stage = getattr(capture, 'bug_stage', None)
+        try:
+            if stage is None or FIX_SERVICE is not stage.service:
+                raise motet_fix_reporting.ReportError(motet_fix_reporting.UNAVAILABLE)
+            r = stage.stage(**inp)
+        except (ValueError, TypeError) as error:
+            r = {'error': str(error) if isinstance(error, motet_fix_reporting.ReportError) else 'That bug report is invalid; nothing was staged.'}
+        return {'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps(r)}, round_items, False, None
     if name == 'propose_self_change':
         capture = getattr(evidence, '_officer_self_capture', None)
         try:
@@ -6034,7 +6073,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     if (isinstance(out, dict) and out.get('receipt') and not out.get('_self_fallback')
             and out.get('verification') != 'filtered'):
         out['_self_selection'] = _self_capture.selection
-        if _self_capture.stage is not None:
+        if _self_capture.stage is not None or getattr(_self_capture, 'bug_stage', None) is not None:
             out['_self_capture'] = _self_capture
     return out
 
@@ -6063,7 +6102,8 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     if refused is not None:
         return refused
     instructions = _self_capture.snapshot.bundle if _self_capture is not None and _self_capture.snapshot is not None else request_instructions()
-    tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None))
+    tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None),
+                                    report_bug=bool(getattr(_self_capture, 'bug_stage', None)))
     evidence = officer_evidence_session()
     evidence._officer_self_capture = _self_capture
     evidence.receipt_fingerprinter = record_fingerprint
@@ -7072,6 +7112,7 @@ class H(BaseHTTPRequestHandler):
                                           demo=os.environ.get('WATCH_DEMO') == '1')
 
     def do_GET(self):
+        FAULT_CAPTURE.set_request('GET', self.path)
         if self.path.startswith('/officer/self'):
             return self.officer_self_http('GET')
         if self.path.startswith('/officer/engines'):
@@ -7283,6 +7324,7 @@ class H(BaseHTTPRequestHandler):
         return d if isinstance(d, dict) else None
 
     def do_POST(self):
+        FAULT_CAPTURE.set_request('POST', self.path)
         if self.path.startswith('/officer/self'):
             return self.officer_self_http('POST')
         if self.path == '/officer/engine-tool':
@@ -7851,6 +7893,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     active = 0
     allow_reuse_address = not WIN        # on Windows that option would let another program bind the same port beside this one
+
+    def handle_error(self, request, client_address):
+        FAULT_CAPTURE.record_request(sys.exc_info())
+        super().handle_error(request, client_address)
 
     def server_bind(self):
         if WIN:
@@ -8559,6 +8605,7 @@ def start_new_chat():
 
 
 if __name__ == '__main__':
+    install_fault_hooks()
     srv, motet_lock = start_server()
     from dictation_proxy import from_environment as dictation_from_environment
     DICTATION_PROXY = dictation_from_environment(HOME, PORT)

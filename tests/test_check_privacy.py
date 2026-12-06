@@ -304,6 +304,69 @@ class PrivacyCheckRepositoryTests(unittest.TestCase):
             os.mkfifo(path)
             self.assertEqual(self.check('--all')[0], 1)
 
+    def test_release_checker_scans_an_explicit_bare_repo_and_chosen_names(self):
+        import subprocess
+        names = os.path.join(self.tmp, 'chosen-private-names')
+        with open(names, 'w', encoding='utf-8') as source:
+            source.write('Orbit\n')
+        # A different list in the scanned repository must not replace the chosen one.
+        self.write('.git/motet-private-names', 'Beacon\n')
+        self.write('public.md', 'A clean example.\n')
+        self.git('add', 'public.md')
+        self.git('commit', '-q', '-m', 'Add an example')
+        bare = os.path.join(self.tmp, 'review.git')
+        subprocess.run(['git', 'clone', '--bare', '--no-hardlinks', self.repo, bare], env=self.env,
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        code, out = self.check('--repo', bare, '--names-file', names, '--range', 'HEAD~1..HEAD')
+        self.assertEqual(code, 0, out)
+        self.write('public.md', 'Ask Orbit.\n')
+        self.git('commit', '-q', '-am', 'Add a word')
+        code, out = self.check('--repo', bare, '--names-file', names, '--range', 'HEAD~1..HEAD')
+        self.assertEqual(code, 0, 'the checker must use the bare repository, not its own checkout: ' + out)
+        code, out = self.check('--repo', self.repo, '--names-file', names, '--range', 'HEAD~1..HEAD')
+        self.assertEqual(code, 1, out)
+        self.assertIn('[internal agent name]', out)
+        self.assertNotIn('Orbit', out)
+        # An otherwise empty commit still has its message scanned.
+        self.git('commit', '-q', '--allow-empty', '-m', 'Ask Orbit')
+        code, out = self.check('--repo', self.repo, '--names-file', names, '--range', 'HEAD~1..HEAD')
+        self.assertEqual(code, 1, out)
+        self.assertIn('commit message:1', out)
+        self.assertNotIn('Orbit', out)
+
+    def test_explicit_names_file_must_exist_and_be_regular_valid_utf8(self):
+        path = os.path.join(self.tmp, 'chosen-private-names')
+        args = ('--repo', self.repo, '--names-file', path, '--range', 'HEAD~0..HEAD')
+        self.assertEqual(self.check(*args)[0], 1, 'an explicitly missing list must fail closed')
+        for contents in (b'two words\n', b'\xff\n'):
+            with open(path, 'wb') as source:
+                source.write(contents)
+            code, out = self.check(*args)
+            self.assertEqual(code, 1, out)
+            self.assertNotIn('two words', out)
+        os.unlink(path)
+        os.mkdir(path)
+        self.assertEqual(self.check(*args)[0], 1)
+        os.rmdir(path)
+        if os.name != 'nt' and hasattr(os, 'symlink'):
+            os.symlink(os.path.join(self.repo, 'scripts', 'check_privacy.py'), path)
+            self.assertEqual(self.check(*args)[0], 1)
+            os.unlink(path)
+        if hasattr(os, 'mkfifo'):
+            os.mkfifo(path)
+            self.assertEqual(self.check(*args)[0], 1)
+
+    def test_explicit_repo_never_discovers_a_parent_repository(self):
+        for path in (os.path.join(self.repo, 'scripts'), os.path.join(self.tmp, 'missing')):
+            code, out = self.check('--repo', path, '--range', 'HEAD~0..HEAD')
+            self.assertEqual(code, 1, out)
+            self.assertIn('--repo must name a readable repository root or bare repository', out)
+            self.assertNotIn(path, out)
+        if os.name != 'nt' and hasattr(os, 'symlink'):
+            linked = os.path.join(self.tmp, 'linked')
+            os.symlink(self.repo, linked)
+            self.assertEqual(self.check('--repo', linked, '--range', 'HEAD~0..HEAD')[0], 1)
+
     def test_files_git_shows_as_binary_are_still_scanned(self):
         import subprocess
         base = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=self.repo, env=self.env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()

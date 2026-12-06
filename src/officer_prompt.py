@@ -114,7 +114,7 @@ def active_bundle(texts, built):
                              True, cards, True)
 
 
-def tools_for(bundle, *, subscription=False, self_change=False):
+def tools_for(bundle, *, subscription=False, self_change=False, report_bug=False):
     tools = copy.deepcopy(OFFICER_TOOLS + EVIDENCE_TOOLS + [OFFICER_USAGE_TOOL, OFFICER_ANTHROPIC_USAGE_TOOL])
     if bundle.skills:
         method = copy.deepcopy(OFFICER_LOAD_SKILL_TOOL)
@@ -124,6 +124,9 @@ def tools_for(bundle, *, subscription=False, self_change=False):
     if self_change and bundle.active:
         from officer_self_staging import SELF_CHANGE_TOOL
         tools.append(copy.deepcopy(SELF_CHANGE_TOOL))
+    if report_bug:
+        from motet_fix_reporting import REPORT_BUG_TOOL
+        tools.append(copy.deepcopy(REPORT_BUG_TOOL))
     return [t for t in tools if not subscription or t['name'] != 'finish_answer']
 
 

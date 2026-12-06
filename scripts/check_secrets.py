@@ -7,6 +7,7 @@ examined (a folder that could not be listed, a file that could not be read, a pi
 it is).
 Run before any commit: python3 scripts/check_secrets.py   (the test suite runs it, and the server runs the same
 scan, for Anthropic keys only and with nothing but .git skipped, before it switches Motet on).
+Use --root <directory> for a plain review export: every file is scanned, with no Git index lookup.
 
 What it does not see, so you know: a key inside .git's own objects (committed earlier and since removed from the
 working tree: rewrite history for that), and a key that is encoded or split across lines. Links are not followed,
@@ -15,7 +16,7 @@ to a file or a folder: git stores the link's text, which is what is scanned.
 Run as a script it also refuses any tracked or staged image file whose own name contains claude, anthropic, codex,
 openai, chatgpt, antigravity, gemini or cursor, in any letter case: Motet ships no company's logo. An owner's own
 app icons live in a private folder outside the project; tests and docs use fictional names."""
-import os, re, subprocess, sys
+import argparse, os, re, stat, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHAPES = [('an Anthropic API key', re.compile(rb'sk-ant-[A-Za-z0-9_-]{20,}')),
@@ -217,7 +218,7 @@ def scan_index(root, rows, shapes, hits, unread):
                     unread.append(('the staged files', 'git cleanup did not finish; its process may still be running'))
 
 
-def scan(root=ROOT, shapes=SHAPES, skip=SKIP):
+def scan(root=ROOT, shapes=SHAPES, skip=SKIP, include_index=True):
     """(hits, unread): hits are (relative path, what) for every name, link text or file whose contents hold one of
     the shapes, in the working tree and in what git has staged; unread are (relative path, why) for anything that could
     not be examined, which counts as not clean."""
@@ -276,7 +277,7 @@ def scan(root=ROOT, shapes=SHAPES, skip=SKIP):
             if fd >= 0:
                 os.close(fd)
 
-    index = git_index(root)
+    index = git_index(root) if include_index else None
     if isinstance(index, str):
         unread.append(('the staged files', index))
         index = []
@@ -293,11 +294,20 @@ def scan(root=ROOT, shapes=SHAPES, skip=SKIP):
 
 
 
-def run(root=ROOT):
+def run(root=ROOT, export=False):
     """The pre-commit check: (hits, unread, icon_paths). The logo-name rule reads its own index inventory; if that read
-    fails, it is reported as unread rather than clean. Outside a git checkout nothing is staged, so no logo is listed."""
-    hits, unread = scan(root)
-    index = git_index(root)
+    fails, it is reported as unread rather than clean. Outside a git checkout nothing is staged, so no logo is listed.
+    export=True scans only plain exported files, never an index found in a parent checkout."""
+    if export:
+        # A review export is plain files, even inside another checkout. Never let
+        # Git discover a parent repository and scan its unrelated index.
+        try:
+            if not stat.S_ISDIR(os.lstat(root).st_mode):
+                raise ValueError
+        except (OSError, ValueError):
+            return [], [('the export', 'not a readable plain directory')], []
+    hits, unread = scan(root, include_index=not export)
+    index = [] if export else git_index(root)
     if isinstance(index, str):
         unread.append(('the staged files (logo-name check)', index))
         index = []
@@ -305,7 +315,14 @@ def run(root=ROOT):
 
 
 if __name__ == '__main__':
-    hits, unread, icon_paths = run(sys.argv[1] if len(sys.argv) > 1 else ROOT)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('project', nargs='?', help='Project tree to scan (including its index)')
+    parser.add_argument('--root', help='Scan only this plain review export, without consulting Git')
+    args = parser.parse_args()
+    if args.root is not None and args.project is not None:
+        parser.error('use either a project argument or --root')
+    hits, unread, icon_paths = run(args.root if args.root is not None else args.project or ROOT,
+                                  export=args.root is not None)
     for path in icon_paths:
         print('LOGO    %s  is an image named for an AI company or app; no logo may be in the project (keep your own icons outside it)' % redact(path))
     for path, what in hits:
