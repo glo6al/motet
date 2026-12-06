@@ -14,6 +14,8 @@ _RECORD = re.compile(r'([gco])([1-9][0-9]*)\.json\Z')
 _UNAVAILABLE = 'The change record could not be verified.'
 _MEMBERSHIP = 'File membership unavailable; this change may or may not include the selected file.'
 _UNFINISHED = 'An unfinished change by Motet was left out.'
+_SAVED = 'Saved; it finishes at the next start.'
+_CHANGES_NOTICE = 'Motet change history is unavailable; per-file versions are still shown.'
 
 
 def _names(folder):
@@ -36,7 +38,8 @@ def _exists(parent, name):
         return False
 
 
-def _change_rows(view, name=None):
+def _change_rows(view, name=None, release_root=None):
+    view.checkpoint
     with changes.folder(view) as folder:
         if folder is None:
             return []
@@ -67,6 +70,16 @@ def _change_rows(view, name=None):
                     if _exists(view.manifests, 'm%d.json' % generation):
                         changes.verify_change(view, generation)
                     status, reason = 'unfinished', _UNFINISHED
+                    if view.checkpoint_value is not None and view.checkpoint_value['generation'] == generation:
+                        if view.checkpoint_value['manifest_sha256'] != record['manifest_sha256']:
+                            raise history.SelfError('The saved checkpoint does not match its change.')
+                        _, manifest_sha, _, _, _, _ = officer_self._candidate(view, generation, release_root)
+                        if manifest_sha != record['manifest_sha256']:
+                            raise history.SelfError('The saved checkpoint does not match its change.')
+                        orphans = set(changes.orphan_numbers(view))
+                        if any(number > generation and number not in orphans for number in view.numbers):
+                            raise history.SelfError('A newer ordinary manifest prevents finishing the saved change.')
+                        status, reason = 'saved', _SAVED
                 files = sorted(record['files'])
                 if name is not None and name not in files:
                     continue
@@ -80,12 +93,16 @@ def _change_rows(view, name=None):
 def list_history(*, home=None, name=None):
     name = history.check_name(name) if name is not None else None
     versions = history.list_history(home=home, name=name)
+    records, notice, has_changes = [], '', False
     try:
         with history.ActivationView(home) as view:
             records = _change_rows(view, name)
-    except (OSError, ValueError, TypeError, UnicodeError):
-        raise history.SelfError('The self-change history could not be read safely.') from None
-    return {'versions': versions, 'changes': records}
+            with changes.folder(view) as folder:
+                has_changes = folder is not None and any(
+                    re.fullmatch(r'[gc][1-9][0-9]*\.json', entry) for entry in _names(folder))
+    except (OSError, history.SelfError, ValueError, TypeError, UnicodeError):
+        notice, has_changes = _CHANGES_NOTICE, True
+    return {'versions': versions, 'changes': records, 'changes_notice': notice, 'has_changes': has_changes}
 
 
 def _working_digest(root, name):
@@ -111,26 +128,28 @@ def _working_digest(root, name):
 
 def _sync_folders(view):
     if view.history is None or not _exists(view.history, 'sync'):
-        return []
+        return [], []
     with view.history.folder('sync', private=True, listing=True) as folder:
-        result = []
+        result, ignored = [], []
         for name in _names(folder):
-            if not _SYNC.fullmatch(name):
-                raise history.SelfError('An unrecognized sync entry could not be inspected safely.')
             info = folder.child_stat(name)
             if getattr(info, 'st_file_attributes', 0) & 0x400:
                 raise history.SelfError('An unsafe sync entry could not be inspected safely.')
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise history.SelfError('An unsafe sync entry could not be inspected safely.')
+            if not _SYNC.fullmatch(name):
+                # Finder metadata and manually named copies have no authority.
+                # Inspect only their no-follow type; never open or descend.
+                ignored.append({'name': '.history/sync/' + name,
+                                'reason': 'Not a numbered sync folder; left untouched.'})
+                continue
             if stat.S_ISREG(info.st_mode):
-                # The export allocator also treats a private occupied file as
-                # reserved. Check its opened identity/type without reading it.
                 descriptor = folder.open(name, private=True, single_link=True)
                 os.close(descriptor)
-            elif stat.S_ISDIR(info.st_mode):
+            else:
                 with folder.folder(name, private=True):
                     result.append('.history/sync/' + name)
-            else:
-                raise history.SelfError('An unsafe sync entry could not be inspected safely.')
-        return result
+        return result, ignored
 
 
 def _active_texts(view, release_root):
@@ -153,7 +172,7 @@ def _active_texts(view, release_root):
 
 def check(*, home=None, release_root=None):
     result = officer_self.check(home=home, release_root=release_root)
-    result.update(working_differences=[], sync_folders=[], unfinished_changes=[], highest_number=None)
+    result.update(working_differences=[], sync_folders=[], sync_ignored=[], unfinished_changes=[], highest_number=None, has_changes=False)
     try:
         with history.ActivationView(home) as view:
             view.refresh_checkpoint()
@@ -166,13 +185,17 @@ def check(*, home=None, release_root=None):
             try:
                 result['highest_number'] = changes.highest_number(view)
             except (OSError, history.SelfError, ValueError, TypeError, UnicodeError):
-                result.update(disk_state='suspended',
+                result.update(disk_state='suspended', has_changes=True,
                               reason='The highest reserved generation could not be inspected safely.')
                 return result
-            result['sync_folders'] = _sync_folders(view)
+            result['sync_folders'], result['sync_ignored'] = _sync_folders(view)
+            rows = _change_rows(view, release_root=release_root)
+            result['has_changes'] = bool(rows)
             result['unfinished_changes'] = [
                 {'generation': row['generation'], 'reason': row['reason']}
-                for row in _change_rows(view) if row['status'] != 'committed']
+                for row in rows if row['status'] != 'committed']
+            if any(row['status'] == 'saved' for row in rows):
+                result['reason'] = (result['reason'] + ' ' if result['reason'] else '') + _SAVED
             if result['disk_state'] == 'active':
                 try:
                     texts = _active_texts(view, release_root)

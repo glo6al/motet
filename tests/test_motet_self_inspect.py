@@ -85,7 +85,7 @@ class InspectTests(unittest.TestCase):
             matching = inspect_self.list_history(home=str(case.home), name='SOUL.md')['changes']
             self.assertEqual(matching[0]['files'], ['SOUL.md'])
 
-    def test_saved_change_without_marker_is_unfinished_and_never_mints_a_commit(self):
+    def test_saved_current_change_without_marker_finishes_at_next_start_without_readonly_commit(self):
         with fictional_home() as case:
             case.install()
             self.change(case)
@@ -95,20 +95,149 @@ class InspectTests(unittest.TestCase):
             with no_writes():
                 row = inspect_self.list_history(home=str(case.home))['changes'][0]
                 report = self.check(case)
-            self.assertEqual((row['generation'], row['status'], row['kind']), (2, 'unfinished', 'change'))
-            self.assertEqual(report['unfinished_changes'][0]['generation'], 2)
+            self.assertEqual((row['generation'], row['status'], row['kind']), (2, 'saved', 'change'))
+            self.assertEqual(row['reason'], 'Saved; it finishes at the next start.')
+            self.assertEqual(report['unfinished_changes'], [{'generation': 2, 'reason': row['reason']}])
+            self.assertEqual(report['disk_state'], 'active')
+            self.assertIn(row['reason'], report['reason'])
+            self.assertTrue(officer_self.check(home=str(case.home), release_root=str(case.release))['manifests'][1]['valid'])
             self.assertFalse(marker.exists())
             self.assertEqual(case.tree(), before)
 
+    def test_saved_next_start_label_distinguishes_ordinary_higher_manifest_from_server_orphan(self):
+        for higher in ('ordinary', 'server'):
+            with self.subTest(higher=higher), fictional_home() as case:
+                case.install()
+                _, runtime = self.change(case)
+                if higher == 'ordinary':
+                    replace = storage.replace_child
+                    def fail_checkpoint(*args):
+                        if args[-1] == writer.CHECKPOINT:
+                            raise OSError('Fictional interrupted CLI checkpoint.')
+                        return replace(*args)
+                    with patch.object(storage, 'replace_child', side_effect=fail_checkpoint), self.assertRaises(history.SelfError):
+                        case.confirm(case.plan('activate', {'changes': {'RULES.md': 1}}))
+                else:
+                    publish = writer._publish
+                    def fail_manifest(parent, name, *args, **kwargs):
+                        result = publish(parent, name, *args, **kwargs)
+                        if name == 'm3.json':
+                            raise history.SelfError('Fictional interrupted server save.')
+                        return result
+                    text = runtime.snapshot.texts['IDENTITY.md'] + "\n## Motet's own notes\n- I am curious.\n"
+                    helper = change_fixtures.ChangeTests('runTest')
+                    with patch.object(writer, '_publish', side_effect=fail_manifest), self.assertRaises(history.SelfError):
+                        helper.change(case, runtime, {'IDENTITY.md': text}, op_id='fictional-orphan-operation')
+                self.assertTrue(case.manifest(3).exists())
+                self.assertEqual(case.activation()['generation'], 2)
+                (case.root / '.history/changes/c2.json').unlink()
+                before = case.tree()
+                with no_writes():
+                    report = self.check(case)
+                    rows = inspect_self.list_history(home=str(case.home))['changes']
+                current = next(row for row in rows if row['generation'] == 2)
+                if higher == 'ordinary':
+                    self.assertEqual(report['disk_state'], 'suspended')
+                    self.assertIn('newer', report['reason'].lower())
+                    self.assertEqual(current['status'], 'unavailable')
+                    self.assertNotIn('Saved; it finishes', json.dumps(report))
+                else:
+                    self.assertEqual(report['disk_state'], 'active')
+                    self.assertEqual(current['status'], 'saved')
+                    self.assertEqual(current['reason'], 'Saved; it finishes at the next start.')
+                    self.assertEqual(next(row['status'] for row in rows if row['generation'] == 3), 'unfinished')
+                self.assertEqual(case.tree(), before)
+                self.assertFalse((case.root / '.history/changes/c2.json').exists())
+
+    def test_present_malformed_marker_is_not_forgiven_as_saved_pending(self):
+        for raw in (b'null', b'{}', b'{damaged marker'):
+            with self.subTest(raw=raw), fictional_home() as case:
+                case.install()
+                self.change(case)
+                marker = case.root / '.history/changes/c2.json'
+                marker.write_bytes(raw)
+                before = case.tree()
+                with no_writes():
+                    report = self.check(case)
+                    rows = inspect_self.list_history(home=str(case.home))['changes']
+                self.assertEqual(report['disk_state'], 'suspended')
+                self.assertEqual(rows[0]['status'], 'unavailable')
+                self.assertNotIn('Saved; it finishes', json.dumps(report))
+                self.assertEqual(case.tree(), before)
+
+    def test_current_change_or_checkpoint_digest_mismatch_never_claims_saved_pending(self):
+        for damaged in ('change', 'checkpoint'):
+            with self.subTest(damaged=damaged), fictional_home() as case:
+                case.install()
+                self.change(case)
+                (case.root / '.history/changes/c2.json').unlink()
+                path = (case.root / '.history/changes/g2.json' if damaged == 'change'
+                        else case.live / writer.CHECKPOINT)
+                value = json.loads(path.read_bytes())
+                value['manifest_sha256'] = '0' * 64
+                path.write_bytes(history.canonical(value) + b'\n')
+                with no_writes():
+                    report = self.check(case)
+                    row = inspect_self.list_history(home=str(case.home))['changes'][0]
+                self.assertEqual(report['disk_state'], 'suspended')
+                self.assertEqual(row['status'], 'unavailable')
+                self.assertNotIn('Saved; it finishes', row['reason'])
+
+    def test_version_history_survives_unavailable_change_metadata_with_fixed_notice(self):
+        with fictional_home() as case:
+            case.install()
+            self.private(case.root / '.history/changes/fictional-stray-file', b'Fictional private diagnostic text')
+            before = case.tree()
+            with no_writes():
+                result = inspect_self.list_history(home=str(case.home))
+            self.assertEqual(result['versions'], history.list_history(home=str(case.home)))
+            self.assertEqual(result['changes'], [])
+            self.assertTrue(result['has_changes'])
+            self.assertEqual(result['changes_notice'], 'Motet change history is unavailable; per-file versions are still shown.')
+            self.assertNotIn('Fictional private diagnostic text', json.dumps(result))
+            self.assertEqual(case.tree(), before)
+
+    def test_one_b_only_history_and_check_expose_no_server_change_activity(self):
+        with fictional_home() as case:
+            case.install()
+            (case.root / '.history/changes/o1.json').unlink()
+            (case.root / '.history/changes').rmdir()
+            with no_writes():
+                result = inspect_self.list_history(home=str(case.home))
+                report = self.check(case)
+            self.assertFalse(result['has_changes'])
+            self.assertEqual(result['changes_notice'], '')
+            self.assertFalse(report['has_changes'])
+            self.assertEqual(report['sync_ignored'], [])
+
     def test_g_saved_before_manifest_is_unfinished_metadata_not_an_invented_commit(self):
+        with fictional_home() as case:
+            case.install()
+            checkpoint = (case.live / writer.CHECKPOINT).read_bytes()
+            self.change(case)
+            (case.root / '.history/changes/c2.json').unlink()
+            case.manifest(2).unlink()
+            # A crash before m2 publication also precedes the checkpoint update.
+            (case.live / writer.CHECKPOINT).write_bytes(checkpoint)
+            row = inspect_self.list_history(home=str(case.home))['changes'][0]
+            self.assertEqual(row['status'], 'unfinished')
+            self.assertEqual(row['files'], ['SOUL.md'])
+
+    def test_checkpoint_naming_missing_manifest_is_unavailable_not_saved(self):
         with fictional_home() as case:
             case.install()
             self.change(case)
             (case.root / '.history/changes/c2.json').unlink()
             case.manifest(2).unlink()
-            row = inspect_self.list_history(home=str(case.home))['changes'][0]
-            self.assertEqual(row['status'], 'unfinished')
-            self.assertEqual(row['files'], ['SOUL.md'])
+            before = case.tree()
+            with no_writes():
+                row = inspect_self.list_history(home=str(case.home))['changes'][0]
+                report = self.check(case)
+            self.assertEqual(row['status'], 'unavailable')
+            self.assertNotIn('finishes at the next start', row['reason'])
+            self.assertEqual(report['disk_state'], 'suspended')
+            self.assertEqual(report['working_differences'], [])
+            self.assertEqual(case.tree(), before)
 
     def test_damaged_marker_and_orphan_marker_never_produce_committed_metadata(self):
         with fictional_home() as case:
@@ -196,6 +325,78 @@ class InspectTests(unittest.TestCase):
             self.assertEqual(report['sync_folders'], ['.history/sync/1', '.history/sync/1-10', '.history/sync/1-2'])
             self.assertEqual(case.tree(), before)
             self.assertNotIn('Fictional completed export', json.dumps(report))
+
+    def test_finder_and_copied_folder_names_are_reported_without_open_or_content_reads(self):
+        with fictional_home() as case:
+            case.install()
+            sync = case.root / '.history/sync'
+            storage.make_private_folder(str(sync))
+            unknown_file, unknown_folder = sync / '.DS_Store', sync / '2 copy'
+            self.private(unknown_file, b'Fictional Finder metadata stays private.')
+            storage.make_private_folder(str(unknown_folder))
+            self.private(unknown_folder / 'fictional-owner-copy', b'Fictional owner contents stay private.')
+            if os.name != 'nt':
+                unknown_file.chmod(0o644)          # Real Finder metadata need not be private.
+                unknown_folder.chmod(0o755)
+            storage.make_private_folder(str(sync / '2'))
+            identity, read = unknown_file.stat(), os.read
+            open_file, open_folder = storage.NoLinkFolder.open, storage.NoLinkFolder.folder
+            def no_unknown_open(parent, name, *args, **kwargs):
+                if Path(parent.path) == sync and name in ('.DS_Store', '2 copy'):
+                    self.fail('Ignored sync entries must not be opened')
+                return open_file(parent, name, *args, **kwargs)
+            def no_unknown_folder(parent, name, *args, **kwargs):
+                if Path(parent.path) == sync and name in ('.DS_Store', '2 copy'):
+                    self.fail('Ignored sync directories must not be opened or descended')
+                return open_folder(parent, name, *args, **kwargs)
+            def no_unknown_contents(descriptor, size):
+                current = os.fstat(descriptor)
+                self.assertNotEqual((current.st_dev, current.st_ino), (identity.st_dev, identity.st_ino))
+                return read(descriptor, size)
+            before = case.tree()
+            with no_writes(), patch.object(os, 'read', side_effect=no_unknown_contents), \
+                    patch.object(storage.NoLinkFolder, 'open', no_unknown_open), \
+                    patch.object(storage.NoLinkFolder, 'folder', no_unknown_folder):
+                report = self.check(case)
+            self.assertEqual(report['disk_state'], 'active')
+            self.assertEqual(report['sync_folders'], ['.history/sync/2'])
+            self.assertEqual(report['sync_ignored'], [
+                {'name': '.history/sync/.DS_Store', 'reason': 'Not a numbered sync folder; left untouched.'},
+                {'name': '.history/sync/2 copy', 'reason': 'Not a numbered sync folder; left untouched.'}])
+            self.assertEqual(case.tree(), before)
+            self.assertNotIn('Fictional Finder metadata', json.dumps(report))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions; Windows checks known entries by ACL')
+    def test_known_numbered_sync_entries_still_require_private_permissions(self):
+        for kind in ('file', 'folder'):
+            with self.subTest(kind=kind), fictional_home() as case:
+                case.install()
+                sync = case.root / '.history/sync'
+                storage.make_private_folder(str(sync))
+                known = sync / '2'
+                if kind == 'file':
+                    self.private(known, b'Fictional numbered owner file.')
+                    known.chmod(0o644)
+                else:
+                    storage.make_private_folder(str(known))
+                    known.chmod(0o755)
+                with no_writes(), self.assertRaises(history.SelfError):
+                    self.check(case)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX link and FIFO creation fixture')
+    def test_unknown_sync_names_still_refuse_links_and_special_files(self):
+        for kind in ('link', 'fifo'):
+            with self.subTest(kind=kind), fictional_home() as case:
+                case.install()
+                sync = case.root / '.history/sync'
+                storage.make_private_folder(str(sync))
+                path = sync / '.DS_Store'
+                if kind == 'link':
+                    path.symlink_to(case.directory, target_is_directory=True)
+                else:
+                    os.mkfifo(path, mode=0o600)
+                with no_writes(), self.assertRaises(history.SelfError):
+                    self.check(case)
 
     def test_private_numbered_occupied_file_is_reserved_but_not_listed_or_read(self):
         with fictional_home() as case:

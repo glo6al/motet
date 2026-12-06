@@ -112,8 +112,15 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _preview(plan, *, home=None):
+def _preview(plan, *, home=None, release_root=None):
     data = plan.to_dict()
+    one_c = True
+    try:
+        inspection = motet_self_inspect.check(home=home, release_root=release_root)
+        one_c = (inspection.get('has_changes', False)
+                 or data['highest_number'] > (inspection['highest_manifest'] or 0))
+    except (OSError, history.SelfError, ValueError, TypeError):
+        pass  # The general number label remains true when inspection is unavailable.
     committed = set()
     if data['operation'] == 'activate':
         try:
@@ -131,7 +138,7 @@ def _preview(plan, *, home=None):
                             == view.checkpoint_value['manifest_sha256']):
                         roster = {item['name']: item['sha256'] for item in manifest['roster']}
                         committed = {(item['name'], item['sha256'], generation) for item in data['roster']
-                                     if roster.get(item['name']) == item['sha256']}
+                                     if item['name'] in record['files'] and roster.get(item['name']) == item['sha256']}
                     view.refresh_checkpoint()
                     if view.checkpoint['kind'] != 'file' or view.checkpoint['sha256'] != expected['sha256']:
                         committed.clear()
@@ -141,7 +148,7 @@ def _preview(plan, *, home=None):
     print('Plan ID: ' + data['id'])
     print('Arguments: ' + _json(data['args']))
     print('Base checkpoint: ' + _json(data['base_checkpoint']))
-    print('Highest number: ' + str(data['highest_number']))
+    print(('Highest number: ' if one_c else 'Highest manifest: ') + str(data['highest_number']))
     print('BUILT.md SHA-256: ' + data['built_sha256'])
     print('Roster:')
     for item in data['roster']:
@@ -164,8 +171,6 @@ def _preview(plan, *, home=None):
     print(json.dumps(data['validation'], ensure_ascii=False, sort_keys=True, indent=2))
     for note in data['notes']:
         print(note)
-    if data['operation'] == 'install':
-        print('Active Motet changes block refresh; use Undo before refreshing. Your own edits are also preserved.')
     if data['refusals']:
         for refusal in data['refusals']:
             print(refusal, file=sys.stderr)
@@ -226,16 +231,17 @@ def _show(name, version, *, home):
     output.flush()
 
 
-def _sync_preview(plan):
+def _sync_preview(plan, *, home=None):
     data = plan.to_dict()
     print('Preview: sync')
-    print('Plan ID: ' + data['id'])
     print('Active self generation: ' + str(data['generation']))
     print('Manifest SHA-256: ' + data['manifest_sha256'])
-    print('Unused copy folder: ' + data['folder'])
-    print('Differing working copies:')
     if not data['files']:
-        print('  None.')
+        print('Nothing to copy. Your working files already match the active text.')
+        return 0
+    print('Plan ID: ' + data['id'])
+    print('Unused copy folder: ' + os.path.abspath(os.path.join(history.self_folder(home), data['folder'])))
+    print('Differing working copies:')
     for item in data['files']:
         print('  %s  active: %s  working: %s' % (item['name'], item['sha256'], item['working']))
     print('Your working files will be left untouched.')
@@ -253,9 +259,7 @@ def _sync_result(result):
         print('  None.')
     print('Your working files were left untouched.')
     print('Read these copies and copy over only what you choose. Then run scan to record your edits.')
-    if not data['durable']:
-        print("The disk did not confirm the copies. Preview sync again before repeating it.")
-    return 0 if data['durable'] else 3
+    return 0
 
 
 def _history(data):
@@ -263,9 +267,10 @@ def _history(data):
         print(name)
         for row in rows:
             print('  v%-5d %s  %-5s  %s' % (row['version'], row['at'], row['author'], row['reason']))
-    print('Motet changes:')
-    if not data['changes']:
-        print('  None.')
+    if data['changes'] or data.get('has_changes') or data.get('changes_notice'):
+        print('Motet changes:')
+    if data.get('changes_notice'):
+        print('  ' + data['changes_notice'])
     for row in data['changes']:
         label = 'Generation %d' % row['generation']
         if row['status'] != 'unavailable':
@@ -283,7 +288,9 @@ def _check(*, home, release_root):
         print(data['reason'])
     print('Checkpoint: ' + _json(data['checkpoint']))
     print('Highest manifest: ' + str(data['highest_manifest']))
-    print('Highest number: ' + str(data['highest_number']))
+    if (data.get('has_changes') or data['highest_number'] is None
+            or data['highest_number'] > (data['highest_manifest'] or 0)):
+        print('Highest number: ' + str(data['highest_number']))
     for item in data['manifests']:
         print('Manifest %d: %s' % (item['generation'], 'valid' if item['valid'] else 'unavailable'))
         print('  SHA-256: ' + str(item['manifest_sha256']))
@@ -302,6 +309,13 @@ def _check(*, home, release_root):
         print('  ' + folder)
     if not data['sync_folders']:
         print('  None.')
+    if data.get('sync_ignored'):
+        print('Other sync entries left untouched:')
+        for row in data['sync_ignored']:
+            name = row['name']
+            if not all(character.isprintable() for character in name):
+                name = json.dumps(name, ensure_ascii=True)
+            print('  %s: %s' % (name, row['reason']))
     print('Unfinished saves:')
     for row in data['unfinished_changes']:
         print('  Generation %d: %s' % (row['generation'], row['reason']))
@@ -329,13 +343,17 @@ def main(argv=None, *, home=None, release_root=None):
     try:
         if args.command in ('install', 'activate', 'repair'):
             if args.confirm is None:
-                return _preview(motet_self.preview(args.command, operation_args, home=home, release_root=release_root), home=home)
+                return _preview(motet_self.preview(args.command, operation_args, home=home, release_root=release_root),
+                                home=home, release_root=release_root)
             return _result(motet_self.confirm(args.command, operation_args, args.confirm,
                                               home=home, release_root=release_root),
                            home=home, release_root=release_root)
         if args.command == 'sync':
-            if args.confirm is None:
-                return _sync_preview(motet_self.sync_preview(home=home, release_root=release_root))
+            plan = motet_self.sync_preview(home=home, release_root=release_root)
+            if args.confirm is not None and not plan.files and args.confirm != plan.id:
+                raise history.SelfError('The sync preview changed; preview sync again before confirming.')
+            if args.confirm is None or not plan.files:
+                return _sync_preview(plan, home=home)
             return _sync_result(motet_self.sync_confirm(args.confirm, home=home, release_root=release_root))
         if args.command == 'scan':
             for name, status in motet_self.scan(home=home):

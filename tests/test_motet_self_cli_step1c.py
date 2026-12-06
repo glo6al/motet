@@ -1,6 +1,7 @@
 """Sync and inspection CLI behavior in fictional private homes only."""
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -61,7 +62,7 @@ class Step1cCliTests(unittest.TestCase):
         text = output.getvalue()
         self.assertIn('Preview: sync', text)
         self.assertIn('Plan ID: ' + plan.id, text)
-        self.assertIn('Unused copy folder: ' + plan.folder, text)
+        self.assertIn('Unused copy folder: ' + str(self.root / plan.folder), text)
         for item in plan.files:
             self.assertIn(item['name'], text)
             self.assertIn(item['sha256'], text)
@@ -173,6 +174,10 @@ class Step1cCliTests(unittest.TestCase):
         code, output, error = self.invoke(['activate', 'RULES.md=1'])
         self.assertEqual((code, error), (0, ''))
         self.assertIn('generation 2 (Motet)', output.getvalue())
+        self.assertEqual(output.getvalue().count('generation 2 (Motet)'), 1)
+        identity_line = next(line for line in output.getvalue().splitlines() if line.strip().startswith('IDENTITY.md  '))
+        self.assertIn('manifest 2', identity_line)
+        self.assertNotIn('(Motet)', identity_line)
         self.assertIn('Highest number: 2', output.getvalue())
         self.assertIn('version 1', output.getvalue())
         self.assertIn(plan.id, output.getvalue())
@@ -187,9 +192,107 @@ class Step1cCliTests(unittest.TestCase):
         before = self.tree()
         code, output, error = self.invoke(['install', '--from', str(self.source)])
         self.assertEqual(code, 1)
-        self.assertIn('Active Motet changes block refresh', output.getvalue())
-        self.assertIn('Undo before refreshing', output.getvalue())
-        self.assertIn('SOUL.md holds an owner edit', error)
+        self.assertNotIn('Active Motet changes block refresh', output.getvalue())
+        self.assertEqual(error, 'SOUL.md holds a change Motet made; Undo it or activate a version before refreshing.\n')
+        self.assertEqual(self.tree(), before)
+
+    def test_empty_sync_never_offers_confirmation_or_routes_a_writer_and_stale_id_still_refuses(self):
+        self.install()
+        plan = self.sync_plan()
+        self.assertEqual(plan.files, [])
+        before = self.tree()
+        with patch.object(writer, 'sync_confirm', side_effect=AssertionError('Empty sync must not confirm')), \
+                patch.object(writer, '_writer', side_effect=AssertionError('Empty sync must not take writer locks')):
+            for args in (['sync'], ['sync', '--confirm', plan.id]):
+                with self.subTest(args=args):
+                    code, output, error = self.invoke(args)
+                    self.assertEqual((code, error), (0, ''))
+                    self.assertIn('Nothing to copy.', output.getvalue())
+                    self.assertNotIn('--confirm', output.getvalue())
+                    self.assertNotIn('Plan ID:', output.getvalue())
+            code, output, error = self.invoke(['sync', '--confirm', 'f' * 64])
+        self.assertEqual(code, 1)
+        self.assertIn('preview sync again', error)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.root / '.history/sync').exists())
+
+    def test_one_b_only_home_keeps_highest_manifest_and_has_no_empty_motet_history_section(self):
+        code, output, error = self.invoke(['install', '--from', str(self.source)])
+        self.assertEqual((code, error), (0, ''))
+        self.assertIn('Highest manifest: 0', output.getvalue())
+        self.assertNotIn('Highest number:', output.getvalue())
+        self.assertNotIn('Active Motet changes block refresh', output.getvalue())
+        self.install()
+        code, output, error = self.invoke(['history'])
+        self.assertEqual((code, error), (0, ''))
+        self.assertIn('v1', output.getvalue())
+        self.assertNotIn('Motet changes:', output.getvalue())
+        code, output, error = self.invoke(['check'])
+        self.assertEqual((code, error), (0, ''))
+        self.assertIn('Highest manifest: 1', output.getvalue())
+        self.assertNotIn('Highest number:', output.getvalue())
+
+    def test_reserved_only_high_water_uses_highest_number_without_inventing_motet_change(self):
+        self.install()
+        descriptor = storage.create_private_file(str(self.root / '.history/changes/o7.json'))
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(b'{}')
+        before = self.tree()
+        for args in (['activate', 'RULES.md=1'], ['check']):
+            with self.subTest(args=args):
+                code, output, error = self.invoke(args)
+                self.assertEqual((code, error), (0, ''))
+                self.assertIn('Highest number: 7', output.getvalue())
+                self.assertNotIn('generation 7 (Motet)', output.getvalue())
+        self.assertEqual(self.tree(), before)
+
+    def test_owner_versions_remain_visible_when_change_metadata_cannot_be_listed(self):
+        self.install()
+        descriptor = storage.create_private_file(str(self.root / '.history/changes/fictional-unknown-entry'))
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(b'Fictional unknown change entry.\n')
+        before = self.tree()
+        code, output, error = self.invoke(['history', 'SOUL.md'])
+        self.assertEqual((code, error), (0, ''))
+        self.assertIn('SOUL.md', output.getvalue())
+        self.assertIn('v1', output.getvalue())
+        self.assertIn('Motet changes:', output.getvalue())
+        self.assertIn('unavailable', output.getvalue().lower())
+        self.assertEqual(self.tree(), before)
+
+    def test_ignored_sync_entries_are_reported_without_failing_check_or_emitting_raw_controls(self):
+        self.install()
+        sync = self.root / '.history/sync'
+        storage.make_private_folder(str(sync))
+        storage.make_private_folder(str(sync / '2 copy'))
+        names = ['.DS_Store'] + (['odd\nname'] if os.name != 'nt' else [])
+        for name in names:
+            descriptor = storage.create_private_file(str(sync / name))
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(b'Fictional unknown export entry.\n')
+        before = self.tree()
+        code, output, error = self.invoke(['check'])
+        self.assertEqual((code, error), (0, ''))
+        self.assertIn('Other sync entries left untouched:', output.getvalue())
+        self.assertIn('.DS_Store', output.getvalue())
+        self.assertIn('2 copy', output.getvalue())
+        if os.name != 'nt':
+            self.assertIn('odd\\nname', output.getvalue())
+            self.assertNotIn('odd\nname', output.getvalue())
+        self.assertEqual(self.tree(), before)
+
+    def test_saved_unconfirmed_change_is_reported_for_next_start_without_recovery(self):
+        self.install()
+        self.change()
+        (self.root / '.history/changes/c2.json').unlink()
+        before = self.tree()
+        for args in (['history'], ['check']):
+            with self.subTest(args=args), patch.object(writer, '_writer', side_effect=AssertionError('Inspection recovered')):
+                code, output, error = self.invoke(args)
+                self.assertEqual((code, error), (0, ''))
+                self.assertIn('Saved; it finishes at the next start.', output.getvalue())
+                self.assertNotIn('left out', output.getvalue())
+                self.assertNotIn('suspended', output.getvalue())
         self.assertEqual(self.tree(), before)
 
     def test_replaced_current_manifest_cannot_borrow_historical_committed_author_label(self):

@@ -1,5 +1,6 @@
 """Self suggestion admission and recovery use fictional private SQLite state."""
 import ast
+import ctypes
 import os
 import sqlite3
 from pathlib import Path
@@ -531,6 +532,72 @@ class StoreTests(unittest.TestCase):
                 self.assertFalse({'motet_self', 'server', 'engines'} & {item.name for item in node.names})
             elif isinstance(node, ast.ImportFrom):
                 self.assertNotIn(node.module, ('motet_self', 'server', 'engines'))
+
+
+class WindowsPathLikeBoundaryTests(unittest.TestCase):
+    def boundary(self):
+        calls = []
+        signature = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32,
+                                     ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                     ctypes.c_uint32, ctypes.c_void_p)
+
+        def create(path, access, share, security, disposition, flags, template):
+            calls.append((path, access, share, security, disposition, flags, template))
+            return 91
+
+        # A typed ctypes boundary reproduces CreateFileW's rejection of Path
+        # without invoking Windows APIs or opening any real file.
+        kernel = SimpleNamespace(CreateFileW=signature(create))
+        return (None, kernel, SimpleNamespace(HANDLE=ctypes.c_void_p)), calls
+
+    def test_pathlike_values_reach_createfile_as_text_with_all_privacy_checks_intact(self):
+        class BytesPath:
+            def __fspath__(self):
+                return os.fsencode('fictional-private-state/fictional-self.sqlite3')
+
+        for value in (Path('fictional-private-state') / 'fictional-self.sqlite3', BytesPath(),
+                      'fictional-private-state/fictional-\u0394.sqlite3'):
+            with self.subTest(path_type=type(value).__name__):
+                api, calls = self.boundary()
+                with patch.object(private_storage, 'WIN', True), \
+                        patch.object(private_storage, '_win_api', return_value=api), \
+                        patch.object(private_storage, '_win_check_handle') as checked, \
+                        patch.object(private_storage, '_win_close') as closed:
+                    private_storage.check_private(value, single_link=True)
+                self.assertEqual(calls, [(os.fsdecode(value),
+                    private_storage._READ_CONTROL | private_storage._FILE_READ_ATTRIBUTES,
+                    private_storage._SHARE_READ | private_storage._SHARE_WRITE | private_storage._SHARE_DELETE,
+                    None, private_storage._OPEN_EXISTING,
+                    private_storage._BACKUP_SEMANTICS | private_storage._OPEN_REPARSE_POINT, None)])
+                checked.assert_called_once_with(91, False, 'file', True)
+                closed.assert_called_once_with(91)
+
+    def test_pathlike_conversion_never_bypasses_refusal_or_handle_cleanup(self):
+        for reason in ('owner', 'access', 'links', 'link', 'not_regular'):
+            with self.subTest(reason=reason):
+                api, calls = self.boundary()
+                refusal = private_storage.PrivateStorageError('Fictional private-file refusal', reason)
+                with patch.object(private_storage, 'WIN', True), \
+                        patch.object(private_storage, '_win_api', return_value=api), \
+                        patch.object(private_storage, '_win_check_handle', side_effect=refusal) as checked, \
+                        patch.object(private_storage, '_win_close') as closed:
+                    with self.assertRaises(private_storage.PrivateStorageError) as caught:
+                        private_storage.check_private(Path('fictional-self.sqlite3'), single_link=True)
+                self.assertIs(caught.exception, refusal)
+                self.assertEqual(len(calls), 1)
+                checked.assert_called_once_with(91, False, 'file', True)
+                closed.assert_called_once_with(91)
+
+    def test_invalid_pathlike_fails_before_a_native_open(self):
+        class InvalidPath:
+            def __fspath__(self):
+                return 17
+
+        api, calls = self.boundary()
+        with patch.object(private_storage, '_win_api', return_value=api):
+            with self.assertRaises(TypeError):
+                private_storage._win_open(InvalidPath(), 0, 0, private_storage._OPEN_EXISTING, 0)
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

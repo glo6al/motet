@@ -91,7 +91,32 @@ def _candidate(view, generation, release_root=None):
     import motet_self_changes as changes
     manifest, manifest_sha, texts = read_manifest(view.manifests, view.sealed, generation)
     built = read_built(release_root)
-    owned = changes.read_ownership(view, generation, texts)
+    pending = None
+    # Read-only eligibility for a saved current server checkpoint: recovery
+    # may finish its marker, but this diagnostic never creates one.
+    view.checkpoint
+    if view.checkpoint_value == {'generation': generation, 'manifest_sha256': manifest_sha}:
+        with changes.folder(view) as folder:
+            if folder is not None:
+                try:
+                    folder.child_stat('c%d.json' % generation)
+                except FileNotFoundError:
+                    marker_absent = True
+                else:
+                    marker_absent = False
+                try:
+                    folder.child_stat('g%d.json' % generation)
+                except FileNotFoundError:
+                    change_present = False
+                else:
+                    change_present = True
+                if change_present:
+                    changes.verify_change(view, generation, committed=not marker_absent)
+                    if marker_absent:
+                        pending = generation
+                elif not marker_absent:
+                    raise SelfError('The current self-change record is missing or damaged; run repair.')
+    owned = changes.read_ownership(view, generation, texts, pending_generation=pending)
     snapshot = snapshot_from_verified(generation, manifest_sha, texts, built, owned=owned)
     return manifest, manifest_sha, texts, built, snapshot.validation, snapshot.bundle
 

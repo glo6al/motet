@@ -409,6 +409,7 @@ _EXISTS = (80, 183)            # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
 
 def _win_open(path, access, share, disposition, flags, sa=None):
     """A raw handle that does not follow a reparse point at the last name; raises OSError with winerror."""
+    path = os.fsdecode(path)  # CreateFileW needs text, unlike Python's PathLike-aware filesystem calls.
     kernel, w = _win_api()[1:3]
     handle = kernel.CreateFileW(path, access, share, ctypes.byref(sa) if sa is not None else None,
                                 disposition, flags | _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT, None)

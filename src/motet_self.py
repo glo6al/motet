@@ -304,6 +304,32 @@ def _base(view):
         return base_checkpoint, None, None
 
 
+def _is_committed_motet_text(view, name, digest):
+    """Attribute wording only to a verified change's own matching file text."""
+    try:
+        with change_records.folder(view) as place:
+            if place is None:
+                return False
+            numbers = []
+            with place.iter_names() as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > 10000:
+                        return False
+                    match = re.fullmatch(r'c([1-9][0-9]*)\.json', entry)
+                    if match is not None:
+                        numbers.append(int(match.group(1)))
+        for number in sorted(numbers, reverse=True):
+            try:
+                record = change_records.verify_change(view, number, committed=True, payload=False)
+                if record['files'].get(name, {}).get('to') == digest:
+                    return True
+            except (OSError, SelfError, ValueError, TypeError, UnicodeError):
+                continue  # Incomplete provenance never supplies an author label.
+    except (OSError, SelfError, ValueError, TypeError, UnicodeError):
+        pass
+    return False
+
+
 def _preview(operation, args, home, release_root):
     import officer_prompt
     catalog, built_raw, built = _read_release(release_root)
@@ -346,7 +372,10 @@ def _preview(operation, args, home, release_root):
                         if ((active is not None and active not in shipped)
                                 or (current != 'absent' and current not in shipped and current != active)
                                 or (latest is not None and latest not in shipped and latest != active)):
-                            refusals.append('%s holds an owner edit; the refresh stopped.' % name)
+                            if active is not None and active not in shipped and _is_committed_motet_text(view, name, active):
+                                refusals.append('%s holds a change Motet made; Undo it or activate a version before refreshing.' % name)
+                            else:
+                                refusals.append('%s holds an owner edit; the refresh stopped.' % name)
                 roster = [{'name': name, 'sha256': history.sha256(text), 'source': 'template'} for name, text in sorted(texts.items())]
         elif operation == 'activate':
             if not args['changes']: refusals.append('Name at least one file and recorded version.')
