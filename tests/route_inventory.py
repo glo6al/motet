@@ -18,7 +18,7 @@ VERBS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
 MODULES = ('server', 'attachments_http', 'new_chat_http', 'managed_claude_http', 'peer_admin',
            'native_observation', 'dictation_proxy', 'claude_mod', 'peer_bridge', 'peer_reply_delivery', 'peer_inbox')
 DISPATCH = {'do_GET', 'do_POST', 'do_PUT', 'history_http', 'engines_http', 'officer_models_http',
-            'engine_tool_http', 'attachments_http', 'dictation_http', 'handle_http', 'handle_shared_http', 'rpc'}
+            'engine_tool_http', 'officer_self_http', 'attachments_http', 'dictation_http', 'handle_http', 'handle_shared_http', 'rpc'}
 
 
 def stable_dump(node):
@@ -103,6 +103,8 @@ def owner_cases():
     add('server', 'POST', '/history/settings', '/history/delete')
     add('server', 'GET', '/officer/models', '/officer/model-selection', '/officer/engines')
     add('server', 'POST', '/officer/model', '/officer/engines/choice', '/officer/engines/retry')
+    add('server', 'GET', '/officer/self', '/officer/self/proposals')
+    add('server', 'POST', '/officer/self/proposal', '/officer/self/undo', '/officer/self/seen')
     for module in ('new_chat_http', 'managed_claude_http'):
         tree = ast.parse((ROOT / 'src' / (module + '.py')).read_text(encoding='utf-8'))
         for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'handle_http']:

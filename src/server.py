@@ -43,7 +43,7 @@ if __name__ == '__main__' and sys.argv[1:] == ['--version']:
 import glob, gzip, hashlib, hmac, http.client, json, math, mimetypes, os, secrets, select, shutil, socket, sqlite3, ssl, subprocess, threading, time, urllib.parse
 import uuid
 from socketserver import TCPServer
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 from datetime import datetime, timedelta, timezone
 from officer_policy import AUTOMATIC, RoutingSnapshot, load_policy
 from officer_instructions import BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM, load_instructions, load_skill, skill_menu
@@ -62,11 +62,18 @@ import antigravity
 import engines
 import officer_prompt
 import officer_self
+import officer_self_control
+import officer_self_staging
+from officer_self_store import Store as SelfStore, StoreError as SelfStoreError
+from motet_self_history import SelfError as SelfChangeError
 from officer_prompt import (OFFICER_TOOLS, OFFICER_LOAD_SKILL_TOOL, OFFICER_USAGE_TOOL,
                             OFFICER_ANTHROPIC_USAGE_TOOL, ANTHROPIC_REPORTING_SYSTEM, OFFICER_CONTEXT_SYSTEM)
 import antigravity_open
 
 SELF_SNAPSHOT = None
+SELF_SERVICE = None
+SELF_GATE = officer_self_control.PublicationGate()
+OFFICER_ROUTING_REVISION = 0
 LEGACY_CATALOG = None
 LEGACY_REASON = ''
 
@@ -600,7 +607,7 @@ def history_private(value):
                 value = value.replace(secret, '[private value omitted]')
         return value
     if isinstance(value, dict):
-        return {key: history_private(item) for key, item in value.items()}
+        return {key: history_private(item) for key, item in value.items() if not isinstance(key, str) or not key.startswith('_self_')}
     if isinstance(value, list):
         return [history_private(item) for item in value]
     return value
@@ -4199,37 +4206,164 @@ def engine_api_catalog():
     return [engines.model_row(r['id'], r['display_name'], r['efforts'], r['default_effort'], r.get('effort_labels')) for r in rows]
 
 
+
+def officer_current_self():
+    return SELF_SERVICE.snapshot if SELF_SERVICE is not None else SELF_SNAPSHOT
+
+
+def officer_selection():
+    """Caller holds engine then officer locks; provider stops are not selections."""
+    return (ENGINES.generation if ENGINES is not None else 0, OFFICER_ROUTING_REVISION)
+
+
+@contextmanager
+def officer_selection_context():
+    global OFFICER_ROUTING_REVISION
+    # Catalog holds its lock before entering this context.
+    with OFFICER_LOCK:
+        SELF_GATE.wait_idle()
+        yield
+        OFFICER_ROUTING_REVISION += 1
+
+
+def officer_answer_capture(request_id=None, reply=None):
+    with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
+        if SELF_SERVICE is not None:
+            with SELF_SERVICE.lock:
+                snapshot = SELF_SERVICE.snapshot
+                stage = SELF_SERVICE.stage(request_id or str(uuid.uuid4())) if snapshot.state == 'active' else None
+                return officer_self_control.AnswerCapture(officer_selection(), snapshot if snapshot.state == 'active' else None, stage, reply)
+        snapshot = SELF_SNAPSHOT
+        active = snapshot if getattr(snapshot, 'state', None) == 'active' else None
+        return officer_self_control.AnswerCapture(officer_selection(), active, None, reply)
+
+
+def officer_route_capture(request_id=None, reply=None):
+    with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
+        routing = officer_routing_snapshot()
+        return routing, officer_answer_capture(request_id, reply)
+
+
+def officer_publish_answer(out):
+    """The shared final boundary for fresh, manually resumed and automatic answers."""
+    out = dict(out)
+    capture = out.pop('_self_capture', None)
+    selection = out.pop('_self_selection', capture.selection if capture is not None else None)
+    begun = False
+    with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
+        if selection is not None and tuple(selection) != officer_selection():
+            return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
+        if out.get('receipt'):
+            publication = officer_publication(out['receipt'], out.get('text', ''))
+            if publication.get('answer'):
+                out.update(publication['answer'])
+            else:
+                out.update(verification=publication['status'], warnings=publication['warnings'],
+                           identity=publication.get('identity'), erasure_generation=publication.get('erasure_generation'))
+                out.pop('receipt', None); out['cites'] = []
+            out['publication'] = {key: value for key, value in publication.items() if key not in ('answer', '_check_failure')}
+        if out.get('receipt') and capture is not None and capture.stage is not None and SELF_SERVICE is not None:
+            SELF_GATE.begin()
+            begun = True
+    if begun:
+        try:
+            out.update(SELF_SERVICE.publish(capture.stage))
+        except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+            out['self_notice'] = 'The self change could not be confirmed. Your working copies were not changed; run motet_self.py check.'
+        finally:
+            SELF_GATE.end()
+    out.pop('_check_failure', None)
+    return out
+
+
+
+def officer_self_request_replay(request_id):
+    if SELF_SERVICE is None:
+        return None
+    try:
+        return SELF_SERVICE.replay_request(request_id)
+    except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+        # A storage refusal never grants self-write authority; old confirmed
+        # instructions and ordinary read-only answers remain usable.
+        with SELF_SERVICE.lock:
+            SELF_SERVICE.writable = False
+            SELF_SERVICE.notice = 'The self-change status is unavailable; run motet_self.py check.'
+        return None
+
+
+def officer_owner_self_result(result):
+    if isinstance(result.get('files'), dict):
+        return {'self_change': SELF_SERVICE.describe(result)}
+    return {'proposal': result}
+
+
+def officer_owner_self_action(action, data):
+    if SELF_SERVICE is None:
+        raise ValueError('Active self changes are unavailable.')
+    op_id = data['op_id']
+    replay = SELF_SERVICE.replay(op_id)
+    if replay is not None:
+        return officer_owner_self_result(replay)
+    if action == 'dismiss':
+        return officer_owner_self_result(SELF_SERVICE.dismiss(data['id'], data['sha256'], op_id))
+    with SELF_GATE.publication():
+        if action == 'apply':
+            result = SELF_SERVICE.apply(data.get('id', data.get('card_id')), data['sha256'], op_id)
+        elif action == 'undo':
+            result = SELF_SERVICE.undo(data['generation'], op_id)
+        else:
+            raise ValueError('Unknown self action.')
+        return officer_owner_self_result(result)
+
 def start_officer_self():
-    global SELF_SNAPSHOT, LEGACY_CATALOG, LEGACY_REASON
+    global SELF_SNAPSHOT, SELF_SERVICE, LEGACY_CATALOG, LEGACY_REASON
     from officer_instructions import legacy_catalog
     try:
         LEGACY_CATALOG = legacy_catalog()
     except (OSError, ValueError, UnicodeError) as error:
         LEGACY_CATALOG = ValueError('Legacy release catalog unavailable')
     SELF_SNAPSHOT = officer_self.load(home=HOME)
+    SELF_SERVICE = None
+    if SELF_SNAPSHOT.state == 'active':
+        try:
+            store = SelfStore(os.path.join(HOME, '.live-room', 'self-changes.sqlite3'))
+            SELF_SERVICE = officer_self_control.Service(SELF_SNAPSHOT, store, home=HOME)
+        except (OSError, ValueError, sqlite3.Error):
+            SELF_SNAPSHOT = officer_self.Snapshot('suspended', 'The self-change store could not be opened safely.', _home=HOME)
     if SELF_SNAPSHOT.state == 'legacy':
         LEGACY_REASON = load_instructions(LEGACY_CATALOG).reason
 
 
 def self_status():
-    if SELF_SNAPSHOT is None:
+    snapshot = officer_current_self()
+    if snapshot is None:
         return {'state': 'legacy', 'reason': LEGACY_REASON, 'running_generation': None, 'waiting_generation': None}
-    out = SELF_SNAPSHOT.status()
+    out = snapshot.status()
+    if SELF_SERVICE is not None:
+        try:
+            unseen = SELF_SERVICE.store.unseen()
+            out['unseen'] = SELF_SERVICE.describe(unseen[0]) if unseen else None
+        except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+            out['change_notice'] = 'The self-change status is unavailable; run motet_self.py check.'
+        if SELF_SERVICE.notice:
+            out['change_notice'] = SELF_SERVICE.notice
     if out['state'] == 'legacy' and LEGACY_REASON:
         out['reason'] = LEGACY_REASON
     return out
 
 
 def self_refusal():
-    if SELF_SNAPSHOT is not None and SELF_SNAPSHOT.state == 'suspended':
+    snapshot = officer_current_self()
+    if snapshot is not None and snapshot.state == 'suspended':
         return {'error': "Motet's self files can't be read. Run motet_self.py check.", 'self_suspended': True}
     return None
 
 
 def request_instructions():
     global LEGACY_REASON
-    if SELF_SNAPSHOT is not None and SELF_SNAPSHOT.state == 'active':
-        return SELF_SNAPSHOT.bundle
+    snapshot = officer_current_self()
+    if snapshot is not None and snapshot.state == 'active':
+        return snapshot.bundle
     bundle = load_instructions() if LEGACY_CATALOG is None else load_instructions(LEGACY_CATALOG)
     LEGACY_REASON = bundle.reason
     return bundle
@@ -4261,7 +4395,7 @@ def start_engines():
         if folder:
             binary = os.environ.get('MOTET_' + source.upper() + '_ENGINE_BINARY', source)
             providers[source] = engines.Provider(source, binary, folder, data_folder=os.path.dirname(officer_model_path()))
-    ENGINES = engines.Catalog(providers, engine_api_catalog)
+    ENGINES = engines.Catalog(providers, engine_api_catalog, selection_context=officer_selection_context)
     ENGINES.choice = ENGINE_CHOICE
     ENGINES.startup()
 
@@ -4594,7 +4728,7 @@ def save_officer_model(model):
 
 def select_officer_model(model):
     """Persist first, publish second. No failed selection can change the active choice."""
-    global OFFICER_MODEL, OFFICER_MODEL_ERROR, ENGINE_CHOICE
+    global OFFICER_MODEL, OFFICER_MODEL_ERROR, ENGINE_CHOICE, OFFICER_ROUTING_REVISION
     models, error = officer_catalog()
     if models is None:
         return 503, officer_models_view(error=error)
@@ -4602,12 +4736,14 @@ def select_officer_model(model):
         return 400, officer_models_view(models, 'Choose a model from the available Motet model list.')
     try:
         with (ENGINES.lock if ENGINES else nullcontext()), OFFICER_LOCK:
+            SELF_GATE.wait_idle()
             if model == AUTOMATIC:
                 _officer_routing_snapshot(selection=AUTOMATIC, check_saved_error=False)
             save_officer_model(model)
             OFFICER_MODEL = model
             OFFICER_MODEL_ERROR = ''
             ENGINE_CHOICE = None
+            OFFICER_ROUTING_REVISION += 1
             if ENGINES:
                 with ENGINES.lock:
                     ENGINES.choice = None
@@ -5416,10 +5552,17 @@ def officer_question_not_held():
                 question_refused=True, actions=[], cites=[])
 
 
-def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None):
+def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None, _self_reply=None):
     """Capture authoritative requests; historical records never replay model/actions."""
     if not engine_resume_available(_resume_history):
         return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
+    self_problem = None
+    if SELF_SERVICE is not None:
+        try:
+            SELF_SERVICE.recover()
+            self_problem = SELF_SERVICE.notice or None
+        except (OSError, ValueError, sqlite3.Error, SelfChangeError):
+            self_problem = 'Self changes are unavailable; the confirmed running self has been kept. Run motet_self.py check.'
     dispatch_id = request_id
     request_id = _resume_history['request_id'] if _resume_history else request_id or str(uuid.uuid4())
     token = _resume_history['token'] if _resume_history else dict(status='not_recorded', reason='storage_unavailable')
@@ -5434,10 +5577,22 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
         history_gap('officer_history_storage_unavailable')
     if token['status'] in ('duplicate', 'conflict', 'unavailable'):
         entry = token.get('entry')
-        return dict(text=entry.get('answer') if entry and entry.get('answer') else 'The earlier request is recorded or unavailable. Nothing was rerun; inspect its recorded status.',
+        replayed_self = officer_self_request_replay(request_id)
+        return dict(**(replayed_self or {}), text=entry.get('answer') if entry and entry.get('answer') else 'The earlier request is recorded or unavailable. Nothing was rerun; inspect its recorded status.',
                     error='That request identifier belongs to different text or scope.' if token['status']=='conflict' else None,
                     duplicate=token['status']=='duplicate', request_id=request_id, actions=[], cites=[],
                     historical=True, read_only=True, history_status=token['status'])
+    replayed_self = officer_self_request_replay(request_id)
+    if replayed_self is not None:
+        out = dict(text='The earlier request is recorded or unavailable. Nothing was rerun; inspect its recorded self-change status.',
+                   duplicate=True, request_id=request_id, actions=[], cites=[], historical=True, read_only=True,
+                   history_status=token['status'], **replayed_self)
+        if HISTORY is not None:
+            try:
+                HISTORY.officer_finish(token, history_private(out), None)
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                history_gap('officer_history_storage_unavailable')
+        return out
     actual = [None]
     def observed(body, **kwargs):
         response, error = call(body, **kwargs)
@@ -5446,7 +5601,9 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
         return response, error
     try:
         out = _officer_ask_live(turns, observed, dispatch_id, context, history_request_id=request_id,
-                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history, resume_claim=_resume_claim)
+                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history, resume_claim=_resume_claim, **({'self_reply': _self_reply} if _self_reply is not None else {}))
+        if self_problem or SELF_SERVICE is not None and SELF_SERVICE.notice:
+            out['self_notice'] = self_problem or SELF_SERVICE.notice
         if out.get('engine'):
             actual[0] = out['model']
         with (ENGINES.lock if out.get('engine') or out.get('selection_generation') is not None else nullcontext()):
@@ -5557,7 +5714,7 @@ def officer_dispatch_request(user_text, request_id, routing, route_output, budge
 
 
 def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, history_request_id=None,
-                      expected_engine_generation=None, resume_history=None, resume_claim=None):
+                      expected_engine_generation=None, resume_history=None, resume_claim=None, self_reply=None):
     """The dispatcher sees current user text only; ordinary log tools cannot send."""
     try:
         officer_context_envelope(turns, context)
@@ -5654,8 +5811,12 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                 budget = plan_budget if plan_budget is not None else officer_budget()
             except (ValueError, TypeError):
                 return {'error': 'The Motet request budget is invalid.', 'actions': [], 'cites': []}
+            with ENGINES.lock, OFFICER_LOCK:
+                if generation != ENGINES.generation or (ENGINES.choice or {}).get('source') != choice['source'] or (ENGINES.choice or {}).get('model') != choice['model'] or (ENGINES.choice or {}).get('effort') != choice['effort']:
+                    return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
+                self_capture = officer_answer_capture(history_request_id, self_reply)
             out = officer_exchange(turns, None, context=context, budget=budget,
-                                   history_request_id=history_request_id, engine=(choice, generation), resume_history=resume_history)
+                                   history_request_id=history_request_id, engine=(choice, generation), resume_history=resume_history, _self_capture=self_capture)
             out.update(engine=source, model=choice['model'], effort=choice['effort'],
                        engine_generation=generation, job='qa')
             if out.get('error'):
@@ -5679,7 +5840,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
         # Resolve display names on a cold start before pinning the API route.
         officer_catalog()
     try:
-        routing = officer_routing_snapshot()
+        routing, self_capture = officer_route_capture(history_request_id or request_id, self_reply)
     except ValueError as error:
         return {'error': str(error)}
     try:
@@ -5700,7 +5861,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
         return refused
     job = route_output.get('job', 'qa') if route_output is not None else 'manual'
     answer_snapshot = routing.summary if job == 'summary' else routing.qa
-    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history)
+    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture)
     out.update(model=answer_snapshot[0], job=job)
     if selection_generation is not None:
         out['selection_generation'] = selection_generation
@@ -5757,6 +5918,18 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
         results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps({
             'partial': True, 'error': 'The round evidence allowance is exhausted. This read was not executed; answer only from supplied evidence.'})})
         return results[0], round_items, evidence_used, None
+    if name == 'propose_self_change':
+        capture = getattr(evidence, '_officer_self_capture', None)
+        try:
+            if (capture is None or capture.stage is None or SELF_SERVICE is None or not SELF_SERVICE.writable
+                    or set(inp) != {'file', 'text', 'reason', 'conflicts'}):
+                raise ValueError('Self changes are unavailable for this question.')
+            item = capture.stage.stage(**inp, current_snapshot=SELF_SERVICE.snapshot)
+            r = {'staged': True, 'route': item.route, 'file': item.file, 'reason': item.reason,
+                 'card_body': item.card_body, 'note': 'Not saved until this answer passes publication checks.'}
+        except (ValueError, TypeError) as error:
+            r = {'error': str(error) if isinstance(error, officer_self_staging.StageError) else 'That proposal is unavailable or invalid for this question; nothing was saved.'}
+        return {'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps(r)}, round_items, False, None
     if name in READ_NAMES:
         evidence_used = True
         try:
@@ -5835,7 +6008,22 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
     return results[0], round_items, evidence_used, None
 
 
-def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None):
+def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None,
+                     broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None):
+    if _self_capture is None:
+        with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
+            _self_capture = officer_answer_capture(history_request_id)
+    out = _officer_exchange_live(turns, call, context=context, model_snapshot=model_snapshot, budget=budget,
+                                 broad=broad, history_request_id=history_request_id, engine=engine,
+                                 resume_history=resume_history, _self_capture=_self_capture)
+    if isinstance(out, dict) and out.get('receipt'):
+        out['_self_selection'] = _self_capture.selection
+        if _self_capture.stage is not None:
+            out['_self_capture'] = _self_capture
+    return out
+
+
+def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None):
     """The whole exchange for one question: the conversation so far (bounded, from the page), the tool loop (bounded
     in rounds and in time), and the answer with the log entries consulted and the room actions to perform on the page."""
     if budget is None:
@@ -5858,9 +6046,10 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     refused = self_refusal()
     if refused is not None:
         return refused
-    instructions = request_instructions()
-    tools = officer_prompt.tools_for(instructions)
+    instructions = _self_capture.snapshot.bundle if _self_capture is not None and _self_capture.snapshot is not None else request_instructions()
+    tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None))
     evidence = officer_evidence_session()
+    evidence._officer_self_capture = _self_capture
     evidence.receipt_fingerprinter = record_fingerprint
     evidence._officer_archive_dependencies = []
     evidence._officer_replay_fallback = []
@@ -5868,6 +6057,8 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     evidence._officer_history_request_id = history_request_id
     evidence._officer_tools = set()
     envelope = officer_context_envelope(replayed, context)
+    if _self_capture is not None and _self_capture.reply is not None:
+        envelope['self_proposal'] = _self_capture.reply
     encoded = json.dumps(scrub(envelope), ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e')
     msgs = [{'role': t['role'], 'content': t['content']} for t in replayed]
     clock = officer_local_clock()
@@ -6681,6 +6872,37 @@ class H(BaseHTTPRequestHandler):
         except (OSError, sqlite3.Error):
             return answer(503, {'error': 'Deck Log storage unavailable.'})
 
+    def officer_self_http(self, method):
+        if not self.host_ok() or not self.owner_keyed():
+            return self.send(403, b'forbidden')
+        try:
+            if SELF_SERVICE is None:
+                return self.send(503, b'{"error":"Active self changes are unavailable."}', 'application/json')
+            if method == 'GET' and self.path in ('/officer/self', '/officer/self/proposals'):
+                value = SELF_SERVICE.status()
+            elif method == 'POST' and self.path == '/officer/self/proposal':
+                data = self.body()
+                if not isinstance(data, dict) or set(data) != {'id','sha256','op_id','action'} or data['action'] not in ('apply','dismiss'):
+                    raise ValueError('Choose Apply or Dismiss for one exact suggestion.')
+                value = officer_owner_self_action(data['action'], data)
+            elif method == 'POST' and self.path == '/officer/self/undo':
+                data = self.body()
+                if not isinstance(data, dict) or set(data) != {'generation','op_id'}:
+                    raise ValueError('Name a generation and operation identifier.')
+                value = officer_owner_self_action('undo', data)
+            elif method == 'POST' and self.path == '/officer/self/seen':
+                data = self.body()
+                if not isinstance(data, dict) or set(data) != {'generation'}:
+                    raise ValueError('Name one generation.')
+                value = {'seen': SELF_SERVICE.store.seen(data['generation'])}
+            else:
+                return self.send(404, b'not found')
+            return self.send(200, json.dumps(value).encode(), 'application/json', (('Cache-Control','no-store'),))
+        except (ValueError, SelfChangeError) as error:
+            return self.send(getattr(error,'status',409), json.dumps({'error':str(error)}).encode(), 'application/json')
+        except (OSError, sqlite3.Error):
+            return self.send(503, b'{"error":"The self change could not be confirmed."}', 'application/json')
+
     def engine_tool_http(self):
         if not self.host_ok():
             return self.send(403, b'forbidden')
@@ -6709,23 +6931,15 @@ class H(BaseHTTPRequestHandler):
                     out = engine_view()
                     completed = ENGINES.completed_answer
                     ENGINES.completed_answer = None
-                    if completed and completed[0] == ENGINES.generation:
-                        result = dict(completed[1])
-                        if result.get('receipt'):
-                            publication = officer_publication(result['receipt'], result.get('text', ''))
-                            if publication.get('answer'):
-                                result.update(publication['answer'])
-                            else:
-                                result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
-                        elif result.get('question_refused'):
-                            result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
-                        elif result.get('instructions_refused'):
-                            result = dict(error=result['error'], instructions_refused=True, actions=[], cites=[])
-                        else:
-                            result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
-                        result.update({key: completed[1].get(key) for key in ('request_id', 'context')})
-                        out['answer'] = result
-                    return answer(200, out)
+                    current = completed is not None and completed[0] == ENGINES.generation
+                if current:
+                    original = completed[1]
+                    result = officer_publish_answer(original)
+                    if not result.get('receipt') and not result.get('question_refused') and not result.get('instructions_refused'):
+                        result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
+                    result.update({key: original.get(key) for key in ('request_id', 'context')})
+                    out['answer'] = result
+                return answer(200, out)
             data = self.body()
             if not isinstance(data, dict):
                 raise ValueError('Expected a model choice.')
@@ -6747,7 +6961,7 @@ class H(BaseHTTPRequestHandler):
                 # A retry or a pick is explicit authority to resume the held question.
                 with ENGINES.lock:
                     generation = ENGINES.generation
-                out['answer'] = engine_resume_question(ENGINES, pending, generation)
+                out['answer'] = officer_publish_answer(engine_resume_question(ENGINES, pending, generation))
             out.update(engine_view())
             return answer(200, out)
         except engines.ProbeBusy as failure:
@@ -6824,6 +7038,8 @@ class H(BaseHTTPRequestHandler):
                                           demo=os.environ.get('WATCH_DEMO') == '1')
 
     def do_GET(self):
+        if self.path.startswith('/officer/self'):
+            return self.officer_self_http('GET')
         if self.path.startswith('/officer/engines'):
             return self.engines_http('GET')
         if self.path.startswith('/api/dictation/'):
@@ -7033,6 +7249,8 @@ class H(BaseHTTPRequestHandler):
         return d if isinstance(d, dict) else None
 
     def do_POST(self):
+        if self.path.startswith('/officer/self'):
+            return self.officer_self_http('POST')
         if self.path == '/officer/engine-tool':
             return self.engine_tool_http()
         if self.path.startswith('/officer/engines'):
@@ -7307,14 +7525,36 @@ class H(BaseHTTPRequestHandler):
         if route == '/ask':
             if not self.owner_keyed():
                 return self.send(403, b'forbidden')
-            if set(d) - {'turns','request_id','context'}:
+            if set(d) - {'turns','request_id','context','approve'}:
                 return self.send(400, b'Document conversations use the attachment conversation route.')
-            if not OFFICER_KEY and not (ENGINE_CHOICE and ENGINE_CHOICE['source'] != 'api'):
-                return self.send(503, ('Motet is off: ' + OFFICER_WHY).encode())
             turns = d.get('turns')
             if not (isinstance(turns, list) and 1 <= len(turns) <= OFFICER_TURNS and all(isinstance(t, dict) and t.get('role') in ('user', 'assistant')
                     and isinstance(t.get('content'), str) and 0 < len(t['content']) <= (ANSWER_CHARS if t.get('role') == 'assistant' else OFFICER_TURN_CHARS) for t in turns) and turns[-1]['role'] == 'user'):
                 return self.send(400, b'turns must be user and assistant text, ending with yours')
+            binding = officer_self_staging.approval_binding(turns[-1]['content'], d.get('approve'), owner_authenticated=True, fresh=True)
+            if binding is not None:
+                try:
+                    op_id = d.get('request_id')
+                    if not isinstance(op_id, str) or str(uuid.UUID(op_id)) != op_id:
+                        raise ValueError('Use a fresh request identifier for Apply.')
+                    value = officer_owner_self_action('apply', dict(binding, op_id=op_id))
+                    return self.send(200, json.dumps(value).encode(), 'application/json')
+                except (ValueError, SelfChangeError) as error:
+                    return self.send(getattr(error, 'status', 409), json.dumps({'error': str(error)}).encode(), 'application/json')
+                except (OSError, sqlite3.Error):
+                    return self.send(503, b'{"error":"The self change could not be confirmed."}', 'application/json')
+            reply = None
+            if 'approve' in d:
+                chip = d['approve']
+                if (SELF_SERVICE is None or not isinstance(chip, dict) or set(chip) != {'card_id','sha256'}
+                        or not isinstance(chip['card_id'], str) or not isinstance(chip['sha256'], str)):
+                    return self.send(409, b'{"error":"That suggestion has changed; look at it again."}', 'application/json')
+                row = SELF_SERVICE.store.get(chip['card_id'])
+                if row is None or row['status'] != 'open' or row['sha256'] != chip['sha256']:
+                    return self.send(409, b'{"error":"That suggestion has changed; look at it again."}', 'application/json')
+                reply = {key: row[key] for key in ('file','text','reason')}
+            if not OFFICER_KEY and not (ENGINE_CHOICE and ENGINE_CHOICE['source'] != 'api'):
+                return self.send(503, ('Motet is off: ' + OFFICER_WHY).encode())
             context = d.get('context', OFFICER_CONTEXT_MISSING)
             try:
                 officer_context_envelope(turns, context)
@@ -7332,21 +7572,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(429, b'Motet is already on two questions; ask again in a moment')
             try:
                 out = officer_ask(turns, request_id=d.get('request_id'), context=context,
-                                  _screen_owner_text=turns[-1]['content'])
+                                  _screen_owner_text=turns[-1]['content'], **({'_self_reply': reply} if reply is not None else {}))
             finally:
                 OFFICER_BUSY.release()
-            if out.get('receipt'):
-                publication = officer_publication(out['receipt'], out.get('text', ''))
-                if publication.get('answer'):
-                    # Keep routing/accounting/action outcome metadata. Source-safe
-                    # preparation only replaces the read-only answer and its proofs.
-                    out.update(publication['answer'])
-                else:
-                    out.update(verification=publication['status'], warnings=publication['warnings'],
-                               identity=publication['identity'], erasure_generation=publication['erasure_generation'])
-                    out.pop('receipt', None); out['cites'] = []
-                out['publication'] = {key: value for key, value in publication.items() if key not in ('answer', '_check_failure')}
-            out.pop('_check_failure', None)
+            out = officer_publish_answer(out)
             return self.send(200, json.dumps(out).encode(), 'application/json')
         if route == '/decide':
             if not isinstance(d.get('allow'), bool):

@@ -1064,7 +1064,7 @@ class OfficerCapabilityTests(unittest.TestCase):
 class CapabilityMutationTests(unittest.TestCase):
     def test_same_batch_and_replay_checks_have_causal_regressions(self):
         cases = [
-            ('officer_exchange', 'if len(uses) != 1:', 'if False:',
+            ('_officer_exchange_live', 'if len(uses) != 1:', 'if False:',
              'test_same_batch_read_and_finish_is_rejected_even_with_prior_valid_refs'),
             ('officer_receipt_assessment', 'if not authenticate_receipt(receipt, text, BOOT):', 'if False:',
              'test_forged_altered_and_deleted_assistant_receipts_are_not_replayed'),

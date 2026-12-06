@@ -100,7 +100,8 @@ class PageFixture:
         cls.skip_sentinel = False
         points = guard_points()
         def trace(frame, event, arg):
-            if not cls.skip_sentinel and event == 'line' and (frame.f_code.co_filename, frame.f_lineno) in points:
+            # Earlier imports may spell the same source as tests/../src.
+            if not cls.skip_sentinel and event == 'line' and (os.path.normpath(frame.f_code.co_filename), frame.f_lineno) in points:
                 cls.effects.append((frame.f_code.co_name, frame.f_locals.get('self', frame.f_locals.get('handler')).path))
                 raise Reached()
             return trace

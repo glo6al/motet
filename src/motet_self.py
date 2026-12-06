@@ -927,6 +927,8 @@ def self_change(kind, files=None, *, base, runtime, request_id, op_id, card_id=N
                     files[name] = old_texts[name]
                     owned[name] = old_owned[name]
                     resolved_owned[name] = old_resolved[name]
+        if kind == 'apply' and callable(files):
+            files = files()  # Resolve only after recovery and the under-lock op_id replay check.
         if not isinstance(files, dict) or not files or len(files) > len(texts):
             raise SelfError('Name the files and exact replacement text.')
         if kind == 'apply':

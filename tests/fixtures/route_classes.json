@@ -52,6 +52,11 @@
         "/officer/model",
         "/officer/model-selection",
         "/officer/models",
+        "/officer/self",
+        "/officer/self/proposal",
+        "/officer/self/proposals",
+        "/officer/self/seen",
+        "/officer/self/undo",
         "/officer/validate",
         "/open",
         "/pair",
@@ -67,7 +72,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "aea9c1ab789cfdb89938607fa2e9b1a4d5cbfbb755f81d287ccb88de5b6277e3"
+      "dispatch": "afb52a1160994332f1408e80cd4354d00da2a54c1e8cdb4aec4b5e45885635d1"
     },
     "attachments_http": {
       "route_strings": [
@@ -629,6 +634,16 @@
     ],
     [
       "server",
+      "GET",
+      "/officer/self"
+    ],
+    [
+      "server",
+      "GET",
+      "/officer/self/proposals"
+    ],
+    [
+      "server",
       "POST",
       "/agent-message"
     ],
@@ -706,6 +721,21 @@
       "server",
       "POST",
       "/officer/model"
+    ],
+    [
+      "server",
+      "POST",
+      "/officer/self/proposal"
+    ],
+    [
+      "server",
+      "POST",
+      "/officer/self/seen"
+    ],
+    [
+      "server",
+      "POST",
+      "/officer/self/undo"
     ],
     [
       "server",
@@ -1162,6 +1192,16 @@
     ],
     [
       "page",
+      "GET",
+      "/officer/self"
+    ],
+    [
+      "page",
+      "GET",
+      "/officer/self/proposals"
+    ],
+    [
+      "page",
       "PATCH",
       "/api/attachments/drafts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     ],
@@ -1444,6 +1484,21 @@
       "page",
       "POST",
       "/officer/model"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/self/proposal"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/self/seen"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/self/undo"
     ],
     [
       "page",

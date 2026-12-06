@@ -1,0 +1,237 @@
+"""Server publication gate and owner-only control of managed self transitions."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import threading
+import sqlite3
+
+import motet_self
+import motet_self_changes
+import motet_self_history as history
+import officer_self
+from officer_self_staging import Stage
+from officer_self_store import StoreError
+
+
+@dataclass(frozen=True)
+class AnswerCapture:
+    selection: tuple
+    snapshot: object = None
+    stage: object = None
+    reply: object = None
+
+
+class PublicationGate:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.condition = threading.Condition(self.lock)
+        self.in_flight = False
+
+    def wait_idle(self):
+        with self.condition:
+            while self.in_flight:
+                self.condition.wait()
+
+    def begin(self):
+        with self.condition:
+            while self.in_flight:
+                self.condition.wait()
+            self.in_flight = True
+
+    def end(self):
+        with self.condition:
+            self.in_flight = False
+            self.condition.notify_all()
+
+    @contextmanager
+    def publication(self):
+        self.begin()
+        try:
+            yield
+        finally:
+            self.end()
+
+
+def identity(snapshot):
+    return {'generation': snapshot.running_generation, 'manifest_sha256': snapshot.manifest_sha256}
+
+
+def metadata(record):
+    files = sorted(record['files'])
+    durable = record.get('durable', True)
+    return {'generation': record['generation'], 'kind': record['kind'], 'files': files,
+            'request_id': record['request_id'], 'durable': durable,
+            'undo_available': durable, 'not_in_your_copy': True,
+            'line': ('Changed: ' + ', '.join(files) + ' (not in your copy yet). Undo') if durable else
+                    "Saved, but the disk didn't confirm it. Restart Motet; check shows which version is in use."}
+
+
+class Service:
+    """The state lock makes database revision updates and runtime pins one step.
+
+    Readers acquire this lock only after engine/officer locks where needed.
+    Writers hold neither engine nor officer locks, so a setter waiting on the
+    publication gate cannot prevent a writer from finishing.
+    """
+    def __init__(self, snapshot, store, *, home, release_root=None):
+        self.lock = threading.RLock()
+        self.runtime = officer_self.Runtime(snapshot)
+        self.store = store
+        self.home, self.release_root = home, release_root
+        self.writable, self.notice = False, ''
+        self.store.pin(snapshot)
+        self.recover()
+
+    @property
+    def snapshot(self):
+        with self.lock:
+            return self.runtime.snapshot
+
+    def recover(self):
+        with self.lock:
+            try:
+                report = motet_self.reconcile(home=self.home, release_root=self.release_root,
+                                             runtime=self.runtime, settle=self.store.settle)
+                self.writable = report['valid_active'] and report.get('generation') == self.runtime.snapshot.running_generation and report.get('manifest_sha256') == self.runtime.snapshot.manifest_sha256
+                self.notice = '' if self.writable else report.get('reason') or 'A command-line self change is waiting for restart.'
+                return report
+            except (OSError, ValueError, sqlite3.Error, history.SelfError):
+                self.writable = False
+                self.notice = 'Self changes are unavailable; the confirmed running self has been kept. Run motet_self.py check.'
+                raise
+
+    def stage(self, request_id):
+        with self.lock:
+            snapshot = self.runtime.snapshot
+            return Stage(snapshot, request_id) if snapshot.state == 'active' and self.writable else None
+
+    def publish(self, stage):
+        with self.lock:
+            previous = self.replay_request(stage.request_id)
+            if previous is not None:
+                return previous
+            if dict(stage.base) != identity(self.runtime.snapshot):
+                raise history.SelfError('The self-change base moved; ask again before saving it.')
+            result = {}
+            if stage.direct_files:
+                record = motet_self.self_change('change', dict(stage.direct_files), base=dict(stage.base), runtime=self.runtime,
+                                               request_id=stage.request_id, op_id=stage.request_id,
+                                               home=self.home, release_root=self.release_root, settle=self.store.settle)
+                result['self_change'] = self.describe(record)
+                if not record.get('durable', True):
+                    return result
+            else:
+                report = self.recover()
+                if not report['valid_active'] or not self.writable or dict(stage.base) != identity(self.runtime.snapshot):
+                    raise history.SelfError('The self-change base moved; ask again before saving it.')
+            if stage.cards:
+                items = [{'file': item.file, 'text': item.text, 'reason': item.reason,
+                          'conflicts': [dict(conflict) for conflict in item.conflicts]} for item in stage.cards]
+                try:
+                    result['self_proposals'] = [self.card_view(row) for row in self.store.admit(items, self.runtime.snapshot, request_id=stage.request_id)]
+                except StoreError as error:
+                    # A direct change is already durable; a full card drawer cannot undo it.
+                    result['self_notice'] = str(error)
+            unseen = self.store.unseen()
+            if unseen and 'self_change' not in result:
+                result['self_change'] = self.describe(unseen[0])
+            return result
+
+    def replay(self, op_id):
+        saved = self.store.replay(op_id)
+        if saved is not None:
+            return saved
+        # A dropped DB transaction cannot erase an already durable g/c outcome.
+        with history.ActivationView(self.home) as view:
+            if view.history is None:
+                return None
+            for record in motet_self._committed_records(view):
+                if record['op_id'] == op_id:
+                    return dict(record, durable=True, replay=True)
+        return None
+
+    def replay_request(self, request_id):
+        with self.lock:
+            saved = self.replay(request_id)
+            admission = self.store.admission(request_id)
+            if saved is None and admission is None:
+                return None
+            result = {}
+            if saved is not None:
+                if isinstance(saved.get('files'), dict):
+                    result['self_change'] = self.describe(saved)
+                else:
+                    result['self_proposals'] = [saved]
+            if admission is not None:
+                if admission['status'] == 'admitted':
+                    result['self_proposals'] = [self.card_view(row) for row in admission['cards']]
+                else:
+                    result['self_notice'] = admission.get('error', 'The earlier suggestions were recorded but are unavailable.')
+            return result
+
+    def result_for_request(self, request_id):
+        saved = self.replay(request_id)
+        return self.describe(saved) if saved and isinstance(saved.get('files'), dict) else None
+
+    def card_view(self, row):
+        with self.lock:
+            value = dict(row)
+            text = self.runtime.snapshot.texts.get(row['file'])
+            value['base_text'] = text if text is not None and history.sha256(text) == row['base_digest'] else None
+            value['base_available'] = value['base_text'] is not None
+            return value
+
+    def describe(self, record):
+        with self.lock:
+            value = metadata(record)
+            value['undo_available'] = False
+            if not record.get('durable', True):
+                return value
+            try:
+                with history.ActivationView(self.home) as view:
+                    if view.checkpoint_value != identity(self.runtime.snapshot):
+                        return value
+                    verified = motet_self_changes.verify_change(view, record['generation'], committed=True)
+                    history.read_manifest(view.manifests, view.sealed, verified['base']['generation'])
+                    value['undo_available'] = all(name in self.runtime.snapshot.texts and
+                        history.sha256(self.runtime.snapshot.texts[name]) == entry['to'] for name, entry in verified['files'].items())
+            except (OSError, ValueError, history.SelfError):
+                pass
+            return value
+
+    def dismiss(self, card_id, sha256, op_id):
+        with self.lock:
+            saved = self.replay(op_id)
+            return saved if saved is not None else self.store.dismiss(card_id, sha256, op_id)
+
+    def apply(self, card_id, sha256, op_id):
+        with self.lock:
+            saved = self.replay(op_id)
+            if saved is not None:
+                return saved
+            resolved = {}
+            def files():
+                row = self.store.get(card_id)
+                if row is None:
+                    raise StoreError('That suggestion has changed; look at it again.')
+                resolved.update({row['file']: row['text']})
+                return dict(resolved)
+            def authorize():
+                return self.store.reservation(card_id, sha256, op_id, self.runtime.snapshot, dict(resolved))
+            return motet_self.self_change('apply', files, base=self.runtime.snapshot, runtime=self.runtime,
+                                          request_id=op_id, op_id=op_id, card_id=card_id, authorize=authorize,
+                                          home=self.home, release_root=self.release_root, settle=self.store.settle)
+
+    def undo(self, generation, op_id):
+        with self.lock:
+            saved = self.replay(op_id)
+            if saved is not None:
+                return saved
+            return motet_self.self_change('undo', {}, generation=generation, base=self.runtime.snapshot,
+                                          runtime=self.runtime, request_id=op_id, op_id=op_id,
+                                          home=self.home, release_root=self.release_root, settle=self.store.settle)
+
+    def status(self):
+        with self.lock:
+            return {'cards': [self.card_view(row) for row in self.store.active_cards()],
+                    'unseen': [self.describe(record) for record in self.store.unseen()],
+                    'writable': self.writable, 'notice': self.notice}

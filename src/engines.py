@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import copy
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import json
 import logging
@@ -877,8 +877,11 @@ class Provider:
 
 
 class Catalog:
-    def __init__(self, providers, api_reader, clock=time.time):
+    def __init__(self, providers, api_reader, clock=time.time, *, selection_context=None):
         self.providers, self.api_reader, self.clock = providers, api_reader, clock
+        # The caller may serialize selection publication with its answer writer.
+        # Entry and exit both run under self.lock; provider probes stay outside.
+        self.selection_context = nullcontext if selection_context is None else selection_context
         self.lock = threading.RLock()
         self.rows = {s: dict(models=[], read_at=None, error=None) for s in SOURCES}
         self.stops = {}
@@ -1106,9 +1109,10 @@ class Catalog:
             with self.lock:
                 if not self._current(source, generation, revision):
                     raise EngineFailure('superseded')
-                save(choice)
-                self.choice = choice
-                self.generation += 1
+                with self.selection_context():
+                    save(choice)
+                    self.choice = choice
+                    self.generation += 1
                 self.pending_claim = None
                 self.completed_answer = None
                 self.allowance_notices.clear()
@@ -1204,8 +1208,9 @@ class Catalog:
                 changed = dict(choice, display_name=row['display_name'], effort=effort,
                                effort_label=row['effort_labels'].get(effort),
                                notice=effort_notice(row, effort, choice['effort'], choice.get('effort_label')))
-                save(changed)
-                self.choice = choice = changed
+                with self.selection_context():
+                    save(changed)
+                    self.choice = choice = changed
             self.phase = 'running'
             return copy.deepcopy(dict(choice, display_name=row['display_name'],
                                       effort_label=row['effort_labels'].get(effort))), generation

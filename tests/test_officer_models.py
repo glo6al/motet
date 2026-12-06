@@ -351,7 +351,7 @@ class ModelGuardMutationTests(unittest.TestCase):
         cases = [
             ('officer_catalog', "query['after_id'] = cursor", "query['wrong_cursor'] = cursor", 'test_paginated_catalog_complete_cache_and_key_binding'),
             ('officer_request_options', 'if snapshot[1] else {}', 'if True else {}', 'test_capabilities_are_positive_and_null_or_old_metadata_omits_effort'),
-            ('officer_exchange', 'officer_request_options(model_snapshot)', 'officer_request_options(officer_model_snapshot())', 'test_one_snapshot_pins_dispatcher_and_all_tool_rounds'),
+            ('_officer_exchange_live', 'officer_request_options(model_snapshot)', 'officer_request_options(officer_model_snapshot())', 'test_one_snapshot_pins_dispatcher_and_all_tool_rounds'),
         ]
         for attribute, before, after, method in cases:
             original = getattr(server, attribute)
@@ -360,7 +360,15 @@ class ModelGuardMutationTests(unittest.TestCase):
             try:
                 exec(compile(source.replace(before, after, 1), '<isolated Officer model mutant>', 'exec'), server.__dict__)
                 result = unittest.TestResult()
-                OfficerModelTests(method).run(result)
+                if attribute == '_officer_exchange_live':
+                    # Mutate the implementation while retaining the public
+                    # capture wrapper on the real officer_ask call path.
+                    with patch.object(server, 'officer_exchange', wraps=server.officer_exchange) as wrapper:
+                        OfficerModelTests(method).run(result)
+                    self.assertGreater(wrapper.call_count, 0)
+                    self.assertFalse(result.errors, 'The exchange mutant must fail an assertion, not its fixture.')
+                else:
+                    OfficerModelTests(method).run(result)
                 self.assertTrue(result.failures or result.errors, attribute + ' mutation must be caught')
             finally:
                 setattr(server, attribute, original)

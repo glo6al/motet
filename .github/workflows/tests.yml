@@ -215,6 +215,21 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_legacy_prompt.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_officer_self_store.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_officer_self_staging.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_self_selection.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_officer_self_publication.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_officer_self_http.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_officer_self_server.py
         if: ${{ !cancelled() }}
       - run: python tests/test_self_catalog.py

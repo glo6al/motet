@@ -114,13 +114,16 @@ def active_bundle(texts, built):
                              True, cards, True)
 
 
-def tools_for(bundle, *, subscription=False):
+def tools_for(bundle, *, subscription=False, self_change=False):
     tools = copy.deepcopy(OFFICER_TOOLS + EVIDENCE_TOOLS + [OFFICER_USAGE_TOOL, OFFICER_ANTHROPIC_USAGE_TOOL])
     if bundle.skills:
         method = copy.deepcopy(OFFICER_LOAD_SKILL_TOOL)
         if bundle.active:
             method['input_schema']['properties']['skill']['enum'] = [s.skill for s in bundle.skills]
         tools.append(method)
+    if self_change and bundle.active:
+        from officer_self_staging import SELF_CHANGE_TOOL
+        tools.append(copy.deepcopy(SELF_CHANGE_TOOL))
     return [t for t in tools if not subscription or t['name'] != 'finish_answer']
 
 
@@ -175,8 +178,8 @@ def validate_candidate(texts, built, *, windows=None, bundle=None):
     identity = 'x' * MAX_IDENTITY_SUFFIX_BYTES
     system = render_system(bundle, clock, context, hints)
     developer = render_system(bundle, clock, context, hints, codex=True)
-    api_tools = tools_for(bundle)
-    sub_tools = tools_for(bundle, subscription=True)
+    api_tools = tools_for(bundle, self_change=True)
+    sub_tools = tools_for(bundle, subscription=True, self_change=True)
     wire_tools = [{'name': t['name'], 'description': t['description'], 'inputSchema': t['input_schema']} for t in sub_tools]
     tools_bytes = len(json.dumps({'tools': wire_tools}).encode('utf-8'))
     allowed = ','.join('mcp__motet__' + t['name'] for t in sub_tools)
