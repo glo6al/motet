@@ -11,6 +11,8 @@ from deck_log import SECRET, LOCAL_CAPABILITY
 
 EMAIL = re.compile(r'(?i)(?<![\w.+-])[\w.+-]+@[\w.-]+\.[a-z]{2,}(?![\w.-])')
 HOME_PATH = re.compile(r'(?i)(?:/(?:Users|home)/[^\s]+|[a-z]:[\\/]Users[\\/][^\s]+|~[/\\][^\s]+)')
+# Same word grammar and Unicode folding as the publication privacy scanner.
+NAME_WORD = re.compile(r'\b\w+\b')
 I_VARIANTS = str.maketrans({'\u0130': 'i', '\u0131': 'i'})
 
 def _private_fold(value):
@@ -82,11 +84,12 @@ class Service:
                 raise ValueError()
         except Exception:
             raise ReportError('The code folder privacy list could not be checked; nothing was staged.') from None
+        private_names = {_private_fold(name) for name in names}
         for value in fields.values():
             value = unicodedata.normalize('NFC', value)
             if (SECRET.search(value) or LOCAL_CAPABILITY.search(value) or EMAIL.search(value)
                     or HOME_PATH.search(value) or self.path_pattern.search(value)
-                    or any(_private_fold(n) in _private_fold(value) for n in names)):
+                    or any(_private_fold(word.group()) in private_names for word in NAME_WORD.finditer(value))):
                 raise ReportError(REFUSAL)
 
     def publish(self, stage):

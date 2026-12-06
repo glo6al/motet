@@ -80,6 +80,7 @@ jobs:
         run: |
           python tests/test_motet_fix_store.py
           python tests/test_motet_faults.py
+          python tests/test_motet_fault_routes.py
           python tests/test_motet_fix_reporting.py
           python tests/test_check_privacy.py
           python tests/test_check_secrets.py

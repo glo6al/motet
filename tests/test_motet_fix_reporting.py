@@ -89,6 +89,20 @@ class ReportingTests(unittest.TestCase):
                     self.assertEqual(stage.items, ())
         self.assertEqual(self.store.list_reports(), [])
 
+    def test_private_names_are_whole_words_not_parts_of_ordinary_words(self):
+        self.names[:] = ['A' + 'rt']
+        for text in ('The page does not start.', 'A smart party example.', 'Artistic text.', 'Art_box'):
+            with self.subTest(text=text):
+                stage = self.service.capture('fictional-whole-word')
+                stage.stage(what=text, steps='Press the example button.', area='Stage')
+                self.assertEqual(stage.fields['what'], text)
+        for text in ('A' + 'rt', 'a' + 'rt', 'A' + 'RT', '(A' + 'rt)', 'A' + 'rt-like'):
+            with self.subTest(text=text):
+                stage = self.service.capture('fictional-whole-word')
+                with self.assertRaises(reporting.ReportError):
+                    stage.stage(what=text, steps='Press the example button.', area='Stage')
+                self.assertEqual(stage.items, ())
+
     def test_private_names_match_unicode_normalization_and_i_variants(self):
         self.names[:] = ['FictionalCaf\u00e9', 'FictionalIbis']
         for text in ('FictionalCafe\u0301', 'Fictional\u0131bis', 'Fictional\u0130bis'):
@@ -154,8 +168,9 @@ class ReportingTests(unittest.TestCase):
         with patch.object(server, 'FAULT_CAPTURE', capture), patch('http.server.ThreadingHTTPServer.handle_error'), \
                 patch.object(server.sys, 'exc_info', return_value=info):
             listener = object.__new__(server.Server)
-            server.Server.handle_error(listener, None, ('private-client', 1))
-            server.Server.handle_error(listener, None, ('private-client', 1))
+            for _ in range(2):
+                capture.set_request('GET', '/api/new-chat/folders/' + 'sentinel-project-slug')
+                server.Server.handle_error(listener, None, ('private-client', 1))
         rows = self.store.list_reports()
         self.assertEqual(len(rows), 1); self.assertEqual(rows[0]['count'], 2)
         self.assertEqual(rows[0]['evidence']['label'], 'GET other')

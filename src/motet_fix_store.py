@@ -22,6 +22,11 @@ BACKGROUND_LABEL = 'background thread'
 ACTIVE_STATES = frozenset(('starting', 'fixing', 'reviewing', 'ready', 'merging',
                            'merge_unknown', 'message_unknown'))
 STATES = ACTIVE_STATES | frozenset(('open', 'stopped', 'merged', 'dismissed'))
+STOP_STATES = frozenset(('starting', 'fixing', 'reviewing', 'ready', 'message_unknown'))
+STOP_NOOP_STATES = frozenset(('merged', 'dismissed', 'stopped'))
+# Section 2 permits Dismiss once the push is no longer running, including an
+# uncertain result; dismissing the card does not assert that a push was undone.
+DISMISS_STATES = STOP_STATES | frozenset(('open', 'merge_unknown', 'merged', 'stopped'))
 
 # Only these literals, never captured pathname components, can enter a report.
 _EXACT = {
@@ -367,13 +372,16 @@ class Store:
             self.db.execute('UPDATE reports SET state=?,fix=? WHERE id=?', (state, _json(merged), report['id']))
             return self._save_outcome(op_id, dict(outcome, status='settled', state=state, fix=merged))
 
-    def dismiss(self, report_id, op_id):
-        return self._close_report(report_id, op_id, dismissed=True)
+    def dismiss(self, report_id, op_id, *, version):
+        # The report may predate an upgrade. Quiet the running version that
+        # accepted Dismiss, never the first-seen version stored on the card.
+        version = _identifier(version)
+        return self._close_report(report_id, op_id, dismissed=True, version=version)
 
     def stop(self, report_id, op_id):
         return self._close_report(report_id, op_id, dismissed=False)
 
-    def _close_report(self, report_id, op_id, *, dismissed):
+    def _close_report(self, report_id, op_id, *, dismissed, version=None):
         op_id = _identifier(op_id)
         with self._transaction():
             prior = self.db.execute('SELECT data FROM outcomes WHERE op_id=?', (op_id,)).fetchone()
@@ -385,10 +393,27 @@ class Store:
             report = self._get(report_id)
             if report is None:
                 raise StoreError('That report is unavailable.')
-            if report['state'] == 'merging':
+            current = report['state']
+            if current == 'merging':
                 raise StoreError('The merge is running; wait until it finishes.')
-            state = 'dismissed' if dismissed else 'stopped'
-            self.db.execute('UPDATE reports SET state=? WHERE id=?', (state, report_id))
             if dismissed:
-                self.db.execute('INSERT OR IGNORE INTO quiet VALUES (?,?)', (report['fingerprint'], report['version']))
+                if current == 'dismissed':
+                    state = current
+                elif current in DISMISS_STATES:
+                    state = 'dismissed'
+                else:
+                    raise StoreError('That report cannot be dismissed right now.')
+            elif current in STOP_NOOP_STATES:
+                # Motet ends the fix chat after a merge or stop. Its resulting
+                # stop record cannot rewrite the completed result or revive a
+                # dismissed card.
+                state = current
+            elif current in STOP_STATES:
+                state = 'stopped'
+            else:
+                raise StoreError('That fix cannot be stopped right now.')
+            if state != current:
+                self.db.execute('UPDATE reports SET state=? WHERE id=?', (state, report_id))
+                if dismissed:
+                    self.db.execute('INSERT OR IGNORE INTO quiet VALUES (?,?)', (report['fingerprint'], version))
             return self._save_outcome(op_id, {'status': state, 'action': 'dismiss' if dismissed else 'stop', 'report_id': report_id})

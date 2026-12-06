@@ -91,7 +91,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get(first['id'])['other_faults_since'], 1)
         self.assertIsNone(self.add('overflow', version='0.2'))
         self.assertEqual(self.store.get(first['id'])['other_faults_since'], 2)
-        self.store.dismiss(first['id'], 'fictional-dismiss')
+        self.store.dismiss(first['id'], 'fictional-dismiss', version='0.1')
         self.assertIsNotNone(self.add('overflow'))
 
     def test_owner_admission_replay_and_capacity_are_durable(self):
@@ -136,7 +136,7 @@ class StoreTests(unittest.TestCase):
         report = self.add()
         self.store.reserve(report['id'], 'fictional-start')
         with self.assertRaises(faults.StoreError):
-            self.store.dismiss(report['id'], 'fictional-start')
+            self.store.dismiss(report['id'], 'fictional-start', version='0.1')
         self.store.stop(report['id'], 'fictional-stop')
         self.assertEqual(self.store.settle('fictional-start', 'fixing')['status'], 'cancelled')
         self.assertEqual(self.store.get(report['id'])['state'], 'stopped')
@@ -144,11 +144,109 @@ class StoreTests(unittest.TestCase):
 
     def test_dismiss_quiets_only_that_version(self):
         report = self.add()
-        out = self.store.dismiss(report['id'], 'fictional-dismiss')
-        self.assertEqual(self.store.dismiss(report['id'], 'fictional-dismiss'), out)
+        out = self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1')
+        self.assertEqual(self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1'), out)
         self.assertIsNone(self.add())
         self.assertEqual(self.store.list_reports(), [])
         self.assertIsNotNone(self.add(version='0.2'))
+
+    def set_report_state(self, report_id, state):
+        # Seed each state independently so the action tests cover the complete
+        # table without granting the action under test a preceding transition.
+        with self.store._transaction():
+            self.store.db.execute('UPDATE reports SET state=? WHERE id=?', (state, report_id))
+
+    def test_stop_state_matrix_preserves_completed_or_dismissed_reports(self):
+        allowed = {'starting', 'fixing', 'reviewing', 'ready', 'message_unknown'}
+        unchanged = {'merged', 'dismissed', 'stopped'}
+        refused = {'open', 'merging', 'merge_unknown'}
+        self.assertEqual(allowed | unchanged | refused, set(faults.STATES))
+        for current in sorted(faults.STATES):
+            with self.subTest(current=current):
+                report = self.add('stop-' + current)
+                self.set_report_state(report['id'], current)
+                before = self.store._get(report['id'])
+                op_id = 'stop-' + current
+                if current in refused:
+                    with self.assertRaises(faults.StoreError):
+                        self.store.stop(report['id'], op_id)
+                    self.assertIsNone(self.store.outcome(op_id))
+                    self.assertEqual(self.store._get(report['id']), before)
+                else:
+                    result = self.store.stop(report['id'], op_id)
+                    expected = 'stopped' if current in allowed else current
+                    self.assertEqual(result['status'], expected)
+                    self.assertEqual(self.store._get(report['id'])['state'], expected)
+                    self.assertEqual(self.store.stop(report['id'], op_id), result)
+                    if current in unchanged:
+                        self.assertEqual(self.store._get(report['id']), before)
+                # Keep this matrix independent of the five-card limit.
+                self.set_report_state(report['id'], 'dismissed')
+
+    def test_stop_after_merged_settlement_keeps_merged_and_cannot_reopen(self):
+        report = self.add()
+        self.store.reserve(report['id'], 'fictional-start')
+        self.store.settle('fictional-start', 'ready')
+        self.store.reserve(report['id'], 'fictional-merge', state='merging', expected_state='ready')
+        merged = self.store.settle('fictional-merge', 'merged', fix={'S': 'fictional-commit'})
+        before = self.store.get(report['id'])
+        result = self.store.stop(report['id'], 'fictional-chat-ended')
+        self.assertEqual(result['status'], 'merged')
+        self.assertEqual(self.store.get(report['id']), before)
+        self.assertEqual(self.store.settle('fictional-merge', 'stopped'), merged)
+        self.assertEqual(self.store.get(report['id'])['state'], 'merged')
+        self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1')
+        result = self.store.stop(report['id'], 'fictional-late-stop')
+        self.assertEqual(result['status'], 'dismissed')
+        self.assertEqual(self.store.list_reports(), [])
+        self.assertEqual(self.store.get(report['id'])['state'], 'dismissed')
+
+    def test_dismiss_state_matrix_refuses_only_the_running_push(self):
+        for current in sorted(faults.STATES):
+            with self.subTest(current=current):
+                report = self.add('dismiss-' + current)
+                self.set_report_state(report['id'], current)
+                before = self.store._get(report['id'])
+                op_id = 'dismiss-' + current
+                if current == 'merging':
+                    with self.assertRaises(faults.StoreError):
+                        self.store.dismiss(report['id'], op_id, version='0.1')
+                    self.assertEqual(self.store._get(report['id']), before)
+                    self.assertIsNone(self.store.outcome(op_id))
+                else:
+                    result = self.store.dismiss(report['id'], op_id, version='0.1')
+                    self.assertEqual(result['status'], 'dismissed')
+                    self.assertEqual(self.store._get(report['id'])['state'], 'dismissed')
+                    self.assertEqual(self.store.dismiss(report['id'], op_id, version='0.2'), result)
+                    if current == 'dismissed':
+                        self.assertEqual(self.store._get(report['id']), before)
+                self.set_report_state(report['id'], 'dismissed')
+
+    def test_dismiss_old_card_quiets_the_running_version_until_the_next_version(self):
+        report = self.add(version='0.1')
+        self.store.dismiss(report['id'], 'fictional-dismiss', version='0.2')
+        self.assertIsNone(self.add(version='0.2'))
+        self.assertEqual(self.store.list_reports(), [])
+        self.assertIsNotNone(self.add(version='0.3'))
+
+    def test_dismiss_requires_valid_running_version_before_any_mutation(self):
+        report = self.add()
+        with self.assertRaises(TypeError):
+            self.store.dismiss(report['id'], 'fictional-missing-version')
+        for version in ('', None, 'invalid\nversion'):
+            with self.subTest(version=version), self.assertRaises(faults.StoreError):
+                self.store.dismiss(report['id'], 'fictional-invalid-version', version=version)
+        self.assertEqual(self.store.get(report['id']), report)
+        self.assertIsNone(self.store.outcome('fictional-missing-version'))
+        self.assertIsNone(self.store.outcome('fictional-invalid-version'))
+
+    def test_dismiss_replay_and_already_dismissed_noop_do_not_quiet_a_later_version(self):
+        report = self.add(version='0.1')
+        result = self.store.dismiss(report['id'], 'fictional-dismiss', version='0.2')
+        self.assertEqual(self.store.dismiss(report['id'], 'fictional-dismiss', version='0.3'), result)
+        later = self.store.dismiss(report['id'], 'fictional-new-dismiss', version='0.3')
+        self.assertEqual(later['status'], 'dismissed')
+        self.assertIsNotNone(self.add(version='0.3'))
 
     def test_collision_retries_and_never_reuses_old_identifier(self):
         with patch.object(faults.secrets, 'token_hex', side_effect=['12345678', '12345678', 'abcdef01']):
@@ -168,7 +266,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(settled['fix']['U'], 'fictional-bound-origin')
         self.store.code_folder = 'fictional-code'
         next_op = self.store.reserve(report['id'], 'fictional-review', state='reviewing', expected_state='fixing')
-        self.store.dismiss(report['id'], 'fictional-dismiss')
+        self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1')
         self.assertEqual(self.store.settle('fictional-review', 'ready')['status'], 'cancelled')
         self.assertEqual(self.store.get(report['id'])['state'], 'dismissed')
         self.assertEqual(next_op['status'], 'reserved')
@@ -182,9 +280,9 @@ class StoreTests(unittest.TestCase):
         self.store.settle('fictional-start', 'ready')
         self.store.reserve(report['id'], 'fictional-merge', state='merging', expected_state='ready')
         with self.assertRaises(faults.StoreError):
-            self.store.dismiss(report['id'], 'fictional-dismiss')
+            self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1')
         self.store.settle('fictional-merge', 'merge_unknown')
-        self.store.dismiss(report['id'], 'fictional-dismiss')
+        self.store.dismiss(report['id'], 'fictional-dismiss', version='0.1')
 
     def test_failed_transaction_rolls_back_admission_and_can_retry(self):
         original = self.store._get

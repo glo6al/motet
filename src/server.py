@@ -6759,6 +6759,7 @@ class H(BaseHTTPRequestHandler):
             return self._read(self.reader.read1, count)
 
     def handle_one_request(self):
+        FAULT_CAPTURE.clear_request()
         reader = self.rfile
         self.request_body_rejected = False
         self.request_body_limit = MAX_BODY
@@ -6770,6 +6771,9 @@ class H(BaseHTTPRequestHandler):
                 self.close_connection = True
             self.rfile = reader
             self._request_body = None
+        # A failed request keeps its label until Server.handle_error records it.
+        # Normal keep-alive requests must not lend their label to the next one.
+        FAULT_CAPTURE.clear_request()
 
     def parse_request(self):
         if not super().parse_request():
@@ -7095,6 +7099,7 @@ class H(BaseHTTPRequestHandler):
                                             unavailable=(off, ATTACHMENTS_OFF_WHY[off]), **options)
 
     def do_PUT(self):
+        FAULT_CAPTURE.set_request(self.command, self.path)
         if self.path.startswith('/api/dictation/'):
             return self.dictation_http()
         if self.path.startswith('/api/attachments/'):
@@ -7895,8 +7900,11 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = not WIN        # on Windows that option would let another program bind the same port beside this one
 
     def handle_error(self, request, client_address):
-        FAULT_CAPTURE.record_request(sys.exc_info())
-        super().handle_error(request, client_address)
+        try:
+            FAULT_CAPTURE.record_request(sys.exc_info())
+            super().handle_error(request, client_address)
+        finally:
+            FAULT_CAPTURE.clear_request()
 
     def server_bind(self):
         if WIN:
@@ -7918,6 +7926,7 @@ class Server(ThreadingHTTPServer):
         finally:
             with LOCK:
                 Server.active -= 1
+            FAULT_CAPTURE.clear_request()
 
 
 CODEX_PROCESS_UNREADABLE = ('Motet cannot read the process list right now, so this Codex chat cannot be verified. '
