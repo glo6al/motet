@@ -219,6 +219,17 @@ class ChainTests(unittest.TestCase):
         self.assertIn('(cut short; the full reply is in Atlas\'s chat)', text)
         self.assertNotIn('q' * 601, text)
 
+    def test_reply_line_breaks_are_normalized_and_every_reply_line_stays_quoted_within_the_bound(self):
+        chain = dict(request_id=self.parent, user_text=self.user_text, created=self.now, decision=self.plan)
+        reply = 'FIRST\rSECOND\r\nTHIRD\u2028FOURTH'
+        text = server.officer_chain_text(chain, reply)
+        self.assertIn('\n> FIRST\n> SECOND\n> THIRD\n> FOURTH', text)
+        self.assertNotIn('\r', text); self.assertNotIn('\u2028', text)
+        long = server.officer_chain_text(chain, (reply + '\n') * 1000)
+        self.assertLessEqual(len(long), 2000)
+        self.assertNotIn('\r', long); self.assertNotIn('\u2028', long)
+        self.assertIn('(cut short; the full reply is in Atlas\'s chat)', long)
+
 
 class ChainDispatchTests(unittest.TestCase):
     def setUp(self):
@@ -244,10 +255,18 @@ class ChainDispatchTests(unittest.TestCase):
         self.assertEqual(observed[0]['agent'], self.fixture.atlas)
 
     def test_second_recipient_must_be_named_now_and_unambiguous(self):
-        result = self.dispatch('Ask Atlas for the parser result.', 'Brook')
-        self.assertFalse(result.get('messages'))
-        self.assertEqual(self.fixture.ledger.sent, [])
+        clarification = 'Please name the agent to pass the reply to. Nothing was sent.'
+        for following in (None, '', 'Brook'):
+            with self.subTest(following=following):
+                result = self.dispatch('Ask Atlas for the parser result.', following)
+                self.assertEqual(result['text'], clarification)
+                self.assertFalse(result.get('messages'))
+                self.assertEqual(self.fixture.ledger.sent, [])
         resolver = server.officer_message_target
+        with patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
+                          (None, None, None) if name == 'Brook' else resolver(name, **kwargs)):
+            result = self.dispatch('Ask Atlas for the parser result, then pass it to Brook.', 'Brook')
+        self.assertEqual(result['text'], clarification)
         with patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
                           (None, None, 'Which Brook do you mean?') if name == 'Brook' else resolver(name, **kwargs)):
             result = self.dispatch('Ask Atlas for the parser result, then pass it to Brook.', 'Brook')
@@ -466,7 +485,7 @@ class RealSnapshotPaths(unittest.TestCase):
         self.assertEqual(f.row()['state'], 'answered')
         native = str(uuid.uuid4()); destination = 'x:' + native
         project = os.path.realpath(f.temp.name)
-        path = Path(f.sessions) / ('rollout-' + native + '.jsonl')
+        path = Path(os.path.realpath(f.sessions)) / ('rollout-' + native + '.jsonl')
         path.write_text(json.dumps(dict(type='session_meta', payload=dict(id=native, cwd=project,
             source='vscode', originator='Codex Desktop'))) + '\n')
         stat = path.stat()

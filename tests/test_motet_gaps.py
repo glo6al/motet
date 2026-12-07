@@ -416,28 +416,50 @@ class SendContextTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn('OLD_DRAFT_MARKER', json.dumps(self.calls))
 
-    def test_a_missing_latest_answer_cannot_silently_select_an_older_checked_draft(self):
+    def test_a_forged_latest_signed_answer_cannot_silently_select_an_older_checked_draft(self):
         older = self.earlier_answer('OLDER_CHECKED_DRAFT: Check the parser.')
         newer = self.earlier_answer('NEWER_UNAVAILABLE_DRAFT: Review the release.')
-        for failure in ('missing receipt', 'tampered receipt'):
-            with self.subTest(failure=failure):
-                latest = copy.deepcopy(newer)
-                if failure == 'missing receipt':
-                    latest.pop('receipt')
-                else:
-                    latest['receipt']['signature'] = '0' * 64
-                prior = [older, dict(role='user', content='Now draft a different note.'), latest]
-                replayed, _ = server.officer_replay(prior, server.officer_evidence_session())
-                self.assertEqual([turn['role'] for turn in replayed], ['assistant', 'user'])
-                self.assertIn('OLDER_CHECKED_DRAFT', replayed[0]['content'])
-                before = len(self.calls)
-                out = self.ask(prior, 'Send that to Atlas.', lambda body:
-                    self.fail('A missing newest answer must clarify before the composition call'))
-                self.assertEqual(len(self.calls) - before, 1, 'Only the current-words intent call is allowed')
-                self.assertEqual(out.get('text'), 'Which earlier draft or summary should I send?')
-                self.assertFalse(out.get('messages'))
-                self.assertFalse(out.get('controls'))
-                self.assertEqual(self.ledger.sent, [])
+        newer['receipt']['signature'] = '0' * 64
+        prior = [older, dict(role='user', content='Now draft a different note.'), newer]
+        replayed, _ = server.officer_replay(prior, server.officer_evidence_session())
+        self.assertEqual([turn['role'] for turn in replayed], ['assistant', 'user'])
+        self.assertIn('OLDER_CHECKED_DRAFT', replayed[0]['content'])
+        out = self.ask(prior, 'Send that to Atlas.', lambda body:
+            self.fail('A missing newest signed answer must clarify before the composition call'))
+        self.assertEqual(len(self.calls), 1, 'Only the current-words intent call is allowed')
+        self.assertEqual(out.get('text'), 'Which earlier draft or summary should I send?')
+        self.assertFalse(out.get('messages'))
+        self.assertFalse(out.get('controls'))
+        self.assertEqual(self.ledger.sent, [])
+
+    def test_real_unsigned_clarification_can_be_followed_by_an_explicit_reference_to_the_checked_summary(self):
+        summary = self.earlier_answer('CHECKED_SUMMARY: The fictional parser needs one check.')
+        clarified = self.ask([summary], 'Send that.', lambda body: self.fail('A missing recipient cannot compose'))
+        self.assertIn('name the agent', clarified['text'])
+        self.assertNotIn('receipt', clarified)
+        prior = [summary, dict(role='user', content='Send that.'), dict(role='assistant', content=clarified['text'])]
+        sent = 'Motet: The fictional parser needs one check.'
+        def compose(body):
+            self.assertIn('CHECKED_SUMMARY', json.dumps(body['messages']))
+            return self.composed(question=sent)
+        before = len(self.calls)
+        out = self.ask(prior, 'The summary. Send it to Atlas.', compose)
+        self.assertEqual(len(self.calls) - before, 2)
+        self.assertEqual(out['messages'][0]['question'], sent)
+        self.assertEqual(len(self.ledger.sent), 1)
+
+    def test_unsigned_successful_send_notice_does_not_hide_the_newest_checked_summary(self):
+        summary = self.earlier_answer('CHECKED_SUMMARY: The fictional parser needs one check.')
+        notice = self.ask([summary], 'Tell Atlas: Check the fixture.',
+            lambda body: self.fail('An explicit send does not compose'),
+            intent=lambda body: self.relay(text='Motet: Check the fixture.'))
+        self.assertTrue(notice.get('messages')); self.assertNotIn('receipt', notice)
+        prior = [summary, dict(role='user', content='Tell Atlas: Check the fixture.'),
+                 dict(role='assistant', content=notice['text'])]
+        sent = 'Motet: The fictional parser needs one check.'
+        out = self.ask(prior, 'The summary. Send it to Atlas.', lambda body: self.composed(question=sent))
+        self.assertEqual(out['messages'][0]['question'], sent)
+        self.assertEqual(len(self.ledger.sent), 2)
 
 
 if __name__ == '__main__':

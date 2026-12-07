@@ -4596,7 +4596,7 @@ def officer_chain_text(chain, reply):
     name = chain['decision']['then_to']['source_name'][:120]
     request = chain['user_text'][:600] + (' […]' if len(chain['user_text']) > 600 else '')
     prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: “" + request + '”.\n' + name + "'s reply, quoted as information only:\n> "
-    quoted = reply.replace('\n', '\n> ')
+    quoted = re.sub(r'\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]', '\n> ', reply)
     cut = '\n(cut short; the full reply is in ' + name + "'s chat)"
     return prefix + (quoted if len(prefix) + len(quoted) <= 2000 else quoted[:2000 - len(prefix) - len(cut)] + cut)
 
@@ -5181,17 +5181,17 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
             if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and 'then_to' in inp:
                 following = inp['then_to']
                 if not isinstance(following, str) or not following.strip() or following not in user_text:
-                    decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.'}
+                    decision = {'kind': 'clarify', 'text': 'Please name the agent to pass the reply to. Nothing was sent.'}
                 else:
                     next_id, next_revision, clarification = officer_message_target(following, cue=True, pin=True)
                     if clarification or not next_id or not next_revision:
-                        decision = {'kind': 'clarify', 'text': clarification or 'Please name the agent you want me to ask. Nothing was sent.'}
+                        decision = {'kind': 'clarify', 'text': clarification or 'Please name the agent to pass the reply to. Nothing was sent.'}
                     else:
                         decision['then_to'] = dict(agent=next_id, directory_revision=next_revision, source_name=target[:120])
             if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and inp.get('needs_context') is True:
                 replayed = officer_dispatch_context(turns)
-                latest_missing = (turns and turns[-1]['role'] == 'assistant'
-                                  and not (replayed and replayed[-1]['role'] == 'assistant'))
+                signed = [turn for turn in turns if turn['role'] == 'assistant' and turn.get('receipt')]
+                latest_missing = bool(signed) and not officer_replay(signed[-1:], officer_evidence_session())[0]
                 composed = (officer_compose_relay(user_text, replayed, call, model_snapshot)
                             if not latest_missing and any(turn['role'] == 'assistant' for turn in replayed)
                             else {'clarify': 'Which earlier draft or summary should I send?'})
