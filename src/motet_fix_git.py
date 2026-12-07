@@ -326,8 +326,14 @@ class GitBackend:
                 raise GitError('fix_folder')
             result = self._run(['config', '--no-includes', '--file', str(path), '--null', '--list'], cwd=self.repo)
             current = os.lstat(path)
+            after = os.fstat(descriptor)
             stamp = lambda value: (value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-            if not os.path.samestat(opened, current) or stamp(opened) != stamp(current):
+            # Windows can report different times through path and descriptor
+            # queries. Compare every time/size field through the same held
+            # descriptor, while still proving the name denotes that file.
+            if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or after.st_nlink != 1
+                    or not os.path.samestat(opened, current) or not os.path.samestat(opened, after)
+                    or stamp(opened) != stamp(after)):
                 raise GitError('fix_folder')
             seen = set()
             for record in result.stdout.split(b'\0'):

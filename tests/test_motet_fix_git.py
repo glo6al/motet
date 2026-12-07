@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -187,6 +188,92 @@ class GitBackendTests(unittest.TestCase):
         expected = [row.replace('refs/heads/dev:' + self.base, 'refs/heads/dev:' + commit) for row in origin_before]
         self.assertEqual(self.refs(self.origin), expected)
         self.assertNotIn('refs/tags/fictional-tag', '\n'.join(self.refs(self.origin)))
+
+    @staticmethod
+    def _stat_with(value, **changed):
+        fields = {key: getattr(value, key) for key in
+                  ('st_mode', 'st_nlink', 'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+        return SimpleNamespace(**dict(fields, **changed))
+
+    def test_new_fix_accepts_path_and_descriptor_timestamp_disagreement(self):
+        original = os.lstat
+        observed = []
+        def named_stat(path, *args, **kwargs):
+            value = original(path, *args, **kwargs)
+            name = Path(path)
+            if (name.name == 'config' and name.parent.name == '.git'
+                    and name.parent.parent.name.startswith('motet-fix-')):
+                observed.append(str(name))
+                return self._stat_with(value, st_ctime_ns=value.st_ctime_ns - 100)
+            return value
+        with patch.object(os, 'lstat', side_effect=named_stat):
+            folder = self.backend.make_fix('12345678', self.base)
+            self.folders.append(('fix', folder))
+            current = self.backend._run(['rev-parse', 'HEAD'], cwd=folder).stdout.decode('ascii').strip()
+        self.assertTrue(observed, 'The named config timestamp seam was not exercised')
+        self.assertEqual(current, self.base)
+
+    def test_fix_config_rejects_each_changed_descriptor_stamp_field(self):
+        folder = Path(self.backend.make_fix('12345678', self.base))
+        self.folders.append(('fix', str(folder)))
+        config = folder / '.git' / 'config'
+        entry, original = os.lstat(config), os.fstat
+        for field in ('st_size', 'st_mtime_ns', 'st_ctime_ns'):
+            with self.subTest(field=field):
+                reads = []
+                def descriptor_stat(fd):
+                    value = original(fd)
+                    if os.path.samestat(entry, value):
+                        reads.append(fd)
+                        if len(reads) == 2:
+                            return self._stat_with(value, **{field: getattr(value, field) + 1})
+                    return value
+                with patch.object(os, 'fstat', side_effect=descriptor_stat):
+                    with self.assertRaises(fix_git.GitError) as error:
+                        self.backend._validate_fix_config(folder)
+                self.assertEqual(error.exception.code, 'fix_folder')
+                self.assertEqual(len(reads), 2)
+
+    def test_fix_config_name_must_still_identify_the_opened_file(self):
+        folder = Path(self.backend.make_fix('12345678', self.base))
+        self.folders.append(('fix', str(folder)))
+        config, original = folder / '.git' / 'config', os.lstat
+        reads = []
+        def named_stat(path, *args, **kwargs):
+            value = original(path, *args, **kwargs)
+            if Path(path) == config:
+                reads.append(path)
+                if len(reads) == 2:
+                    return self._stat_with(value, st_ino=value.st_ino + 1)
+            return value
+        with patch.object(os, 'lstat', side_effect=named_stat):
+            with self.assertRaises(fix_git.GitError) as error:
+                self.backend._validate_fix_config(folder)
+        self.assertEqual(error.exception.code, 'fix_folder')
+        self.assertEqual(len(reads), 2)
+
+    def test_fix_config_rejects_a_new_link_seen_by_either_query(self):
+        folder = Path(self.backend.make_fix('12345678', self.base))
+        self.folders.append(('fix', str(folder)))
+        config = folder / '.git' / 'config'
+        entry = os.lstat(config)
+        for query in ('lstat', 'fstat'):
+            with self.subTest(query=query):
+                original = getattr(os, query)
+                reads = []
+                def changed_link(value, *args, **kwargs):
+                    info = original(value, *args, **kwargs)
+                    relevant = Path(value) == config if query == 'lstat' else os.path.samestat(entry, info)
+                    if relevant:
+                        reads.append(value)
+                        if len(reads) == 2:
+                            return self._stat_with(info, st_nlink=2)
+                    return info
+                with patch.object(os, query, side_effect=changed_link):
+                    with self.assertRaises(fix_git.GitError) as error:
+                        self.backend._validate_fix_config(folder)
+                self.assertEqual(error.exception.code, 'fix_folder')
+                self.assertEqual(len(reads), 2)
 
     def test_fix_local_config_is_data_and_cannot_redirect_a_base_handoff(self):
         folder = Path(self.backend.make_fix('12345678', self.base)); self.folders.append(('fix', str(folder)))
