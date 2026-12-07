@@ -37,8 +37,8 @@ test('f: stopped plan advertises cues only with a positively loaded API key',()=
  ctx.officerEngineBlocksAsk=()=>true;paint();assert.equal(ctx.ofIn.placeholder,'Motet has stopped');assert.equal(node('#ofSend').disabled,true,'stopped API behavior unchanged');
 });
 test('g: repeated progress paints neither append nor rewrite the status already last',()=>{
- let appends=0,writes=0;const p={hidden:true,set textContent(v){writes++;this.value=v}},log={lastElementChild:null,append(n){appends++;this.lastElementChild=n}},ctx={ofLog:log,$:()=>p,OF:{busy:true,pending:{history:{scope:'room'}}},OFUI:{recipient:'watch'},cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),cuTarget:()=>null,cuScrollSnapshot:()=>({near:false}),ofScrollToLatest(){}};
- vm.createContext(ctx);vm.runInContext(html.split('\n').find(l=>l.startsWith('const txt='))+'\n'+line('ofProgressPaint'),ctx);
+ let appends=0,writes=0;const p={hidden:true,nextElementSibling:null,classList:{contains:()=>false},set textContent(v){writes++;this.value=v}},log={children:[],insertBefore(n,at){assert.equal(at,null);appends++;this.children=[n];n.parentNode=this}},ctx={ofLog:log,$:()=>p,OF:{busy:true,pending:{history:{scope:'room'}}},OFUI:{recipient:'watch'},cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),cuTarget:()=>null,cuScrollSnapshot:()=>({near:false}),ofScrollToLatest(){}};
+ vm.createContext(ctx);vm.runInContext(html.split('\n').find(l=>l.startsWith('const txt='))+'\n'+html.slice(html.indexOf('function ofProgressPaint('),html.indexOf('function ofStatus(')),ctx);
  ctx.ofProgressPaint();assert.equal(appends,1);assert.equal(writes,1);for(let n=0;n<5;n++)ctx.ofProgressPaint();assert.equal(appends,1);assert.equal(writes,1);assert.equal(p.value,'Thinking');assert.match(html,/id="ofProgress" role="status"/);
 });
 console.log(`Round 2 page: ${passed} passed, ${failed} failed.`);if(failed)process.exitCode=1;

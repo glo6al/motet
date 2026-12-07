@@ -5976,7 +5976,15 @@ $('#recipient').onkeydown=e=>e.stopPropagation();
 ofIn.addEventListener('input',cuDraftSave);
 $('#compactDesk').addEventListener('pointerdown',()=>{moved=false;drop()});
 $('#compactDesk').addEventListener('scroll',()=>{if(focus&&A[focus]){A[focus].dirty=true;render()}},{passive:true});
-function ofProgressPaint(follow=false){const p=$('#ofProgress'),c=OF.pending?.history,show=OFUI.recipient==='watch'&&(OF.busy&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null)||typeof workspaceLiveDocumentsSending==='function'&&workspaceLiveDocumentsSending()),bottom=follow||cuScrollSnapshot().near;p.hidden=!show;txt(p,'Thinking');if(p!==ofLog.lastElementChild)ofLog.append(p);if(show&&bottom)ofScrollToLatest()}
+function ofProgressPaint(follow=false){
+  const p=$('#ofProgress'),c=OF.pending?.history,show=OFUI.recipient==='watch'&&(OF.busy&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null)||typeof workspaceLiveDocumentsSending==='function'&&workspaceLiveDocumentsSending()),bottom=follow||cuScrollSnapshot().near;
+  p.hidden=!show;txt(p,'Thinking');
+  // Both card types sit after progress. Keep this shared boundary stable so a
+  // repaint does not detach a pressed or keyboard-focused card just to restore it.
+  const at=[...ofLog.children].find(row=>row.classList.contains('motet-self-card'))||null;
+  if(p.parentNode!==ofLog||p.nextElementSibling!==at)ofLog.insertBefore(p,at);
+  if(show&&bottom)ofScrollToLatest();
+}
 function ofStatus(t){txt(ofSt,t);if(typeof WORKSPACE!=='undefined'&&WORKSPACE){const lamp=$('#ofB .lamp');lamp.setAttribute('aria-label',t);lamp.title=t}ofProgressPaint();if(typeof workspaceSettingsStatus==='function')workspaceSettingsStatus()}
 function ofStand(n,who,maybe){const sure=n===0?(order.length?'no confirmed request':''):n===1&&who?(who.name||'an agent')+' is waiting on you':n+' agents are waiting on you'; txt(ofLine,sure+(maybe&&sure?' · '+maybe+' possible':'')); ofEl.classList.toggle('need',n>0); ofEl.classList.toggle('maybe',!n&&maybe>0)}      /* the plate's one line is the room's own count, not the model's: a request the log only suggests is "possible", never absent */
 function ofAdd(cls,html,meta={},follow=false){const d=document.createElement('div'); d.className=cls; d.innerHTML=html; const id=meta.id||'ui:'+ ++CU.serial;CU.nodes.set(id,{el:d,context:meta.context||null,ts:meta.ts||0,kind:meta.kind||'watch',global:!!meta.global});cuPaint(follow);return d}

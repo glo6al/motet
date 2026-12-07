@@ -34,7 +34,9 @@ class Element {
   get isConnected() { return this === this.ownerDocument.body || !!this.parentNode?.isConnected; }
   get parentElement() { return this.parentNode; }
   get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.firstChild; }
   get lastChild() { return this.children.at(-1) || null; }
+  get lastElementChild() { return this.lastChild; }
   get nextSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; }
   get nextElementSibling() { return this.nextSibling; }
   get childNodes() { return this.children; }
@@ -46,8 +48,8 @@ class Element {
   prepend(...nodes) {for (const node of nodes.reverse()) this.insertBefore(node, this.firstChild);}
   before(node) {this.parentNode?.insertBefore(node, this);}
   after(node) {this.parentNode?.insertBefore(node, this.nextSibling);}
-  insertBefore(node, before) {node.remove(); const at = before ? this.children.indexOf(before) : -1; this.children.splice(at < 0 ? this.children.length : at, 0, node); node.parentNode = this; return node;}
-  removeChild(node) {const at = this.children.indexOf(node); if (at >= 0) this.children.splice(at, 1); node.parentNode = null; return node;}
+  insertBefore(node, before) {this.ownerDocument.beforeInsert?.(node, this, before); node.remove(); const at = before ? this.children.indexOf(before) : -1; this.children.splice(at < 0 ? this.children.length : at, 0, node); node.parentNode = this; return node;}
+  removeChild(node) {const at = this.children.indexOf(node); if (at >= 0) this.children.splice(at, 1); node.parentNode = null; this.ownerDocument.afterDetach?.(node); return node;}
   remove() {this.parentNode?.removeChild(this);}
   replaceWith(node) {if (this.parentNode) {this.parentNode.insertBefore(node, this); this.remove();}}
   replaceChildren(...nodes) {this.textContent = ''; this.append(...nodes);}
@@ -240,4 +242,97 @@ test('old-owner card callbacks cannot open a desk after the owner key changes', 
   const h = harness(); await h.refresh(packet([report('ready')])); const old = h.button('desk');
   h.c.KEY = 'next-fictional-owner'; h.c.keyChecked = h.c.KEY;
   old.click(); assert.deepEqual(h.navigations, []);
+});
+
+// The browser loses a held click and focus when a connected card is removed and
+// reinserted. Model that consequence explicitly; time below is virtual, so a
+// loaded test runner cannot make a repaint accidentally miss the press window.
+async function placementHarness({selfCards = true, fixCards = true, busy = false} = {}) {
+  const h = harness(); await h.ready;
+  const reports = fixCards ? [report(), {...report('ready'), id: 'b2c3d4e5'},
+    {...report('fixing'), id: 'c3d4e5f6', actions: ['dismiss'], fix: {agent: native}}] : [];
+  await h.refresh(packet(reports));
+  const c = h.c, selfView = require('../src/web/officer-self-view.js');
+  const selfState = {cards: new Map(), view: {changes: []}, seen: new Set(), seenFrames: new Map()};
+  if (selfCards) for (const [index, file] of ['SOUL.md', 'RULES.md'].entries()) {
+    const item = {id: String(index + 1).repeat(32), file, status: 'open', base_text: 'Keep facts.\n',
+      text: 'Keep facts.\nUse plain words.\n', reason: 'A fictional suggestion.', conflicts: []};
+    selfState.cards.set(item.id, {el: selfView.card(h.document, item, {apply() {}, dismiss() {}, reply() {}})});
+  }
+  const stateFunction = () => selfState; stateFunction.value = selfState;
+  Object.assign(c, {workspaceSelfState: stateFunction, workspaceSelfLineVisible: () => false,
+    focus: null, OF: {busy, pending: null}, cuPendingPaint() {}, cuLaneVisible: () => true,
+    cuScrollSnapshot: () => ({near: false, top: 0, anchor: null, offset: 0}),
+    ofCurrent: () => ({context: {scope: 'room'}}), ofScrollToLatest() {}, txt: (node, text) => {node.textContent = text;}});
+  const conversation = h.document.createElement('div'); conversation.id = 'sample-conversation';
+  h.ofLog.insertBefore(conversation, h.ofLog.firstChild);
+  c.CU.nodes.set('sample', {el: conversation, kind: 'watch', ts: 1});
+  const progress = h.document.createElement('div'); progress.id = 'ofProgress'; h.ofLog.appendChild(progress);
+  const source = (a, b) => {assert(html.includes(a) && html.includes(b)); return html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));};
+  vm.runInContext(source('function cuPaint(', 'function cuPendingPaint(') + '\n' +
+    source('function ofProgressPaint(', 'function ofStatus(') + '\n' +
+    source('function workspaceSelfPaintRows()', "if(typeof addEventListener==='function'){\n  addEventListener('pagehide'"), c);
+  const tick = () => c.cuPaint(); tick(); tick();
+  const inserted = [];
+  h.document.beforeInsert = node => {if (node.isConnected) inserted.push(node);};
+  h.document.afterDetach = node => {
+    if (node.contains(h.document.activeElement)) h.document.activeElement = h.document.body;
+    if (node.contains(h.document.pressed)) h.document.pressed = null;
+  };
+  const expected = () => [conversation, progress, ...[...selfState.cards.values()].map(row => row.el),
+    ...[...c.workspaceFixState().cards.values()].map(row => row.el)];
+  const controls = () => h.ofLog.querySelectorAll('.motet-self-card').flatMap(card => card.querySelectorAll('button:not(:disabled)'));
+  const through = (start, duration) => {
+    for (let clock = Math.floor(start / 250) * 250 + 250; clock <= start + duration; clock += 250) tick();
+  };
+  return {...h, progress, conversation, selfState, inserted, expected, controls, tick, through};
+}
+
+test('actual conversation repaints leave correctly placed 1c and 1d controls connected', {timeout: 5000}, async () => {
+  for (const busy of [false, true]) for (const [selfCards, fixCards] of [[true, true], [true, false], [false, true], [false, false]]) {
+    const h = await placementHarness({selfCards, fixCards, busy});
+    assert.equal(h.ofLog.children.length, h.expected().length);
+    assert(h.expected().every((node, index) => h.ofLog.children[index] === node), 'Conversation, progress and both card families retain their exact order');
+    for (let pass = 0; pass < 8; pass++) h.tick();
+    assert.equal(h.inserted.length, 0, 'Already correct conversation/progress/cards must not be inserted again');
+    assert.equal(h.progress.hidden, !busy);
+  }
+});
+
+test('actual shared placement repairs wrong card and progress order, then stays still', {timeout: 5000}, async () => {
+  const h = await placementHarness(), moved = h.expected().at(-1);
+  h.ofLog.insertBefore(moved, h.conversation); h.inserted.length = 0;
+  h.tick(); assert(h.inserted.includes(moved), 'A genuinely misplaced card is restored');
+  assert.equal(h.ofLog.children.length, h.expected().length);
+  assert(h.expected().every((node, index) => h.ofLog.children[index] === node), 'The misplaced card returns to its exact position');
+  h.inserted.length = 0; h.tick(); assert.equal(h.inserted.length, 0);
+  h.ofLog.appendChild(h.progress); h.inserted.length = 0; h.tick();
+  assert(h.inserted.includes(h.progress), 'A genuinely misplaced progress line is restored before the cards');
+  h.inserted.length = 0; h.tick(); assert.equal(h.inserted.length, 0);
+});
+
+test('held 0 to 400 ms presses survive virtual 250 ms paints on every card action', {timeout: 5000}, async () => {
+  const h = await placementHarness();
+  for (const button of h.controls()) for (const duration of [0, 120, 200, 300, 400]) for (const phase of [0, 130, 249]) {
+    // Count browser activation without sending an action that replaces a card.
+    const listeners = button.listeners.click; let clicked = 0; button.listeners.click = [() => {clicked++;}];
+    button.focus(); h.document.pressed = button; h.through(phase, duration);
+    if (h.document.pressed === button && button.isConnected) button.click();
+    h.document.pressed = null; button.listeners.click = listeners;
+    assert.equal(clicked, 1, 'Each held press must produce exactly one click (' + duration + ' ms, phase ' + phase + ')');
+    assert.equal(h.document.activeElement === button, true, 'Repaints preserve the pressed control focus');
+  }
+  assert.equal(h.inserted.length, 0);
+});
+
+test('keyboard focus survives two paint ticks before Enter on every card action', {timeout: 5000}, async () => {
+  const h = await placementHarness();
+  for (const button of h.controls()) {
+    const listeners = button.listeners.click; let clicked = 0; button.listeners.click = [() => {clicked++;}];
+    button.focus(); h.through(0, 500);
+    assert.equal(h.document.activeElement === button, true, 'Focus stays on the chosen control for 500 ms');
+    if (h.document.activeElement === button) button.click(); button.listeners.click = listeners;
+    assert.equal(clicked, 1, 'Enter activates exactly once after the paint ticks');
+  }
+  assert.equal(h.inserted.length, 0);
 });

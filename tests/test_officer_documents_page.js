@@ -733,7 +733,7 @@ if (process.platform === 'win32') console.log('Officer document page: VM checks 
  await kills('page cannot replace a pending question on another receipt’s match',s=>s.replace("match?.id!==receipt.id||",''),localQuestionProof);
  // The page's real Thinking line, fed by this controller's own send state.
  function thinkingShown(h){
-  const p={hidden:true,_text:''},ctx={$:()=>p,OF:{busy:false,pending:null},OFUI:{recipient:'watch'},cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),cuTarget:()=>null,cuScrollSnapshot:()=>({near:false}),txt:(n,v)=>{n._text=v},ofLog:{lastElementChild:p,append(){}},ofScrollToLatest(){},workspaceLiveDocumentsSending:()=>h.controller.fileSending()};
+  const p={hidden:true,_text:'',nextElementSibling:null,classList:{contains:()=>false}},log={children:[p],insertBefore(){throw Error('Already placed progress must stay connected')}},ctx={$:()=>p,OF:{busy:false,pending:null},OFUI:{recipient:'watch'},cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),cuTarget:()=>null,cuScrollSnapshot:()=>({near:false}),txt:(n,v)=>{n._text=v},ofLog:log,ofScrollToLatest(){},workspaceLiveDocumentsSending:()=>h.controller.fileSending()};p.parentNode=log;
   vm.createContext(ctx);vm.runInContext(source('ofProgressPaint')+'\nofProgressPaint();',ctx);return !p.hidden&&p._text==='Thinking';
  }
  async function inFlightQuestionProof(mutate=x=>x){
