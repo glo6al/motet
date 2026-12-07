@@ -416,6 +416,29 @@ class SendContextTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertNotIn('OLD_DRAFT_MARKER', json.dumps(self.calls))
 
+    def test_a_missing_latest_answer_cannot_silently_select_an_older_checked_draft(self):
+        older = self.earlier_answer('OLDER_CHECKED_DRAFT: Check the parser.')
+        newer = self.earlier_answer('NEWER_UNAVAILABLE_DRAFT: Review the release.')
+        for failure in ('missing receipt', 'tampered receipt'):
+            with self.subTest(failure=failure):
+                latest = copy.deepcopy(newer)
+                if failure == 'missing receipt':
+                    latest.pop('receipt')
+                else:
+                    latest['receipt']['signature'] = '0' * 64
+                prior = [older, dict(role='user', content='Now draft a different note.'), latest]
+                replayed, _ = server.officer_replay(prior, server.officer_evidence_session())
+                self.assertEqual([turn['role'] for turn in replayed], ['assistant', 'user'])
+                self.assertIn('OLDER_CHECKED_DRAFT', replayed[0]['content'])
+                before = len(self.calls)
+                out = self.ask(prior, 'Send that to Atlas.', lambda body:
+                    self.fail('A missing newest answer must clarify before the composition call'))
+                self.assertEqual(len(self.calls) - before, 1, 'Only the current-words intent call is allowed')
+                self.assertEqual(out.get('text'), 'Which earlier draft or summary should I send?')
+                self.assertFalse(out.get('messages'))
+                self.assertFalse(out.get('controls'))
+                self.assertEqual(self.ledger.sent, [])
+
 
 if __name__ == '__main__':
     unittest.main()

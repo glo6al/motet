@@ -5124,8 +5124,10 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                         decision['officer_job'] = officer_job(content)
             if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and inp.get('needs_context') is True:
                 replayed = officer_dispatch_context(turns)
+                latest_missing = (turns and turns[-1]['role'] == 'assistant'
+                                  and not (replayed and replayed[-1]['role'] == 'assistant'))
                 composed = (officer_compose_relay(user_text, replayed, call, model_snapshot)
-                            if any(turn['role'] == 'assistant' for turn in replayed)
+                            if not latest_missing and any(turn['role'] == 'assistant' for turn in replayed)
                             else {'clarify': 'Which earlier draft or summary should I send?'})
                 if 'clarify' in composed:
                     decision = {'kind': 'clarify', 'text': composed['clarify']}
