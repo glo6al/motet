@@ -17,6 +17,7 @@
   - "Send that to Ada": Motet works out "that" from your recent conversation and writes the message, or asks if it's unclear. The recipient, and any steer or stop, come only from your own words.
   - "Ask Ada for the result, then pass it to Bram": Motet can queue one quote of Ada's verified reply for Bram, marked as Motet's wording. Long replies are cut short. Motet has 24 hours from your request to do this.
   - A Claude chat connected through the Motet plugin can receive these sends from you with agent receiving turned off. Agents' sends to it are still refused.
+  - A Codex chat that has been quiet for a while has to be opened in the Codex app before Motet can message it. Until then, Motet says so and sends nothing.
 - **Cards keep slow clicks.** Routine conversation updates no longer drop a held click, or keyboard focus, on **Apply**, **Dismiss** and **Reply**.
 
 ## 0.4.0 — 2026-12-06
