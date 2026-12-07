@@ -47,7 +47,7 @@ def serve(input_stream=sys.stdin.buffer, output_stream=sys.stdout):
                 continue
             if method == 'initialize':
                 result = dict(protocolVersion='2024-11-05', capabilities={'tools': {}},
-                              serverInfo={'name': 'motet', 'version': '0.4.0'})
+                              serverInfo={'name': 'motet', 'version': '0.5.0'})
             elif method == 'ping':
                 result = {}
             elif method in ('tools/list', 'tools/call'):

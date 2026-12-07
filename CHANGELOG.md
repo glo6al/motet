@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0 — 2026-12-07
+
+- **Motet can propose changes to its installed self.** Eligible short notes (traits, tastes and writing style) save with a checked answer. Other valid proposals can appear as cards with **Apply**, **Dismiss** and **Reply**. A committed change is used from the next question. Its "Changed" line offers **Undo** while the change can still be reversed. Your working files stay untouched: preview with `motet_self.py sync`, then confirm to export the differing active files to `.history/sync/`. See [Managing Motet's self](docs/MOTET_SELF.md).
+- **Motet can help fix its own code.** It's off until you choose a Code folder in Settings > Motet: a Motet checkout with a `dev` branch on `origin`.
+  - Eligible server errors, and problems you report that pass Motet's checks, become bug report cards with **Fix it** and **Dismiss**, up to five at a time.
+  - **Fix it** starts a Claude fix chat on the stage. Motet runs a privacy scan on the commit and scans the exported files for secret patterns, then Codex reviews the change in a read-only sandbox, up to two rounds.
+  - **Merge** is your click. It pushes exactly the reviewed commit to `dev` on your origin. Update the checkout you run Motet from, then restart Motet.
+  - One fix runs at a time. Report text can reach your Claude and Codex accounts.
+- **Motet follows the conversation better.** These come from new lines in the self templates. For a customized self, first bring any active changes you want to keep into your working copies, then add the new lines, run `scan`, confirm `activate` with the new versions, and restart Motet.
+  - It speaks to you as "you".
+  - With no time given, "What have I missed?" starts from your last recorded question, or local midnight if Motet can't read one.
+  - It puts a draft it writes into its answer.
+  - It can say what it searched for an earlier answer.
+- **"Send that" and reply chains.**
+  - "Send that to Ada": Motet works out "that" from your recent conversation and writes the message, or asks if it's unclear. The recipient, and any steer or stop, come only from your own words.
+  - "Ask Ada for the result, then pass it to Bram": Motet can queue one quote of Ada's verified reply for Bram, marked as Motet's wording. Long replies are cut short. Motet has 24 hours from your request to do this.
+  - A Claude chat connected through the Motet plugin can receive these sends from you with agent receiving turned off. Agents' sends to it are still refused.
+- **Cards keep slow clicks.** Routine conversation updates no longer drop a held click, or keyboard focus, on **Apply**, **Dismiss** and **Reply**.
+
 ## 0.4.0 — 2026-12-06
 
 - **Motet can run from its own self files.** Once you install them, Motet takes its instructions from private files in `~/.live-room/motet-self/`: IDENTITY, SOUL, RULES and VOCABULARY, plus the skill cards listed in `motet/BUILT.md`. The release templates are in `motet/`. The files only instruct Motet: its tools, permissions and message dispatch are still decided in code.
