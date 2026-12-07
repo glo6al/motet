@@ -6601,12 +6601,13 @@ def page_with_nonce(*, officer_document_modules=True, native_agent_modules=False
         raise RuntimeError('index.html must hold exactly one <script> tag')
     script = b'<script nonce="%s">\n' % nonce.encode()
     modules = ('officer-document-pending.js', 'officer-documents-client.js') if officer_document_modules else ()
-    modules += ('officer-self-view.js', 'officer-self-client.js')
-    with open(os.path.join(HERE, 'web', 'officer-self.css'), 'rb') as source:
-        self_style = source.read(200001)
-    if len(self_style) > 200000 or b'</style' in self_style.lower():
-        raise RuntimeError('A fixed self-change style cannot be embedded')
-    body = body.replace(b'</style>', self_style + b'\n</style>', 1)
+    modules += ('officer-self-view.js', 'officer-self-client.js', 'motet-fix-view.js', 'motet-fix-client.js')
+    for name in ('officer-self.css', 'motet-fix.css'):
+        with open(os.path.join(HERE, 'web', name), 'rb') as source:
+            self_style = source.read(200001)
+        if len(self_style) > 200000 or b'</style' in self_style.lower():
+            raise RuntimeError('A fixed self-change style cannot be embedded')
+        body = body.replace(b'</style>', self_style + b'\n</style>', 1)
     if native_agent_modules:
         modules += ('native-agent-attachments-journal.js', 'native-agent-attachments-client.js',
                     'native-agent-attachments-page.js')

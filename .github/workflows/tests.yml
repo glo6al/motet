@@ -100,6 +100,15 @@ jobs:
           node tests/test_officer_self_view.js
           node tests/test_officer_self_page.js
           python tests/test_officer_self_page.py
+      - name: Check fix cards and Code folder settings
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          node tests/test_motet_fix_client.js
+          node tests/test_motet_fix_view.js
+          node tests/test_motet_fix_page.js
+          python tests/test_motet_fix_page.py
       - name: Check who wrote each user-role message and each relayed message
         if: ${{ !cancelled() }}
         timeout-minutes: 5
