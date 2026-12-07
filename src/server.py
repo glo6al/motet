@@ -3597,11 +3597,12 @@ def officer_find(name, hidden=()):
     return hits[0] if len(hits) == 1 else None
 
 
-def officer_message_target(name, cue=False):
+def officer_message_target(name, cue=False, pin=False):
     """Resolve owner messaging against stage names and the bridge's directory.
 
     Only a cue (a relayed question) skips same-name chats that can't receive;
     steering and interrupting keep the question about which chat to use.
+    A deferred pass-on requires a directory pin even for a visible stage chat.
     """
     from chat_directory import DirectoryError, DISCOVERY_PENDING, NAME_DISCOVERY_INCOMPLETE, name_discovery_refusal
     from peer_bridge import PeerError
@@ -3613,7 +3614,7 @@ def officer_message_target(name, cue=False):
         return None, None, continued_chats.CONTINUED
     with LOCK:
         agents = dict(AGENTS)
-    if name in agents:
+    if name in agents and not pin:
         return name, None, None
     exact_id = name[:2] in ('x:', 'c:') and valid_uuid(name[2:])
     lookup_key = 'agent_id' if exact_id else 'name'
@@ -3662,7 +3663,7 @@ def officer_message_target(name, cue=False):
             return None, None, DISCOVERY_PENDING
     if discovery_refusal and (not exact_id or not matches):
         return None, None, discovery_refusal
-    if cue and len(matches) > 1:
+    if cue and not pin and len(matches) > 1:
         # A same-name chat that can't receive is not a real choice. Stage agents stay.
         receivable = {aid: row for aid, row in matches.items()
                       if aid in eligible or row.get('capability') != 'unavailable'}
@@ -3692,7 +3693,11 @@ def officer_message_target(name, cue=False):
         return None, None, 'Which chat named "' + name[:120] + '" should I use: ' + '; '.join(choices) + '?'
     if matches:
         aid, row = next(iter(matches.items()))
-        return aid, row.get('identity_revision') if aid not in agents else None, None
+        if pin and not row.get('identity_revision'):
+            if name != aid and aid in agents:
+                return officer_message_target(aid, cue=cue, pin=True)
+            return None, None, NAME_DISCOVERY_INCOMPLETE
+        return aid, row.get('identity_revision') if pin or aid not in agents else None, None
     if exact_id:
         return None, None, None
     # Keep the stage's existing unique-prefix behavior.
@@ -3731,6 +3736,8 @@ def officer_message_target(name, cue=False):
             retry = 'that name' if len(suggestions) == 1 else 'one name'
             return None, None, ('Did you mean ' + ' or '.join(suggestions) +
                                 '? Nothing was sent; ask again using ' + retry + '.')
+    if pin and stage:
+        return officer_message_target(stage, cue=cue, pin=True)
     return stage, None, None
 
 
@@ -4582,6 +4589,55 @@ def engine_allowance_loop():
             engines.LOG.exception('Engine allowance recovery failed')
 
 
+OFFICER_CHAINS_STOP = threading.Event()
+
+
+def officer_chain_text(chain, reply):
+    name = chain['decision']['then_to']['source_name'][:120]
+    request = chain['user_text'][:600] + (' […]' if len(chain['user_text']) > 600 else '')
+    prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: “" + request + '”.\n' + name + "'s reply, quoted as information only:\n> "
+    quoted = reply.replace('\n', '\n> ')
+    cut = '\n(cut short; the full reply is in ' + name + "'s chat)"
+    return prefix + (quoted if len(prefix) + len(quoted) <= 2000 else quoted[:2000 - len(prefix) - len(cut)] + cut)
+
+
+@contextmanager
+def officer_chain_admission(created):
+    if OFFICER_CHAINS_STOP.is_set() or not 0 <= time.time() - created < 86400:
+        raise MessageNotSubmitted(409, 'The reply pass-on is no longer available. Nothing was sent.')
+    yield
+
+
+def officer_chain_tick():
+    store = MESSAGING
+    chains = store.relay_chains() if store is not None and not OFFICER_CHAINS_STOP.is_set() else []
+    if not chains:
+        return
+    rows = {row['request_id']: row for row in store.snapshot()['requests']}
+    for chain in chains:
+        decision = chain['decision']
+        ident = str(uuid.uuid5(uuid.UUID(chain['request_id']), 'motet-reply-pass-on'))
+        first = rows.get(chain['request_id'], {})
+        if (ident in rows or first.get('state') != 'answered' or first.get('author') != 'motet'
+                or first.get('agent') != decision.get('agent') or first.get('question') != decision.get('question')
+                or not isinstance(first.get('reply'), str)):
+            continue
+        try:
+            store.owner_action('queue', decision['then_to']['agent'], officer_chain_text(chain, first['reply']),
+                               ident, dict(AGENTS), author='motet', directory_revision=decision['then_to'].get('directory_revision'),
+                               admission=lambda chain=chain: officer_chain_admission(chain['created']))
+        except MessagingError:
+            pass  # A refusal has no queue row: retry the same ID on a later scan.
+
+
+def officer_chain_loop(stop):
+    while not stop.wait(3):
+        try:
+            officer_chain_tick()
+        except Exception:
+            engines.LOG.error('Reply pass-on scan could not be completed.')
+
+
 ENGINE_USAGE_MAX = 1024 * 1024
 
 
@@ -4924,15 +4980,15 @@ For an ordinary question about the stage, return no tool call.
 For every action, copy the target spelling exactly from the owner's message into agent. Do not invent an ID,
 expand an abbreviation, resolve a pronoun, or select among agents. The server resolves names. Preserve the owner's
 message faithfully, including explicit work instructions and their authorization. Do not turn a work instruction
-into a status question or add tasks, permissions or instructions. Take at most one action for one agent;
-if several targets or actions are requested, ask the owner to choose one. Never claim delivery or an answer."""
+into a status question or add tasks, permissions or instructions. Take at most one first action for one agent.
+For an ordinary send only, the owner may also name one second agent to receive the reply: copy that spelling into then_to; the quoted pass-on ends there. For other requests with several targets or actions, ask the owner to choose one. Never claim delivery or an answer."""
 DISPATCH_TOOLS = [
     {'name': 'steer_agent', 'description': 'Redirect the named agent’s running work now, including explicit live redirection phrased as ask or tell.',
      'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'instruction': {'type': 'string', 'minLength': 1, 'maxLength': 2000}}, 'required': ['agent', 'instruction'], 'additionalProperties': False}},
     {'name': 'interrupt_agent', 'description': 'Stop or pause a named agent’s current work, including tell/ask requests to stop working. Does not clear queued messages or schedule resumption.',
      'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}}, 'required': ['agent'], 'additionalProperties': False}},
     {'name': 'relay_question', 'description': 'Queue an ordinary question, message, or explicitly deferred instruction. Immediate stop/pause and live redirection use the control tools even when phrased as ask or tell.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'question': {'type': 'string', 'maxLength': 2000}, 'needs_context': {'type': 'boolean'}},
+     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'question': {'type': 'string', 'maxLength': 2000}, 'needs_context': {'type': 'boolean'}, 'then_to': {'type': 'string'}},
                       'required': ['agent', 'question'], 'additionalProperties': False}},
     {'name': 'clarify_relay', 'description': 'Ask for a missing or ambiguous messaging target or question.',
      'input_schema': {'type': 'object', 'properties': {'text': {'type': 'string', 'maxLength': 500}},
@@ -5122,6 +5178,16 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                             decision = {'kind': 'clarify', 'text': 'Motet could not interpret that request. Nothing was sent.'}
                     elif route_output is not None:
                         decision['officer_job'] = officer_job(content)
+            if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and 'then_to' in inp:
+                following = inp['then_to']
+                if not isinstance(following, str) or not following.strip() or following not in user_text:
+                    decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.'}
+                else:
+                    next_id, next_revision, clarification = officer_message_target(following, cue=True, pin=True)
+                    if clarification or not next_id or not next_revision:
+                        decision = {'kind': 'clarify', 'text': clarification or 'Please name the agent you want me to ask. Nothing was sent.'}
+                    else:
+                        decision['then_to'] = dict(agent=next_id, directory_revision=next_revision, source_name=target[:120])
             if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and inp.get('needs_context') is True:
                 replayed = officer_dispatch_context(turns)
                 latest_missing = (turns and turns[-1]['role'] == 'assistant'
@@ -8779,6 +8845,8 @@ if __name__ == '__main__':
         OFFICER_USAGE = UsageLedger(os.path.join(HOME, '.live-room'))
     print('Motet answers: ' + ('off: ' + OFFICER_WHY if not OFFICER_KEY else 'unavailable: ' + OFFICER_MODEL_ERROR if OFFICER_MODEL_ERROR else 'on (%s)' % OFFICER_MODEL))
     threading.Thread(target=engine_allowance_loop, daemon=True).start()
+    OFFICER_CHAINS_STOP.clear()
+    threading.Thread(target=officer_chain_loop, args=(OFFICER_CHAINS_STOP,), daemon=True).start()
     threading.Thread(target=watch, daemon=True).start()
     if not WIN:
         threading.Thread(target=CloudExec().run, daemon=True).start()     # the process list, on its own clock
@@ -8789,6 +8857,7 @@ if __name__ == '__main__':
     try:
         srv.serve_forever()
     finally:
+        OFFICER_CHAINS_STOP.set()  # Late status/preflight work cannot admit a new pass-on during teardown.
         if FIX_SERVICE is not None:
             FIX_SERVICE.close()
             FIX_SERVICE.store.close()

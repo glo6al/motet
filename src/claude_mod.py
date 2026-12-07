@@ -13,9 +13,11 @@ import peer_lifecycle
 import peer_progress
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
+from attachments_owner_guards import OwnerGuardError
 
 LEASE, PAIR_TTL, TTL, RETENTION = 12, 300, 900, 86400
 RESERVATION_TTL = 86400           # how long a reservation's answer can be asked for again
@@ -1086,6 +1088,7 @@ class ClaudeMod:
             new_rows = [r for r in self.rows() if data['accept'] and r.get('mod_enrollment') == entry['id']
                         and not r.get('launched') and r['state'] == 'sending']
             candidates = [r for r in new_rows if self.peer_row(r)]
+            owner_pins = [r for r in new_rows if not self.peer_row(r) and r.get('directory_revision')]
         snapshot = agents() if callable(agents) else agents
         proof = None
         if new_rows and (not isinstance(snapshot, dict) or entry['agent'] not in snapshot):
@@ -1101,6 +1104,17 @@ class ClaudeMod:
                 continue  # A later poll can verify the same unclaimed request before its deadline.
             except Exception:
                 prepared[row['request_id']] = None
+        for row in owner_pins:
+            try:
+                _, transport = self.store.directory_owner_target(row['agent'], row['directory_revision'], retry_deferred=True)
+                prepared[row['request_id']] = (transport.get('runtime') == 'claude'
+                    and transport.get('transport') == TRANSPORT
+                    and transport.get('mod_enrollment') == row.get('mod_enrollment')
+                    and transport.get('mod_project') == row.get('mod_project'))
+            except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+                continue  # Transient preparation leaves the same row for a later poll.
+            except Exception:
+                prepared[row['request_id']] = False
         # A chat that reports working in a folder inside its project may receive a new claim only on a resolution
         # of that reported folder started for this poll, off the lock; a cached answer, the stage's last folder or
         # the launch folder never authorises it.
@@ -1152,6 +1166,7 @@ class ClaudeMod:
             return True
 
     def poll(self, entry, data, agents, prepared, notice_proofs=None, observed=None):
+        from officer_messaging import MessagingError
         self.validate_poll(entry, data)
         self.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?', (time.time(), entry['id']))
         if entry['release_protocol'] == 1:
@@ -1183,6 +1198,18 @@ class ClaudeMod:
                         self.store.shared.authorize_mod_claim_in_transaction(row, entry, evidence, item)
                     except (ValueError, peer_bridge.PeerError):
                         row.update(state='failed', error='Claude peer authorization changed before claim. Nothing was submitted.')
+                        self.put(row)
+                        continue
+                elif row.get('directory_revision'):
+                    if row['request_id'] not in prepared:
+                        break  # A fresh owner pin is required; retry the same reservation later.
+                    try:
+                        if (prepared[row['request_id']] is not True or entry['agent'] != row['agent']
+                                or entry['id'] != row.get('mod_enrollment') or entry['project'] != row.get('mod_project')):
+                            raise ValueError('Claude owner preflight failed.')
+                        self.store._check_directory_owner(row['agent'], row['directory_revision'])
+                    except (ValueError, MessagingError):
+                        row.update(state='failed', error='The selected chat changed, so nothing was sent.')
                         self.put(row)
                         continue
                 attempt = str(uuid.uuid4())

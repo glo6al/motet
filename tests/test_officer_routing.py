@@ -678,9 +678,10 @@ class RoutingTests(unittest.TestCase):
         target.update(provider='claude', supported_transport='claude_mod')
         enrollment = str(uuid.uuid4())
         target['identity']['mod_enrollment'] = enrollment
-        entry = dict(id=enrollment, project=target['project'], generation='fictional-generation', peer_envelope_limit=100000)
+        entry = dict(id=enrollment, agent=aid, project=target['project'], generation='fictional-generation', peer_envelope_limit=100000)
         server.AGENTS.clear()
-        with patch.object(self.store.mods, 'peer_capability', return_value=(True, entry, '')) as ready:
+        with patch.object(self.store.mods, 'capability', return_value=(True, entry, '')) as ready, \
+             patch.object(self.store.mods, 'peer_capability', side_effect=AssertionError('An owner send must not use peer receiving permission')):
             result = server.officer_dispatch('Ask Aster for progress', self.rid, self.relay)
         self.assertEqual(result['messages'][0]['agent'], aid)
         ready.assert_called_once_with(aid, dict(runtime='Claude', cwd=target['project']))

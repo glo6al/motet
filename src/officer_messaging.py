@@ -460,6 +460,28 @@ class MessagingStore:
                 self.db.execute('UPDATE asks SET decision=? WHERE id=? AND decision IS NULL', (encoded, request_id))
             return decision
 
+    def relay_chains(self):
+        """Recent owner-frozen pass-ons, independent of each transport's reply path."""
+        now = time.time()
+        with self.lock:
+            rows = self.db.execute(f'''SELECT id,user_text,created,decision FROM asks
+                WHERE created>? AND created<=? AND decision IS NOT NULL AND {self._unreserved('asks.id')}''',
+                (now - RETENTION, now)).fetchall()
+        chains = []
+        for ident, text, created, raw in rows:
+            try:
+                decision = json.loads(raw)
+                target = decision.get('then_to', {})
+                if (decision.get('kind') == 'relay' and valid_uuid(ident)
+                        and isinstance(target, dict) and isinstance(target.get('source_name'), str)
+                        and isinstance(target.get('directory_revision'), str) and target['directory_revision']
+                        and isinstance(target.get('agent'), str) and target['agent'][:2] in ('x:', 'c:')
+                        and valid_uuid(target['agent'][2:])):
+                    chains.append(dict(request_id=ident, user_text=text, created=created, decision=decision))
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return chains
+
     def _reject_expired_control(self, request_id):
         # IDs alone survive retention: an old HTTP retry must never target a new turn.
         if self.db.execute('SELECT 1 FROM expired_controls WHERE id=?', (request_id,)).fetchone():
@@ -775,21 +797,42 @@ class MessagingStore:
             result['claude_setup'] = claude_setup
         return result
 
-    def directory_owner_target(self, agent, revision):
+    def directory_owner_target(self, agent, revision, *, retry_deferred=False):
         """Use the bridge's pinned identity, eligibility and transport for an owner request."""
-        from chat_directory import DirectoryError
+        from chat_directory import DirectoryError, ContinuationCheckDeferred, DISCOVERY_PENDING
         target = None
         try:
             self.shared.ensure_directory()
             if self.shared.directory is None:
                 raise MessagingError(503, 'The chat directory is unavailable')
             target = self.shared.directory.resolve(agent, revision, require_reachable=False)
-            if target.get('capability') != 'reachable':
-                raise MessagingError(409, directory_owner_unavailable(target, verified=True))
-            transport = self.shared._preflight(target)
+            if target.get('provider') == 'claude' and target.get('supported_transport') == claude_mod.TRANSPORT:
+                # Owner sends keep their own permission gate; peer receiving is
+                # neither needed nor enabled by verifying this directory pin.
+                peer_only = (target.get('capability') == 'unavailable' and
+                             target.get('readiness_cause') in ('receiving_off', 'older_plugin'))
+                if target.get('readiness_cause') == 'identity_unverified' or (target.get('capability') != 'reachable' and not peer_only):
+                    raise MessagingError(409, directory_owner_unavailable(target, verified=True))
+                ready, entry, reason = self.mods.capability(agent, dict(runtime='Claude', cwd=target['project']))
+                if not ready:
+                    raise MessagingError(409, reason)
+                if (not isinstance(entry, dict) or not isinstance(target.get('identity'), dict)
+                        or entry.get('agent') != agent or entry.get('id') != target['identity'].get('mod_enrollment')
+                        or entry.get('project') != target['project']):
+                    raise MessagingError(409, "The selected chat's connection changed, so nothing was sent.")
+                transport = dict(runtime='claude', transport=claude_mod.TRANSPORT,
+                                 mod_enrollment=entry['id'], mod_project=entry['project'])
+            else:
+                if target.get('capability') != 'reachable':
+                    raise MessagingError(409, directory_owner_unavailable(target, verified=True))
+                transport = self.shared._preflight(target)
         except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
+            if (retry_deferred and isinstance(error, DirectoryError)
+                    and (isinstance(error, ContinuationCheckDeferred)
+                         or error.status == 409 and str(error) == DISCOVERY_PENDING)):
+                raise peer_bridge.PeerRetry(error.status, str(error)) from None
             reason = 'Motet could not verify the selected chat' if isinstance(error, (OSError, ValueError)) else str(error)
             raise MessageNotSubmitted(getattr(error, 'status', 409), _not_sent_reason(reason)) from None
         agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude'}[target['provider']],
