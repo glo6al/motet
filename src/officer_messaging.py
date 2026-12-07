@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import json
 import math
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, ExitStack
 from datetime import datetime
 import os
 from pathlib import Path
@@ -564,20 +564,27 @@ class MessagingStore:
             except Exception:
                 pass  # History failure never changes delivery or triggers a retry.
 
-    def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False):
+    def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):
         runtime = self._native_owner_runtime
         progress = {'observations': observations} if observations else {}
         if hold_observed:
             progress['hold_observed'] = True
         if commit and runtime is not None and not self.db.in_transaction:
-            with runtime.ledger.ordinary_writer() as proof:
-                self._write_request(row, proof, **progress)
+            with ExitStack() as held:
+                with runtime.ledger.ordinary_writer() as proof:
+                    if admission is not None:
+                        held.enter_context(admission())
+                    self._write_request(row, proof, **progress)
             self._history_outcome(row)
             return
         try:
-            self._write_request(row, ordinary_proof, **progress)
+            with ExitStack() as held:
+                if admission is not None:
+                    held.enter_context(admission())
+                self._write_request(row, ordinary_proof, **progress)
+                if commit:
+                    self.db.commit()
             if commit:
-                self.db.commit()
                 self._history_outcome(row)
         except BaseException:
             self.db.rollback()
@@ -806,7 +813,7 @@ class MessagingStore:
                     return
         raise MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')
 
-    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None):
+    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None, admission=None):
         """The authenticated owner gateway. Replay checks precede new-send eligibility.
 
         The ledger methods own atomic duplicate/conflict checks and dispatch preflight;
@@ -818,12 +825,13 @@ class MessagingStore:
             raise MessagingError(400, 'Unsupported message author.')
         directory = {'directory_revision': directory_revision} if directory_revision is not None else {}
         if action == 'queue':
-            return self.submit(agent, text, request_id, agents, author=author, **directory)
+            return self.submit(agent, text, request_id, agents, author=author, **directory,
+                               **({'admission': admission} if admission is not None else {}))
         if action in ('steer', 'interrupt'):
             return self.submit_control(action, agent, text, request_id, agents, author=author, **directory)
         raise MessagingError(400, 'Unsupported owner action. Promoting queued messages is unavailable.')
 
-    def _existing_submission(self, agent, question, request_id, author):
+    def _existing_submission(self, agent, question, request_id, author, admission=None):
         self._reject_attachment_reservation(request_id)
         self._reject_expired_control(request_id)
         if self.managed is not None:
@@ -834,7 +842,8 @@ class MessagingStore:
                     if (self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()
                             or self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone()):
                         raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
-                    return self.managed.owner_send(agent, question, request_id, author=author)
+                    return self.managed.owner_send(agent, question, request_id, author=author,
+                                                   **({'admission': admission} if admission is not None else {}))
             except MessagingError:
                 raise
             except Exception as error:
@@ -867,7 +876,7 @@ class MessagingStore:
         if newer is not None:
             raise MessagingError(409, continued_chats.CONTINUED)
 
-    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None):
+    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None):
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
         if author not in AUTHORS:
@@ -875,13 +884,15 @@ class MessagingStore:
         transport = None
         if directory_revision is not None:
             with self.lock:
-                old = self._existing_submission(agent, question, request_id, author)
+                old = self._existing_submission(agent, question, request_id, author,
+                                                 **({'admission': admission} if admission is not None else {}))
                 if old is not None:
                     return old
             self._refuse_continued(agent)
             agents, transport = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
-            old = self._existing_submission(agent, question, request_id, author)
+            old = self._existing_submission(agent, question, request_id, author,
+                                             **({'admission': admission} if admission is not None else {}))
             if old is not None:
                 return old
             # After the receipt lookup: an earlier transcript of a continued chat takes no fresh submission.
@@ -905,16 +916,19 @@ class MessagingStore:
             if guard is None:
                 self._check_owner_slots(len(rows), len(active), sum(r['created'] > now - 60 for r in rows))
                 row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
-                self._save(row)
+                self._save(row, **({'admission': admission} if admission is not None else {}))
             else:
                 row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
                 try:
-                    with guard.admission(int(now * 1000)) as (counts, proof):
-                        self._reject_attachment_reservation(request_id)
-                        if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
-                            raise MessagingError(409, 'That identifier is reserved for a different operation.')
-                        self._check_owner_slots(*counts)
-                        self._save(row, commit=False, ordinary_proof=proof)
+                    with ExitStack() as held:
+                        with guard.admission(int(now * 1000)) as (counts, proof):
+                            self._reject_attachment_reservation(request_id)
+                            if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
+                                raise MessagingError(409, 'That identifier is reserved for a different operation.')
+                            self._check_owner_slots(*counts)
+                            if admission is not None:
+                                held.enter_context(admission())
+                            self._save(row, commit=False, ordinary_proof=proof)
                 except OwnerCapacityUnavailable:
                     raise MessageNotSubmitted(503, f'Motet could not check the message queue for {name}, so nothing was sent.') from None
                 except OwnerGuardError:

@@ -296,6 +296,15 @@ class OfficerHistoryMixin:
                     evidence_qualification='Source identity checks do not verify the meaning of this earlier answer. Historical receipts are never current action proof.')
         return data
 
+    def officer_previous_question(self, request_id):
+        """Newest readable question strictly before this request's original start."""
+        with self.lock:
+            if not self._readable() or not self._officer_prose_readable():
+                return None
+            row = self.db.execute('SELECT MAX(started) FROM officer_entries WHERE started < '
+                                  '(SELECT started FROM officer_entries WHERE request_id=?)', (request_id,)).fetchone()
+            return row[0] if row else None
+
     def officer_read(self, *, day=None, limit=50, cursor=None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('Limit must be one to 100.')

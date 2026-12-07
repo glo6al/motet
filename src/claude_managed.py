@@ -1233,12 +1233,14 @@ class ManagedClaude:
             self.stop_observer('c:' + row['nativeId'], snapshot['ownerStop'])
         return snapshot
 
-    def enqueue(self, run_id, request_id, source, text):
+    def enqueue(self, run_id, request_id, source, text, *, admission=None):
         self._active()
         digest = _text(text)
         if not canonical_uuid(request_id) or source not in MESSAGE_SOURCES:
             _fail('invalid_request', 400)
-        with self._registry(reservation_id=request_id) as db:
+        # Enter the gate after registry checks, but release it only after the
+        # registry context commits. No runner request happens under this gate.
+        with contextlib.ExitStack() as held, self._registry(reservation_id=request_id) as db:
             run = self._row(db, run_id)
             old = db.execute('SELECT run,source,digest,data FROM messages WHERE id=?', (request_id,)).fetchone()
             if db.execute('SELECT 1 FROM operations WHERE id=?', (request_id,)).fetchone():
@@ -1264,6 +1266,8 @@ class ManagedClaude:
                 # Who wrote the words, kept across status updates (_keep_author). A row stored before this was
                 # recorded has no author and reads as unknown, never as the owner, whatever its source says.
                 message['author'] = source
+            if admission is not None:
+                held.enter_context(admission())
             db.execute('INSERT INTO messages VALUES (?,?,?,?,?)', (request_id, run_id, source, digest, json.dumps(message)))
         try:
             self._request(run_id, 'enqueue', dict(requestId=request_id, source=source, text=text))
@@ -1500,7 +1504,7 @@ class ManagedClaude:
             db.execute('UPDATE operations SET data=? WHERE id=?', (json.dumps(binding), request_id))
         return receipt
 
-    def owner_send(self, agent, text, request_id, author='motet'):
+    def owner_send(self, agent, text, request_id, author='motet', *, admission=None):
         """Queue text in a managed chat. ``author`` is 'owner' only for the exact words the owner typed in Motet's
         send box; those go in as typed with source 'owner'. Text Motet composed goes in with source 'motet', worded
         as Motet's (attribution.motet_worded), so it never reaches the chat as the owner typing it."""
@@ -1529,7 +1533,8 @@ class ManagedClaude:
         snapshot = self.status(owned['runId'])
         if snapshot['state'] not in ('ready', 'running', 'needs_attention') or not snapshot['identityVerified']:
             _fail('managed_not_ready')
-        return self._public_message(self.enqueue(owned['runId'], request_id, source, delivered), agent)
+        return self._public_message(self.enqueue(owned['runId'], request_id, source, delivered,
+                                                **({'admission': admission} if admission is not None else {})), agent)
 
     @staticmethod
     def _public_message(message, agent):

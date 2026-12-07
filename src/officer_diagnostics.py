@@ -4,7 +4,7 @@ TOOLS = frozenset(('search_history', 'session_day_summary', 'list_agents',
     'agent_timeline', 'search_events', 'events_since', 'open_session_link',
     'room_snapshot', 'evidence_query', 'evidence_expand', 'finish_answer',
     'officer_spend', 'anthropic_spend', 'load_skill', 'draft_watch_rule',
-    'room_filter', 'room_go_to', 'room_dismiss', 'draft_to_clipboard', 'unknown_tool'))
+    'room_filter', 'room_go_to', 'room_dismiss', 'draft_to_clipboard', 'propose_self_change', 'unknown_tool'))
 CHECKS = frozenset(('validate_pending', 'prepare_pending_refs', 'current',
                     'evidence_answer', 'publication', 'fallback'))
 REASONS = frozenset(('pending_source_unavailable', 'pending_quantity_changed',

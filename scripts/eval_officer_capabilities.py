@@ -157,7 +157,7 @@ def main(argv=None):
         real_clock = server.officer_local_clock
         calendar = datetime.fromtimestamp(corpus['observation_time']).astimezone()
         prior_turns, prior_checked = [], False
-        with patch.object(server, 'officer_local_clock', lambda: real_clock(calendar)):
+        with patch.object(server, 'officer_local_clock', lambda **kwargs: real_clock(calendar, **kwargs)):
             for identity in args.case:
                 case = CASES[identity]
                 if identity == 'quiet_followup' and not prior_checked:

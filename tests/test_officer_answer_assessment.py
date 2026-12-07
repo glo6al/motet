@@ -1,5 +1,6 @@
 """Answer-preservation regressions with fictional sources and scripted models only."""
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -110,7 +111,17 @@ class AnswerAssessmentTests(unittest.TestCase):
         turns = [dict(role='user', content='Earlier question'), dict(role='assistant', content=result['text'], receipt=result['receipt'])]
         replay, _ = server.officer_replay(turns, server.officer_evidence_session())
         self.assertEqual(len(replay), 2)
-        self.assertEqual(replay[1]['content'], result['text'])
+        answer, separator, searched = replay[1]['content'].partition('\nWhat I searched: ')
+        self.assertEqual(answer, result['text'])
+        self.assertTrue(separator, 'Replay keeps the signed search record after the exact answer')
+        metadata = result['receipt']['payload']['evidence']
+        cut_short = bool(metadata.get('partial') or metadata.get('supply_limited'))
+        self.assertEqual(searched.endswith(' (cut short)'), cut_short)
+        if cut_short:
+            searched = searched[:-len(' (cut short)')]
+        self.assertEqual(json.loads(searched), dict(tools=metadata.get('tool_names', []),
+            queries=metadata.get('queries', []), partial=bool(metadata.get('partial')),
+            supply_limited=bool(metadata.get('supply_limited'))))
 
     def archive_change_answer(self, change, *, expire_cited=False):
         f = self.f

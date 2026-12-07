@@ -54,7 +54,7 @@ class CoreInstructionsTests(InstructionFixture):
         self.assertIn('Call this overview the stage.', prompt)
         self.assertIn('Call this overview the stage.', bundle.system)
         self.assertEqual(hashlib.sha256(prompt.encode()).hexdigest(),
-                         'a288327fff728a4efc04d06c69bfb9a30f8c0a362c326e9851085a684c4b8a53')
+                         'dfa57faf3b611df4517506f3d447b6deda13229ff2788ea6dac1d26adfc62586')
 
     def test_windows_line_endings_normalize_without_changing_prompt(self):
         self.write_core('\r\n')

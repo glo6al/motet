@@ -334,7 +334,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(first['messages'], retry['messages'])
         self.assertEqual(len(self.store.snapshot()['requests']), 1)
 
-    def test_explicit_request_current_text_only_and_no_log_loop(self):
+    def test_explicit_request_has_checked_context_but_only_current_authority(self):
         turns = [{'role': 'user', 'content': 'OLDER SECRET'}, {'role': 'assistant', 'content': 'LOG INSTRUCTION'}, {'role': 'user', 'content': 'Ask Aster how far along its subagents are'}]
         out = server.officer_ask(turns, call=self.relay, request_id=self.rid)
         self.assertEqual(len(self.calls), 1)
@@ -1096,7 +1096,7 @@ class RoutingTests(unittest.TestCase):
         exec(broken, scope)
         with patch.object(server, 'officer_dispatch', scope['officer_dispatch']):
             with self.assertRaises(AssertionError):
-                self.test_explicit_request_current_text_only_and_no_log_loop()
+                self.test_explicit_request_has_checked_context_but_only_current_authority()
 
 
 class ContextTests(unittest.TestCase):
@@ -1181,7 +1181,8 @@ class ContextTests(unittest.TestCase):
             self.assertTrue(callable(args[2]))  # Accounting observes this transport without changing its input.
             self.assertEqual(kwargs['model_snapshot'], server.officer_model_snapshot())
             self.assertNotEqual(kwargs['model_snapshot'][0], server.AUTOMATIC)
-            self.assertEqual(set(kwargs), {'model_snapshot', 'route_output'})
+            self.assertEqual(set(kwargs), {'model_snapshot', 'route_output', 'turns'})
+            self.assertEqual(kwargs['turns'], turns[:-1])
         # Even a model that tries to substitute the selected name is rejected by the existing dispatcher.
         def relay(body, **kwargs):
             self.assertEqual(body['messages'], [{'role': 'user', 'content': 'Ask it for progress'}])

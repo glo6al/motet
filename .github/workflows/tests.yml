@@ -113,6 +113,12 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: python tests/test_attribution.py
+      - run: python tests/test_messaging_admission.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_motet_gaps.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_officer_routing.py
         if: ${{ !cancelled() }}
       - run: python tests/test_new_chat_service.py

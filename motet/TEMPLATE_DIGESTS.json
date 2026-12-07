@@ -3,10 +3,10 @@
   "release": "0.4.0",
   "current": {
     "ASKING_MOTET.md": "a11875f5ff077073deb02379ebb2d5dd1016f6f2908f90e285ca8111767b201a",
-    "IDENTITY.md": "c09c33a6a78dcf561b0748aacdb203e792d0e2611c07cc499cf7d75cffa155fb",
-    "RULES.md": "ed6d1ec294ac5264b2a242e52a52c5753adca8103af4af7a8312cf31fc38b350",
+    "IDENTITY.md": "48265eee31eeeaa8e7eaba7a6e9b6d5eb2f5ef003d588e91a2d60ba1826758dd",
+    "RULES.md": "5c7c9d1c6a2c97238c9a5fb3b10dce8358ab1899ef932629cdb0adc51005340f",
     "SOUL.md": "c41197d2639ec0e6eb503fe8de368f32eb185316ca870d54a708a11d7c7543a2",
-    "VOCABULARY.md": "13c999f40173bc904e0efebfb76dd86bb70912915df4e348abbc3a126741d5ab",
+    "VOCABULARY.md": "8fe18a2a7160a79bf4ce918388815c420d32ba548482d430495837be3db2addc",
     "skills/close-out.md": "322f7e31111ea9ad94897091565d26856872bee158a4763601e4f073596e49d2",
     "skills/conflict-check.md": "8ff7b782057afe68581ab5513c53ff74b32f29b5857310096afafecfef535146",
     "skills/end-of-day.md": "8135b669bfe51937d7093fcdf5865d7ee10d9625c640cb3a5f23b6662a1245ba",
@@ -18,7 +18,7 @@
     "skills/project-sweep.md": "6f442bf6ba9f5d9060ef30b403a3653bec2e7ebe1dd888a829e084f6fab075a3",
     "skills/ready-for-yes.md": "d875c249fa727ca48df01c95af9b4c5a4939e2dab55d557be38d26bdc19445fe",
     "skills/review-loop.md": "80a3f8c0e7a301dd06662904489759814d9b6bae917fa8011d88ae0709313050",
-    "skills/shift-report.md": "6ad2794390e91a1ba5cd4823c4b74530c514a7e0701bdab45e0d147f64ee86b1",
+    "skills/shift-report.md": "c3e39506c0e3177b2097b55ec03a2e268e146ae7061dca3daa62ca38b6e1efce",
     "skills/something-went-wrong.md": "1a70eb5be85879335d65bbe34c6603be9875370ecf14851acae85d1730ee7dde",
     "skills/stuck-agent.md": "d56afe6adbd9e42352813c77900114699af99dcb5b07b87b92c654231c822644",
     "skills/unstick-an-agent.md": "dc398c3fc9051701975e9b4ffeb17e89f7a833c19cdba2ac8d3e00e0e778a62e",
@@ -33,17 +33,20 @@
     "IDENTITY.md": [
       "5e76062d0f474f630d5e8d9254a83d301294d3541b18434e3f012dd43001c16d",
       "c872cce68e37feeac5f5c21b394a02b53823a92d7a50ac1645c942e700c9bcdc",
-      "c09c33a6a78dcf561b0748aacdb203e792d0e2611c07cc499cf7d75cffa155fb"
+      "c09c33a6a78dcf561b0748aacdb203e792d0e2611c07cc499cf7d75cffa155fb",
+      "48265eee31eeeaa8e7eaba7a6e9b6d5eb2f5ef003d588e91a2d60ba1826758dd"
     ],
     "RULES.md": [
-      "ed6d1ec294ac5264b2a242e52a52c5753adca8103af4af7a8312cf31fc38b350"
+      "ed6d1ec294ac5264b2a242e52a52c5753adca8103af4af7a8312cf31fc38b350",
+      "5c7c9d1c6a2c97238c9a5fb3b10dce8358ab1899ef932629cdb0adc51005340f"
     ],
     "SOUL.md": [
       "c41197d2639ec0e6eb503fe8de368f32eb185316ca870d54a708a11d7c7543a2"
     ],
     "VOCABULARY.md": [
       "36311bf55ededddd01a0a82d9c1842a5a7637db738c988cd93824e5a73f51e4e",
-      "13c999f40173bc904e0efebfb76dd86bb70912915df4e348abbc3a126741d5ab"
+      "13c999f40173bc904e0efebfb76dd86bb70912915df4e348abbc3a126741d5ab",
+      "8fe18a2a7160a79bf4ce918388815c420d32ba548482d430495837be3db2addc"
     ],
     "skills/close-out.md": [
       "322f7e31111ea9ad94897091565d26856872bee158a4763601e4f073596e49d2"
@@ -79,7 +82,8 @@
       "80a3f8c0e7a301dd06662904489759814d9b6bae917fa8011d88ae0709313050"
     ],
     "skills/shift-report.md": [
-      "6ad2794390e91a1ba5cd4823c4b74530c514a7e0701bdab45e0d147f64ee86b1"
+      "6ad2794390e91a1ba5cd4823c4b74530c514a7e0701bdab45e0d147f64ee86b1",
+      "c3e39506c0e3177b2097b55ec03a2e268e146ae7061dca3daa62ca38b6e1efce"
     ],
     "skills/something-went-wrong.md": [
       "1a70eb5be85879335d65bbe34c6603be9875370ecf14851acae85d1730ee7dde"
