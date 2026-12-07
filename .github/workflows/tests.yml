@@ -81,6 +81,12 @@ jobs:
           python tests/test_motet_fix_store.py
           python tests/test_motet_faults.py
           python tests/test_motet_fault_routes.py
+          python tests/test_motet_fix_git.py
+          python tests/test_motet_fix_agents.py
+          python tests/test_motet_fix_settings.py
+          python tests/test_motet_fix_http.py
+          python tests/test_motet_fix_control.py
+          python tests/test_motet_fix_server.py
           python tests/test_motet_fix_reporting.py
           python tests/test_check_privacy.py
           python tests/test_check_secrets.py

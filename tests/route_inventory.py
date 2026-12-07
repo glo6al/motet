@@ -16,7 +16,7 @@ ID = 'a' * 32
 HEX = 'a' * 64
 VERBS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
 MODULES = ('server', 'attachments_http', 'new_chat_http', 'managed_claude_http', 'peer_admin',
-           'native_observation', 'dictation_proxy', 'claude_mod', 'peer_bridge', 'peer_reply_delivery', 'peer_inbox')
+           'native_observation', 'dictation_proxy', 'claude_mod', 'peer_bridge', 'peer_reply_delivery', 'peer_inbox', 'motet_fix_http')
 DISPATCH = {'do_GET', 'do_POST', 'do_PUT', 'history_http', 'engines_http', 'officer_models_http',
             'engine_tool_http', 'officer_self_http', 'attachments_http', 'dictation_http', 'handle_http', 'handle_shared_http', 'rpc'}
 
@@ -103,6 +103,8 @@ def owner_cases():
     add('server', 'POST', '/history/settings', '/history/delete')
     add('server', 'GET', '/officer/models', '/officer/model-selection', '/officer/engines')
     add('server', 'POST', '/officer/model', '/officer/engines/choice', '/officer/engines/retry')
+    add('motet_fix_http', 'GET', '/officer/fixes')
+    add('motet_fix_http', 'POST', '/officer/fixes/folder', '/officer/fixes/action')
     add('server', 'GET', '/officer/self', '/officer/self/proposals')
     add('server', 'POST', '/officer/self/history', '/officer/self/proposal', '/officer/self/undo', '/officer/self/seen')
     for module in ('new_chat_http', 'managed_claude_http'):
@@ -159,7 +161,7 @@ STRUCTURAL = {
  'new_chat_http': {'/api/new-chat/'}, 'managed_claude_http': {'/api/managed-claude/'},
  'dictation_proxy': {'/api/dictation/'}, 'native_observation': {'/native/v1/agents/'},
  'claude_mod': {'/claude-mod/'}, 'peer_bridge': {'/challenge'}, 'peer_reply_delivery': {'/challenge'},
- 'peer_admin': set(), 'peer_inbox': set(),
+ 'peer_admin': set(), 'peer_inbox': set(), 'motet_fix_http': set(),
 }
 
 

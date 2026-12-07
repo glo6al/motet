@@ -49,6 +49,7 @@
         "/officer/engines/choice",
         "/officer/engines/retry",
         "/officer/evidence",
+        "/officer/fixes",
         "/officer/model",
         "/officer/model-selection",
         "/officer/models",
@@ -73,7 +74,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "534784cc5009380449b4d3d7ea063c0a6fc18454a7b10a0291447e522fda0aec"
+      "dispatch": "dfe03fa315615f4427f314824e3cd367fdde996a9c11acca497917fe810d34fd"
     },
     "attachments_http": {
       "route_strings": [
@@ -185,6 +186,14 @@
     "peer_inbox": {
       "route_strings": [],
       "dispatch": "693bba74564b6bba0388f39ec0ff425051ee1469ff749d353248265bbe6e3737"
+    },
+    "motet_fix_http": {
+      "route_strings": [
+        "/officer/fixes",
+        "/officer/fixes/action",
+        "/officer/fixes/folder"
+      ],
+      "dispatch": "53a181a5eb2a2eec96758cb19959d804756474a6dcd6b7c370c3a55cbcc5be5c"
     }
   },
   "owner": [
@@ -457,6 +466,21 @@
       "managed_claude_http",
       "POST",
       "/api/managed-claude/runs/11111111-1111-4111-8111-111111111111/stop"
+    ],
+    [
+      "motet_fix_http",
+      "GET",
+      "/officer/fixes"
+    ],
+    [
+      "motet_fix_http",
+      "POST",
+      "/officer/fixes/action"
+    ],
+    [
+      "motet_fix_http",
+      "POST",
+      "/officer/fixes/folder"
     ],
     [
       "native_observation",
@@ -1189,6 +1213,11 @@
     [
       "page",
       "GET",
+      "/officer/fixes"
+    ],
+    [
+      "page",
+      "GET",
       "/officer/model-selection"
     ],
     [
@@ -1485,6 +1514,16 @@
       "page",
       "POST",
       "/officer/evidence"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/fixes/action"
+    ],
+    [
+      "page",
+      "POST",
+      "/officer/fixes/folder"
     ],
     [
       "page",

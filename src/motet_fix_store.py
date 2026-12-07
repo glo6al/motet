@@ -159,6 +159,9 @@ class Store:
                 self.db.execute('CREATE TABLE IF NOT EXISTS overflow (fingerprint TEXT, version TEXT, PRIMARY KEY(fingerprint,version))')
                 self.db.execute('CREATE TABLE IF NOT EXISTS admissions (request_id TEXT PRIMARY KEY, data TEXT NOT NULL)')
                 self.db.execute('CREATE TABLE IF NOT EXISTS outcomes (op_id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+                self.db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT NOT NULL)')
+                self.db.execute('CREATE TABLE IF NOT EXISTS loop_events (kind TEXT, event_key TEXT, report_id TEXT, PRIMARY KEY(kind,event_key))')
+                self.db.execute('CREATE TABLE IF NOT EXISTS loop_effects (id TEXT PRIMARY KEY, report_id TEXT, kind TEXT, data TEXT NOT NULL)')
         except BaseException:
             self.close()
             raise
@@ -326,7 +329,7 @@ class Store:
         self.db.execute('INSERT OR REPLACE INTO outcomes VALUES (?,?)', (op_id, _json(value)))
         return value
 
-    def reserve(self, report_id, op_id, *, state='starting', expected_state='open', fix=None):
+    def reserve(self, report_id, op_id, *, state='starting', expected_state='open', fix=None, guards=None):
         """Durably reserve an outside effect. The caller does that effect only once.
 
         Replays return the original reservation/outcome. A settle after Dismiss or
@@ -346,7 +349,8 @@ class Store:
             if state == 'starting' and not self._enabled():
                 raise StoreError('Choose a code folder before starting a fix.')
             report = self._get(report_id)
-            if report is None or report['state'] != expected_state:
+            if (report is None or report['state'] != expected_state
+                    or any(report['fix'].get(k) != v for k, v in (guards or {}).items())):
                 raise StoreError('That report has changed; look at it again.')
             if state == 'starting':
                 if self.db.execute("SELECT 1 FROM reports WHERE state IN (%s)" % ','.join('?' for _ in ACTIVE_STATES), tuple(ACTIVE_STATES)).fetchone():
@@ -417,3 +421,89 @@ class Store:
                 if dismissed:
                     self.db.execute('INSERT OR IGNORE INTO quiet VALUES (?,?)', (report['fingerprint'], version))
             return self._save_outcome(op_id, {'status': state, 'action': 'dismiss' if dismissed else 'stop', 'report_id': report_id})
+
+    def setting(self, key, default=None):
+        # The admission gate reads this setting inside its writer transaction.
+        # A checked read under the same reentrant lock must not BEGIN again.
+        with self.lock:
+            self._verify()
+            row = self.db.execute('SELECT data FROM settings WHERE key=?', (_identifier(key),)).fetchone()
+            return json.loads(row[0]) if row else default
+
+    def save_setting(self, key, value):
+        data = _json(value)
+        with self._transaction():
+            self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (_identifier(key), data))
+
+    def records(self):
+        """Internal recovery only; owner card reads must use gated list_reports."""
+        with self._transaction():
+            return [self._report(r) for r in self.db.execute('SELECT * FROM reports ORDER BY first_seen,id')]
+
+    @staticmethod
+    def _matches(report, states, guards):
+        return (report is not None and (states is None or report['state'] in states)
+                and all(report['fix'].get(k) == v for k, v in (guards or {}).items()))
+
+    def _amend(self, report, state=None, patch=None):
+        if state is not None and state not in STATES:
+            raise StoreError('The fix state is invalid.', 400)
+        fix = dict(report['fix'], **json.loads(_json(patch or {})))
+        self.db.execute('UPDATE reports SET state=?,fix=? WHERE id=?',
+                        (state or report['state'], _json(fix), report['id']))
+        return self._get(report['id'])
+
+    def amend(self, report_id, *, states=None, guards=None, state=None, patch=None, event=None):
+        with self._transaction():
+            report = self._get(report_id)
+            if not self._matches(report, states, guards):
+                return None
+            if event is not None:
+                if self.db.execute('SELECT 1 FROM loop_events WHERE kind=? AND event_key=?', event).fetchone():
+                    return None
+                self.db.execute('INSERT INTO loop_events VALUES (?,?,?)', (*event, report_id))
+            return self._amend(report, state, patch)
+
+    def event_seen(self, kind, key):
+        with self._transaction():
+            return bool(self.db.execute('SELECT 1 FROM loop_events WHERE kind=? AND event_key=?', (kind, key)).fetchone())
+
+    def effect(self, effect_id):
+        with self._transaction():
+            row = self.db.execute('SELECT data FROM loop_effects WHERE id=?', (effect_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def reserve_effect(self, report_id, effect_id, kind, payload, *, states=None, guards=None, state=None, patch=None):
+        """Reserve before an effect; only the returned fresh=True permits dispatch.
+
+        A recovered reservation is uncertainty, never permission to repeat a
+        non-idempotent effect. Read-only review reruns are explicitly allowed by
+        its controller; messages require fresh runner evidence.
+        """
+        payload = json.loads(_json(payload))
+        with self._transaction():
+            report = self._get(report_id)
+            if not self._matches(report, states, guards):
+                return None, False
+            prior = self.db.execute('SELECT data FROM loop_effects WHERE id=?', (effect_id,)).fetchone()
+            if prior:
+                value = json.loads(prior[0])
+                if (value['report_id'], value['kind'], value['payload']) != (report_id, kind, payload):
+                    raise StoreError('That fix operation has changed.')
+                return value, False
+            value = {'id': effect_id, 'report_id': report_id, 'kind': kind, 'payload': payload, 'status': 'reserved', 'result': None}
+            self.db.execute('INSERT INTO loop_effects VALUES (?,?,?,?)', (effect_id, report_id, kind, _json(value)))
+            self._amend(report, state, patch)
+            return value, True
+
+    def finish_effect(self, effect_id, status, result=None, *, states=None, guards=None, state=None, patch=None):
+        with self._transaction():
+            row = self.db.execute('SELECT data FROM loop_effects WHERE id=?', (effect_id,)).fetchone()
+            if not row:
+                raise StoreError('That fix operation is unavailable.')
+            effect = json.loads(row[0]); report = self._get(effect['report_id'])
+            if not self._matches(report, states, guards):
+                return None
+            effect.update(status=status, result=json.loads(_json(result)))
+            self.db.execute('UPDATE loop_effects SET data=? WHERE id=?', (_json(effect), effect_id))
+            return self._amend(report, state, patch)

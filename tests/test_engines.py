@@ -127,6 +127,12 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn('fictional-hidden', {r['id'] for r in engines.parse_codex(codex)})
         self.assertEqual(engines.parse_codex(codex)[0]['efforts'], [e['reasoningEffort'] for e in codex['data'][0]['supportedReasoningEfforts']])
 
+    def test_codex_catalog_preserves_the_live_default_for_fix_reviews(self):
+        payload = fixture('appserver-models.json')
+        expected = {item['model']: item.get('isDefault') is True for item in payload['data'] if item.get('hidden') is False}
+        self.assertEqual({row['id']: row['is_default'] for row in engines.parse_codex(payload)}, expected)
+        self.assertEqual(sum(row['is_default'] for row in engines.parse_codex(payload)), 1)
+
     def test_live_claude_catalog_prefers_named_entry_at_first_position(self):
         path = Path(__file__).resolve().parents[2] / 'engines-s2-inputs' / 'claude-init.json'
         if not path.exists():

@@ -206,9 +206,11 @@ def parse_codex(payload):
         if item.get('hidden') is not False:
             continue
         efforts = catalog_items(item, 'supportedReasoningEfforts')
-        rows.append(model_row(item['model'], item['displayName'],
-                              [e['reasoningEffort'] for e in efforts], item.get('defaultReasoningEffort'),
-                              {e['reasoningEffort']: e.get('displayName') or e.get('label') for e in efforts}))
+        row = model_row(item['model'], item['displayName'],
+                        [e['reasoningEffort'] for e in efforts], item.get('defaultReasoningEffort'),
+                        {e['reasoningEffort']: e.get('displayName') or e.get('label') for e in efforts})
+        row['is_default'] = item.get('isDefault') is True
+        rows.append(row)
     return rows
 
 

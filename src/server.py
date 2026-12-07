@@ -76,6 +76,44 @@ FIX_SERVICE = None              # package 2 configures this only with a chosen c
 FAULT_CAPTURE = motet_faults.Capture(lambda fault: FIX_SERVICE.record_fault(fault) if FIX_SERVICE is not None else None)
 
 
+FIX_NOTICE = 'Self fixes are unavailable.'
+FIX_LABELS = {}
+
+
+def refresh_fix_labels():
+    global FIX_LABELS
+    if FIX_SERVICE is not None:
+        try:
+            FIX_LABELS = FIX_SERVICE.labels()
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+
+def start_officer_fixes():
+    global FIX_SERVICE, FIX_NOTICE
+    from motet_fix_store import Store as FixStore
+    from motet_fix_git import GitBackend
+    from motet_fix_agents import Agents
+    from motet_fix_settings import Config
+    from motet_fix_control import Service
+    store = None
+    try:
+        store = FixStore(os.path.join(HOME, '.live-room', 'fix-reports.sqlite3'))
+        git = GitBackend(os.path.join(HOME, '.live-room', 'fixes'), release_root=Path(HERE).parent)
+        config = Config(store, NEW_CHAT, git)
+        agents = Agents(NEW_CHAT, CLAUDE_MANAGED, ENGINES, port=PORT)
+        page = Path(HERE) / 'web' / 'index.html'
+        match = re.search(r'<meta name="motet-version" content="([0-9.]+)">', page.read_text(encoding='utf-8'))
+        if match is None: raise ValueError()
+        FIX_SERVICE = Service(store, config, git, agents, version=match[1], path_pattern=PATH_RX)
+        FIX_SERVICE.start()
+        FIX_NOTICE = ''
+    except (OSError, ValueError, sqlite3.Error):
+        if store is not None: store.close()
+        FIX_SERVICE = None
+        FIX_NOTICE = 'Self fixes are unavailable; ordinary answers remain available.'
+
+
 def install_fault_hooks():
     previous = threading.excepthook
     if getattr(previous, '_motet_fault_hook', False) is True:
@@ -731,6 +769,11 @@ def history_handle(tail, record, start, end, raw):
 
 def emit(agent, kind, old, ts=None, **kw):
     global BASE
+    label = FIX_LABELS.get(agent)
+    row = AGENTS.get(agent)
+    if label and row is not None:
+        row['name'] = label
+        if 'name' in kw: kw['name'] = label
     cap = OLD_CAP if old else LIVE_CAP
     kw = {k: clip(shown(v) if k in TEXT_KEYS and not (k in NULLABLE_FACT_TEXT and v is None) else v, cap) for k, v in kw.items()}
     touch_link(agent)                                   # any event from an agent is that agent being seen (see prune_links)
@@ -6384,6 +6427,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
 def watch():
     tails, last_scan = {}, 0
     while True:
+        refresh_fix_labels()
         with COND:
             IDLE_FENCE.update(ready=False)
         if NEW_CHAT is not None:
@@ -6940,6 +6984,10 @@ class H(BaseHTTPRequestHandler):
         except (OSError, sqlite3.Error):
             return answer(503, {'error': 'Deck Log storage unavailable.'})
 
+    def officer_fix_http(self, method):
+        import motet_fix_http
+        return motet_fix_http.handle_http(self, FIX_SERVICE, method)
+
     def officer_self_http(self, method):
         if not self.host_ok() or not self.owner_keyed():
             return self.send(403, b'forbidden')
@@ -7118,6 +7166,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FAULT_CAPTURE.set_request('GET', self.path)
+        if self.path.startswith('/officer/fixes'):
+            return self.officer_fix_http('GET')
         if self.path.startswith('/officer/self'):
             return self.officer_self_http('GET')
         if self.path.startswith('/officer/engines'):
@@ -7330,6 +7380,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         FAULT_CAPTURE.set_request('POST', self.path)
+        if self.path.startswith('/officer/fixes'):
+            return self.officer_fix_http('POST')
         if self.path.startswith('/officer/self'):
             return self.officer_self_http('POST')
         if self.path == '/officer/engine-tool':
@@ -8646,6 +8698,7 @@ if __name__ == '__main__':
     load_officer_model()
     start_officer_self()
     start_engines()
+    start_officer_fixes()
     if OFFICER_KEY and os.environ.get('OFFICER_USAGE') != '0':
         from officer_usage import UsageLedger
         OFFICER_USAGE = UsageLedger(os.path.join(HOME, '.live-room'))
@@ -8661,6 +8714,9 @@ if __name__ == '__main__':
     try:
         srv.serve_forever()
     finally:
+        if FIX_SERVICE is not None:
+            FIX_SERVICE.close()
+            FIX_SERVICE.store.close()
         if MESSAGING is not None:
             MESSAGING.stop_native_attachment_runtime()
         if ATTACHMENTS is not None:
