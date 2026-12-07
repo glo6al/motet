@@ -1,6 +1,7 @@
 """Local bare-repository boundary proofs; no provider or remote host is used."""
 from contextlib import contextmanager
 import hashlib
+import getpass
 import json
 import os
 from pathlib import Path
@@ -170,7 +171,10 @@ class GitBackendTests(unittest.TestCase):
             self.backend._helpers({'helpers': [['url.bad.pushInsteadOf', 'other']]})
 
     def test_global_and_environment_url_rewrites_cannot_change_destination_or_refs(self):
-        (self.home / '.gitconfig').write_text('[url "' + str(self.other) + '"]\n\tinsteadOf = ' + str(self.origin) + '\n\tpushInsteadOf = ' + str(self.origin) + '\n')
+        config = self.home / '.gitconfig'
+        for kind in ('insteadOf', 'pushInsteadOf'):
+            self.git('config', '--file', config, '--add', 'url.' + str(self.other) + '.' + kind,
+                     str(self.origin))
         self.backend._inherited.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='url.' + str(self.other) + '.pushInsteadOf',
                                      GIT_CONFIG_VALUE_0=str(self.origin), GIT_CONFIG_KEY_1='push.followTags', GIT_CONFIG_VALUE_1='true')
         folder, commit, taken = self.deliver()
@@ -381,10 +385,12 @@ class GitBackendTests(unittest.TestCase):
     def test_names_use_the_release_loader_and_refuse_non_words_and_links(self):
         path = self.owner / '.git/motet-private-names'
         self.assertEqual(self.backend.names(self.owner), [])
-        path.write_text('FictionalPrivate\nCaf\u00e9\n')
+        path.write_text('FictionalPrivate\nCaf\u00e9\n', encoding='utf-8')
         self.assertEqual(self.backend.names(self.owner), ['FictionalPrivate', 'Caf\u00e9'])
+        path.write_bytes('Caf\u00e9\n'.encode('cp1252'))
+        with self.assertRaises(fix_git.GitError):self.backend.names(self.owner)
         for value in ('two words\n', 'punctuation-name\n'):
-            path.write_text(value)
+            path.write_text(value, encoding='utf-8')
             with self.assertRaises(fix_git.GitError):self.backend.names(self.owner)
         path.unlink()
         if os.name != 'nt':
@@ -395,7 +401,7 @@ class GitBackendTests(unittest.TestCase):
         folder, commit, taken = self.deliver()
         export = self.export(commit)
         self.backend.scan_review(taken['D'], commit, export, self.owner)
-        names = self.owner / '.git/motet-private-names'; names.write_text('FictionalPrivate\n')
+        names = self.owner / '.git/motet-private-names'; names.write_text('FictionalPrivate\n', encoding='utf-8')
         self.git('reset', '--hard', self.base, cwd=folder)
         commit = self.commit(folder, 'example.txt', 'FictionalPrivate\n')
         taken = self.backend.take_in(folder, '12345678', commit, self.binding); export = self.export(commit)
@@ -405,6 +411,34 @@ class GitBackendTests(unittest.TestCase):
         commit = self.commit(folder, 'example.txt', 'A clean change.\n', 'Mention FictionalPrivate')
         taken = self.backend.take_in(folder, '12345678', commit, self.binding); export = self.export(commit)
         with self.assertRaises(fix_git.GitError):self.backend.scan_review(taken['D'],commit,export,self.owner)
+
+    def test_scan_environment_keeps_windows_owner_identity_without_a_pwd_database(self):
+        folder, commit, taken = self.deliver()
+        export = self.export(commit)
+        self.backend._inherited['USERNAME'] = 'FictionalAccount'
+        original_runner, original_import = self.backend.runner, __import__
+        checked = []
+        def without_pwd(name, *args, **kwargs):
+            if name == 'pwd':
+                raise ImportError('Windows has no password database module')
+            return original_import(name, *args, **kwargs)
+        def observe(argv, **kwargs):
+            if len(argv) > 1 and Path(argv[1]).name == 'check_privacy.py':
+                # getpass on Windows depends on USERNAME. Exercise that exact
+                # requirement even on hosts that have a password database.
+                with patch.dict(os.environ, kwargs['env'], clear=True), \
+                        patch('builtins.__import__', side_effect=without_pwd):
+                    try:
+                        owner = getpass.getuser()
+                    except (OSError, ImportError):
+                        self.fail('The scan environment cannot identify the Windows owner')
+                self.assertEqual(owner, 'FictionalAccount')
+                checked.append(True)
+            return original_runner(argv, **kwargs)
+        self.backend.runner = observe
+        try:self.backend.scan_review(taken['D'], commit, export, self.owner)
+        finally:self.backend.runner = original_runner
+        self.assertEqual(checked, [True])
 
     def test_secret_scan_uses_the_plain_export_and_stops_on_nonzero(self):
         folder, commit, taken = self.deliver(text='token = "' + 'sk-ant-' + 'x' * 30 + '"\n')

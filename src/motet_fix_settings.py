@@ -4,6 +4,7 @@ The saved selection is only an id and revision. It never grants a caller the
 ability to supply a new pathname, and imports do not read owner state.
 """
 import re
+from pathlib import Path
 import threading
 import time
 
@@ -18,6 +19,7 @@ _ERRORS = {
     'no_server': 'No src/server.py in this folder.',
     'privacy_list': 'The code folder privacy list could not be checked.',
 }
+_ORIGIN_UNREACHABLE = {'code': 'origin_unreachable', 'message': "Couldn't reach its origin."}
 
 
 class SettingsError(ValueError):
@@ -45,6 +47,7 @@ class Config:
         self.clock, self.recheck_after, self.retry_after = clock, recheck_after, retry_after
         self._cache_lock = threading.RLock()
         self._cache = {}
+        self._checking = {}
 
     def _available(self):
         chat = self.new_chat
@@ -80,26 +83,69 @@ class Config:
         return {'folderId': folder.id, 'folderRevision': folder.revision,
                 'label': folder.label, 'displayPath': folder.path}
 
-    def _validation(self, folder):
+    def _check(self, folder):
+        try:
+            self.git.validate_folder(folder.path)
+        except Exception as exc:
+            if getattr(exc, 'code', None) != 'no_dev':
+                raise
+            # validate_folder combines a missing dev with an unreadable origin.
+            # Ask its read-only probe for the definite result before revoking
+            # a previous success. Still check local inputs while offline.
+            binding = self.git.bind(folder.path)
+            unreachable = False
+            try:
+                dev = self.git._ls_dev(binding)
+            except Exception:
+                unreachable = True
+            if not unreachable and dev is None:
+                raise SettingsError('no_dev', _ERRORS['no_dev']) from None
+            if not (Path(folder.path) / 'src' / 'server.py').is_file():
+                raise SettingsError('no_server', _ERRORS['no_server']) from None
+            try:
+                self.git.names(folder.path)
+            except Exception:
+                raise SettingsError('privacy_list', _ERRORS['privacy_list']) from None
+            return dict(_ORIGIN_UNREACHABLE) if unreachable else None
+        try:
+            self.git.names(folder.path)
+        except Exception:
+            raise SettingsError('privacy_list', _ERRORS['privacy_list']) from None
+        return None
+
+    def _validation(self, folder, *, force=False):
         key = (folder.id, folder.revision)
         # Never hold this lock while acquiring the store or New chat locks: the
         # store's code-folder gate calls folder() from inside its transaction.
         with self._cache_lock:
             cached = self._cache.get(key)
-            if cached is not None and self.clock() < cached[1]:
-                return cached[0]
+            if not force and (key in self._checking or
+                              cached is not None and self.clock() < cached[1]):
+                return cached[0] if cached is not None else None
+            ticket = object()
+            self._checking[key] = ticket
         error = None
         try:
-            self.git.validate_folder(folder.path)
-            self.git.names(folder.path)
+            error = self._check(folder)
         except Exception as exc:
             code = getattr(exc, 'code', None)
             if code not in _ERRORS:
                 code = 'folder_check_failed'
             error = {'code': code, 'message': _ERRORS.get(code, 'The code folder could not be checked.')}
         with self._cache_lock:
+            # A newer explicit check or None selection supersedes this one.
+            if self._checking.get(key) is not ticket:
+                cached = self._cache.get(key)
+                return cached[0] if cached is not None else None
+            self._checking.pop(key)
+            cached = self._cache.get(key)
+            valid = cached[2] if cached is not None else False
+            if error is None:
+                valid = True
+            elif error['code'] in _ERRORS:
+                valid = False
             self._cache[key] = (error, self.clock() +
-                                (self.retry_after if error is not None else self.recheck_after))
+                                (self.retry_after if error is not None else self.recheck_after), valid)
         return error
 
     def choose(self, data):
@@ -108,14 +154,13 @@ class Config:
             self.store.save_setting(_KEY, None)
             with self._cache_lock:
                 self._cache.clear()
+                self._checking.clear()
             return self.status()
         folder = self._resolve(selection)
         # A bad Git check remains visible on the chosen row. It does not enable
         # reports or Fix it. The background/status check retries it later;
         # reselecting the folder also explicitly checks it again.
-        with self._cache_lock:
-            self._cache.pop((folder.id, folder.revision), None)
-        self._validation(folder)
+        self._validation(folder, force=True)
         self.store.save_setting(_KEY, selection)
         return self.status()
 
@@ -128,11 +173,11 @@ class Config:
             key = (folder.id, folder.revision)
             # This gate runs inside report-store transactions and ordinary
             # answer capture. Only status()/choose() may do Git/network checks;
-            # a cold, stale or failed check leaves the optional feature
-            # unavailable until the background/status check succeeds.
+            # A last success remains usable during a check or an unreachable
+            # origin. Only a definite failure revokes it; cold starts stay off.
             with self._cache_lock:
                 cached = self._cache.get(key)
-                if cached is None or self.clock() >= cached[1] or cached[0] is not None:
+                if cached is None or not cached[2]:
                     return None
             return folder.path
         except Exception:

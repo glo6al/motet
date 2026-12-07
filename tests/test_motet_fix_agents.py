@@ -284,7 +284,13 @@ class CompleteFakeLaunchTests(unittest.TestCase):
         path = state / managed.READINESS_FILENAME
         fd = private_storage.create_private_file(str(path))
         with os.fdopen(fd, 'w', encoding='utf-8') as out: json.dump(record, out)
-        with patch.object(managed, 'local_configuration_identity', return_value=record):
+        # This POSIX fixture models a qualified Mac. Linux deliberately has no
+        # production readiness path; its gate must still refuse before a probe.
+        with patch.object(sys, 'platform', 'linux'), \
+                patch.object(managed, 'local_configuration_identity', side_effect=AssertionError('Unexpected identity probe')):
+            self.assertFalse(managed.load_configuration_readiness(state, enabled=True))
+        with patch.object(sys, 'platform', 'darwin'), \
+                patch.object(managed, 'local_configuration_identity', return_value=record):
             ready = managed.load_configuration_readiness(state, enabled=True)
             self.assertTrue(ready)
         profile = native.root / 'fictional-profile'; private_storage.make_private_folder(str(profile))

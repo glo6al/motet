@@ -36,7 +36,9 @@ _SAFE_FIX_CORE = {
 }
 _DEVICES = frozenset(('con', 'prn', 'aux', 'nul') + tuple(prefix + digit for prefix in ('com', 'lpt')
                     for digit in '123456789\u00b9\u00b2\u00b3'))
-_ENV_KEYS = frozenset(('PATH', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SystemRoot',
+# The release privacy scanner uses getpass; Windows needs USERNAME because it
+# has no password database fallback. This is identity, not an access token.
+_ENV_KEYS = frozenset(('PATH', 'HOME', 'USERPROFILE', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH', 'SystemRoot',
                        'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'ComSpec', 'PATHEXT', 'TMPDIR', 'TEMP',
                        'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'SSH_AUTH_SOCK'))
 _MESSAGES = {

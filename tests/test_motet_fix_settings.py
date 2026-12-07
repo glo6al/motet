@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -38,8 +39,14 @@ class FakeGit:
     def validate_folder(self, path):
         self.checked.append(path)
         if self.failure:
-            raise GitFailure(self.failure)
+            raise GitFailure('no_dev' if self.failure == 'unreachable' else self.failure)
         return {'folder': path, 'U': 'fictional-origin', 'D': 'a' * 40}
+    def bind(self, path):
+        return {'U': 'fictional-origin'}
+    def _ls_dev(self, binding):
+        if self.failure == 'unreachable':
+            raise GitFailure('repository')
+        return None if self.failure == 'no_dev' else 'a' * 40
     def names(self, path):
         self.loaded.append(path)
         return list(self.words)
@@ -64,6 +71,8 @@ class CodeFolderTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         home = self.root / 'fictional-home'; home.mkdir()
         self.project = self.root / 'example-project'; self.project.mkdir()
+        (self.project / 'src').mkdir()
+        (self.project / 'src' / 'server.py').write_text('# Fictional source marker.\n')
         inventory = KnownFolderInventory(lambda: (), b'fictional-key-for-folder-identities', home=str(home))
         frozen = inventory.register(str(self.project))
         self.choice = {'folderId': frozen.id, 'folderRevision': frozen.revision}
@@ -132,13 +141,13 @@ class CodeFolderTests(unittest.TestCase):
 
     def test_offline_start_recovers_without_choosing_the_folder_again(self):
         self.store.save_setting('code_folder', self.choice)
-        self.git.failure = 'no_dev'
-        self.assertEqual(self.config.status()['error']['code'], 'no_dev')
+        self.git.failure = 'unreachable'
+        self.assertEqual(self.config.status()['error']['code'], 'origin_unreachable')
         self.assertIsNone(self.config.folder())
         self.assertEqual(len(self.git.checked), 1)
         self.git.failure = None
         self.now = 14.0
-        self.assertEqual(self.config.status()['error']['code'], 'no_dev')
+        self.assertEqual(self.config.status()['error']['code'], 'origin_unreachable')
         self.assertIsNone(self.config.folder())
         self.assertEqual(len(self.git.checked), 1)
         self.now = 15.0
@@ -158,8 +167,8 @@ class CodeFolderTests(unittest.TestCase):
         saved = reports.admit_owner('fictional-existing', fields, version='0.0.0')['report']
         restarted = Config(self.store, self.new_chat, self.git, clock=lambda: self.now)
         reports.code_folder = restarted.folder
-        self.git.failure = 'no_dev'
-        self.assertEqual(restarted.status()['error']['code'], 'no_dev')
+        self.git.failure = 'unreachable'
+        self.assertEqual(restarted.status()['error']['code'], 'origin_unreachable')
         self.assertEqual(reports.list_reports(), [])
         self.assertEqual(reports.admit_owner('fictional-new', fields, version='0.0.0')['status'], 'disabled')
         self.git.failure = None
@@ -170,25 +179,127 @@ class CodeFolderTests(unittest.TestCase):
         self.assertEqual(len(reports.list_reports()), 2)
         self.assertEqual(self.store.values, {'code_folder': self.choice})
 
-    def test_stale_success_keeps_reports_off_until_it_is_rechecked(self):
+    def test_last_success_keeps_reports_visible_and_admits_reports_while_offline(self):
         self.config.choose(self.choice)
-        self.git.failure = 'not_worktree'
-        self.now = 59.0
-        self.assertEqual(self.config.folder(), str(self.project))
-        self.assertEqual(len(self.git.checked), 1)
+        state = self.root / 'private-state'
+        private_storage.make_private_folder(str(state))
+        reports = Store(state / 'reports.sqlite3', code_folder=self.config.folder)
+        self.addCleanup(reports.close)
+        fields = {'what': 'A fictional button fails.', 'steps': 'Press the sample button.', 'area': 'Stage'}
+        saved = reports.admit_owner('fictional-existing', fields, version='0.0.0')['report']
+        self.git.failure = 'unreachable'
         self.now = 60.0
         with patch.object(self.git, 'validate_folder', side_effect=AssertionError('Network during gate')), \
                 patch.object(self.git, 'names', side_effect=AssertionError('Names read during gate')):
-            self.assertIsNone(self.config.folder())
+            self.assertEqual(self.config.folder(), str(self.project))
         row = self.config.status()
-        self.assertEqual(row['error']['code'], 'not_worktree')
-        self.assertIsNone(self.config.folder())
+        self.assertEqual(row['error'], {'code': 'origin_unreachable', 'message': "Couldn't reach its origin."})
+        self.assertEqual(self.config.folder(), str(self.project))
+        self.assertEqual([r['id'] for r in reports.list_reports()], [saved['id']])
+        self.assertIsNotNone(reports.admit_owner('fictional-new', fields, version='0.0.0')['report'])
         self.assertEqual(len(self.git.checked), 2)
         for instant in (75.0, 90.0):
             self.now = instant
-            self.assertEqual(self.config.status()['error']['code'], 'not_worktree')
-            self.assertIsNone(self.config.folder(), 'A genuinely wrong folder must remain unavailable')
+            self.assertEqual(self.config.status()['error']['code'], 'origin_unreachable')
+            self.assertEqual(self.config.folder(), str(self.project))
+            self.assertEqual(len(reports.list_reports()), 2)
         self.assertEqual(len(self.git.checked), 4)
+        self.git.failure = None
+        self.now = 105.0
+        self.assertIsNone(self.config.status()['error'])
+        self.assertEqual(self.config.folder(), str(self.project))
+
+    def test_definite_failure_revokes_a_previous_success(self):
+        for code in ('not_worktree', 'no_origin', 'no_dev', 'no_server', 'privacy_list'):
+            with self.subTest(code=code):
+                self.git.failure = None
+                self.config.choose(self.choice)
+                self.assertEqual(self.config.folder(), str(self.project))
+                self.git.failure = code
+                self.now += 60
+                self.assertEqual(self.config.status()['error']['code'], code)
+                self.assertIsNone(self.config.folder())
+                self.now += 15
+                self.assertEqual(self.config.status()['error']['code'], code)
+                self.assertIsNone(self.config.folder(), 'A genuinely wrong folder must remain unavailable')
+
+    def test_offline_recheck_still_revokes_missing_source_or_unreadable_private_list(self):
+        self.config.choose(self.choice)
+        self.git.failure = 'unreachable'
+        self.now = 60.0
+        marker = self.project / 'src' / 'server.py'
+        marker.unlink()
+        self.assertEqual(self.config.status()['error']['code'], 'no_server')
+        self.assertIsNone(self.config.folder())
+        marker.write_text('# Fictional source marker.\n')
+        self.git.failure = None
+        self.config.choose(self.choice)
+        self.git.failure = 'unreachable'
+        self.now += 60
+        with patch.object(self.git, 'names', side_effect=GitFailure('privacy_list')):
+            self.assertEqual(self.config.status()['error']['code'], 'privacy_list')
+        self.assertIsNone(self.config.folder())
+
+    def _status_thread(self):
+        results, errors = [], []
+        def work():
+            try:
+                results.append(self.config.status())
+            except BaseException as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=work)
+        thread.start()
+        return thread, results, errors
+
+    def test_last_success_stays_usable_during_a_recheck(self):
+        self.config.choose(self.choice)
+        self.now = 60.0
+        entered, release = threading.Event(), threading.Event()
+        def checking(path):
+            entered.set()
+            if not release.wait(20):
+                raise AssertionError('Fictional recheck was never released')
+            return {'folder': path, 'U': 'fictional-origin', 'D': 'a' * 40}
+        with patch.object(self.git, 'validate_folder', side_effect=checking):
+            thread, results, errors = self._status_thread()
+            try:
+                self.assertTrue(entered.wait(20), 'Recheck did not reach its gate')
+                self.assertEqual(self.config.folder(), str(self.project))
+                self.assertIsNone(self.config.status()['error'])
+                self.assertEqual(self.config.folder(), str(self.project))
+            finally:
+                release.set(); thread.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIsNone(results[0]['error'])
+        self.assertEqual(self.config.folder(), str(self.project))
+
+    def test_late_success_cannot_overwrite_a_newer_definite_failure(self):
+        self.config.choose(self.choice)
+        self.now = 60.0
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def checking(path):
+            calls.append(path)
+            if len(calls) == 1:
+                entered.set()
+                if not release.wait(20):
+                    raise AssertionError('Fictional old check was never released')
+                return {'folder': path, 'U': 'fictional-origin', 'D': 'a' * 40}
+            raise GitFailure('not_worktree')
+        with patch.object(self.git, 'validate_folder', side_effect=checking):
+            thread, results, errors = self._status_thread()
+            try:
+                self.assertTrue(entered.wait(20), 'Old check did not reach its gate')
+                self.assertEqual(self.config.choose(self.choice)['error']['code'], 'not_worktree')
+                self.assertIsNone(self.config.folder())
+            finally:
+                release.set(); thread.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results[0]['error'],
+                         {'code': 'not_worktree', 'message': 'This folder is not a Git work tree.'})
+        self.assertIsNone(self.config.folder())
 
     def test_uncached_report_gate_never_runs_git_or_reads_private_names(self):
         self.store.save_setting('code_folder', self.choice)
@@ -246,6 +357,14 @@ class CodeFolderTests(unittest.TestCase):
         self.git.failure = 'unexpected-private-value'
         row = self.config.choose(self.choice)
         self.assertEqual(row['error'], {'code': 'folder_check_failed', 'message': 'The code folder could not be checked.'})
+        self.assertIsNone(self.config.folder(), 'An uncertain cold check is not a success')
+        self.git.failure = None
+        self.config.choose(self.choice)
+        self.git.failure = 'unexpected-private-value'
+        self.now += 60
+        self.assertEqual(self.config.status()['error']['code'], 'folder_check_failed')
+        self.assertEqual(self.config.folder(), str(self.project),
+                         'An uncertain result cannot revoke the last success')
         none = Config(self.store, None, self.git)
         self.assertIsNone(none.choose({'folderId': None})['selection'])
         self.assertIsNone(none.folder())
