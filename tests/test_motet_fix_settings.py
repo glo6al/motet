@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT / 'src'))
 from motet_fix_settings import Config, SettingsError
 from new_chat_inventory import KnownFolderInventory, public_folder
 from new_chat_types import NewChatError
+from motet_fix_store import Store
+import private_storage
 
 
 class MemoryStore:
@@ -67,7 +69,8 @@ class CodeFolderTests(unittest.TestCase):
         self.choice = {'folderId': frozen.id, 'folderRevision': frozen.revision}
         self.store, self.git = MemoryStore(), FakeGit()
         self.new_chat = NewChatFolders(inventory, [frozen])
-        self.config = Config(self.store, self.new_chat, self.git)
+        self.now = 0.0
+        self.config = Config(self.store, self.new_chat, self.git, clock=lambda: self.now)
 
     def test_choice_persists_only_the_verified_selection_and_none_clears(self):
         result = self.config.choose(self.choice)
@@ -109,14 +112,15 @@ class CodeFolderTests(unittest.TestCase):
         self.assertIsNone(self.config.folder())
         self.assertEqual(len(self.git.checked), 1)
         self.git.failure = None
-        self.assertIsNone(self.config.folder(), 'A cached failure needs an explicit new check')
-        self.config.choose(self.choice)
+        self.assertIsNone(self.config.folder(), 'The report gate never retries a failed check')
+        self.now += 15
+        self.assertIsNone(self.config.status()['error'])
         self.assertEqual(self.config.folder(), str(self.project))
         self.assertEqual(len(self.git.checked), 2)
 
-    def test_validation_is_lazy_once_after_restart_not_networking_on_every_poll(self):
+    def test_validation_is_lazy_after_restart_not_networking_on_every_poll(self):
         self.config.choose(self.choice)
-        reloaded = Config(self.store, self.new_chat, self.git)
+        reloaded = Config(self.store, self.new_chat, self.git, clock=lambda: self.now)
         self.assertEqual(len(self.git.checked), 1)
         self.assertIsNone(reloaded.folder(), 'Cold gate must wait for an explicit status check')
         self.assertEqual(len(self.git.checked), 1)
@@ -125,6 +129,66 @@ class CodeFolderTests(unittest.TestCase):
             self.assertEqual(reloaded.folder(), str(self.project))
             self.assertIsNone(reloaded.status()['error'])
         self.assertEqual(len(self.git.checked), 2)
+
+    def test_offline_start_recovers_without_choosing_the_folder_again(self):
+        self.store.save_setting('code_folder', self.choice)
+        self.git.failure = 'no_dev'
+        self.assertEqual(self.config.status()['error']['code'], 'no_dev')
+        self.assertIsNone(self.config.folder())
+        self.assertEqual(len(self.git.checked), 1)
+        self.git.failure = None
+        self.now = 14.0
+        self.assertEqual(self.config.status()['error']['code'], 'no_dev')
+        self.assertIsNone(self.config.folder())
+        self.assertEqual(len(self.git.checked), 1)
+        self.now = 15.0
+        self.assertIsNone(self.config.folder(), 'Expiry cannot cause a read on the report path')
+        self.assertEqual(len(self.git.checked), 1)
+        self.assertIsNone(self.config.status()['error'])
+        self.assertEqual(self.config.folder(), str(self.project))
+        self.assertEqual(len(self.git.checked), 2)
+
+    def test_offline_recovery_restores_report_visibility_and_admission(self):
+        self.config.choose(self.choice)
+        state = self.root / 'private-state'
+        private_storage.make_private_folder(str(state))
+        reports = Store(state / 'reports.sqlite3', code_folder=self.config.folder)
+        self.addCleanup(reports.close)
+        fields = {'what': 'A fictional button fails.', 'steps': 'Press the sample button.', 'area': 'Stage'}
+        saved = reports.admit_owner('fictional-existing', fields, version='0.0.0')['report']
+        restarted = Config(self.store, self.new_chat, self.git, clock=lambda: self.now)
+        reports.code_folder = restarted.folder
+        self.git.failure = 'no_dev'
+        self.assertEqual(restarted.status()['error']['code'], 'no_dev')
+        self.assertEqual(reports.list_reports(), [])
+        self.assertEqual(reports.admit_owner('fictional-new', fields, version='0.0.0')['status'], 'disabled')
+        self.git.failure = None
+        self.now = 15.0
+        self.assertIsNone(restarted.status()['error'])
+        self.assertEqual([r['id'] for r in reports.list_reports()], [saved['id']])
+        self.assertIsNotNone(reports.admit_owner('fictional-new', fields, version='0.0.0')['report'])
+        self.assertEqual(len(reports.list_reports()), 2)
+        self.assertEqual(self.store.values, {'code_folder': self.choice})
+
+    def test_stale_success_keeps_reports_off_until_it_is_rechecked(self):
+        self.config.choose(self.choice)
+        self.git.failure = 'not_worktree'
+        self.now = 59.0
+        self.assertEqual(self.config.folder(), str(self.project))
+        self.assertEqual(len(self.git.checked), 1)
+        self.now = 60.0
+        with patch.object(self.git, 'validate_folder', side_effect=AssertionError('Network during gate')), \
+                patch.object(self.git, 'names', side_effect=AssertionError('Names read during gate')):
+            self.assertIsNone(self.config.folder())
+        row = self.config.status()
+        self.assertEqual(row['error']['code'], 'not_worktree')
+        self.assertIsNone(self.config.folder())
+        self.assertEqual(len(self.git.checked), 2)
+        for instant in (75.0, 90.0):
+            self.now = instant
+            self.assertEqual(self.config.status()['error']['code'], 'not_worktree')
+            self.assertIsNone(self.config.folder(), 'A genuinely wrong folder must remain unavailable')
+        self.assertEqual(len(self.git.checked), 4)
 
     def test_uncached_report_gate_never_runs_git_or_reads_private_names(self):
         self.store.save_setting('code_folder', self.choice)

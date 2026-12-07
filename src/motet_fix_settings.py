@@ -5,6 +5,7 @@ ability to supply a new pathname, and imports do not read owner state.
 """
 import re
 import threading
+import time
 
 from new_chat_types import NewChatError
 
@@ -38,8 +39,10 @@ def _selection(data):
 
 
 class Config:
-    def __init__(self, store, new_chat, git_backend):
+    def __init__(self, store, new_chat, git_backend, *, clock=time.monotonic,
+                 recheck_after=60.0, retry_after=15.0):
         self.store, self.new_chat, self.git = store, new_chat, git_backend
+        self.clock, self.recheck_after, self.retry_after = clock, recheck_after, retry_after
         self._cache_lock = threading.RLock()
         self._cache = {}
 
@@ -82,8 +85,9 @@ class Config:
         # Never hold this lock while acquiring the store or New chat locks: the
         # store's code-folder gate calls folder() from inside its transaction.
         with self._cache_lock:
-            if key in self._cache:
-                return self._cache[key]
+            cached = self._cache.get(key)
+            if cached is not None and self.clock() < cached[1]:
+                return cached[0]
         error = None
         try:
             self.git.validate_folder(folder.path)
@@ -94,7 +98,8 @@ class Config:
                 code = 'folder_check_failed'
             error = {'code': code, 'message': _ERRORS.get(code, 'The code folder could not be checked.')}
         with self._cache_lock:
-            self._cache = {key: error}
+            self._cache[key] = (error, self.clock() +
+                                (self.retry_after if error is not None else self.recheck_after))
         return error
 
     def choose(self, data):
@@ -106,7 +111,8 @@ class Config:
             return self.status()
         folder = self._resolve(selection)
         # A bad Git check remains visible on the chosen row. It does not enable
-        # reports or Fix it; reselecting the folder explicitly checks it again.
+        # reports or Fix it. The background/status check retries it later;
+        # reselecting the folder also explicitly checks it again.
         with self._cache_lock:
             self._cache.pop((folder.id, folder.revision), None)
         self._validation(folder)
@@ -122,9 +128,11 @@ class Config:
             key = (folder.id, folder.revision)
             # This gate runs inside report-store transactions and ordinary
             # answer capture. Only status()/choose() may do Git/network checks;
-            # a cold or failed check leaves the optional feature unavailable.
+            # a cold, stale or failed check leaves the optional feature
+            # unavailable until the background/status check succeeds.
             with self._cache_lock:
-                if key not in self._cache or self._cache[key] is not None:
+                cached = self._cache.get(key)
+                if cached is None or self.clock() >= cached[1] or cached[0] is not None:
                     return None
             return folder.path
         except Exception:

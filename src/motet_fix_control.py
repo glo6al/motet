@@ -14,6 +14,7 @@ import uuid
 from motet_fix_reporting import Service as ReportingService
 from motet_fix_store import StoreError
 from motet_fix_agents import receipt_marker, build_review_prompt
+from motet_fix_git import GitError
 
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 PRE_MERGE = frozenset(('starting', 'fixing', 'reviewing', 'ready', 'message_unknown'))
@@ -196,8 +197,11 @@ class Service(ReportingService):
             self.validator.start()
 
     def _validate_setting(self):
-        try: self.config.status()
-        except Exception: pass
+        while not self.closing.is_set():
+            try: self.config.status()
+            except Exception: pass
+            if self.closing.wait(self.interval):
+                break
 
     def _run(self):
         while not self.closing.is_set():
@@ -217,6 +221,8 @@ class Service(ReportingService):
             task['cancel'].set()
         if self.thread:
             self.thread.join(5)
+        if self.validator:
+            self.validator.join(5)
         for task in tasks:
             task['thread'].join(5)
 
@@ -238,8 +244,25 @@ class Service(ReportingService):
                 except Exception as error:
                     if not self.closing.is_set():
                         code = getattr(error, 'code', '')
-                        reason = 'privacy' if 'privacy' in code or code == 'scan' else 'folder' if 'folder' in code else 'export' if any(x in code for x in ('export', 'tree', 'tip')) else 'cannot'
-                        self._fail(report_id, reason, report['fix'].get('token'))
+                        if isinstance(error, GitError) and code in ('repository', 'base_moved'):
+                            # A failed read proves neither a bad fix nor a new
+                            # base. Retain the phase and retry on a later pass.
+                            self.store.amend(report_id, states=PRE_MERGE,
+                                guards={'token': report['fix'].get('token')},
+                                patch={'retry_at': self.clock() + max(1.0, self.interval)})
+                        else:
+                            reason = ('privacy' if code in ('privacy_list', 'scan') else
+                                      'folder' if code == 'fix_folder' else
+                                      'export' if code in ('export', 'too_large', 'review_too_large') else
+                                      'changed' if code in ('not_worktree', 'no_origin', 'no_dev', 'no_server') else None)
+                            if reason:
+                                self._fail(report_id, reason, report['fix'].get('token'))
+                            else:
+                                # An unavailable setup service is not evidence
+                                # that the fix chat declared it could not fix it.
+                                self.store.amend(report_id, states=PRE_MERGE,
+                                    guards={'token': report['fix'].get('token')},
+                                    patch={'retry_at': self.clock() + max(1.0, self.interval)})
                 finally:
                     with self.lock:
                         self.tasks.pop(report_id, None)
@@ -292,9 +315,12 @@ class Service(ReportingService):
                     self.store.amend(report['id'], states=PRE_MERGE, patch={'agent': snapshot.get('agent')})
                 if busy:
                     continue
+                if self.clock() < fix.get('retry_at', 0):
+                    continue
                 state, phase = report['state'], fix.get('phase')
                 if state == 'starting':
-                    self._launch(report, self._start_new if phase == 'reserved' else self._recover_start)
+                    self._launch(report, self._start_new if phase in
+                                 ('reserved', 'binding', 'folder_created', 'registered') else self._recover_start)
                 elif state == 'merging':
                     if phase == 'merge_check':
                         self._launch(report, self._push)
@@ -322,22 +348,32 @@ class Service(ReportingService):
 
     def _start_new(self, report, cancel):
         ident, fix = report['id'], report['fix']; token = fix['token']
-        if not self.store.amend(ident, states={'starting'}, guards={'token': token}, patch={'phase': 'binding'}):
-            return
-        binding = self.git.bind(fix['code_folder']); B = self.git.base(binding)
-        if not self._alive(ident, token, {'starting'}): return
-        folder = str(self.git.make_fix(ident, B))
-        if not self.store.amend(ident, states={'starting'}, guards={'token': token},
-                patch={'binding': binding, 'B': B, 'folder': folder, 'phase': 'folder_created'}):
-            self.git.discard_fix(folder); return
-        selection = self.agents.register(folder)
-        if not self.store.amend(ident, states={'starting'}, guards={'token': token},
-                                patch={'selection': selection, 'phase': 'registered'}):
-            self.agents.remove_folder(selection); return
-        prepared = self.agents.prepare(selection); text = brief(report, B)
+        if fix['phase'] in ('reserved', 'binding'):
+            binding = fix.get('binding') or self.git.bind(fix['code_folder'])
+            if not self.store.amend(ident, states={'starting'}, guards={'token': token},
+                                    patch={'binding': binding, 'phase': 'binding'}):
+                return
+            B = self.git.base(binding)
+            if not self._alive(ident, token, {'starting'}) or cancel.is_set(): return
+            folder = str(self.git.make_fix(ident, B))
+            updated = self.store.amend(ident, states={'starting'}, guards={'token': token},
+                patch={'B': B, 'folder': folder, 'phase': 'folder_created'})
+            if not updated:
+                self.git.discard_fix(folder); return
+            fix = updated['fix']
+        if not self._alive(ident, token, {'starting'}) or cancel.is_set(): return
+        if fix['phase'] == 'folder_created':
+            selection = self.agents.register(fix['folder'])
+            updated = self.store.amend(ident, states={'starting'}, guards={'token': token},
+                                      patch={'selection': selection, 'phase': 'registered'})
+            if not updated:
+                self.agents.remove_folder(selection); return
+            fix = updated['fix']
+        if not self._alive(ident, token, {'starting'}) or cancel.is_set(): return
+        prepared = self.agents.prepare(fix['selection']); text = brief(report, fix['B'])
         if not self.store.amend(ident, states={'starting'}, guards={'token': token},
                 patch={'prepared': prepared, 'brief': text, 'phase': 'open_reserved'}):
-            self.agents.remove_folder(selection); return
+            self.agents.remove_folder(fix['selection']); return
         if not self._alive(ident, token, {'starting'}): return
         try:
             attempt = self.agents.open(prepared, text)

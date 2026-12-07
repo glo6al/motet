@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import motet_fix_control as control
 import motet_fix_git as git_backend
+from motet_fix_agents import AgentError
 from motet_fix_store import Store
 import private_storage
 
@@ -443,6 +444,224 @@ class ControlTests(ControlFixture):
         self.assertLess(kinds.index('place_base'), kinds.index('enqueue'))
         self.assertIn(self.git.current_base, self.agents.enqueue_calls[0][2])
         self.assertNotIn('MOTET_FIX_READY ' + S, self.agents.enqueue_calls[0][2])
+
+    def test_transient_initial_bind_read_retries_without_starting_another_chat(self):
+        self.service.fix(self.report['id'], ident())
+        token = self.row()['fix']['token']
+        with patch.object(self.git, 'bind', side_effect=git_backend.GitError('repository')) as failed:
+            self.service.tick(); self.join_tasks()
+            row = self.row()
+            self.assertEqual(failed.call_count, 1)
+            self.service.tick(); self.join_tasks()
+            self.assertEqual(failed.call_count, 1, 'A transient read must wait for a later pass')
+            self.assertEqual(row['state'], 'starting')
+            self.assertEqual(row['fix']['phase'], 'reserved')
+            self.assertEqual(row['fix']['token'], token)
+            self.assertEqual(row['fix']['round'], 0)
+            self.assertNotIn('reason', row['fix'])
+            self.assertEqual(self.agents.open_calls, [])
+        self.clock[0] += 2
+        self.pump(lambda row: row['state'] == 'fixing')
+        self.service.tick(); self.join_tasks()
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(len([step for step in self.trace if step[0] == 'make_fix']), 1)
+        self.assertEqual(self.agents.review_calls, [])
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_transient_initial_base_race_retries_the_binding_phase(self):
+        self.service.fix(self.report['id'], ident())
+        with patch.object(self.git, 'base', side_effect=git_backend.GitError('base_moved')) as failed:
+            self.service.tick(); self.join_tasks()
+            row = self.row()
+            self.assertEqual(failed.call_count, 1)
+            self.service.tick(); self.join_tasks()
+            self.assertEqual(failed.call_count, 1, 'A transient read must wait for a later pass')
+            self.assertEqual(row['state'], 'starting')
+            self.assertEqual(row['fix']['phase'], 'binding')
+            self.assertEqual(row['fix']['binding'], self.git.binding)
+            self.assertEqual(row['fix']['round'], 0)
+            self.assertNotIn('reason', row['fix'])
+            self.assertEqual(self.agents.open_calls, [])
+        self.clock[0] += 2
+        self.pump(lambda row: row['state'] == 'fixing')
+        self.assertEqual(self.row()['fix']['B'], D)
+        self.assertEqual(self.row()['fix']['binding'], self.git.binding)
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(len([step for step in self.trace if step[0] == 'make_fix']), 1)
+
+    def _assert_startup_service_retry(self, method, phase):
+        from motet_fix_agents import AgentError
+        self.service.fix(self.report['id'], ident())
+        with patch.object(self.agents, method, side_effect=AgentError('agent_unavailable')) as failed:
+            for attempt in range(3):
+                self.service.tick(); self.join_tasks()
+                row = self.row()
+                self.assertEqual(row['state'], 'starting')
+                self.assertEqual(row['fix']['phase'], phase)
+                self.assertNotIn('reason', row['fix'])
+                self.assertEqual(failed.call_count, attempt + 1)
+                self.clock[0] += 2
+            self.assertEqual(self.agents.open_calls, [])
+            self.assertEqual(len([step for step in self.trace if step[0] == 'make_fix']), 1)
+        self.pump(lambda row: row['state'] == 'fixing')
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(len([step for step in self.trace if step[0] == 'make_fix']), 1)
+
+    def test_registration_failure_retains_starting_and_reuses_its_folder(self):
+        self._assert_startup_service_retry('register', 'folder_created')
+
+    def test_preparation_failure_retains_starting_and_reuses_its_selection(self):
+        self._assert_startup_service_retry('prepare', 'registered')
+
+    def test_starting_stop_and_dismiss_beat_late_register_and_prepare_results(self):
+        from motet_fix_agents import AgentError
+        cases = [(method, action) for method in ('register', 'prepare')
+                 for action in ('stop', 'dismiss')]
+        for index, (method, action) in enumerate(cases):
+            with self.subTest(method=method, action=action):
+                if index:
+                    self.report = self.add_report()
+                entered, release = threading.Event(), threading.Event()
+                original = getattr(self.agents, method)
+                def delayed(*args):
+                    entered.set()
+                    if not release.wait(WAIT):
+                        raise AssertionError('Startup result was never released')
+                    return original(*args)
+                self.service.fix(self.report['id'], ident())
+                with patch.object(self.agents, method, side_effect=AgentError('agent_unavailable')):
+                    self.service.tick(); self.join_tasks()
+                self.assertEqual(self.row()['state'], 'starting')
+                self.clock[0] += 2
+                with patch.object(self.agents, method, side_effect=delayed):
+                    self.service.tick()
+                    try:
+                        self.assertTrue(entered.wait(WAIT), 'Startup did not reach its gate')
+                        self.assertEqual(self.row()['state'], 'starting')
+                        if action == 'dismiss':
+                            self.service.dismiss(self.report['id'], ident())
+                        else:
+                            # The same durable Stop record the managed-stop
+                            # observer writes; no native run exists this early.
+                            self.store.stop(self.report['id'], ident())
+                        expected = 'dismissed' if action == 'dismiss' else 'stopped'
+                        self.assertEqual(self.row()['state'], expected)
+                        self.service.tick()
+                        removed_while_blocked = len(self.agents.remove_calls)
+                    finally:
+                        release.set()
+                        self.join_tasks()
+                self.clock[0] += 5
+                self.service.tick(); self.join_tasks()
+                self.assertEqual(self.row()['state'], expected)
+                self.assertEqual(self.agents.open_calls, [])
+                self.assertEqual(self.agents.attempts, {})
+                self.assertEqual(self.agents.review_calls, [])
+                self.assertEqual(self.git.push_calls, [])
+                self.assertGreater(len(self.agents.remove_calls), removed_while_blocked,
+                                   'Late selection must be removed')
+
+    def test_transient_take_in_read_keeps_receipt_and_retries_once(self):
+        self.start_fix()
+        before = self.row()['fix']
+        receipt = self.agents.message(reply='MOTET_FIX_READY ' + S)
+        with patch.object(self.git, 'take_in', side_effect=git_backend.GitError('repository')) as failed:
+            self.service.tick(); self.join_tasks()
+            row = self.row()
+            self.assertEqual(failed.call_count, 1)
+            self.service.tick(); self.join_tasks()
+            self.assertEqual(failed.call_count, 1, 'A transient read must wait for a later pass')
+            self.assertEqual(row['state'], 'fixing')
+            self.assertEqual(row['fix']['phase'], 'take_in')
+            self.assertEqual(row['fix']['marker'], S)
+            self.assertEqual(row['fix']['binding'], before['binding'])
+            self.assertEqual(row['fix']['round'], 0)
+            self.assertTrue(self.store.event_seen('receipt', self.agents.run_id + ':' + receipt['id']))
+            self.assertEqual(self.agents.review_calls, [])
+        self.clock[0] += 2
+        self.pump(lambda row: row['state'] == 'ready')
+        self.service.tick(); self.join_tasks()
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(len(self.agents.review_calls), 1)
+        self.assertEqual(self.row()['fix']['round'], 1)
+        self.assertEqual(self.agents.enqueue_calls, [])
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_transient_rebase_base_read_keeps_handoff_and_costs_no_round(self):
+        self.start_fix()
+        self.git.parent_matches = False
+        self.git.current_base = 'e' * 40
+        binding = self.row()['fix']['binding']
+        self.agents.message(reply='MOTET_FIX_READY ' + S)
+        with patch.object(self.git, 'base', side_effect=git_backend.GitError('repository')) as failed:
+            self.service.tick(); self.join_tasks()
+            row = self.row()
+            self.assertEqual(failed.call_count, 1)
+            self.service.tick(); self.join_tasks()
+            self.assertEqual(failed.call_count, 1, 'A transient read must wait for a later pass')
+            self.assertEqual(row['state'], 'fixing')
+            self.assertEqual(row['fix']['phase'], 'rebase_message')
+            self.assertEqual(row['fix']['binding'], binding)
+            self.assertEqual(row['fix']['round'], 0)
+            self.assertEqual(self.agents.enqueue_calls, [])
+        self.clock[0] += 2
+        self.pump(lambda row: row['fix'].get('phase') == 'waiting')
+        self.service.tick(); self.join_tasks()
+        self.assertEqual(self.git.handed_base, self.git.current_base)
+        self.assertEqual(len(self.agents.enqueue_calls), 1)
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(self.agents.review_calls, [])
+        self.assertEqual(self.row()['fix']['round'], 0)
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_transient_rebase_fetch_race_keeps_handoff_and_sends_one_message(self):
+        self.start_fix()
+        self.git.parent_matches = False
+        self.git.current_base = 'e' * 40
+        self.agents.message(reply='MOTET_FIX_READY ' + S)
+        with patch.object(self.git, 'place_base', side_effect=git_backend.GitError('base_moved')) as failed:
+            self.service.tick(); self.join_tasks()
+            row = self.row()
+            self.assertEqual(failed.call_count, 1)
+            self.service.tick(); self.join_tasks()
+            self.assertEqual(failed.call_count, 1, 'A transient read must wait for a later pass')
+            self.assertEqual(row['state'], 'fixing')
+            self.assertEqual(row['fix']['phase'], 'rebase_message')
+            self.assertEqual(row['fix']['round'], 0)
+            self.assertEqual(self.agents.enqueue_calls, [])
+        self.clock[0] += 2
+        self.pump(lambda row: row['fix'].get('phase') == 'waiting')
+        self.service.tick(); self.join_tasks()
+        self.assertEqual(self.git.handed_base, self.git.current_base)
+        self.assertEqual(len(self.agents.enqueue_calls), 1)
+        self.assertEqual(len(self.agents.open_calls), 1)
+        self.assertEqual(self.agents.review_calls, [])
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_too_large_take_in_uses_the_review_export_stop_reason(self):
+        self.start_fix()
+        self.agents.message(reply='MOTET_FIX_READY ' + S)
+        with patch.object(self.git, 'take_in', side_effect=git_backend.GitError('too_large')):
+            row = self.pump(lambda row: row['state'] == 'stopped')
+        self.assertEqual(row['fix']['reason'], "The fix can't be shown to the reviewer.")
+        self.assertEqual(self.agents.review_calls, [])
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_too_large_prompt_uses_the_review_export_stop_reason(self):
+        self.start_fix()
+        self.agents.message(reply='MOTET_FIX_READY ' + S)
+        with patch.object(control, 'build_review_prompt', side_effect=AgentError('review_too_large')):
+            row = self.pump(lambda row: row['state'] == 'stopped')
+        self.assertEqual(row['fix']['reason'], "The fix can't be shown to the reviewer.")
+        self.assertEqual(self.agents.review_calls, [])
+        self.assertEqual(self.git.push_calls, [])
+
+    def test_background_folder_validator_retries_after_failure_until_closing(self):
+        with patch.object(self.config, 'status', side_effect=[OSError('Fictional offline start'), {}]) as status, \
+                patch.object(self.service.closing, 'wait', side_effect=[False, True]) as wait:
+            self.service._validate_setting()
+        self.assertEqual(status.call_count, 2)
+        self.assertEqual(wait.call_args_list, [unittest.mock.call(self.service.interval)] * 2)
 
     def test_export_and_both_scans_precede_review_and_privacy_failure_never_launches(self):
         self.ready()
