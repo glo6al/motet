@@ -15,6 +15,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import server
 import officer_messaging as messaging
+import private_storage
+from new_chat_inventory import folder_identity
 import test_motet_gaps as gaps
 import test_officer_messaging as codex_fixture
 import test_claude_mod as plugin_fixture
@@ -505,6 +507,13 @@ class RealSnapshotPaths(unittest.TestCase):
 
     def test_managed_completed_result_is_seen_through_owner_snapshot(self):
         f = managed_fixture.Fixture(); f.setUp(); self.addCleanup(f.doCleanups); self.addCleanup(f.tearDown)
+        # The reused fixture is POSIX-only: a plain Windows temp folder is not private state.
+        state = f.root / 'managed-state'
+        private_storage.make_private_folder(str(state))
+        f.manager = managed_fixture.managed.ManagedClaude(state, enabled=True, configuration_ready=True,
+                                                         _test_dependencies=f.dependencies)
+        device, inode = folder_identity(str(f.project))
+        f.folder = f.folder.__class__(**dict(f.folder.__dict__, device=device, inode=inode))
         run, native = f.admit(); source = 'c:' + native; parent = str(uuid.uuid4()); question = 'Report the fictional parser result.'
         f.manager.owner_send(source, question, parent, author='motet')
         f.snapshots[run]['messages'][0].update(state='completed', nativeEcho=True, reply='Fictional managed result.')

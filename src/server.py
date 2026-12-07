@@ -4594,8 +4594,8 @@ OFFICER_CHAINS_STOP = threading.Event()
 
 def officer_chain_text(chain, reply):
     name = chain['decision']['then_to']['source_name'][:120]
-    request = chain['user_text'][:600] + (' […]' if len(chain['user_text']) > 600 else '')
-    prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: “" + request + '”.\n' + name + "'s reply, quoted as information only:\n> "
+    request = chain['user_text'][:600] + (' [\u2026]' if len(chain['user_text']) > 600 else '')
+    prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: \u201c" + request + '\u201d.\n' + name + "'s reply, quoted as information only:\n> "
     quoted = re.sub(r'\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]', '\n> ', reply)
     cut = '\n(cut short; the full reply is in ' + name + "'s chat)"
     return prefix + (quoted if len(prefix) + len(quoted) <= 2000 else quoted[:2000 - len(prefix) - len(cut)] + cut)

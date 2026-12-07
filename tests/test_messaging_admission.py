@@ -1,5 +1,5 @@
 """Queue-admission fences using real throwaway SQLite commits and fake transports."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -57,8 +57,27 @@ class AdmissionTests(unittest.TestCase):
         self.db.execute('INSERT INTO requests VALUES (?,?)', (row['request_id'], json.dumps(row)))
 
     def count(self, table):
-        with sqlite3.connect(self.path) as reader:
+        with closing(sqlite3.connect(self.path)) as reader:
             return reader.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+
+    def test_count_closes_independent_readers_on_success_and_query_failure(self):
+        connect = sqlite3.connect
+        readers = []
+        def retained_reader(*args, **kwargs):
+            reader = connect(*args, **kwargs)
+            readers.append(reader)  # Keep a reference: collection must not close it for the test.
+            self.addCleanup(reader.close)  # Keep even a failing close regression cleanup-safe.
+            return reader
+        for table in ('requests', 'missing_table'):
+            with self.subTest(table=table):
+                with patch.object(sqlite3, 'connect', side_effect=retained_reader):
+                    if table == 'requests':
+                        self.assertEqual(self.count(table), 0)
+                    else:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            self.count(table)
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    readers[-1].execute('SELECT 1')
 
     def admission(self, table='requests', *, refuse=False, expected=1):
         @contextmanager
