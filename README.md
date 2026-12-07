@@ -33,6 +33,9 @@ Motet is an agent of its own. It follows what each of your agents records, so yo
 - **It listens.** Motet follows each agent's log as it is written: what it was asked, what it ran, what it changed, where it stopped.
 - **It answers.** *What did I miss? Is anything stuck? Who changed this file?* It answers from the records, links the entries it used, and says what it can't confirm. With **Automatic by job** (shown as **Auto**) under **API**, Motet picks a quick model for everyday questions and a stronger one for summaries and handovers.
 - **It cues a desk.** Ask Motet to put a question to an agent. It carries your words to that desk and brings the answer back. On verified versions of the Codex app it can also steer or stop a running turn.
+- **It passes answers on.** *Ask Ada for the result, then pass it to Bram.* You name both agents, and Motet can queue one quote of Ada's verified reply for Bram within 24 hours of your request, marked as Motet's wording. Say *Send that to Ada* and Motet writes the message from your recent conversation, or asks what you meant.
+- **It learns how you like things.** With its self files installed, Motet can save eligible preference notes with a checked answer. Other valid proposals need your **Apply**, and **Undo** appears after a change while it can still be reversed. See [Managing Motet's self](docs/MOTET_SELF.md).
+- **It helps fix its own code, on a Mac.** In Settings > Motet, choose a Motet checkout with a `dev` branch on `origin` as the Code folder. Eligible server errors and checked bug reports can then appear as cards. **Fix it** starts a Claude chat, Codex reviews fixes that pass Motet's scans, and your **Merge** pushes an approved fix to `dev`.
 
 Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#where-motet-is-and-where-it-is-going). A question you send this way is queued for the agent and does not interrupt it. Motet can message, steer or stop an agent while you have a Claude or ChatGPT plan selected. These requests need your Anthropic API key.
 
@@ -135,7 +138,7 @@ A chat has to qualify before Motet will send to it. When something isn't availab
 
 **Not yet**
 
-- **Motet has no loop.** It acts when you ask and then it waits. It does not follow up by itself.
+- **Motet has no loop.** It follows through on a chain or a fix you start, then waits. It does not take up new work by itself.
 - **It does not plan your day.** There is no morning brief and no to-do list, the way a chief-of-staff agent would keep one.
 - **Cursor and Antigravity are watch-only.** Motet can see them but cannot message them.
 - **No live browser.** You see the pages an agent opened, not the page as it is right now.
@@ -178,6 +181,7 @@ Motet reads the session logs your agents already write, and it never changes the
 - **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where the answer runs. If you set up an Anthropic API key, Motet first sends just your latest ordinary message to the Anthropic API to check whether you asked it to cue an agent, even when a plan is selected. File questions send the selected files to Anthropic under your API key and file-reading spending limit, even when a plan is selected. The plan never sees the files.
 - **A message, a cue or a new chat** goes to that agent's own app, and from there to its provider, just as if you had typed it there.
 - **A file you send to an agent** is copied into that agent's project folder. Its provider can receive it when the agent reads it.
+- **With a Code folder chosen,** **Fix it** sends the bug report to a chat under your Claude account and gives it a separate checkout of `origin/dev`, where it can read tracked files. If another fix round is available, Motet can send Codex's findings back to it. During review, Codex can see the report text, the change and the repository's tracked files. **Merge** pushes the reviewed commit to `dev` on `origin`.
 - **The model picker** asks configured providers which models they offer. With a separate admin key, Motet can ask Anthropic for your organization’s usage figures. These requests carry no logs.
 - **With the bridge set up,** chat names, project labels, and the questions and replies agents exchange can reach the other company's model.
 

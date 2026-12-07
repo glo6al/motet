@@ -3,7 +3,7 @@
 ## 0.5.0 — 2026-12-07
 
 - **Motet can propose changes to its installed self.** Eligible short notes (traits, tastes and writing style) save with a checked answer. Other valid proposals can appear as cards with **Apply**, **Dismiss** and **Reply**. A committed change is used from the next question. Its "Changed" line offers **Undo** while the change can still be reversed. Your working files stay untouched: preview with `motet_self.py sync`, then confirm to export the differing active files to `.history/sync/`. See [Managing Motet's self](docs/MOTET_SELF.md).
-- **Motet can help fix its own code.** It's off until you choose a Code folder in Settings > Motet: a Motet checkout with a `dev` branch on `origin`.
+- **Motet can help fix its own code, on a Mac.** It's off until you choose a Code folder in Settings > Motet: a Motet checkout with a `dev` branch on `origin`.
   - Eligible server errors, and problems you report that pass Motet's checks, become bug report cards with **Fix it** and **Dismiss**, up to five at a time.
   - **Fix it** starts a Claude fix chat on the stage. Motet runs a privacy scan on the commit and scans the exported files for secret patterns, then Codex reviews the change in a read-only sandbox, up to two rounds.
   - **Merge** is your click. It pushes exactly the reviewed commit to `dev` on your origin. Update the checkout you run Motet from, then restart Motet.
