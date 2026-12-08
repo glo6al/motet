@@ -8613,7 +8613,8 @@ function createWorkspaceHeldChats({owner,request,time,storage,pendingStorage,cha
       if(typeof value?.item_id!=='string'||!/^[0-9a-f]{64}$/.test(value.item_id)||!Number.isFinite(value.accepted_at)
           ||list.some(item=>item.id===value.item_id))continue;
       list.push({id:value.item_id,canOpen:value.can_open===true,
-        name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat'});
+        name:typeof value.name==='string'&&value.name.trim()?value.name.trim().slice(0,120):'A chat',
+        ...(typeof value.open_notice==='string'&&value.open_notice?{openNotice:value.open_notice.slice(0,300)}:{})});
     }
   }
   const stale=()=>error||loadedAt!==null&&time()-loadedAt>60;
@@ -8952,7 +8953,8 @@ function workspaceHeldReleasesPaint(controller){
       row.append(wncEl('span','',''),open,drop);
       host.prepend(row);
     }
-    row.querySelector('span').textContent=item.name+' has a message waiting'+(item.note?'. '+item.note:'');
+    const notice=item.openNotice||item.name+' has a message waiting';
+    row.querySelector('span').textContent=notice+(item.note?(/[.!?]$/.test(notice)?' ':'. ')+item.note:'');
     for(const button of row.querySelectorAll('button'))button.disabled=item.busy;
     row.querySelector('button').hidden=!item.canOpen;
   }

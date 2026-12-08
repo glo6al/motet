@@ -205,8 +205,10 @@ def _keep_author(old, message):
         previous = json.loads(old) if isinstance(old, str) else old
     except ValueError:
         previous = None
-    if isinstance(previous, dict) and previous.get('author') in AUTHORS and 'author' not in message:
-        return dict(message, author=previous['author'])
+    if isinstance(previous, dict):
+        preserved = {key: previous[key] for key in ('author', 'chain_end')
+                     if key in previous and key not in message and (key != 'author' or previous[key] in AUTHORS)}
+        return dict(message, **preserved)
     return message
 
 
@@ -1536,6 +1538,16 @@ class ManagedClaude:
         return self._public_message(self.enqueue(owned['runId'], request_id, source, delivered,
                                                 **({'admission': admission} if admission is not None else {})), agent)
 
+    def mark_chain_end(self, request_id, end):
+        """Keep a server-owned terminal annotation across runner status refreshes."""
+        with self._registry() as db:
+            old = db.execute('SELECT data FROM messages WHERE id=?', (request_id,)).fetchone() if db else None
+            if old is not None:
+                message = json.loads(old[0])
+                if message.get('source') == 'motet' and not message.get('chain_end'):
+                    message['chain_end'] = dict(end)
+                    db.execute('UPDATE messages SET data=? WHERE id=?', (json.dumps(message), request_id))
+
     @staticmethod
     def _public_message(message, agent):
         state = message.get('state', 'unknown')
@@ -1553,6 +1565,9 @@ class ManagedClaude:
         author = 'motet' if message.get('source') == 'motet' else message.get('author')
         if author in AUTHORS:
             result['author'] = author
+        if isinstance(message.get('chain_end'), dict) and isinstance(message['chain_end'].get('text'), str):
+            result['chain_end'] = dict(message['chain_end'])
+            result['delivery_warning'] = message['chain_end']['text'][:200]
         return result
 
     def owner_snapshot(self):

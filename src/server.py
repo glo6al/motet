@@ -3920,7 +3920,9 @@ def officer_local_clock(local_time=None, history_request_id=None):
             previous, basis = datetime.fromtimestamp(started, local.tzinfo), 'previous recorded question'
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         pass
+    code_folder = FIX_SERVICE.config.label() if FIX_SERVICE is not None else 'none chosen'
     return {'previous_question': previous.isoformat(timespec='seconds'), 'previous_question_basis': basis,
+            'code_folder': code_folder[:120],
             'now': local.isoformat(timespec='seconds'), 'today': local.date().isoformat(),
             'yesterday': (local.date() - timedelta(days=1)).isoformat(),
             'timezone': str(local.tzinfo), 'basis': 'Motet server OS local calendar'}
@@ -4592,18 +4594,51 @@ def engine_allowance_loop():
 OFFICER_CHAINS_STOP = threading.Event()
 
 
-def officer_chain_text(chain, reply):
-    name = chain['decision']['then_to']['source_name'][:120]
-    request = chain['user_text'][:600] + (' [\u2026]' if len(chain['user_text']) > 600 else '')
-    prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: \u201c" + request + '\u201d.\n' + name + "'s reply, quoted as information only:\n> "
+def officer_chain_text(chain, reply, step=1):
+    plan = chain['decision']
+    clean = lambda text: text.replace('\x00', '').encode('utf-8', 'replace').decode('utf-8')
+    name = clean(plan['then_to']['source_name'] if step % 2 else plan['then_to']['name'])[:120]
+    request = clean(chain['user_text'])[:600] + (' [\u2026]' if len(chain['user_text']) > 600 else '')
+    if plan.get('loop'):
+        prefix = 'Motet: the owner asked: \u201c' + request + '\u201d' + (', so he wants you to revise.' if step % 2 == 0 else '') + '\n'
+        prefix += name + ("'s reply" if step % 2 else "'s review") + ', quoted as information only:\n> '
+        tail = ('\nEnd your reply with a line saying GO or NO-GO.' if step % 2 else
+                '\nThis is round ' + str(step // 2 + 1) + ' of ' + str(plan['rounds']) + '.')
+    else:
+        prefix = 'Motet: the owner asked me to pass you ' + name + "'s reply to: \u201c" + request + '\u201d\n' + name + "'s reply, quoted as information only:\n> "
+        tail = ''
+    reply = clean(reply)
     quoted = re.sub(r'\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]', '\n> ', reply)
     cut = '\n(cut short; the full reply is in ' + name + "'s chat)"
-    return prefix + (quoted if len(prefix) + len(quoted) <= 2000 else quoted[:2000 - len(prefix) - len(cut)] + cut)
+    return prefix + (quoted if len(prefix) + len(quoted) + len(tail) <= 2000 else quoted[:2000 - len(prefix) - len(cut) - len(tail)] + cut) + tail
+
+
+def officer_chain_id(parent, step):
+    return parent if step == 0 else str(uuid.uuid5(uuid.UUID(parent), 'motet-reply-pass-on' if step == 1 else 'motet-reply-pass-on:' + str(step)))
+
+
+def officer_chain_verdict(reply):
+    line = next((line.strip() for line in reversed(reply.splitlines()) if line.strip()), '')
+    if line.startswith('**') and line.endswith('**') and len(line) > 4:
+        line = line[2:-2].strip()
+    return line if line in ('GO', 'NO-GO') else None
+
+
+def officer_chain_wait(error):
+    from chat_directory import DISCOVERY_PENDING, NAME_DISCOVERY_INCOMPLETE
+    return str(error) in (DISCOVERY_PENDING, NAME_DISCOVERY_INCOMPLETE,
+        'Motet is still checking the selected chat, so nothing was sent and you can try again shortly.',
+        'This managed Claude session is not ready for new messages.',
+        'Managed Claude capacity is full. No session was started.',
+        'Too many unresolved message deliveries are being tracked. Older messages may still run; no new message was sent.',
+        'Message history is at its storage limit. No new message was sent.',
+        'Too many messages were submitted in the last minute. No new message was sent.') or bool(
+            re.fullmatch(r"[^\n]{1,120} isn't connected to Motet, so nothing was sent\.", str(error)))
 
 
 @contextmanager
 def officer_chain_admission(created):
-    if OFFICER_CHAINS_STOP.is_set() or not 0 <= time.time() - created < 86400:
+    if OFFICER_CHAINS_STOP.is_set() or not 0 <= time.time() - created < 23 * 3600:
         raise MessageNotSubmitted(409, 'The reply pass-on is no longer available. Nothing was sent.')
     yield
 
@@ -4616,18 +4651,69 @@ def officer_chain_tick():
     rows = {row['request_id']: row for row in store.snapshot()['requests']}
     for chain in chains:
         decision = chain['decision']
-        ident = str(uuid.uuid5(uuid.UUID(chain['request_id']), 'motet-reply-pass-on'))
+        if decision.get('chain_end'):
+            continue
         first = rows.get(chain['request_id'], {})
-        if (ident in rows or first.get('state') != 'answered' or first.get('author') != 'motet'
+        if (not first or first.get('author') != 'motet'
                 or first.get('agent') != decision.get('agent') or first.get('question') != decision.get('question')
                 or not isinstance(first.get('reply'), str)):
             continue
-        try:
-            store.owner_action('queue', decision['then_to']['agent'], officer_chain_text(chain, first['reply']),
-                               ident, dict(AGENTS), author='motet', directory_revision=decision['then_to'].get('directory_revision'),
-                               admission=lambda chain=chain: officer_chain_admission(chain['created']))
-        except MessagingError:
-            pass  # A refusal has no queue row: retry the same ID on a later scan.
+        last = first
+        limit = 2 * decision.get('rounds', 2) - 1 if decision.get('loop') else 1
+        for step in range(limit + 1):
+            current = rows.get(officer_chain_id(chain['request_id'], step))
+            if current is None:
+                break
+            last = current
+            if time.time() - chain['created'] >= 23 * 3600:
+                store.end_chain(chain['request_id'], last['request_id'], 'expired', 'Chain ended: out of time')
+                break
+            if current.get('state') == 'failed':
+                store.end_chain(chain['request_id'], last['request_id'], 'failed', 'Chain ended: ' + current.get('error', 'The message failed.'))
+                break
+            if current.get('state') != 'answered':
+                break
+            if not isinstance(current.get('reply'), str):
+                store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded reply changed')
+                break
+            if step % 2 and decision.get('loop'):
+                verdict = officer_chain_verdict(current.get('reply', ''))
+                end = ('GO' if verdict == 'GO' else 'no GO after ' + str(decision['rounds']) + ' rounds' if verdict == 'NO-GO' and step == limit
+                       else decision['then_to']['name'] + "'s reply had no GO or NO-GO line" if verdict is None else '')
+                if end:
+                    store.end_chain(chain['request_id'], last['request_id'], 'verdict', 'Chain ended: ' + end)
+                    break
+            if step == limit:
+                if not decision.get('loop'):
+                    store.end_chain(chain['request_id'], last['request_id'], 'complete', 'Chain ended: reply passed on')
+                break
+            following = step + 1
+            ident = officer_chain_id(chain['request_id'], following)
+            target = decision['then_to'] if following % 2 else dict(agent=decision['agent'], directory_revision=decision['directory_revision'], name=decision['then_to']['source_name'])
+            text = officer_chain_text(chain, current['reply'], following)
+            if ident in rows:
+                saved = rows[ident]
+                if (saved.get('agent') != target['agent'] or saved.get('author') != 'motet'
+                        or decision.get('loop') and saved.get('question') != text):
+                    store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded message changed')
+                    break
+                continue
+            try:
+                store.owner_action('queue', target['agent'], text, ident, dict(AGENTS), author='motet',
+                                   directory_revision=target['directory_revision'],
+                                   admission=lambda chain=chain: officer_chain_admission(chain['created']))
+            except MessagingError as error:
+                if not 0 <= time.time() - chain['created'] < 23 * 3600:
+                    store.end_chain(chain['request_id'], last['request_id'], 'expired', 'Chain ended: out of time')
+                elif not officer_chain_wait(error) and not OFFICER_CHAINS_STOP.is_set():
+                    try:
+                        failed = store.owner_action('queue', target['agent'], text, ident, dict(AGENTS), author='motet',
+                            failure=dict(reason=str(error)[:500], name=target.get('name', target['agent'])))
+                        if failed.get('state') == 'failed':
+                            store.end_chain(chain['request_id'], ident, 'failed', 'Chain ended: ' + str(error))
+                    except MessagingError as refused:
+                        store.end_chain(chain['request_id'], last['request_id'], 'refused', 'Chain ended: ' + str(refused))
+            break
 
 
 def officer_chain_loop(stop):
@@ -4636,6 +4722,11 @@ def officer_chain_loop(stop):
             officer_chain_tick()
         except Exception:
             engines.LOG.error('Reply pass-on scan could not be completed.')
+        try:
+            import officer_wake
+            officer_wake.tick(MESSAGING)
+        except Exception:
+            engines.LOG.error('Idle chat opening scan could not be completed.')
 
 
 ENGINE_USAGE_MAX = 1024 * 1024
@@ -4981,14 +5072,14 @@ For every action, copy the target spelling exactly from the owner's message into
 expand an abbreviation, resolve a pronoun, or select among agents. The server resolves names. Preserve the owner's
 message faithfully, including explicit work instructions and their authorization. Do not turn a work instruction
 into a status question or add tasks, permissions or instructions. Take at most one first action for one agent.
-For an ordinary send only, the owner may also name one second agent to receive the reply: copy that spelling into then_to; the quoted pass-on ends there. For other requests with several targets or actions, ask the owner to choose one. Never claim delivery or an answer."""
+For an ordinary send only, the owner may name one second agent to receive the reply: copy that spelling into then_to. Set loop=true only when the current words explicitly ask to go back to the first agent; otherwise the quoted pass-on ends there. rounds counts reviews, defaults to two, and is at most three; ask for clarification if more are requested. A reply cannot add recipients or rounds. For other requests with several targets or actions, ask the owner to choose one. Never claim delivery or an answer."""
 DISPATCH_TOOLS = [
     {'name': 'steer_agent', 'description': 'Redirect the named agent’s running work now, including explicit live redirection phrased as ask or tell.',
      'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'instruction': {'type': 'string', 'minLength': 1, 'maxLength': 2000}}, 'required': ['agent', 'instruction'], 'additionalProperties': False}},
     {'name': 'interrupt_agent', 'description': 'Stop or pause a named agent’s current work, including tell/ask requests to stop working. Does not clear queued messages or schedule resumption.',
      'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}}, 'required': ['agent'], 'additionalProperties': False}},
     {'name': 'relay_question', 'description': 'Queue an ordinary question, message, or explicitly deferred instruction. Immediate stop/pause and live redirection use the control tools even when phrased as ask or tell.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'question': {'type': 'string', 'maxLength': 2000}, 'needs_context': {'type': 'boolean'}, 'then_to': {'type': 'string'}},
+     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'question': {'type': 'string', 'maxLength': 2000}, 'needs_context': {'type': 'boolean'}, 'then_to': {'type': 'string'}, 'loop': {'type': 'boolean'}, 'rounds': {'type': 'integer', 'minimum': 1, 'maximum': 3}},
                       'required': ['agent', 'question'], 'additionalProperties': False}},
     {'name': 'clarify_relay', 'description': 'Ask for a missing or ambiguous messaging target or question.',
      'input_schema': {'type': 'object', 'properties': {'text': {'type': 'string', 'maxLength': 500}},
@@ -5187,7 +5278,21 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                     if clarification or not next_id or not next_revision:
                         decision = {'kind': 'clarify', 'text': clarification or 'Please name the agent to pass the reply to. Nothing was sent.'}
                     else:
-                        decision['then_to'] = dict(agent=next_id, directory_revision=next_revision, source_name=target[:120])
+                        first_id, first_revision, clarification = officer_message_target(decision['agent'], cue=True, pin=True)
+                        if clarification or first_id != decision['agent'] or not first_revision:
+                            decision = {'kind': 'clarify', 'text': clarification or 'Please name the first chat again. Nothing was sent.'}
+                        else:
+                            decision['directory_revision'] = first_revision
+                            decision['then_to'] = dict(agent=next_id, directory_revision=next_revision, source_name=target[:120], name=following[:120])
+            if decision['kind'] == 'relay' and inp.get('loop') is True:
+                rounds = inp.get('rounds', 2)
+                go_back = re.search(r'\b(?:back\s+to|return\s+to)\s+' + re.escape(target) + r'(?!\w)', user_text, re.I)
+                if type(rounds) is not int or not 1 <= rounds <= 3:
+                    decision = {'kind': 'clarify', 'text': 'Please choose one, two or three review rounds. Nothing was sent.'}
+                elif not decision.get('then_to'):
+                    decision = {'kind': 'clarify', 'text': 'Please name both chats for the review loop. Nothing was sent.'}
+                elif decision.get('then_to') and go_back:
+                    decision.update(loop=True, rounds=rounds)
             if decision['kind'] == 'relay' and tool.get('name') == 'relay_question' and inp.get('needs_context') is True:
                 replayed = officer_dispatch_context(turns)
                 signed = [turn for turn in turns if turn['role'] == 'assistant' and turn.get('receipt')]
@@ -5208,6 +5313,8 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
             return None
         if decision['kind'] == 'clarify':
             return {'text': decision['text'], 'actions': [], 'cites': []}
+        if decision.get('chain_end'):
+            return {'text': decision['chain_end']['text'], 'actions': [], 'cites': []}
         if not MESSAGING:
             return {'error': MESSAGING_WHY}
         directory = ({'directory_revision': decision['directory_revision']}
@@ -8737,6 +8844,15 @@ MESSAGING_STORAGE_WHY = ('Agent messaging needs a private readable state folder 
                             if WIN else '~/.live-room.'))
 
 
+def codex_wake_open(target):
+    """Confirm the system opener returned success; never submit another message."""
+    if sys.platform != 'darwin':
+        return False
+    result = subprocess.run(['/usr/bin/open', target], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=5, check=True)
+    return result.returncode == 0
+
+
 def start_messaging():
     """Agent messaging on every system: ``(store, None)``, or ``(None, plain reason)``.
 
@@ -8754,6 +8870,7 @@ def start_messaging():
         # A message queued for a quiet Codex chat (peer_admin.open_waiting): the room's quiet window, a direct check
         # that Codex is running, and the stage's own opener, used only on the owner's click.
         store.room_quiet, store.codex_app_running, store.codex_open = ROOM_QUIET, codex_desktop_running, launch
+        store.codex_wake_open = codex_wake_open
         configure_shared_directory(store, HOME)
         start_native_attachment_maintenance(store, ATTACHMENTS)
         store.start()

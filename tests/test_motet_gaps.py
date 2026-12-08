@@ -3,6 +3,7 @@ import copy
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import patch
@@ -84,6 +85,51 @@ class ProposalDiagnosticsTests(unittest.TestCase):
         result = diagnostic('publication:invalid', ['propose_self_change', 'private-model-input'])
         self.assertEqual(result, dict(reason='publication:invalid', tools=['propose_self_change', 'unknown_tool']))
         self.assertNotIn('private-model-input', json.dumps(result))
+
+
+class CodeFolderClockTests(unittest.TestCase):
+    def test_clock_reports_no_code_folder_without_a_fix_service(self):
+        with patch.object(server, 'FIX_SERVICE', None):
+            self.assertEqual(server.officer_local_clock()['code_folder'], 'none chosen')
+
+    def test_clock_uses_only_the_resolved_code_folder_label(self):
+        class Config:
+            def label(self): return 'Orchard'
+            def status(self): raise AssertionError('Clock must not check Git or expose a path')
+        with patch.object(server, 'FIX_SERVICE', SimpleNamespace(config=Config())):
+            self.assertEqual(server.officer_local_clock()['code_folder'], 'Orchard')
+
+
+class CodexWakeTransportTests(unittest.TestCase):
+    def test_scan_checks_waiting_messages_even_without_an_active_chain(self):
+        import officer_wake
+        class Stop:
+            def __init__(self): self.waits = []
+            def wait(self, seconds):
+                self.waits.append(seconds)
+                return len(self.waits) > 1
+        stop, store = Stop(), object()
+        with patch.object(server, 'MESSAGING', store), patch.object(server, 'officer_chain_tick'), \
+                patch.object(officer_wake, 'tick') as wake:
+            server.officer_chain_loop(stop)
+            wake.assert_called_once_with(store)
+        self.assertEqual(stop.waits, [3, 3])
+
+    def test_only_the_mac_system_opener_can_confirm_an_open(self):
+        target = 'codex://threads/' + str(uuid.uuid4())
+        with patch.object(server.sys, 'platform', 'darwin'), patch.object(server.subprocess, 'run') as opener:
+            opener.return_value = SimpleNamespace(returncode=0)
+            self.assertTrue(server.codex_wake_open(target))
+            self.assertEqual(opener.call_args.args[0], ['/usr/bin/open', target])
+            self.assertEqual(opener.call_args.kwargs['timeout'], 5)
+            self.assertTrue(opener.call_args.kwargs['check'])
+            opener.side_effect = OSError('Fictional unavailable opener')
+            with self.assertRaises(OSError):
+                server.codex_wake_open(target)
+        for platform in ('win32', 'linux'):
+            with self.subTest(platform=platform), patch.object(server.sys, 'platform', platform), \
+                    patch.object(server.subprocess, 'run', side_effect=AssertionError('No opener')):
+                self.assertFalse(server.codex_wake_open(target))
 
 
 class PreviousQuestionTests(unittest.TestCase):

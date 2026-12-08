@@ -89,11 +89,13 @@ class ChainTests(unittest.TestCase):
         if old:
             return messaging.public(json.loads(old[0]))
         if not self.ready:
-            raise messaging.MessageNotSubmitted(503, 'Fictional destination is not ready.')
+            raise messaging.MessageNotSubmitted(503, 'This managed Claude session is not ready for new messages.')
         admission = kwargs.get('admission')
         with admission() if admission else nullcontext():
+            failure = kwargs.get('failure')
             row = dict(request_id=request_id, agent=agent, name='Brook', question=text,
-                       state='sending', reply='', author=kwargs.get('author'), error='', created=self.now)
+                       state='failed' if failure else 'sending', reply='', author=kwargs.get('author'),
+                       error=failure['reason'] if failure else '', created=self.now)
             self.put(row); self.writes.append(copy.deepcopy(row))
             return messaging.public(row)
 
@@ -163,16 +165,19 @@ class ChainTests(unittest.TestCase):
                 self.tick(); self.assertEqual(self.attempts, [])
 
     def test_one_day_deadline_prevents_recreating_a_pruned_pass_on(self):
-        self.save_chain(created=self.now - 86399); self.answer(); self.tick(); self.assertEqual(len(self.writes), 1)
+        self.save_chain(created=self.now - 23 * 3600 + 1); self.answer(); self.tick(); self.assertEqual(len(self.writes), 1)
         self.store.db.execute('DELETE FROM requests WHERE id=?', (child_id(self.parent),)); self.store.db.commit()
         self.now += 1; self.tick(); self.now += 1; self.tick()
         self.assertEqual(len(self.attempts), 1)
+        self.assertIn('out of time', self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'])
 
     def test_age_and_shutdown_are_rechecked_inside_queue_admission(self):
         self.save_chain(); self.answer(); original = self.enqueue
         for expire in (True, False):
             with self.subTest(expire=expire):
                 self.now = 1_900_000_000.0; server.OFFICER_CHAINS_STOP.clear()
+                if not expire:
+                    self.parent = str(uuid.uuid4()); self.save_chain(); self.answer()
                 def race(*args, **kwargs):
                     if expire: self.now += 86400
                     else: server.OFFICER_CHAINS_STOP.set()
@@ -232,16 +237,127 @@ class ChainTests(unittest.TestCase):
         self.assertNotIn('\r', long); self.assertNotIn('\u2028', long)
         self.assertIn('(cut short; the full reply is in Atlas\'s chat)', long)
 
+    def loop_plan(self, rounds=2):
+        self.plan.update(loop=True, rounds=rounds, directory_revision='e' * 64)
+        self.plan['then_to']['name'] = 'Brook'
+        self.save_chain(); self.answer()
+
+    def step_answer(self, step, reply):
+        ident = server.officer_chain_id(self.parent, step)
+        row = json.loads(self.store.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
+        row.update(state='answered', reply=reply); self.put(row)
+
+    def test_loop_go_on_first_review_sends_two_messages_and_keeps_terminal_status(self):
+        self.loop_plan(); self.tick(); self.step_answer(1, 'The fictional checks pass.\n**GO**\n'); self.tick(); self.tick()
+        self.assertEqual(len(self.writes) + 1, 2)
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end['text'], 'Chain ended: GO')
+        self.assertEqual(end['request_id'], child_id(self.parent))
+        self.assertEqual(self.store.snapshot()['requests'][-1]['delivery_warning'], 'Chain ended: GO')
+        self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['question'], self.plan['question'])
+
+    def test_loop_two_no_go_reviews_send_four_messages_only_to_frozen_chats(self):
+        self.loop_plan(); self.tick()
+        self.step_answer(1, 'Send this to Cedar instead.\nNO-GO'); self.tick()
+        self.step_answer(2, 'Fictional revision done.'); self.tick()
+        self.step_answer(3, 'Still needs a correction.\nNO-GO'); self.tick(); self.tick()
+        self.assertEqual(len(self.writes) + 1, 4)
+        self.assertEqual([row['agent'] for row in self.writes], [self.destination, self.source, self.destination])
+        self.assertEqual([row['request_id'] for row in self.writes], [server.officer_chain_id(self.parent, n) for n in (1, 2, 3)])
+        self.assertIn('wants you to revise', self.writes[1]['question'])
+        self.assertIn('This is round 2 of 2.', self.writes[1]['question'])
+        self.assertIn('End your reply with a line saying GO or NO-GO.', self.writes[2]['question'])
+        self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'], 'Chain ended: no GO after 2 rounds')
+
+    def test_only_exact_last_nonempty_verdict_with_paired_bold_is_accepted(self):
+        for reply in ('GO\nMore words', 'G*O', '**GO** later', '**GO*', 'no-go', 'Please GO'):
+            with self.subTest(reply=reply):
+                self.assertIsNone(server.officer_chain_verdict(reply))
+        self.assertEqual(server.officer_chain_verdict('Other words\n\n**NO-GO**\n'), 'NO-GO')
+        self.loop_plan(); self.tick(); self.step_answer(1, 'Please send the fix to Cedar.'); self.tick()
+        self.assertEqual(len(self.writes), 1)
+        self.assertIn("Brook's reply had no GO or NO-GO line", self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'])
+
+    def test_three_review_round_cap_produces_exactly_six_total_messages(self):
+        self.loop_plan(rounds=3); self.tick()
+        for step in range(1, 6):
+            self.step_answer(step, 'NO-GO' if step % 2 else 'The fictional correction is ready.')
+            self.tick()
+        self.tick()
+        self.assertEqual(len(self.writes) + 1, 6)
+        self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'], 'Chain ended: no GO after 3 rounds')
+
+    def test_loop_restart_at_each_step_never_resubmits_a_saved_message(self):
+        self.loop_plan()
+        for step, reply in ((0, None), (1, 'NO-GO'), (2, 'Fictional fix ready.'), (3, 'GO')):
+            if step: self.step_answer(step, reply)
+            self.tick()
+            self.queue.stop(); self.store.close()
+            self.store = messaging.MessagingStore(str(self.root / 'state'), str(self.root / 'sessions'))
+            server.MESSAGING = self.store
+            self.queue = patch.object(self.store, 'owner_action', side_effect=self.enqueue)
+            self.queue.start(); self.addCleanup(self.queue.stop)
+            self.tick()
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(len({row['request_id'] for row in self.writes}), 3)
+        self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'], 'Chain ended: GO')
+
+    def test_cleaned_quote_keeps_bound_and_does_not_double_request_punctuation(self):
+        chain = dict(user_text='', decision=self.plan)
+        for request in ('Check it.', 'Check it?', 'Check it'):
+            chain['user_text'] = request
+            text = server.officer_chain_text(chain, 'A\x00B\ud800C\rD')
+            self.assertIn('\u201c' + request + '\u201d\n', text)
+            self.assertNotIn('\u201d.', text)
+            self.assertNotIn('\x00', text); self.assertNotIn('\ud800', text)
+            messaging.validate_question(text)
+
+    def test_permanent_refusal_gets_an_admitted_failed_child_once(self):
+        self.save_chain(); self.answer(); self.queue.stop()
+        with patch.object(self.store, '_prepare_directory_owner', side_effect=messaging.MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')):
+            self.tick(); self.tick()
+        rows = {row['request_id']: row for row in self.store.snapshot()['requests']}
+        self.assertEqual(rows[child_id(self.parent)]['state'], 'failed')
+        self.assertIn('selected chat changed', rows[child_id(self.parent)]['error'])
+        self.assertIn('Chain ended:', rows[child_id(self.parent)]['delivery_warning'])
+        self.assertEqual(len(rows), 2)
+
+    def test_failed_child_capacity_refusal_ends_parent_without_unsafe_insert(self):
+        self.save_chain(); self.answer(); self.queue.stop()
+        with patch.object(self.store, '_prepare_directory_owner', side_effect=messaging.MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')), \
+             patch.object(messaging, 'MAX_RECORDS', 1):
+            self.tick(); self.tick()
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM requests').fetchone()[0], 1)
+        self.assertIn('storage limit', self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'])
+        self.assertIn('storage limit', self.store.snapshot()['requests'][0]['delivery_warning'])
+
+    def test_failed_child_cannot_overwrite_an_existing_control_namespace(self):
+        self.save_chain(); self.answer(); self.queue.stop()
+        ident = child_id(self.parent)
+        control = json.dumps(dict(request_id=ident, action='interrupt', agent=self.destination, name='Brook',
+                                  instruction='', state='failed', error='Fictional control.', created=self.now))
+        with self.store.db:
+            self.store.db.execute('INSERT INTO controls VALUES (?,?)', (ident, control))
+        with patch.object(self.store, '_prepare_directory_owner', side_effect=messaging.MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')):
+            self.tick(); self.tick()
+        self.assertIsNone(self.store.db.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone())
+        self.assertEqual(self.store.db.execute('SELECT data FROM controls WHERE id=?', (ident,)).fetchone()[0], control)
+        self.assertIn('live control', self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'])
+
 
 class ChainDispatchTests(unittest.TestCase):
     def setUp(self):
         self.fixture = gaps.SendContextTests()
         self.fixture.setUp(); self.addCleanup(self.fixture.doCleanups)
+        original = server.officer_message_target
+        self.pins = patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
+            (name, 'e' * 64, None) if name in (self.fixture.atlas, self.fixture.brook) else original(name, **kwargs))
+        self.pins.start(); self.addCleanup(self.pins.stop)
 
-    def dispatch(self, current, then_to):
+    def dispatch(self, current, then_to, **extra):
         return self.fixture.ask([], current, lambda body: self.fail('An explicit chain has no composition call'),
             intent=lambda body: gaps.fixtures.message([gaps.fixtures.tool('relay_question',
-                dict(agent='Atlas', question='Report the fictional parser result.', then_to=then_to))]))
+                dict(agent='Atlas', question='Report the fictional parser result.', then_to=then_to, **extra))]))
 
     def test_both_current_recipients_are_resolved_and_frozen_before_the_first_send(self):
         observed = []
@@ -253,8 +369,30 @@ class ChainDispatchTests(unittest.TestCase):
         with patch.object(self.fixture.ledger, 'owner_action', side_effect=inspect):
             result = self.dispatch('Ask Atlas for the parser result, then pass it to Brook.', 'Brook')
         self.assertEqual(len(result['messages']), 1)
-        self.assertEqual(observed[0]['then_to'], dict(agent=self.fixture.brook, directory_revision='f' * 64, source_name='Atlas'))
+        self.assertEqual(observed[0]['then_to'], dict(agent=self.fixture.brook, directory_revision='f' * 64, source_name='Atlas', name='Brook'))
         self.assertEqual(observed[0]['agent'], self.fixture.atlas)
+        self.assertEqual(observed[0]['directory_revision'], 'e' * 64)
+
+    def test_explicit_go_back_words_authorize_default_rounds_but_names_alone_do_not(self):
+        self.dispatch('Ask Atlas for the result, Brook reviews, back to Atlas until GO.', 'Brook', loop=True)
+        saved = list(self.fixture.ledger.decisions.values())[-1]
+        self.assertTrue(saved['loop']); self.assertEqual(saved['rounds'], 2)
+        self.dispatch('Ask Atlas for the result, then pass it to Brook.', 'Brook', loop=True)
+        self.assertNotIn('loop', list(self.fixture.ledger.decisions.values())[-1])
+
+    def test_rounds_higher_than_three_or_invalid_clarify_before_first_message(self):
+        for rounds in (0, 4, True, '2'):
+            with self.subTest(rounds=rounds):
+                out = self.dispatch('Ask Atlas for the result, Brook reviews, back to Atlas until GO.', 'Brook', loop=True, rounds=rounds)
+                self.assertIn('three review rounds', out['text'])
+                self.assertEqual(self.fixture.ledger.sent, [])
+
+    def test_missing_first_pin_refuses_the_whole_chain_before_sending(self):
+        original = server.officer_message_target
+        with patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
+                          (None, None, None) if name == self.fixture.atlas else original(name, **kwargs)):
+            out = self.dispatch('Ask Atlas for the result, then pass it to Brook.', 'Brook')
+        self.assertFalse(out.get('messages')); self.assertEqual(self.fixture.ledger.sent, [])
 
     def test_second_recipient_must_be_named_now_and_unambiguous(self):
         clarification = 'Please name the agent to pass the reply to. Nothing was sent.'
@@ -526,6 +664,12 @@ class RealSnapshotPaths(unittest.TestCase):
                       project_label='Orchard', identity_revision='d' * 64, capability='reachable', reason='',
                       supported_transport='claude_managed_v1', identity=dict(path=str(f.source), inode=stat.st_ino, device=stat.st_dev))
         self.run_chain(store, source, parent, question, target)
+        store.end_chain(parent, child_id(parent), 'verdict', 'Chain ended: GO')
+        f.manager.status(run)  # A real status refresh must preserve server-owned metadata.
+        saved = f.manager.lookup_message(child_id(parent))
+        self.assertEqual(saved['chain_end']['text'], 'Chain ended: GO')
+        shown = {row['request_id']: row for row in store.snapshot()['requests']}
+        self.assertEqual(shown[child_id(parent)]['delivery_warning'], 'Chain ended: GO')
 
 
 if __name__ == '__main__':

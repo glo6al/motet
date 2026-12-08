@@ -500,3 +500,25 @@ test("Motet's box shows a waiting message by name, literally, with Open and Dism
   assert.equal(view.box.children.find(row=>row.dataset.waiting===id).querySelector('span').textContent,
     suspicious+" has a message waiting. Codex isn't running, so it wasn't opened.");
 });
+
+test('automatic open outcomes remain literal in the existing waiting banner',async()=>{
+  const id='9'.repeat(64),name='<em>Orchard</em>';
+  let notice="Motet tried to open "+name+"'s chat at 02:14";
+  const view=heldPageDOM('localhost','',[],undefined,{
+    '/bridge-admin/v1/held':()=>({ok:true,json:async()=>({...page([]),waiting:[{
+      item_id:id,provider:'codex',name,accepted_at:950,can_open:true,open_notice:notice
+    }]})}),
+    '/bridge-admin/v1/open-waiting':()=>({ok:true,json:async()=>({status:'not_opened',message:'Codex is not running.'})})
+  });
+  await view.api.workspaceHeldChatsRefresh();
+  const row=()=>view.box.children.find(value=>value.dataset.waiting===id);
+  assert.equal(row().querySelector('span').textContent,notice);
+  assert.deepEqual(row().querySelectorAll('button').map(button=>button.textContent),['Open','Dismiss']);
+  notice="Motet opened "+name+"'s chat at 02:14 so your message could start.";
+  await view.api.workspaceHeldChatsRefresh();
+  assert.equal(row().querySelector('span').textContent,notice);
+  assert.equal(view.markup.length,0,'the automatic notice is never interpreted as markup');
+  await row().querySelectorAll('button')[0].onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(row().querySelector('span').textContent,notice+' Codex is not running.');
+});

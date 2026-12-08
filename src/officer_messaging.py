@@ -477,10 +477,45 @@ class MessagingStore:
                         and isinstance(target.get('directory_revision'), str) and target['directory_revision']
                         and isinstance(target.get('agent'), str) and target['agent'][:2] in ('x:', 'c:')
                         and valid_uuid(target['agent'][2:])):
+                    if decision.get('loop') and (type(decision.get('rounds')) is not int or not 1 <= decision['rounds'] <= 3
+                            or not isinstance(decision.get('directory_revision'), str) or not decision['directory_revision']
+                            or not isinstance(target.get('name'), str)):
+                        continue
                     chains.append(dict(request_id=ident, user_text=text, created=created, decision=decision))
             except (ValueError, TypeError, AttributeError):
                 continue
         return chains
+
+    def end_chain(self, request_id, last_id, code, text):
+        """Add terminal status without changing the frozen recipients or send text."""
+        if not valid_uuid(request_id) or not valid_uuid(last_id) or not isinstance(code, str) or not isinstance(text, str):
+            raise MessagingError(400, 'Invalid chain status.')
+        with self.lock, self.db:
+            self._reject_attachment_reservation(request_id)
+            saved = self.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
+            if not saved or saved[0] is None:
+                return
+            decision = json.loads(saved[0])
+            if decision.get('chain_end') or decision.get('kind') != 'relay' or not decision.get('then_to'):
+                return
+            decision['chain_end'] = dict(code=code[:40], text=text[:200], request_id=last_id)
+            self.db.execute('UPDATE asks SET decision=? WHERE id=?', (json.dumps(decision, sort_keys=True), request_id))
+        if self.managed is not None:
+            try:
+                self.managed.mark_chain_end(last_id, decision['chain_end'])
+            except Exception:
+                pass  # The parent's durable status still projects if this registry is unavailable.
+
+    def _chain_warnings(self, rows):
+        by_id = {row['request_id']: row for row in rows}
+        for chain in self.relay_chains():
+            end = chain['decision'].get('chain_end', {})
+            row = by_id.get(end.get('request_id')) if isinstance(end, dict) else None
+            if row is not None and isinstance(end.get('text'), str):
+                previous = row.get('delivery_warning', '')
+                if end['text'] not in previous.splitlines():
+                    row['delivery_warning'] = (previous + '\n' + end['text']).strip()
+        return rows
 
     def _reject_expired_control(self, request_id):
         # IDs alone survive retention: an old HTTP retry must never target a new turn.
@@ -618,6 +653,17 @@ class MessagingStore:
     def _write_request(self, row, proof, observations=(), *, hold_observed=False):
         if self._attachment_reserved(row['request_id']):
             raise OwnerGuardError('A protected owner request needs recovery before ordinary writeback.')
+        previous = self.db.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone()
+        if previous:
+            try:
+                saved = json.loads(previous[0])
+            except (ValueError, TypeError):
+                saved = None
+            saved = saved if isinstance(saved, dict) else {}
+            accepted = saved.get('codex_accepted_at')
+            if (saved.get('agent') == row.get('agent') and saved.get('question') == row.get('question')
+                    and self._timestamp(accepted) and accepted > 0):
+                row['codex_accepted_at'] = accepted
         if proof is not None and not self._ordinary_row(row):
             proof.eligible = False
         if row.get('origin') == 'peer' and row.get('runtime') == 'codex':
@@ -734,7 +780,7 @@ class MessagingStore:
             managed_requests = [row for row in managed['requests'] if not self._attachment_reserved(row['request_id'])]
             controls = self._controls()
             retained = [r for r in controls if r['state'] == 'sending' or now - r['created'] <= RETENTION]
-            return {'requests': [self._public_request(r) for r in sorted((r for r in self._rows() if r.get('origin') != 'peer'), key=lambda x: x['created'])] + managed_requests,
+            return {'requests': self._chain_warnings([self._public_request(r) for r in sorted((r for r in self._rows() if r.get('origin') != 'peer'), key=lambda x: x['created'])] + managed_requests),
                     'controls': [self._public_control(r) for r in sorted(retained, key=lambda x: (x['created'], x['request_id']))],
                     'available': codex_ready or claude_ready or managed_ready,
                     'reason': '' if codex_ready or claude_ready or managed_ready else self._unavailable_reason(),
@@ -856,7 +902,7 @@ class MessagingStore:
                     return
         raise MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')
 
-    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None, admission=None):
+    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None):
         """The authenticated owner gateway. Replay checks precede new-send eligibility.
 
         The ledger methods own atomic duplicate/conflict checks and dispatch preflight;
@@ -869,19 +915,20 @@ class MessagingStore:
         directory = {'directory_revision': directory_revision} if directory_revision is not None else {}
         if action == 'queue':
             return self.submit(agent, text, request_id, agents, author=author, **directory,
-                               **({'admission': admission} if admission is not None else {}))
+                               **({'admission': admission} if admission is not None else {}),
+                               **({'failure': failure} if failure is not None else {}))
         if action in ('steer', 'interrupt'):
             return self.submit_control(action, agent, text, request_id, agents, author=author, **directory)
         raise MessagingError(400, 'Unsupported owner action. Promoting queued messages is unavailable.')
 
-    def _existing_submission(self, agent, question, request_id, author, admission=None):
+    def _existing_submission(self, agent, question, request_id, author, admission=None, failure=None):
         self._reject_attachment_reservation(request_id)
         self._reject_expired_control(request_id)
         if self.managed is not None:
             try:
                 retained = self.managed.lookup_message(request_id)
                 owned = self.managed.owns_agent(agent)
-                if retained or owned:
+                if retained or owned and failure is None:
                     if (self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()
                             or self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone()):
                         raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
@@ -919,13 +966,19 @@ class MessagingStore:
         if newer is not None:
             raise MessagingError(409, continued_chats.CONTINUED)
 
-    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None):
+    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None):
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
         if author not in AUTHORS:
             raise MessagingError(400, 'Unsupported message author.')
+        if failure is not None:
+            validate_question(question)
+            if (author != 'motet' or not isinstance(failure, dict) or not isinstance(failure.get('reason'), str)
+                    or not failure['reason'].strip() or len(failure['reason']) > 500
+                    or not isinstance(agent, str) or agent[:2] not in ('x:', 'c:') or not valid_uuid(agent[2:])):
+                raise MessagingError(400, 'Invalid failed message receipt.')
         transport = None
-        if directory_revision is not None:
+        if directory_revision is not None and failure is None:
             with self.lock:
                 old = self._existing_submission(agent, question, request_id, author,
                                                  **({'admission': admission} if admission is not None else {}))
@@ -935,16 +988,18 @@ class MessagingStore:
             agents, transport = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
             old = self._existing_submission(agent, question, request_id, author,
-                                             **({'admission': admission} if admission is not None else {}))
+                                             **({'admission': admission} if admission is not None else {}),
+                                             **({'failure': failure} if failure is not None else {}))
             if old is not None:
                 return old
             # After the receipt lookup: an earlier transcript of a continued chat takes no fresh submission.
-            self._refuse_continued(agent)
+            if failure is None:
+                self._refuse_continued(agent)
             rows = self._rows()
-            if directory_revision is not None:
+            if directory_revision is not None and failure is None:
                 self._check_directory_owner(agent, directory_revision)
-            name = validate_target(agent, agents)
-            if directory_revision is None:
+            name = (str(failure.get('name') or agent)[:120] if failure is not None else validate_target(agent, agents))
+            if directory_revision is None and failure is None:
                 queue = self.owner_capabilities(agent, agents, preview=False)['actions']['queue']
                 if not queue['available']:
                     raise MessageNotSubmitted(503, _not_sent_reason(queue['reason']))
@@ -954,14 +1009,17 @@ class MessagingStore:
             active = [r for r in rows if r['state'] in ACTIVE]
             # An unresolved request is not a lock on the whole conversation.
             # A distinct explicit instruction gets its own delivery/reply identity.
-            if any(r['agent'] == agent and r['question'] == question for r in active):
+            if failure is None and any(r['agent'] == agent and r['question'] == question for r in active):
                 raise MessagingError(409, 'This same message is still unresolved for that agent and may still run. Motet will not send it twice; no new message was sent.')
+            row = (dict(request_id=request_id, agent=agent, name=name, question=question, state='failed',
+                        reply='', error=failure['reason'], created=now, launched=False, author=author)
+                   if failure is not None else None)
             if guard is None:
                 self._check_owner_slots(len(rows), len(active), sum(r['created'] > now - 60 for r in rows))
-                row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
+                row = row or self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
                 self._save(row, **({'admission': admission} if admission is not None else {}))
             else:
-                row = self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
+                row = row or self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
                 try:
                     with ExitStack() as held:
                         with guard.admission(int(now * 1000)) as (counts, proof):
@@ -1189,6 +1247,14 @@ class MessagingStore:
 
     def _public_request(self, row):
         result = public(row)
+        if row.get('runtime') == 'codex' and row.get('origin') != 'peer':
+            import officer_wake
+            try:
+                warning = officer_wake.owner_warning(self, row)
+            except (OSError, sqlite3.Error, ValueError):
+                warning = ''
+            if warning:
+                result['delivery_warning'] = (result.get('delivery_warning', '') + '\n' + warning).strip()
         evidence = self.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
                                    (row['request_id'],)).fetchone()
         if evidence and not self._attachment_reserved(evidence[0]):
@@ -1528,6 +1594,8 @@ class MessagingStore:
             return 'unknown', 'Codex returned an error after launch. Delivery is unknown; Motet will not resend.'
         if observations is not None and type(code) is int and code == 0:
             observations.append('accepted')
+        if type(code) is int and code == 0:
+            row['codex_accepted_at'] = time.time()
         return 'queued', ''
 
     def _apply_claude(self, row, record):

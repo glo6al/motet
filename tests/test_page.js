@@ -4337,9 +4337,12 @@ motetScrollChecks().catch(error=>{console.error(error);process.exitCode=1});
    including the turns another tab saved during the wait. */
 async function unlockStartupChecks(mutate=x=>x,path='claim'){
   const storage=new Map(),h=quietRelayHarness(x=>x,storage),{c}=h,node=h.node;
+  const Clock=c.Date,stamp=Date.UTC(2026,0,15,12);
+  c.Date=class extends Clock{constructor(...args){super(...(args.length?args:[stamp]));}};
+  const day=new c.Date().toDateString();
   const turn=(role,content)=>({role,content,context:{scope:'room'}});
   const saved=[turn('user','Fictional earlier question'),turn('assistant','Fictional earlier answer')];
-  storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:saved}));
+  storage.set('liveRoomShift',JSON.stringify({day,turns:saved}));
   Object.assign(c.OF,{loaded:false,turns:[]});delete c.OF.day;
   Object.assign(c.OFUI,{recipient:'watch',docked:false,tab:'officer'});c.WSO.active=true;c.ofEl.classList.add('fold');c.focus=null;
   const engines={generation:1,pending_question:false,choice:{source:'north',model:'n1',display_name:'Orbit',effort:null},
@@ -4374,7 +4377,7 @@ async function unlockStartupChecks(mutate=x=>x,path='claim'){
   const callers=()=>{c.ofContextPaint();c.focus='c:fictional-station';c.ofPlace();c.focus=null;c.ofPlace();c.ofToggle(true);c.ofToggle(false);c.ofEl.classList.add('fold');};
   const waitAndTry=async what=>{callers();await settle();assert.equal(restores(),false,'no restore '+what);assert.equal(engineReads(),0,'no engine read '+what);};
   const newer=[turn('user','Fictional newer question'),turn('assistant','Fictional newer answer')];
-  const otherTabSaves=()=>storage.set('liveRoomShift',JSON.stringify({day:new Date().toDateString(),turns:[...saved,...newer]}));
+  const otherTabSaves=()=>storage.set('liveRoomShift',JSON.stringify({day,turns:[...saved,...newer]}));
   let expected=[...saved.map(t=>t.content)];
   assert.equal(c.locked,false,'a page starts unlocked, as the real page does');
   if(path==='claim'){

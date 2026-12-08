@@ -5,7 +5,7 @@ permissions:
 jobs:
   tests:
     # The Windows suites grew with the parity work: a Windows job now takes 29 to 40 minutes.
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 60 }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -120,6 +120,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       - run: python tests/test_officer_chains.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_officer_wake.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       - run: python tests/test_officer_routing.py

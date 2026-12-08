@@ -189,6 +189,14 @@ class Config:
             raise SettingsError('folder_changed', 'The code folder is no longer available. Choose it again.')
         return self.git.names(folder)
 
+    def label(self):
+        """Read only the verified saved label; no repository or network checks."""
+        try:
+            selection = self._saved()
+            return self._resolve(selection).label if selection is not None else 'none chosen'
+        except Exception:
+            return 'none chosen'
+
     def status(self):
         selection, error = None, None
         try:

@@ -122,6 +122,23 @@ class MessagingTests(unittest.TestCase):
             self.store.claim_ask(self.rid, 'Different text')
         self.assertEqual(error.exception.status, 409)
 
+    def test_confirmed_queue_acceptance_survives_a_detached_json_writeback(self):
+        with patch.object(m.time, 'time', return_value=1900000000):
+            self.submit()
+            self.assertNotIn('codex_accepted_at', self.store._rows()[0])
+            self.tick()
+            saved = self.store._rows()[0]
+            self.assertEqual(saved['codex_accepted_at'], 1900000000)
+            detached = dict(saved)
+            detached.pop('codex_accepted_at')
+            self.store._save(detached)
+            self.assertEqual(self.store._rows()[0]['codex_accepted_at'], 1900000000)
+
+    def test_unconfirmed_queue_has_no_automatic_open_acceptance_proof(self):
+        self.submit()
+        self.tick(returncode=1)
+        self.assertNotIn('codex_accepted_at', self.store._rows()[0])
+
     def test_work_authorization_and_status_scope_preserved(self):
         self.question = 'Implement the Claude connection now. Codex clearly works.'
         self.store.submit(self.agent, self.question, self.rid, self.agents, author='owner')   # typed in Motet's send box

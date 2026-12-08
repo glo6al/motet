@@ -103,6 +103,20 @@ class CodeFolderTests(unittest.TestCase):
             self.assertEqual(self.store.values, {})
         self.assertEqual(self.git.checked, [])
 
+    def test_label_reads_only_saved_folder_identities_without_git_or_status_checks(self):
+        with patch.object(self.config, 'status', side_effect=AssertionError('Label lookup must not read status')), \
+             patch.object(self.config, '_check', side_effect=AssertionError('Label lookup must not check Git')):
+            self.assertEqual(self.config.label(), 'none chosen')
+            self.store.save_setting('code_folder', self.choice)
+            self.assertEqual(self.config.label(), self.project.name)
+            self.assertNotEqual(self.config.label(), str(self.project))
+            self.store.save_setting('code_folder', dict(self.choice, folderRevision='0' * 64))
+            self.assertEqual(self.config.label(), 'none chosen')
+            self.store.save_setting('code_folder', {'path': str(self.project)})
+            self.assertEqual(self.config.label(), 'none chosen')
+        self.assertEqual(self.git.checked, [])
+        self.assertEqual(self.git.loaded, [])
+
     def test_replaced_folder_cannot_redirect_a_saved_selection(self):
         self.config.choose(self.choice)
         self.project.rename(self.root / 'old-project')

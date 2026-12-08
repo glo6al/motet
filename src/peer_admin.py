@@ -338,7 +338,7 @@ def held(store, data):
         released = _released_items(store.db, now) if first else []
         held_items, waiting_next = _waiting(store, now, limit=WAITING_PAGE) if first else ([], None)
     return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released,
-                waiting=_waiting_public(held_items), waiting_next_cursor=waiting_next)
+                waiting=_waiting_public(held_items, store), waiting_next_cursor=waiting_next)
 
 
 def retire(store, data):
@@ -423,9 +423,17 @@ def _waiting(store, now, after=None, limit=None):
     return out, more
 
 
-def _waiting_public(items):
-    return [dict(item_id=w['item_id'], provider='codex', name=w['name'], accepted_at=w['accepted_at'],
-                 can_open=w['can_open']) for w in items]
+def _waiting_public(items, store=None):
+    import officer_wake
+    out = []
+    for item in items:
+        row = dict(item_id=item['item_id'], provider='codex', name=item['name'],
+                   accepted_at=item['accepted_at'], can_open=item['can_open'])
+        notice = officer_wake.owner_warning(store, dict(request_id=item['transport_id'], agent=item['agent'], name=item['name'])) if store is not None else ''
+        if notice:
+            row['open_notice'] = notice
+        out.append(row)
+    return out
 
 
 def waiting(store, data):
@@ -434,7 +442,7 @@ def waiting(store, data):
         raise peer_bridge.PeerError(400, 'Expected one waiting message cursor.')
     with store.lock:
         items, more = _waiting(store, time.time(), _waiting_cursor(data['cursor']), WAITING_PAGE)
-    return dict(waiting=_waiting_public(items), next_cursor=more)
+    return dict(waiting=_waiting_public(items, store), next_cursor=more)
 
 
 def _waiting_item(store, data):
