@@ -3920,7 +3920,8 @@ def officer_local_clock(local_time=None, history_request_id=None):
             previous, basis = datetime.fromtimestamp(started, local.tzinfo), 'previous recorded question'
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         pass
-    code_folder = FIX_SERVICE.config.label() if FIX_SERVICE is not None else 'none chosen'
+    config = getattr(FIX_SERVICE, 'config', None)
+    code_folder = config.label() if config is not None else 'none chosen'
     return {'previous_question': previous.isoformat(timespec='seconds'), 'previous_question_basis': basis,
             'code_folder': code_folder[:120],
             'now': local.isoformat(timespec='seconds'), 'today': local.date().isoformat(),

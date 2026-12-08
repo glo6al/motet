@@ -92,6 +92,10 @@ class CodeFolderClockTests(unittest.TestCase):
         with patch.object(server, 'FIX_SERVICE', None):
             self.assertEqual(server.officer_local_clock()['code_folder'], 'none chosen')
 
+    def test_clock_keeps_reporting_only_service_answers_available(self):
+        with patch.object(server, 'FIX_SERVICE', SimpleNamespace()):
+            self.assertEqual(server.officer_local_clock()['code_folder'], 'none chosen')
+
     def test_clock_uses_only_the_resolved_code_folder_label(self):
         class Config:
             def label(self): return 'Orchard'
