@@ -2,12 +2,16 @@
 from contextlib import contextmanager
 from datetime import datetime
 import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 import officer_messaging as messaging
 import officer_wake as wake

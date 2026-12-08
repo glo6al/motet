@@ -269,6 +269,78 @@ class ChainTests(unittest.TestCase):
         self.assertIn('End your reply with a line saying GO or NO-GO.', self.writes[2]['question'])
         self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'], 'Chain ended: no GO after 2 rounds')
 
+    def wait_for_last_review(self):
+        self.loop_plan(); self.tick()
+        self.step_answer(1, 'The fictional parser needs a correction.\nNO-GO'); self.tick()
+        self.step_answer(2, 'The fictional correction is ready.'); self.tick()
+        self.assertEqual(len(self.writes), 3)
+        return server.officer_chain_id(self.parent, 3)
+
+    def test_deadline_waiting_on_step_three_marks_only_the_last_message(self):
+        last_id = self.wait_for_last_review()
+        self.now += 23 * 3600
+        self.tick(); self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end, dict(code='expired', text='Chain ended: out of time', request_id=last_id))
+        shown = {row['request_id']: row for row in self.store.snapshot()['requests']}
+        self.assertEqual(shown[last_id]['delivery_warning'], end['text'])
+        self.assertNotIn('delivery_warning', shown[self.parent])
+        self.assertEqual(len(self.attempts), 3)
+        self.assertEqual(len(self.writes), 3)
+
+    def test_go_already_answered_after_downtime_wins_over_deadline(self):
+        last_id = self.wait_for_last_review()
+        self.step_answer(3, 'The fictional checks now pass.\n**GO**')
+        self.now += 23 * 3600
+        self.tick(); self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end, dict(code='verdict', text='Chain ended: GO', request_id=last_id))
+        self.assertEqual(len(self.attempts), 3)
+
+    def test_last_no_go_already_answered_wins_over_deadline(self):
+        last_id = self.wait_for_last_review()
+        self.step_answer(3, 'The fictional checks still fail.\nNO-GO')
+        self.now += 23 * 3600
+        self.tick(); self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end, dict(code='verdict', text='Chain ended: no GO after 2 rounds', request_id=last_id))
+        self.assertEqual(len(self.attempts), 3)
+
+    def test_no_go_with_rounds_remaining_times_out_without_sending_a_revision(self):
+        self.loop_plan(); self.tick(); self.step_answer(1, 'The fictional checks fail.\nNO-GO')
+        self.now += 23 * 3600
+        self.tick(); self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end, dict(code='expired', text='Chain ended: out of time', request_id=child_id(self.parent)))
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_last_failed_step_keeps_failure_reason_after_deadline(self):
+        last_id = self.wait_for_last_review()
+        row = json.loads(self.store.db.execute('SELECT data FROM requests WHERE id=?', (last_id,)).fetchone()[0])
+        self.put(dict(row, state='failed', error='The fictional review could not start.'))
+        self.now += 23 * 3600
+        self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end, dict(code='failed', text='Chain ended: The fictional review could not start.', request_id=last_id))
+        self.assertEqual(len(self.attempts), 3)
+
+    def test_deadline_walk_still_refuses_a_changed_saved_step_binding(self):
+        last_id = self.wait_for_last_review()
+        row = json.loads(self.store.db.execute('SELECT data FROM requests WHERE id=?', (last_id,)).fetchone()[0])
+        self.put(dict(row, question='A different fictional message.'))
+        self.now += 23 * 3600
+        self.tick()
+        end = self.store.claim_ask(self.parent, self.user_text)['chain_end']
+        self.assertEqual(end['code'], 'changed')
+        self.assertEqual(end['request_id'], server.officer_chain_id(self.parent, 2))
+        self.assertEqual(len(self.attempts), 3)
+
+    def test_single_review_limit_uses_singular_round(self):
+        self.loop_plan(rounds=1); self.tick(); self.step_answer(1, 'NO-GO'); self.tick()
+        self.assertEqual(self.store.claim_ask(self.parent, self.user_text)['chain_end']['text'], 'Chain ended: no GO after 1 round')
+        self.assertEqual(len(self.writes), 1)
+
     def test_only_exact_last_nonempty_verdict_with_paired_bold_is_accepted(self):
         for reply in ('GO\nMore words', 'G*O', '**GO** later', '**GO*', 'no-go', 'Please GO'):
             with self.subTest(reply=reply):

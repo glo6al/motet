@@ -4666,20 +4666,31 @@ def officer_chain_tick():
             if current is None:
                 break
             last = current
-            if time.time() - chain['created'] >= 23 * 3600:
-                store.end_chain(chain['request_id'], last['request_id'], 'expired', 'Chain ended: out of time')
+            if not isinstance(current.get('reply'), str):
+                store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded reply changed')
                 break
+            following = step + 1
+            if step < limit:
+                ident = officer_chain_id(chain['request_id'], following)
+                target = decision['then_to'] if following % 2 else dict(agent=decision['agent'], directory_revision=decision['directory_revision'], name=decision['then_to']['source_name'])
+                text = officer_chain_text(chain, current['reply'], following)
+                if ident in rows:
+                    saved = rows[ident]
+                    if (saved.get('agent') != target['agent'] or saved.get('author') != 'motet'
+                            or decision.get('loop') and saved.get('question') != text):
+                        store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded message changed')
+                        break
+                    continue
             if current.get('state') == 'failed':
                 store.end_chain(chain['request_id'], last['request_id'], 'failed', 'Chain ended: ' + current.get('error', 'The message failed.'))
                 break
             if current.get('state') != 'answered':
-                break
-            if not isinstance(current.get('reply'), str):
-                store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded reply changed')
+                if time.time() - chain['created'] >= 23 * 3600:
+                    store.end_chain(chain['request_id'], last['request_id'], 'expired', 'Chain ended: out of time')
                 break
             if step % 2 and decision.get('loop'):
                 verdict = officer_chain_verdict(current.get('reply', ''))
-                end = ('GO' if verdict == 'GO' else 'no GO after ' + str(decision['rounds']) + ' rounds' if verdict == 'NO-GO' and step == limit
+                end = ('GO' if verdict == 'GO' else 'no GO after ' + str(decision['rounds']) + (' round' if decision['rounds'] == 1 else ' rounds') if verdict == 'NO-GO' and step == limit
                        else decision['then_to']['name'] + "'s reply had no GO or NO-GO line" if verdict is None else '')
                 if end:
                     store.end_chain(chain['request_id'], last['request_id'], 'verdict', 'Chain ended: ' + end)
@@ -4688,17 +4699,9 @@ def officer_chain_tick():
                 if not decision.get('loop'):
                     store.end_chain(chain['request_id'], last['request_id'], 'complete', 'Chain ended: reply passed on')
                 break
-            following = step + 1
-            ident = officer_chain_id(chain['request_id'], following)
-            target = decision['then_to'] if following % 2 else dict(agent=decision['agent'], directory_revision=decision['directory_revision'], name=decision['then_to']['source_name'])
-            text = officer_chain_text(chain, current['reply'], following)
-            if ident in rows:
-                saved = rows[ident]
-                if (saved.get('agent') != target['agent'] or saved.get('author') != 'motet'
-                        or decision.get('loop') and saved.get('question') != text):
-                    store.end_chain(chain['request_id'], last['request_id'], 'changed', 'Chain ended: the recorded message changed')
-                    break
-                continue
+            if time.time() - chain['created'] >= 23 * 3600:
+                store.end_chain(chain['request_id'], last['request_id'], 'expired', 'Chain ended: out of time')
+                break
             try:
                 store.owner_action('queue', target['agent'], text, ident, dict(AGENTS), author='motet',
                                    directory_revision=target['directory_revision'],
