@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0 — 2026-12-08
+
+- **You can step away while a review loop runs.** Ask for a loop and Motet passes the work between two chats while you're away.
+  - "Ada writes it, Bram reviews it, back to Ada until it's GO": Motet sends each reply on to the other chat as quoted information. A round is one review. There are two rounds by default; you can ask for one, or for three at most, so a loop sends at most six messages.
+  - Motet runs a loop only when your message asks to go back to the first agent ("back to Ada" or "return to Ada"). Both chats are checked before the first message goes out. A reply can end a loop, never extend it or send it somewhere else.
+  - Each pass-on carries up to 600 characters of your request, the quoted reply and, on the way back, an instruction to revise; the pass-on is capped at 2,000 characters, so a long reply is cut short.
+  - The reviewer's reply decides: its last non-blank line must be exactly GO or NO-GO (bold is fine). The loop ends at GO, when the rounds run out, when a review has no such last line, or when a step is refused for good. A step refused for a passing reason, such as a capacity limit, is tried again. Motet sends no new step more than 23 hours after your request; a message Codex already holds can still run. The reason shows on the last message's status line, for example "Chain ended: GO".
+  - A single pass-on ("ask Ada, then pass it to Bram") now ends with "Chain ended: reply passed on".
+- **Your messages can queue for Codex chats that have been quiet for hours, on a Mac.** In 0.5.0, a Codex chat that had been quiet for about two hours had to be opened before Motet could message it. Messages you ask Motet to send, and the steps of a loop, now queue in Codex after the checks agents' messages already pass: the Codex app is running, it's the exact chat you named, its project hasn't changed, it isn't archived, and its last turn wasn't stopped. Motet also needs to have finished finding chats and to be able to read the chat's history; if it can't, it sends nothing and says why. It checks again just before delivery. Once Codex accepts a message queued this way, and until it starts or Motet opens the chat, it shows "Queued in Codex. Waiting for the chat to start it." Steering and stopping a chat outside Motet's active window are still refused.
+- **On a Mac, Motet opens a Codex chat that has a message waiting.** It acts only after you've been away from the keyboard and mouse for 15 minutes and the message has waited two minutes without starting. Each message gets one try, with at most three tries an hour per chat and 20 a day. The status line says "opened" when the Mac's open command succeeds, and "tried to open" otherwise; Codex itself doesn't confirm. Opening never sends or queues anything. This also covers agents' messages to each other; their result shows in the existing waiting banner. On Windows and Linux, Motet does not open chats yet.
+- **Smaller fixes.**
+  - Motet can name the Code folder you chose.
+  - Motet keeps track of the reply when Codex records your message with one extra line break at the end.
+  - A pass-on no longer has a doubled full stop after your quoted request, and broken characters in a quoted reply are replaced.
+  - A page test that failed around midnight is fixed, and the Windows test runs get more time.
+- **Known limits.**
+  - If you're watching but haven't touched the keyboard or mouse for 15 minutes, Codex may come to the front when Motet opens a chat.
+  - A message Motet marks expired stays queued in Codex and can still start there. Motet can still open its chat until a day after Codex accepted it.
+  - If Motet stops between reserving a try and opening the chat, that message's one try is used up and shows as "tried to open".
+  - While Motet is still finding chats after a restart, a loop step to a quiet Codex chat can end the loop with "still finding chats". That step sends nothing.
+  - The new loop line is in the release's RULES template. A customized self keeps working without it; to add it, follow the 0.5.0 steps for new template lines.
+
 ## 0.5.0 — 2026-12-07
 
 - **Motet can propose changes to its installed self.** Eligible short notes (traits, tastes and writing style) save with a checked answer. Other valid proposals can appear as cards with **Apply**, **Dismiss** and **Reply**. A committed change is used from the next question. Its "Changed" line offers **Undo** while the change can still be reversed. Your working files stay untouched: preview with `motet_self.py sync`, then confirm to export the differing active files to `.history/sync/`. See [Managing Motet's self](docs/MOTET_SELF.md).
