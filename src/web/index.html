@@ -5342,7 +5342,7 @@ document.body.classList.toggle('steady',STEADY);
 const OF={turns:[],busy:false,day:''};
 const ofEl=$('#officer'), ofLog=$('#ofLog'), ofIn=$('#ofIn'), ofSt=$('#ofSt'), ofLine=$('#ofLine');
 /* Claude connection helpers: one global authorization, exact per-chat readiness. */
-function cuClaudeEligible(id,a,direct){return !!direct&&typeof id==='string'&&/^c:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)&&!!a&&a.runtime==='Claude'&&!a.observed&&!a.sub&&!a.parent}
+function cuClaudeEligible(id,a,direct){return !!direct&&typeof id==='string'&&/^c:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)&&!!a&&a.runtime==='Claude'&&!a.observed&&!a.sub&&(!a.parent||!!a.soft)}
 function cuClaudePair(value,now){
   if(!value||value.version!==1||value.peer_receive!==true||!Number.isInteger(value.port)||value.port<1||value.port>65535||typeof value.pair_code!=='string'||!/^[A-Za-z0-9_-]{16,128}$/.test(value.pair_code)||typeof value.expires_at!=='number'||!Number.isFinite(value.expires_at)||value.expires_at<=now||value.expires_at>now+600)return null;
   const command='/watch-setup '+value.port+':'+value.pair_code;

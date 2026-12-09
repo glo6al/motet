@@ -58,6 +58,32 @@ class ReadinessRefusalTests(unittest.TestCase):
         with self.assertRaises(peer_bridge.PeerError) as refusal:self.send()
         self.assertIn('agent receiving turned off',str(refusal.exception))
 
+    def test_related_links_do_not_veto_top_level_chats_but_recorded_parents_still_do(self):
+        baseline = dict(self.f.agents[self.f.aid])
+        parent = 'c:' + fixtures.uid()
+        cases = (
+            ('related', dict(parent=parent, soft=True, how='related'), True),
+            ('inferred', dict(parent=parent, soft=True, how='inferred'), True),
+            ('recorded', dict(parent=parent, how='related'), False),
+            ('explicitly recorded', dict(parent=parent, soft=False, how='related'), False),
+            ('related sub-run', dict(parent=parent, soft=True, how='related', sub=True), False),
+            ('inferred observed chat', dict(parent=parent, soft=True, how='inferred', observed=True), False),
+            ('reported', dict(parent=parent, how='reported'), True),
+            ('launched in desktop', dict(parent=parent, via='launched by it in Claude Desktop'), True),
+            ('reported sub-run', dict(parent=parent, how='reported', sub=True), False),
+        )
+        for label, flags, expected in cases:
+            with self.subTest(link=label):
+                item = dict(baseline, **flags)
+                server.AGENTS[self.f.aid] = item
+                self.assertEqual(self.f.store.mods.room_veto(self.f.aid, self.f.project), not expected)
+                for readiness in (self.f.store.mods.capability, self.f.store.mods.peer_capability):
+                    ready, _, reason = readiness(self.f.aid, item)
+                    self.assertEqual(ready, expected)
+                    self.assertEqual(reason, '' if expected else claude_mod.readiness_refusal('room_mismatch'))
+                snapshot = server.shared_directory_snapshot(self.f.store)[self.f.aid]
+                self.assertEqual(snapshot['readiness_cause'], '' if expected else 'room_mismatch')
+
     def test_pending_pin_is_not_swallowed_and_persistent_pin_cause_is_preserved(self):
         with self.f.store.lock,self.f.store.db:
             self.f.store.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0')

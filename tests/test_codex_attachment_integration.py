@@ -100,6 +100,31 @@ class CodexAttachmentIntegration(unittest.TestCase):
         self.assertFalse((h.project / '.watch-attachments').exists())
         self.calls.assert_not_called()
 
+    def test_related_links_allow_native_file_selection_but_do_not_admit_sub_runs(self):
+        h = self.h
+        baseline = dict(h.room[h.destination])
+        parent = 'x:11111111-1111-4111-8111-111111111111'
+        cases = (
+            ('related', dict(parent=parent, soft=True, how='related'), True),
+            ('inferred', dict(parent=parent, soft=True, how='inferred'), True),
+            ('recorded', dict(parent=parent, how='related'), False),
+            ('explicitly recorded', dict(parent=parent, soft=False, how='related'), False),
+            ('related sub-run', dict(parent=parent, soft=True, how='related', sub=True), False),
+            ('inferred observed chat', dict(parent=parent, soft=True, how='inferred', observed=True), False),
+        )
+        for label, flags, expected in cases:
+            with self.subTest(link=label):
+                h.room[h.destination] = dict(baseline, **flags)
+                selected, binding, source = h.comp.claude._codex_target(h.destination, None)
+                if expected:
+                    self.assertEqual(selected['mode'], 'current')
+                    self.assertEqual(selected['destinationId'], h.destination)
+                    self.assertIsNotNone(binding)
+                    self.assertEqual((source.thread_id, source.project), (records.THREAD, str(h.project)))
+                else:
+                    self.assertEqual((selected, binding, source), (None, None, None))
+        self.calls.assert_not_called()
+
     def test_stopping_after_final_copy_check_prevents_invocation(self):
         h = self.h
         selected = h.selection()

@@ -122,6 +122,30 @@ class MessagingTests(unittest.TestCase):
             self.store.claim_ask(self.rid, 'Different text')
         self.assertEqual(error.exception.status, 409)
 
+    def test_soft_related_links_allow_controls_but_recorded_parents_and_sub_runs_do_not(self):
+        turn = str(uuid.uuid4()); cwd = os.path.realpath(self.temp.name)
+        with open(self.path, 'w') as source:
+            source.write(json.dumps({'type': 'session_meta', 'payload': {'id': self.ident,
+                'cwd': cwd, 'source': 'vscode', 'originator': 'Codex Desktop'}}) + '\n')
+        self.append('event_msg', {'type': 'task_started', 'turn_id': turn})
+        parent = 'x:' + str(uuid.uuid4())
+        for relation, allowed in (({}, True), ({'parent': parent, 'soft': True, 'how': 'related'}, True),
+                ({'parent': parent, 'soft': True, 'how': 'inferred'}, True),
+                ({'parent': parent, 'soft': False}, False), ({'parent': parent}, False),
+                ({'parent': parent, 'soft': True, 'sub': True}, False),
+                ({'parent': parent, 'soft': True, 'observed': True}, False)):
+            agents = {self.agent: dict(self.agents[self.agent], **relation)}
+            with self.subTest(relation=relation), patch.object(m.sys, 'platform', 'darwin'):
+                actions = self.store.owner_capabilities(self.agent, agents)['actions']
+                for action in ('steer', 'interrupt'):
+                    self.assertIs(actions[action]['supported'], allowed)
+                    if allowed:
+                        active, project, _ = self.store._control_target(self.agent, agents, action)
+                        self.assertEqual((active, project), (turn, cwd))
+                    else:
+                        with self.assertRaises(m.MessagingError):
+                            self.store._control_target(self.agent, agents, action)
+
     def test_confirmed_queue_acceptance_survives_a_detached_json_writeback(self):
         with patch.object(m.time, 'time', return_value=1900000000):
             self.submit()

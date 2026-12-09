@@ -8279,11 +8279,13 @@ def shared_directory_snapshot(store):
               if not ready or not desktop else dict({'capability': 'unverified', 'reason': codex_outside_room_reason()},
                                                     **({'outside_room': True} if SCAN['ready'] else {}))}
     for aid, agent in active.items():
-        if (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not decision_parent(agent)
+        if (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not agent.get('sub')
+                and (not claude_mod.recorded_parent(agent) or reported_link(agent))
                 and not agent.get('observed') and not agent.get('stale')):
             result[aid] = {'capability': 'reachable' if ready and desktop else 'unavailable',
                            'reason': '' if ready and desktop else 'Codex desktop or queue transport is unavailable.'}
-        elif (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not decision_parent(agent)
+        elif (aid.startswith('x:') and agent.get('runtime') == 'Codex' and not agent.get('sub')
+                and (not claude_mod.recorded_parent(agent) or reported_link(agent))
                 and not agent.get('observed') and ready and desktop):
             # In the room but marked stale: the process list could not be read, not idle.
             result[aid] = {'capability': 'unverified', 'reason': CODEX_PROCESS_UNREADABLE}

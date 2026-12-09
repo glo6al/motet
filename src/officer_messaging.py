@@ -830,7 +830,7 @@ class MessagingStore:
             except (OSError, ValueError, TypeError):
                 queue_reason = 'The local transcript identity is unavailable or unreadable.'
         control_reason = reason
-        if not reason and (not codex or agents[agent].get('sub') or agents[agent].get('parent')):
+        if not reason and (not codex or agents[agent].get('sub') or claude_mod.recorded_parent(agents[agent])):
             control_reason = 'Live controls support local parent Codex desktop chats only.'
         elif not reason and sys.platform != 'darwin':
             control_reason = CODEX_CONTROLS_NEED_MAC
@@ -1091,7 +1091,7 @@ class MessagingStore:
 
     def _control_target(self, agent, agents, action='steer'):
         validate_target(agent, agents)
-        if not agent.startswith('x:') or agents[agent].get('sub') or agents[agent].get('parent'):
+        if not agent.startswith('x:') or agents[agent].get('sub') or claude_mod.recorded_parent(agents[agent]):
             raise MessagingError(400, 'Live controls currently support local parent Codex desktop chats only.')
         path, identity = self._target_log(agent[2:])
         if action == 'steer' and time.time() - identity.st_mtime > 300:

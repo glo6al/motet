@@ -30,6 +30,21 @@ async function checks(code=source,refresh=refreshSource){
  for(const bad of [{...pair(),peer_receive:false},{...pair(),peer_receive:undefined},{...pair(),command:'/watch-connect 8793:fictional_setup_code_123456'},{...pair(),command:'javascript:unexpected'},{...pair(),version:2},{...pair(),expires_at:1},{...pair(),port:65536}])assert.equal(basic.cuClaudePair(bad,Date.now()/1000),null);
  for(const a of [{runtime:'Claude',observed:true},{runtime:'Claude',sub:true},{runtime:'Claude',parent:other}])assert.equal(basic.cuClaudeEligible(agent,a,true),false);
  assert.equal(basic.cuClaudeEligible(agent,{runtime:'Claude'},false),false);
+ for(const how of ['related','inferred']){
+  const linked=page(code);linked.context.A[agent]={name:'Atlas',runtime:'Claude',parent:other,soft:true,how};
+  linked.cuClaudeSetupPaint();assert.equal(linked.nodes.get('#claudeSetup').hidden,false,'a guessed relation keeps connection controls visible');
+  assert.equal(linked.nodes.get('#claudeConnect').hidden,false);assert.equal(linked.nodes.get('#claudeConnect').disabled,false);
+  await linked.cuClaudeConnect();assert.equal(linked.calls.length,1);assert.equal(linked.calls[0].url,'/claude-mod-setup','the real setup action accepts a top-level chat with a guessed relation');
+ }
+ for(const relation of [{parent:other},{parent:other,soft:false},{parent:other,soft:true,sub:true},{parent:other,soft:true,observed:true}]){
+  const refused=page(code);refused.context.A[agent]={name:'Atlas',runtime:'Claude',...relation};
+  refused.cuClaudeSetupPaint();assert.equal(refused.nodes.get('#claudeSetup').hidden,true);
+  await refused.cuClaudeConnect();assert.equal(refused.calls.length,0,'recorded parents, sub-runs and observed chats cannot set up a connection');
+ }
+ const soft={runtime:'Claude',parent:other,soft:true};
+ assert.equal(basic.cuClaudeEligible(agent,soft,false),false,'a soft relation grants no direct-desk access');
+ assert.equal(basic.cuClaudeEligible(agent,{...soft,runtime:'Codex'},true),false);
+ assert.equal(basic.cuClaudeEligible('x:'+agent.slice(2),soft,true),false);
  for(const change of [p=>p.context.KEY='new-owner',p=>p.context.OFUI.epoch++,p=>p.context.locked=true,p=>p.context.connected=false]){
   const p=page(code);await p.cuClaudeConnect();assert(p.CCM.pair);change(p);p.cuClaudeSetupPaint();assert.equal(p.CCM.pair,null);assert.equal(p.nodes.get('#claudeConnectCommand').textContent,'');
  }
@@ -72,5 +87,8 @@ async function checks(code=source,refresh=refreshSource){
  let caught=false;try{await checks(source.replace('context.key===key&&','true&&'))}catch{caught=true}assert(caught,'old owner-key setup response must be rejected');
  for(const [label,from,to] of [['peer consent','JSON.stringify({peer_receive:true})',"'{}'"],['upgrade code retention','pair&&info.authorized&&info.peer_receive','pair&&info.authorized'],['upgrade action','button.hidden=info.authorized&&info.peer_receive===true','button.hidden=info.authorized']]){assert(source.includes(from),label+' mutation site exists');let failed=false;try{await checks(source.replace(from,to))}catch{failed=true}assert(failed,label+' mutation must fail')}
  let parserCaught=false;try{await checks(source,refreshSource.replace('peer_receive:setup.peer_receive===true','peer_receive:false'))}catch{parserCaught=true}assert(parserCaught,'discarding peer authorization in the production capability parser must fail');
+ for(const [label,replacement] of [['guessed relation still blocks','!a.parent'],['recorded relation ignored','true']]){
+  assert(source.includes('(!a.parent||!!a.soft)'));let failed=false;try{await checks(source.replace('(!a.parent||!!a.soft)',replacement))}catch{failed=true}assert(failed,label+' mutation must fail');
+ }
  console.log('Global Claude setup page checks passed; stale authorization, consent and upgrade mutations detected');
 })().catch(e=>{console.error(e);process.exitCode=1});

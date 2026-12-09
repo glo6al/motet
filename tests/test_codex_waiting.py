@@ -797,6 +797,27 @@ class StartupWiringTests(unittest.TestCase):
 class QuietMarkTests(unittest.TestCase):
     """Only Codex's outside-room fallback carries the mark, and only once the scan is ready."""
 
+    def test_soft_links_keep_real_codex_readiness_and_stale_process_refusals(self):
+        store = Mock(available=True, codex_available=True, worker_failed=False,
+                     lock=threading.RLock(), db=MagicMock())
+        store.db.execute.return_value = []
+        agent = 'x:' + str(uuid.uuid4()); parent = 'x:' + str(uuid.uuid4())
+        for relation, allowed in (({}, True), ({'parent': parent, 'soft': True}, True),
+                ({'parent': parent, 'soft': False}, False), ({'parent': parent}, False),
+                ({'parent': parent, 'soft': True, 'sub': True}, False),
+                ({'parent': parent, 'soft': True, 'observed': True}, False),
+                ({'parent': parent, 'how': 'reported'}, True)):
+            for stale in (False, True):
+                row = dict(runtime='Codex', stale=stale, **relation)
+                with self.subTest(relation=relation, stale=stale), patch.object(server, 'AGENTS', {agent: row}), \
+                        patch.object(server, 'codex_desktop_running', return_value=True):
+                    result = server.shared_directory_snapshot(store)
+                if allowed:
+                    self.assertEqual(result[agent]['capability'], 'unverified' if stale else 'reachable')
+                    self.assertEqual(result[agent]['reason'], server.CODEX_PROCESS_UNREADABLE if stale else '')
+                else:
+                    self.assertNotIn(agent, result)
+
     def test_the_snapshot_marks_only_the_ready_outside_room_fallback(self):
         store = Mock(available=True, codex_available=True, worker_failed=False, lock=__import__('threading').RLock(),
                      db=MagicMock())

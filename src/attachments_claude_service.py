@@ -264,7 +264,7 @@ class ClaudeAttachmentService:
         from codex_attachment_dispatch import PROFILE as codex_profile, CodexAttachmentBinding, Target
         item = self.codex_room().get(destination_id)
         if (not item or item.get('runtime') != 'Codex' or item.get('observed') or item.get('sub')
-                or item.get('parent') or item.get('gone') or not isinstance(item.get('cwd'), str)):
+                or claude_mod.recorded_parent(item) or item.get('gone') or not isinstance(item.get('cwd'), str)):
             return empty
         try:
             workspace = _workspace(item['cwd'])
