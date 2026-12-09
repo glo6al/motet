@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1 — 2026-12-09
+
+- **Chats Motet guessed were related can be reached again.** On the stage, Motet marks some links between chats as guesses ("Related work · not a parent"), for example when one chat wrote the words another chat was started with. Motet treated such a guess as if the chat ran inside the other one and refused to reach it: "The selected chat's current chat or project doesn't match its connection, so nothing was sent." The checks below no longer let a guessed link refuse a chat that is otherwise eligible.
+  - Claude chats: connecting through the plugin (including reconnecting), the page's connection controls, messages from you and from agents, and sending files.
+  - Codex chats: whether you and agents can send to a listed chat, sending files, and steering and stopping a running turn.
+  - Every other check still applies. Sub-agents, and chats Motet recorded as started by another chat, are still refused as before.
+- **Known limits.**
+  - A run that Motet only guessed was started by another agent's command no longer has that guess held against it in these checks. It still has to pass every other check for its kind of chat; Codex's identity checks still refuse runs started with `codex exec`.
+  - New chat still treats a guessed link as real: a chat with one is not used as a source of project folders, and New chat can refuse to adopt it.
+
 ## 0.6.0 — 2026-12-08
 
 - **You can step away while a review loop runs.** Ask for a loop and Motet passes the work between two chats while you're away.
