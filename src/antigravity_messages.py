@@ -152,7 +152,7 @@ class Messages:
                 with writer(self.store) as proof:
                     current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                     if current != row or any(r['agent'] == row['agent'] and r.get('launched') and not r.get('settled')
-                            and not r.get('tracking_stopped') for r in self._rows()):
+                            and r['state'] != 'expired' and not r.get('tracking_stopped') for r in self._rows()):
                         continue
                     # The lock wait may have admitted native writing or a replacement.
                     fresh = private_storage.open_no_links(row['path'], single_link=True)
@@ -180,6 +180,13 @@ class Messages:
                     row.update(launched=True, state='queued', cursor=stamp[2],
                                ag_bound=None, ag_answer=None, bound_turn='')
                     self.store.db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,NULL)', (row['request_id'], token))
+                    for older in self._rows():
+                        if (older['agent'] == row['agent'] and older['request_id'] != row['request_id']
+                                and older['created'] <= row['created'] and older['state'] == 'expired'
+                                and not older.get('tracking_stopped') and not older.get('settled')):
+                            older.update(tracking_stopped=True,
+                                         error='A newer message was delivered; any later answer stays in the chat.')
+                            self.store._save(older, commit=False, ordinary_proof=proof)
                     self.store._save(row, commit=False, ordinary_proof=proof)
                 return dict(request_id=row['request_id'], chat_id=row['agent'][2:], envelope=row['envelope'], token=token)
             except (DirectoryError, peer_bridge.PeerError, OSError, ValueError):
@@ -218,6 +225,12 @@ class Messages:
 
     def capture(self, row):
         original = dict(row)
+        with self.store.lock:
+            other_markers = {'WATCH_REPLY ' + other['request_id'] for other in self._rows()
+                if other['request_id'] != row['request_id'] and other['agent'] == row['agent']
+                and other.get('launched') and other.get('ag_identity') == row.get('ag_identity')
+                and other.get('target_project') == row['target_project']
+                and time.time() - other['created'] <= peer_bridge.RETENTION}
         fd = private_storage.open_no_links(row['path'], single_link=True)
         with os.fdopen(fd, 'rb') as source:
             before = os.fstat(source.fileno())
@@ -258,7 +271,8 @@ class Messages:
                         and 'content' in step['truncated_fields']):
                     self._withhold(row, 'The Antigravity answer was truncated.'); return
                 if kind == 'PLANNER_RESPONSE' and step.get('source') == 'MODEL' and step.get('status') == 'DONE' and isinstance(content, str):
-                    markers = [line for line in content.splitlines() if line.startswith('WATCH_REPLY')]
+                    markers = [line for line in content.splitlines()
+                               if line.startswith('WATCH_REPLY') and line not in other_markers]
                     if markers and markers != ['WATCH_REPLY ' + row['request_id']]:
                         self._withhold(row, 'The Antigravity reply marker did not match.'); return
                     if markers:

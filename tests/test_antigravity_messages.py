@@ -74,11 +74,11 @@ class AntigravityMessagesTests(unittest.TestCase):
             output.write(json.dumps(step) + '\n')
         self.age_log()
 
-    def bound(self, claim):
+    def bound(self, claim, index=1):
         wrapper = ('The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n'
                    '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09T19:03:18Z sender=system '
                    'priority=MESSAGE_PRIORITY_HIGH content=' + claim['envelope'] + '\n</SYSTEM_MESSAGE>')
-        self.append(1, 'SYSTEM_MESSAGE', wrapper, 'SYSTEM')
+        self.append(index, 'SYSTEM_MESSAGE', wrapper, 'SYSTEM')
 
     def answer(self, request_id, text='The fictional parser passed.'):
         self.append(2, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + request_id + '\n' + text)
@@ -359,6 +359,64 @@ class AntigravityMessagesTests(unittest.TestCase):
         row = self.row(request_id)
         self.assertEqual((row['state'], row['launched']), ('failed', False))
         self.assertIn('expired before delivery', row['error'])
+
+    def test_expired_unknown_delivery_releases_a_quiet_chat_and_stops_older_capture(self):
+        first = self.queue('Fictional first request.')
+        claim = self.service.poll()
+        self.service.report(first, claim['token'], 'unknown')
+        self.bound(claim)
+        self.now += 901
+        self.service.tick()
+        self.assertEqual(self.row(first)['state'], 'expired')
+        self.assertFalse(self.row(first).get('tracking_stopped'))
+        second = self.queue('Fictional second request.')
+        os.utime(self.f.path, (self.now - 9, self.now - 9))
+        self.assertIsNone(self.service.poll(), 'the quiet-chat guard still applies')
+        self.age_log()
+        next_claim = self.service.poll()
+        self.assertIsNotNone(next_claim)
+        self.assertEqual(next_claim['request_id'], second)
+        stopped = self.row(first)
+        self.assertTrue(stopped['tracking_stopped'])
+        self.assertEqual(stopped['error'], 'A newer message was delivered; any later answer stays in the chat.')
+        self.assertIsNone(self.service.poll(), 'the second claim is consumed once')
+        self.answer(first)
+        self.service.tick()
+        self.assertEqual(self.row(first), stopped)
+        self.assertEqual(self.row(second)['state'], 'queued')
+
+    def replacement_capture(self):
+        first = self.queue('Fictional older request.')
+        old_claim = self.service.poll()
+        self.service.report(first, old_claim['token'], 'unknown')
+        self.bound(old_claim)
+        self.now += 901
+        second = self.queue('Fictional newer request.')
+        new_claim = self.service.poll()
+        self.assertEqual(new_claim['request_id'], second)
+        self.bound(new_claim, index=3)
+        return first, second
+
+    def test_late_marker_for_the_same_pinned_chat_does_not_withhold_the_new_reply(self):
+        first, second = self.replacement_capture()
+        self.append(4, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + first + '\nFictional late answer.')
+        self.service.tick()
+        row = self.row(second)
+        self.assertEqual((row['state'], row['error']), ('queued', ''))
+        self.assertFalse(row.get('tracking_stopped'))
+        self.append(5, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + second + '\nFictional new answer.')
+        self.service.tick()
+        self.assertEqual((self.row(second)['state'], self.row(second)['reply']), ('answered', 'Fictional new answer.'))
+
+    def test_unknown_marker_still_withholds_after_a_newer_delivery(self):
+        _, second = self.replacement_capture()
+        self.append(4, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + str(uuid.uuid4()) + '\nFictional unknown answer.')
+        self.service.tick()
+        row = self.row(second)
+        self.assertTrue(row['tracking_stopped'])
+        self.assertEqual(row['capture_disposition'], 'withheld')
+        self.assertEqual(row['reply'], '')
+        self.assertIn('marker did not match', row['error'])
 
     def test_capture_does_not_read_beyond_ledger_retention(self):
         request_id = self.queue(); self.claim(request_id)
