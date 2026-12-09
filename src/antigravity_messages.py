@@ -50,23 +50,29 @@ class Messages:
     def __init__(self, store, home):
         self.store, self.home = store, os.path.realpath(home)
         self.seen, self.key, self.owner_pins = 0, None, {}
+        self._configured_key = None
         with writer(store) as proof:
             if not schema(store):
                 store.db.execute(SCHEMA)
                 if proof is not None:
                     proof.eligible = False
+        self.configuration()
 
     def configuration(self):
         import antigravity_messages_install
         try:
-            return antigravity_messages_install.configuration(self.home)
+            config = antigravity_messages_install.configuration(self.home)
         except (OSError, ValueError):
-            return None
+            config = None
+        with self.store.lock:
+            self._configured_key = config['key'] if config else None
+        return config
 
     def status(self):
-        config = self.configuration()
-        return dict(installed=config is not None,
-                    ready=bool(config and config['key'] == self.key and 0 <= time.monotonic() - self.seen < 30))
+        with self.store.lock:
+            return dict(installed=self._configured_key is not None,
+                        ready=bool(self._configured_key and self._configured_key == self.key
+                                   and 0 <= time.monotonic() - self.seen < 30))
 
     def authenticate(self, key):
         config = self.configuration()

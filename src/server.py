@@ -7803,6 +7803,7 @@ class H(BaseHTTPRequestHandler):
             import antigravity_messages, antigravity_messages_install
             try:
                 antigravity_messages_install.install(HOME, os.path.dirname(HERE), self.server.server_address[1])
+                MESSAGING.antigravity.configuration()
                 with antigravity_messages.writer(MESSAGING):
                     row = MESSAGING.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
                     if row:

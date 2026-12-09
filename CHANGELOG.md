@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — Unreleased
 
 - **Antigravity chats can receive messages.** Turn on the separate messaging helper from Connection on an Antigravity desk, then enable it in Antigravity. You and agents using the cross-provider bridge can send to eligible chats once the helper is ready. Motet waits for the chat to be quiet and displays its checked reply. Messages appear as system notices. Navigation stays separate; steering, stopping, files and permission answers are unavailable. Windows and Linux still await a real-PC check.
 

@@ -39,6 +39,7 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.store.shared.directory = self.f.directory
         self.service = antigravity_messages.Messages(self.store, self.f.home)
         self.store.antigravity = self.service
+        self.read_configuration = antigravity_messages_install.configuration
         config = patch.object(antigravity_messages_install, 'configuration', return_value={'key': 'a' * 64})
         config.start(); self.addCleanup(config.stop)
         self.service.authenticate('a' * 64)
@@ -48,6 +49,28 @@ class AntigravityMessagesTests(unittest.TestCase):
 
     def age_log(self):
         os.utime(self.f.path, (self.now - 20, self.now - 20))
+
+    @unittest.skipIf(os.name == 'nt', 'Windows simulation runs on POSIX; other tests use real Windows storage')
+    def test_status_from_another_thread_uses_no_private_storage_under_windows_simulation(self):
+        from windows_simulation import simulated_windows
+        with antigravity_messages_install._folder(self.f.home, ('.live-room', 'antigravity-messages'), True) as folder:
+            raw = json.dumps({'version': 1, 'port': 19001, 'key': 'a' * 64}).encode()
+            antigravity_messages_install._write(folder, 'connection.json', raw, None)
+        with simulated_windows() as calls, patch.object(antigravity_messages_install, 'configuration', self.read_configuration):
+            self.service.configuration()
+            self.service.authenticate('a' * 64)
+            calls.clear()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertEqual(pool.submit(self.service.status).result(timeout=5), {'installed': True, 'ready': True})
+                with patch.object(antigravity_messages.time, 'monotonic', return_value=self.service.seen + 31):
+                    self.assertEqual(pool.submit(self.service.status).result(timeout=5), {'installed': True, 'ready': False})
+                self.assertEqual(calls, [], 'status never enters private storage on the background thread')
+                with antigravity_messages_install._folder(self.f.home, ('.live-room', 'antigravity-messages')) as folder:
+                    antigravity_messages_install._remove(folder, 'connection.json', raw)
+                self.assertIsNone(self.service.configuration())
+                calls.clear()
+                self.assertEqual(pool.submit(self.service.status).result(timeout=5), {'installed': False, 'ready': False})
+                self.assertEqual(calls, [])
 
     def queue(self, question='Report the fictional parser result.'):
         request_id = str(uuid.uuid4())
