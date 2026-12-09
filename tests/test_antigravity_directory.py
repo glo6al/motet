@@ -172,8 +172,10 @@ class AntigravityDirectoryTests(unittest.TestCase):
         self.assertIn('activity metadata', antigravity.messaging_metadata(self.path, self.home)['reason'])
 
     def test_existing_metadata_api_is_unchanged_and_no_home_is_guessed(self):
-        self.assertEqual(antigravity.metadata(self.path, self.home),
-                         dict(name='Orbit', cwd=str(self.project), idle=True))
+        metadata = antigravity.metadata(self.path, self.home)
+        metadata['cwd'] = os.path.normcase(os.path.normpath(metadata['cwd']))
+        self.assertEqual(metadata,
+                         dict(name='Orbit', cwd=os.path.normcase(os.path.normpath(str(self.project))), idle=True))
         other = directory.ChatDirectory(self.home / '.codex', self.home / '.claude' / 'projects',
             policy={'providers': ['antigravity'], 'history_days': 'all'})
         self.assertEqual(list(other._paths()), [])
