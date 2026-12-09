@@ -671,6 +671,35 @@ class OwnerPinnedPluginTests(unittest.TestCase):
 
 
 class RealSnapshotPaths(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'The quiet Codex fixture needs POSIX ownership checks')
+    def test_loop_pass_on_and_revision_queue_to_quiet_pinned_chats(self):
+        import test_codex_waiting
+        f = test_codex_waiting.WaitingTests(); f.setUp()
+        self.addCleanup(f.doCleanups); self.addCleanup(f.tearDown)
+        source, reviewer = f.cedar, f.quiet_target('Brook')
+        parent = str(uuid.uuid4()); request = 'Ask Cedar for the result and Brook to review it, until GO.'
+        plan = decision(source['agent_id'], reviewer['agent_id'])
+        plan.update(loop=True, rounds=2, directory_revision=source['identity_revision'])
+        plan['then_to'].update(directory_revision=reviewer['identity_revision'], source_name='Cedar', name='Brook')
+        f.store.claim_ask(parent, request); f.store.decide_ask(parent, plan)
+        f.store._save(dict(request_id=parent, agent=source['agent_id'], name='Cedar', question=plan['question'],
+            state='answered', reply='Fictional parser result.', error='', author='motet', created=f.now))
+        def row(ident):
+            return next(item for item in f.store._rows() if item['request_id'] == ident)
+        with patch.multiple(server, MESSAGING=f.store, OFFICER_CHAINS_STOP=threading.Event(), AGENTS={}):
+            server.officer_chain_tick()
+            review = row(child_id(parent))
+            self.assertIsInstance(review.get('codex_quiet'), dict)
+            self.assertEqual(review['state'], 'sending')
+            f.tick().assert_called_once()
+            review = row(review['request_id']); review.update(state='answered', reply='Fictional correction.\nNO-GO')
+            f.store._save(review); server.officer_chain_tick()
+            revision = row(server.officer_chain_id(parent, 2))
+            self.assertEqual((revision['agent'], revision['state']), (source['agent_id'], 'sending'))
+            self.assertIsInstance(revision.get('codex_quiet'), dict)
+            f.tick().assert_called_once()
+            self.assertEqual(row(revision['request_id'])['state'], 'queued')
+
     def run_chain(self, store, source, parent, question, target, stage_row=None):
         request = 'Ask Atlas for the result, then pass it to Brook.'
         destination = target['agent_id']

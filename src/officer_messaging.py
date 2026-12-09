@@ -843,7 +843,7 @@ class MessagingStore:
             result['claude_setup'] = claude_setup
         return result
 
-    def directory_owner_target(self, agent, revision, *, retry_deferred=False):
+    def directory_owner_target(self, agent, revision, *, retry_deferred=False, quiet=False):
         """Use the bridge's pinned identity, eligibility and transport for an owner request."""
         from chat_directory import DirectoryError, ContinuationCheckDeferred, DISCOVERY_PENDING
         target = None
@@ -869,9 +869,17 @@ class MessagingStore:
                 transport = dict(runtime='claude', transport=claude_mod.TRANSPORT,
                                  mod_enrollment=entry['id'], mod_project=entry['project'])
             else:
-                if target.get('capability') != 'reachable':
+                if (quiet and target.get('provider') == 'codex'
+                        and (target.get('capability') == 'reachable' or target.get('outside_room') is True)):
+                    target = self.shared._resolve(agent, revision, quiet=True, admission=True)
+                    if 'codex_quiet' not in target and quiet == 'recheck':
+                        if self.shared._quiet_evidence(target, self.shared.directory.status()) is None:
+                            raise MessagingError(409, "Motet couldn't confirm the chat is available. Nothing was sent.")
+                elif target.get('capability') != 'reachable':
                     raise MessagingError(409, directory_owner_unavailable(target, verified=True))
                 transport = self.shared._preflight(target)
+                if 'codex_quiet' in target:
+                    transport['codex_quiet'] = target['codex_quiet']
         except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
@@ -886,9 +894,9 @@ class MessagingStore:
         validate_target(agent, agents)
         return agents, transport
 
-    def _prepare_directory_owner(self, agent, revision):
+    def _prepare_directory_owner(self, agent, revision, *, quiet=False):
         try:
-            return self.directory_owner_target(agent, revision)
+            return self.directory_owner_target(agent, revision, quiet=quiet)
         except peer_bridge.PeerRetry:
             raise MessageNotSubmitted(409, 'Motet is still checking the selected chat, so nothing was sent and you can try again shortly.') from None
 
@@ -985,7 +993,7 @@ class MessagingStore:
                 if old is not None:
                     return old
             self._refuse_continued(agent)
-            agents, transport = self._prepare_directory_owner(agent, directory_revision)
+            agents, transport = self._prepare_directory_owner(agent, directory_revision, quiet=True)
         with self.lock:
             old = self._existing_submission(agent, question, request_id, author,
                                              **({'admission': admission} if admission is not None else {}),
@@ -1253,6 +1261,10 @@ class MessagingStore:
                 warning = officer_wake.owner_warning(self, row)
             except (OSError, sqlite3.Error, ValueError):
                 warning = ''
+            if (not warning and isinstance(row.get('codex_quiet'), dict)
+                    and self._timestamp(row.get('codex_accepted_at')) and row.get('state') in ('queued', 'expired')
+                    and not row.get('bound_turn')):
+                warning = 'Queued in Codex. Waiting for the chat to start it.'
             if warning:
                 result['delivery_warning'] = (result.get('delivery_warning', '') + '\n' + warning).strip()
         evidence = self.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
@@ -1895,7 +1907,7 @@ class MessagingStore:
             outgoing = outgoing_message(row)
             # The native Codex host may append exactly one record-ending LF.
             # Do not trim whitespace or change the stored message/dedupe digest.
-            matches_envelope = text == outgoing or (row.get('origin') == 'peer' and text == outgoing + '\n')
+            matches_envelope = text == outgoing or text == outgoing + '\n'
             # A delayed response_item can belong to an older turn even while a
             # newer task is current. Explicit message metadata is authoritative.
             explicit = self._codex_explicit_turn(p)
@@ -2147,7 +2159,8 @@ class MessagingStore:
                     else:
                         if row.get('directory_revision'):
                             try:
-                                self.directory_owner_target(row['agent'], row['directory_revision'])
+                                self.directory_owner_target(row['agent'], row['directory_revision'],
+                                                            quiet='recheck' if isinstance(row.get('codex_quiet'), dict) else False)
                             except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
                                 raise  # The outer loop rolls back transient failures and retries next tick.
                             except Exception as error:

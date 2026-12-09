@@ -1,5 +1,5 @@
 """Idle loading: fictional native files/ledger, mocked idle/app/opener, no sends."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import os
 from pathlib import Path
@@ -231,6 +231,195 @@ class WakeTests(unittest.TestCase):
                     wake.tick(self.store)
                 self.assertEqual(self.opened, [])
                 self.assertEqual(wake.record(self.store, row['request_id'])['outcome'], 'attempted')
+
+
+@unittest.skipIf(os.name == 'nt', 'Quiet Codex ownership and opening use POSIX native identity fixtures')
+class QuietOwnerTests(unittest.TestCase):
+    def setUp(self):
+        self.f = fixtures.WaitingTests(); self.f.setUp()
+        self.addCleanup(self.f.doCleanups); self.addCleanup(self.f.tearDown)
+        self.store, self.target = self.f.store, self.f.cedar
+        platform = patch.object(wake.sys, 'platform', 'darwin')
+        platform.start(); self.addCleanup(platform.stop)
+        idle = patch.object(wake, 'idle_seconds', return_value=900)
+        idle.start(); self.addCleanup(idle.stop)
+        self.opened = []
+        self.store.codex_wake_open = lambda uri: self.opened.append(uri) is None
+
+    def queue(self, target=None, question='Motet: Report the fictional parser result.'):
+        target = target or self.target
+        request_id = str(uuid.uuid4())
+        self.store.owner_action('queue', target['agent_id'], question, request_id, {}, author='motet',
+                                directory_revision=target['identity_revision'])
+        return self.row(request_id)
+
+    def row(self, request_id):
+        return next(row for row in self.store._rows() if row['request_id'] == request_id)
+
+    def public(self, request_id):
+        return next(row for row in self.store.snapshot()['requests'] if row['request_id'] == request_id)
+
+    def native_message(self, row, suffix='\n', *, complete=True):
+        turn = 'fictional-owner-turn'
+        self.f.append(row['path'], 'event_msg', dict(type='task_started', turn_id=turn))
+        self.f.append(row['path'], 'response_item', dict(type='message', role='user',
+            content=[dict(type='input_text', text=messaging.outgoing_message(row) + suffix)]))
+        if complete:
+            self.f.append(row['path'], 'event_msg', dict(type='task_complete', turn_id=turn,
+                last_agent_message='WATCH_REPLY ' + row['request_id'] + '\nThe fictional parser passed.'))
+
+    def test_real_owner_queue_acceptance_idle_open_and_native_newline_reply_form_one_flow(self):
+        row = self.queue()
+        self.assertIsInstance(row['codex_quiet'], dict)
+        launch = self.f.tick(); self.assertEqual(launch.call_count, 1)
+        accepted = self.row(row['request_id'])
+        self.assertEqual(accepted['state'], 'queued')
+        self.assertEqual(accepted['codex_accepted_at'], self.f.now)
+        self.f.now += 120
+        with patch.object(self.store, '_send', side_effect=AssertionError('Opening must never send again')):
+            wake.tick(self.store); wake.tick(self.store)
+        self.assertEqual(self.opened, ['codex://threads/' + row['agent'][2:]])
+        self.assertEqual(wake.record(self.store, row['request_id'])['outcome'], 'opened')
+        self.native_message(accepted)
+        self.f.tick().assert_not_called()
+        answered = self.row(row['request_id'])
+        self.assertEqual(answered['state'], 'answered')
+        self.assertEqual(answered['bound_turn'], 'fictional-owner-turn')
+        self.assertEqual(answered['reply'], 'The fictional parser passed.')
+
+    def test_owner_envelope_binding_accepts_one_host_newline_but_never_trims_other_whitespace(self):
+        for index, suffix in enumerate(('\n', '\n\n', ' ', '\r\n')):
+            with self.subTest(suffix=repr(suffix)):
+                row = self.queue(question='Motet: Fictional whitespace check ' + str(index) + '.')
+                self.f.tick()
+                self.native_message(row, suffix)
+                self.f.tick().assert_not_called()
+                stored = self.row(row['request_id'])
+                self.assertEqual(stored['state'] == 'answered', suffix == '\n')
+                self.assertEqual(bool(stored.get('bound_turn')), suffix == '\n')
+
+    def test_stop_after_queue_refuses_delivery_even_after_the_quiet_chat_rejoins(self):
+        for rejoined in (False, True):
+            with self.subTest(rejoined=rejoined):
+                target = self.f.quiet_target('Sample')
+                row = self.queue(target)
+                self.assertIsInstance(row['codex_quiet'], dict)
+                if rejoined:
+                    target.update(capability='reachable', reason='')
+                    target.pop('outside_room', None)
+                self.f.append(row['path'], 'event_msg', dict(type='turn_aborted', turn_id='stopped-before-delivery'))
+                self.f.tick().assert_not_called()
+                failed = self.row(row['request_id'])
+                self.assertEqual(failed['state'], 'failed')
+                self.assertIn('last turn was stopped', failed['error'])
+                self.assertFalse(failed.get('launched'))
+
+    def test_outside_room_steer_and_interrupt_remain_refused_before_control_work(self):
+        for action in ('steer', 'interrupt'):
+            with self.subTest(action=action), patch.object(self.store, '_control_target',
+                    side_effect=AssertionError('A quiet chat cannot reach live control preparation')):
+                with self.assertRaises(messaging.MessageNotSubmitted):
+                    self.store.owner_action(action, self.target['agent_id'],
+                        'Focus on the fictional parser.' if action == 'steer' else '', str(uuid.uuid4()), {},
+                        directory_revision=self.target['identity_revision'])
+        self.assertEqual(self.store._rows(), [])
+        self.assertEqual(self.store._controls(), [])
+
+    def test_quiet_queue_that_rejoins_delivers_only_with_a_fresh_app_check(self):
+        for available in (True, False):
+            with self.subTest(app_check_available=available):
+                target = self.f.quiet_target('Sample')
+                row = self.queue(target)
+                target.update(capability='reachable', reason='')
+                target.pop('outside_room', None)
+                with patch.object(self.store, 'codex_app_running', self.store.codex_app_running if available else None):
+                    launch = self.f.tick()
+                stored = self.row(row['request_id'])
+                if available:
+                    self.assertEqual(launch.call_count, 1)
+                    self.assertEqual(stored['state'], 'queued')
+                    self.assertEqual(stored['codex_accepted_at'], self.f.now)
+                else:
+                    launch.assert_not_called()
+                    self.assertEqual(stored['state'], 'failed')
+                    self.assertEqual(stored['error'], "Motet couldn't confirm the chat is available. Nothing was sent.")
+
+    def test_owner_admission_keeps_archive_identity_project_stop_app_and_discovery_refusals(self):
+        for failure in ('archived', 'replacement', 'project', 'stopped', 'app', 'discovery', 'partial', 'unreadable', 'other unverified'):
+            with self.subTest(failure=failure):
+                target = self.f.quiet_target('Sample')
+                path = Path(target['identity']['path'])
+                if failure in ('archived', 'project'):
+                    with closing(sqlite3.connect(Path(self.f.root) / 'state_5.sqlite')) as db, db:
+                        if failure == 'archived': db.execute('UPDATE threads SET archived=1 WHERE id=?', (target['native_id'],))
+                        else: db.execute('UPDATE threads SET cwd=? WHERE id=?', (self.f.root + '-different', target['native_id']))
+                elif failure == 'replacement':
+                    data = path.read_bytes(); path.rename(path.with_suffix('.old')); path.write_bytes(data)
+                elif failure == 'stopped':
+                    self.f.append(str(path), 'event_msg', dict(type='task_aborted', turn_id='stopped-before-queue'))
+                elif failure == 'partial':
+                    with path.open('ab') as source: source.write(b'{')
+                elif failure == 'unreadable':
+                    with path.open('ab') as source: source.write(b'{broken}\n')
+                elif failure == 'other unverified':
+                    target.pop('outside_room', None); target['reason'] = 'The fictional process list is unreadable.'
+                before = len(self.store._rows())
+                status = (lambda: {'complete': False, 'reasons': [fixtures.d._WALK_PENDING]}) if failure == 'discovery' else self.f.directory.status
+                with patch.object(self.f, 'running', failure != 'app'), patch.object(self.f.directory, 'status', status):
+                    with self.assertRaises(messaging.MessagingError) as refused:
+                        self.queue(target)
+                expected = {
+                    'stopped': "Sample's last turn was stopped, so Motet didn't send this. Nothing was sent.",
+                    'discovery': 'Motet is still finding chats, so nothing was sent to Sample, so nothing was sent.',
+                    'other unverified': "Sample can't take messages right now, so nothing was sent.",
+                }.get(failure, "Motet couldn't confirm Sample is available. Nothing was sent.")
+                self.assertEqual(str(refused.exception), expected)
+                self.assertEqual(len(self.store._rows()), before)
+
+    def test_waiting_line_is_quiet_only_after_acceptance_and_opener_replaces_it(self):
+        waiting = 'Queued in Codex. Waiting for the chat to start it.'
+        row = self.queue()
+        self.assertNotIn(waiting, self.public(row['request_id']).get('delivery_warning', ''))
+        unaccepted = dict(row, state='queued')
+        unaccepted.pop('codex_accepted_at', None)
+        self.assertNotIn(waiting, self.store._public_request(unaccepted).get('delivery_warning', ''))
+        self.store._save(dict(row, delivery_warning='Fictional earlier-delivery warning.'))
+        self.f.tick()
+        warning = self.public(row['request_id'])['delivery_warning']
+        self.assertIn(waiting, warning); self.assertIn('Fictional earlier-delivery warning.', warning)
+        reachable = self.f.target('Brook')
+        ordinary = self.queue(reachable); self.f.tick()
+        self.assertNotIn(waiting, self.public(ordinary['request_id']).get('delivery_warning', ''))
+        self.f.now += 120; wake.tick(self.store)
+        warning = self.public(row['request_id'])['delivery_warning']
+        self.assertIn("Motet opened Cedar's chat", warning)
+        self.assertIn('Fictional earlier-delivery warning.', warning)
+        self.assertNotIn(waiting, warning)
+
+    def test_expired_accepted_quiet_request_keeps_waiting_until_its_exact_start(self):
+        waiting = 'Queued in Codex. Waiting for the chat to start it.'
+        row = self.queue(); self.f.tick()
+        self.f.now += 16 * 60
+        self.f.tick().assert_not_called()
+        self.assertEqual(self.row(row['request_id'])['state'], 'expired')
+        self.assertIn(waiting, self.public(row['request_id'])['delivery_warning'])
+        self.native_message(row, complete=False)
+        self.f.tick().assert_not_called()
+        self.assertEqual(self.row(row['request_id'])['bound_turn'], 'fictional-owner-turn')
+        self.assertNotIn(waiting, self.public(row['request_id']).get('delivery_warning', ''))
+
+    def test_unrelated_task_start_keeps_waiting_line_until_the_exact_request_binds(self):
+        row = self.queue(); self.f.tick()
+        self.f.append(row['path'], 'event_msg', dict(type='task_started', turn_id='unrelated-turn'))
+        self.f.tick().assert_not_called()
+        stored = self.row(row['request_id'])
+        self.assertFalse(stored.get('bound_turn'))
+        self.assertIn('Queued in Codex. Waiting for the chat to start it.', self.public(row['request_id'])['delivery_warning'])
+        self.f.append(row['path'], 'response_item', dict(type='message', role='user',
+            content=[dict(type='input_text', text=messaging.outgoing_message(row) + '\n')]))
+        self.f.tick().assert_not_called()
+        self.assertEqual(self.row(row['request_id'])['bound_turn'], 'unrelated-turn')
+        self.assertNotIn('Queued in Codex. Waiting for the chat to start it.', self.public(row['request_id']).get('delivery_warning', ''))
 
 
 if __name__ == '__main__':
