@@ -908,8 +908,9 @@ class SharedBridge:
                         # Discovery failure never stops owner delivery/reply tracking.
                         pass
                     self.store.stop.wait(delay)
-            self.directory_thread = threading.Thread(target=refresh, daemon=True, name='watch-chat-directory')
-            self.directory_thread.start()
+            if self.directory_thread is None or not self.directory_thread.is_alive():
+                self.directory_thread = threading.Thread(target=refresh, daemon=True, name='watch-chat-directory')
+                self.directory_thread.start()
 
     def metadata_target(self, agent_id, project):
         """Transport-independent pinned Claude proof, outside store locks."""

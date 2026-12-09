@@ -114,8 +114,14 @@ class Messages:
 
     def _quiet(self, row):
         revision = row.get('identity_revision') or row.get('directory_revision')
-        target = (self.store.shared.directory.resolve(row['agent'], revision) if row.get('origin') == 'peer'
-                  else self.owner_target(row['agent'], revision))
+        if row.get('origin') == 'peer':
+            self.store.shared.ensure_directory()
+            directory = self.store.shared.directory
+            if directory is None:
+                return None
+            target = directory.resolve(row['agent'], revision)
+        else:
+            target = self.owner_target(row['agent'], revision)
         self.target(target)
         fd = private_storage.open_no_links(row['path'], single_link=True)
         try:
@@ -197,7 +203,7 @@ class Messages:
             if row is None:
                 raise peer_bridge.PeerError(409, 'The delivery is no longer retained.')
             self.store.db.execute('UPDATE antigravity_message_claims SET result=? WHERE id=?', (result, request_id))
-            if not row.get('settled'):
+            if not row.get('settled') and not row.get('tracking_stopped'):
                 if result == 'failed':
                     row.update(state='failed', execution_outcome='dropped', settled=True,
                                error='Antigravity could not start the delivery; nothing was sent.')
@@ -248,7 +254,8 @@ class Messages:
                     continue
                 if kind == 'USER_INPUT':
                     self._withhold(row, 'Other input was mixed with this delivery.'); return
-                if isinstance(step.get('truncated_fields'), list) and 'content' in step['truncated_fields']:
+                if (step.get('source') == 'MODEL' and isinstance(step.get('truncated_fields'), list)
+                        and 'content' in step['truncated_fields']):
                     self._withhold(row, 'The Antigravity answer was truncated.'); return
                 if kind == 'PLANNER_RESPONSE' and step.get('source') == 'MODEL' and step.get('status') == 'DONE' and isinstance(content, str):
                     markers = [line for line in content.splitlines() if line.startswith('WATCH_REPLY')]
@@ -276,6 +283,8 @@ class Messages:
         with self.store.lock:
             rows = self._rows()
         for row in rows:
+            if time.time() - row['created'] > peer_bridge.RETENTION:
+                continue  # The ordinary ledger retention/pruning path owns old rows.
             if not row.get('launched') and row.get('state') == 'sending' and time.time() >= row['created'] + 900:
                 with self.store.lock:
                     current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
@@ -290,8 +299,9 @@ class Messages:
                 self.capture(row)
             except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
                 self._withhold(row, 'The Antigravity record could not be read safely.')
-            if time.time() >= row['created'] + 900 and row['state'] != 'answered':
-                row.update(state='expired', tracking_stopped=True, capture_disposition='withheld', error=row.get('error') or 'No matching reply yet. The reply requires recovery; Motet will not resend.')
+            if (time.time() >= row['created'] + 900 and row['state'] != 'answered'
+                    and not row.get('tracking_stopped')):
+                row.update(state='expired', error='No matching reply yet. Motet will keep checking without resending.')
             with self.store.lock:
                 current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                 if current == original:

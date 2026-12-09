@@ -7800,10 +7800,10 @@ class H(BaseHTTPRequestHandler):
         if route == '/antigravity-messages/setup':
             if d or self.path != route or MESSAGING is None:
                 return self.send(400, b'Invalid messaging setup request.')
-            import antigravity_messages_install
+            import antigravity_messages, antigravity_messages_install
             try:
                 antigravity_messages_install.install(HOME, os.path.dirname(HERE), self.server.server_address[1])
-                with MESSAGING.lock, MESSAGING.db:
+                with antigravity_messages.writer(MESSAGING):
                     row = MESSAGING.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
                     if row:
                         policy = json.loads(row[0])
@@ -7812,7 +7812,7 @@ class H(BaseHTTPRequestHandler):
                             MESSAGING.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1', (json.dumps(policy),))
                             MESSAGING.shared.directory = None
                 return self.send(200, json.dumps(MESSAGING.antigravity.status()).encode(), 'application/json')
-            except (OSError, ValueError):
+            except (OSError, ValueError, sqlite3.Error):
                 return self.send(503, b'Antigravity messaging setup unavailable.')
         if route in ('/antigravity-open/setup', '/antigravity-open/disconnect'):
             if d or self.path != route:

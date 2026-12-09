@@ -310,7 +310,7 @@ class AntigravityMessagesTests(unittest.TestCase):
 
     def test_cut_short_answer_requires_recovery_without_using_a_full_transcript(self):
         request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
-        self.append(2, 'GENERIC', 'Shortened fictional answer.', truncated_fields=['content'])
+        self.append(2, 'PLANNER_RESPONSE', 'Shortened fictional answer.', truncated_fields=['content'])
         full = self.f.path.with_name('transcript_full.jsonl')
         full.write_text(json.dumps(dict(step_index=2, type='PLANNER_RESPONSE', source='MODEL',
             content='WATCH_REPLY ' + request_id + '\nDo not use this fallback.')) + '\n', encoding='utf-8')
@@ -320,6 +320,67 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.assertEqual(row['capture_disposition'], 'withheld')
         self.assertIn('truncated', row['error'])
         self.assertIn('requires recovery', row['error'])
+
+    def test_truncated_tool_output_does_not_withhold_a_complete_model_answer(self):
+        request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
+        self.append(2, 'GENERIC', 'Shortened fictional tool output.', 'TOOL', truncated_fields=['content'])
+        self.append(3, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + request_id + '\nComplete fictional answer.')
+        self.service.tick()
+        row = self.row(request_id)
+        self.assertEqual((row['state'], row['reply']), ('answered', 'Complete fictional answer.'))
+
+    def test_delayed_delivery_keeps_checking_and_captures_an_answer_after_901_seconds(self):
+        for evidence in ('accepted', 'bound', 'unknown'):
+            with self.subTest(evidence=evidence):
+                request_id = self.queue('Fictional slow answer: ' + evidence)
+                self.now += 899  # Almost all the initial limit was spent waiting for a quiet chat.
+                claim = self.service.poll()
+                self.assertEqual(claim['request_id'], request_id)
+                if evidence != 'bound':
+                    self.service.report(request_id, claim['token'], evidence)
+                self.bound(claim)
+                self.now += 2
+                self.service.tick()
+                row = self.row(request_id)
+                self.assertEqual(row['state'], 'expired')
+                self.assertEqual(row['error'], 'No matching reply yet. Motet will keep checking without resending.')
+                self.assertFalse(row.get('tracking_stopped'))
+                self.assertNotIn('capture_disposition', row)
+                self.assertIsNone(self.service.poll(), 'expiry never reissues the consumed claim')
+                self.answer(request_id)
+                self.service.tick()
+                row = self.row(request_id)
+                self.assertEqual((row['state'], row['reply']), ('answered', 'The fictional parser passed.'))
+
+    def test_never_handed_out_rows_still_expire_without_a_native_send(self):
+        request_id = self.queue()
+        self.now += 901
+        self.assertIsNone(self.service.poll())
+        row = self.row(request_id)
+        self.assertEqual((row['state'], row['launched']), ('failed', False))
+        self.assertIn('expired before delivery', row['error'])
+
+    def test_capture_does_not_read_beyond_ledger_retention(self):
+        request_id = self.queue(); self.claim(request_id)
+        self.now += peer_bridge.RETENTION + 1
+        with patch.object(self.service, 'capture') as capture:
+            self.service.tick()
+            capture.assert_not_called()
+
+    def test_late_helper_reports_preserve_the_specific_mixed_input_reason(self):
+        for result in ('unknown', 'failed', 'accepted'):
+            with self.subTest(result=result):
+                request_id = self.queue('Fictional late report: ' + result)
+                claim = self.service.poll(); self.bound(claim)
+                self.append(2, 'USER_INPUT', 'Separate fictional input.', 'USER_EXPLICIT')
+                self.now += 901
+                self.service.tick()
+                before = self.row(request_id)
+                self.assertIn('mixed', before['error'])
+                self.service.report(request_id, claim['token'], result)
+                self.assertEqual(self.row(request_id), before)
+                self.assertEqual(self.store.db.execute('SELECT result FROM antigravity_message_claims WHERE id=?',
+                    (request_id,)).fetchone()[0], result)
 
     def test_a_title_rename_does_not_cancel_the_waiting_delivery(self):
         request_id = self.queue()
@@ -357,6 +418,44 @@ class AntigravityMessagesTests(unittest.TestCase):
         policy = json.loads(self.store.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()[0])
         self.assertEqual(policy['providers'], ['codex', 'claude', 'antigravity'])
         self.assertIsNone(self.store.shared.directory)
+
+    def test_peer_poll_waits_for_directory_reset_then_uses_the_rebuilt_directory(self):
+        credential = peer_bridge.initialize_service(self.store.db, {'providers': ['antigravity'], 'history_days': 'all'})
+        credential = peer_bridge.service_credential(self.store.db, credential['credential_id'])
+        self.store.shared.send(credential, self.target['agent_id'], self.target['identity_revision'],
+            'Fictional reset test.', str(uuid.uuid4()))
+        self.store.shared.directory = None
+        with patch.object(self.store.shared, 'ensure_directory') as ensure:
+            self.assertIsNone(self.service.poll())
+            ensure.assert_called_once()
+        self.store.shared.directory = self.f.directory
+        self.assertIsNotNone(self.service.poll())
+
+    def test_directory_policy_reset_reuses_the_existing_refresh_thread(self):
+        bridge = self.store.shared
+        peer_bridge.initialize_service(self.store.db, {'providers': ['antigravity'], 'history_days': 'all'})
+        bridge.directory_factory = Mock(return_value=self.f.directory)
+        bridge.directory = None
+        with patch.object(peer_bridge.threading, 'Thread') as thread:
+            thread.return_value.is_alive.return_value = True
+            bridge.ensure_directory()
+            bridge.directory = None
+            bridge.ensure_directory()
+            thread.assert_called_once()
+            thread.return_value.start.assert_called_once()
+        bridge.directory_thread = None
+
+    def test_setup_policy_uses_the_guarded_writer_and_sqlite_failure_is_503(self):
+        peer_bridge.initialize_service(self.store.db, {'providers': ['codex'], 'history_days': 'all'})
+        original = antigravity_messages.writer
+        with self.http_fixture() as (port, _):
+            headers = (('X-Live-Room-Key', 'fictional-owner-key'),)
+            with patch.object(antigravity_messages, 'writer', wraps=original) as writer:
+                self.assertEqual(self.http(port, '/antigravity-messages/setup', headers=headers)[0], 200)
+                writer.assert_called_once_with(self.store)
+            with patch.object(antigravity_messages, 'writer', side_effect=sqlite3.OperationalError('fictional contention')):
+                status, text = self.http(port, '/antigravity-messages/setup', headers=headers)
+                self.assertEqual((status, text), (503, 'Antigravity messaging setup unavailable.'))
 
     def test_http_owner_and_helper_credentials_are_not_interchangeable(self):
         scoped = 'a' * 64
