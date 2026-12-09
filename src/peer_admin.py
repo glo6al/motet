@@ -64,7 +64,7 @@ def _shared_admission(db, request_id):
         snapshot = json.loads(snapshot)
     except (ValueError, TypeError, RecursionError):
         raise peer_bridge.PeerError(409, 'The original target snapshot is unavailable.') from None
-    provider = {'x:': 'codex', 'c:': 'claude'}.get(target[:2]) if isinstance(target, str) else None
+    provider = {'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get(target[:2]) if isinstance(target, str) else None
     if (not isinstance(snapshot, dict) or provider is None or
             snapshot.get('agent_id') != target or snapshot.get('provider') != provider or
             not all(isinstance(snapshot.get(key), str) and peer_bridge.HEX.fullmatch(snapshot[key])
@@ -89,7 +89,7 @@ def _selection(store, selector, identifier):
         raise peer_bridge.PeerError(404, 'Transport request not found.')
     meta = lifecycle.metadata(db, transport_id).get(transport_id)
     if (count != 1 or not meta or (admission is not None and admission != meta)
-            or not isinstance(meta[0], str) or meta[0][:2] not in ('x:', 'c:')
+            or not isinstance(meta[0], str) or meta[0][:2] not in ('x:', 'c:', 'a:')
             or not peer_bridge.is_uuid(meta[0][2:])
             or type(meta[1]) not in (int, float) or not math.isfinite(meta[1])
             or meta[2] is not None and (type(meta[2]) not in (int, float)
@@ -206,7 +206,7 @@ def _held_candidates(db, after):
 
 
 def _display_name(value, provider):
-    fallback = {'codex': 'Codex', 'claude': 'Claude'}.get(provider, 'Unknown recipient')
+    fallback = {'codex': 'Codex', 'claude': 'Claude', 'antigravity': 'Antigravity'}.get(provider, 'Unknown recipient')
     if not isinstance(value, str) or '/' in value or '\\' in value:
         return fallback
     return ''.join(char for char in value[:120] if char.isprintable()).strip() or fallback
@@ -245,9 +245,9 @@ def _held_item(store, candidate, now):
     selector_key = 'request_id' if version == 2 else 'transport_id'
     valid_id = peer_bridge.valid_request_id if version == 2 else peer_bridge.is_uuid
     selector = {selector_key: identifier} if version and valid_id(identifier) and peer_bridge.is_uuid(transport) else None
-    if not isinstance(agent, str) or agent[:2] not in ('x:', 'c:') or not peer_bridge.is_uuid(agent[2:]):
+    if not isinstance(agent, str) or agent[:2] not in ('x:', 'c:', 'a:') or not peer_bridge.is_uuid(agent[2:]):
         agent = None
-    provider = {'x:': 'codex', 'c:': 'claude'}.get(agent[:2], 'unknown') if agent else 'unknown'
+    provider = {'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get(agent[:2], 'unknown') if agent else 'unknown'
     item = dict(item_id=_held_id(version, identifier, transport), selector=selector, agent=agent,
                 provider=provider, name=_display_name(None, provider), created_at=_time(created),
                 held_since=None, episode_id=None, notice_due_at=None, release_at=None, group='unavailable',
@@ -297,7 +297,7 @@ def _released_items(db, now):
     out = []
     for item in lifecycle.recent_releases(db, now, automatic_only=True):
         agent = item['agent']
-        provider = {'x:': 'codex', 'c:': 'claude'}.get(agent[:2], 'unknown') if isinstance(agent, str) else 'unknown'
+        provider = {'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get(agent[:2], 'unknown') if isinstance(agent, str) else 'unknown'
         name = None
         try:
             shared = db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',

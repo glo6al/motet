@@ -216,6 +216,11 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       - run: python tests/test_antigravity.py
+      - run: python tests/test_antigravity_directory.py
+      - run: python tests/test_antigravity_messages.py
+      - run: python tests/test_antigravity_messages_helper.py
+      - run: python tests/test_install_antigravity_messages.py
+      - run: node --test tests/test_antigravity_messages_page.js
         if: ${{ !cancelled() }}
       - run: python tests/test_check_privacy.py
         if: ${{ !cancelled() }}

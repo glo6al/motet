@@ -302,10 +302,10 @@ class OwnerHTTPTests(FixtureCase):
         self.assertNotIn(self.connection['owner_token'],json.dumps(out))
         self.assertEqual(len(self.posts),1)
 
-    def test_status_install_disconnect_are_owner_only_and_messaging_capability_unchanged(self):
+    def test_status_install_disconnect_are_owner_only_and_messaging_stays_separate(self):
         status,out = self.owner('GET','/antigravity-open/status')
         self.assertEqual((status,out['eligible_agents']),(200,[self.aid]))
-        self.assertEqual(self.owner('GET','/agent-capabilities?agent='+self.aid)[0],400)
+        self.assertEqual(self.owner('GET','/agent-capabilities?agent='+self.aid)[0],503)  # Valid provider; this Navigation fixture has no messaging store.
         with patch.object(navigation,'install') as install, patch.object(navigation,'disconnect') as disconnect:
             self.assertEqual(self.owner('POST','/antigravity-open/setup',{})[0],200)
             self.assertEqual(self.owner('POST','/antigravity-open/disconnect',{})[0],200)

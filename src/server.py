@@ -3616,7 +3616,7 @@ def officer_message_target(name, cue=False, pin=False):
         agents = dict(AGENTS)
     if name in agents and not pin:
         return name, None, None
-    exact_id = name[:2] in ('x:', 'c:') and valid_uuid(name[2:])
+    exact_id = name[:2] in ('x:', 'c:', 'a:') and valid_uuid(name[2:])
     lookup_key = 'agent_id' if exact_id else 'name'
     low = name.casefold()
     eligible = {}
@@ -7500,6 +7500,12 @@ class H(BaseHTTPRequestHandler):
             if not icon:
                 return self.send(404, b'not found')
             return self.send(200, icon[0], icon[1], (('Content-Security-Policy', APP_ICON_CSP),))
+        if u.path == '/antigravity-messages/status':
+            if not self.owner_keyed():
+                return self.send(403, b'forbidden')
+            if u.query or u.fragment or MESSAGING is None:
+                return self.send(503, b'Antigravity messaging unavailable.')
+            return self.send(200, json.dumps(MESSAGING.antigravity.status()).encode(), 'application/json')
         if u.path == '/antigravity-open/status':
             if not self.owner_keyed():
                 return self.send(403, b'forbidden')
@@ -7516,7 +7522,7 @@ class H(BaseHTTPRequestHandler):
                 if len(pairs) != 1 or pairs[0][0] != 'agent':
                     raise ValueError()
                 agent = pairs[0][1]
-                if agent[:2] not in ('x:', 'c:') or not valid_uuid(agent[2:]):
+                if agent[:2] not in ('x:', 'c:', 'a:') or not valid_uuid(agent[2:]):
                     raise ValueError()
             except ValueError:
                 return self.send(400, b'Invalid agent capability query.')
@@ -7693,6 +7699,11 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith('/native/v1/'):
             import native_observation
             return native_observation.handle_http(self, NATIVE_OBSERVATIONS, KEY, PORT)
+        if self.path in ('/antigravity-messages/poll', '/antigravity-messages/report'):
+            if MESSAGING is None:
+                return self.send(503, b'Antigravity messaging unavailable.')
+            import antigravity_messages
+            return antigravity_messages.handle_http(self, MESSAGING.antigravity)
         if self.path.startswith('/claude-mod/'):
             if MESSAGING is None:
                 self.close_connection = True
@@ -7786,6 +7797,23 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, KEY.encode())
         if not (self.hook_keyed() if route in ('/hook', '/permission') else self.owner_keyed()):
             return self.send(403, b'forbidden')
+        if route == '/antigravity-messages/setup':
+            if d or self.path != route or MESSAGING is None:
+                return self.send(400, b'Invalid messaging setup request.')
+            import antigravity_messages_install
+            try:
+                antigravity_messages_install.install(HOME, os.path.dirname(HERE), self.server.server_address[1])
+                with MESSAGING.lock, MESSAGING.db:
+                    row = MESSAGING.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
+                    if row:
+                        policy = json.loads(row[0])
+                        if 'antigravity' not in policy['providers']:
+                            policy['providers'].append('antigravity')
+                            MESSAGING.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1', (json.dumps(policy),))
+                            MESSAGING.shared.directory = None
+                return self.send(200, json.dumps(MESSAGING.antigravity.status()).encode(), 'application/json')
+            except (OSError, ValueError):
+                return self.send(503, b'Antigravity messaging setup unavailable.')
         if route in ('/antigravity-open/setup', '/antigravity-open/disconnect'):
             if d or self.path != route:
                 return self.send(400, b'{"error":"Expected an empty navigation request."}', 'application/json')
@@ -8301,6 +8329,9 @@ def shared_directory_snapshot(store):
                                supported_transport='claude_mod', mod_enrollment=entry['id'], project=entry['project'])
     # MCP channels follow the current native conversation after an in-process
     # switch. Descriptor identity and a listening socket cannot prove targeting.
+    receiver = getattr(store, 'antigravity', None)
+    receiving = receiver is not None and not store.worker_failed and receiver.status().get('ready') is True
+    result['__antigravity_transport__'] = dict(capability='reachable' if receiving else 'unavailable', reason='' if receiving else 'Messaging is off in Antigravity', supported_transport='antigravity_messages')
     result['__claude_transport__'] = {'capability': 'unavailable', 'reason': claude_mod.readiness_reason('unverified'),
                                     'readiness_cause': 'unverified'}
     return result
@@ -8313,18 +8344,22 @@ def configure_shared_directory(store, home):
         # The shared chat directory reads transcripts through the no-link folder walk (macOS, Linux and Windows).
         # Without it the bridge has no directory; owner messaging to Claude chats on the stage is unaffected.
         return
-    def factory(policy):
+    live = getattr(store.shared, 'readiness_snapshot', None)
+    if live is None:
         live = {'snapshot': {'__claude_transport__': {'capability': 'unavailable', 'readiness_cause': 'unverified',
                                                      'reason': claude_mod.readiness_reason('unverified')}}}
-        def capture():
-            while not store.stop.is_set():
-                live['snapshot'] = shared_directory_snapshot(store)
-                store.stop.wait(1)
-        store.shared.readiness_thread = threading.Thread(target=capture, daemon=True, name='watch-chat-readiness')
-        store.shared.readiness_thread.start()
+        store.shared.readiness_snapshot = live
+    def capture():
+        while not store.stop.is_set():
+            live['snapshot'] = shared_directory_snapshot(store)
+            store.stop.wait(1)
+    def factory(policy):
+        if store.shared.readiness_thread is None or not store.shared.readiness_thread.is_alive():
+            store.shared.readiness_thread = threading.Thread(target=capture, daemon=True, name='watch-chat-readiness')
+            store.shared.readiness_thread.start()
         return chat_directory.ChatDirectory(
             os.path.join(home, '.codex'), os.path.join(home, '.claude', 'projects'), policy=policy,
-            codex_sessions=store.sessions_dir, live_snapshot=lambda: live['snapshot'])
+            codex_sessions=store.sessions_dir, antigravity_home=home, live_snapshot=lambda: live['snapshot'])
     store.shared.directory_factory = factory
 
 

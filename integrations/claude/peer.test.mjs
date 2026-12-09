@@ -101,8 +101,8 @@ test('official SDK peer adapter preserves four native tools without a configured
  const f=await fixture(),client=new Client({name:'simulated-host',version:'1'});let connected=false;try{
   const transport=new StdioClientTransport({command:process.execPath,args:[script,'--credential',f.file],cwd:here,stderr:'pipe'});await client.connect(transport);connected=true;
   assert.equal(client.getInstructions(),nativeInstructions);
-  assert.match(client.getInstructions(),/Antigravity to Codex or Claude/);
-  assert.match(client.getInstructions(),/never send to or wake a native Antigravity chat/);
+  assert.match(client.getInstructions(),/between Codex, Claude and Antigravity chats/);
+  assert.match(client.getInstructions(),/Antigravity can receive native requests through its optional messaging helper/);
   for(const pattern of [/exact full name/,/Include unavailable and unverified duplicates/,/all relevant pages/,/incomplete discovery cannot establish uniqueness/,/Atlas is not Atla/,/stable ID/,/explicitly requests that exact self-target/,/get_reply at a meaningful task checkpoint/,/does not inject reply-ready notifications or automatically wake/,/not-found response alone/,/declared_sender is UNVERIFIED/,/across projects and providers/,/do not call send_message/])assert.match(client.getInstructions(),pattern);
   const tools=(await client.listTools()).tools;assert.deepEqual(tools.map(t=>t.name),['list_agents','send_message','get_reply','list_requests']);for(const t of tools)assert.equal(t.inputSchema.additionalProperties,false);assert.doesNotMatch(tools.find(t=>t.name==='send_message').description,/send_inbox_message/);assert.doesNotMatch(client.getInstructions(),/list_inboxes|send_inbox_message|claim_inbox_message/);
   const value=await client.callTool({name:'send_message',arguments:{agent_id:'x:'+randomUUID(),identity_revision:'d'.repeat(64),text:'Please inspect this peer information',request_id:randomUUID()}});assert.equal(value.isError,undefined);const output=JSON.parse(value.content[0].text);assert.equal(output.origin,'peer');assert.equal(output.untrusted_peer_data.origin,'peer');assert.equal(output.untrusted_peer_data.reply,'<untrusted>');assert.equal(Object.hasOwn(output.untrusted_peer_data,'progress'),false);assert.doesNotMatch(value.content[0].text,/SHOULD NOT DISPLAY/);
@@ -355,6 +355,22 @@ test('a relay on another port cannot forward the real proof and obtain a sensiti
  }finally{for(const s of sockets)s.destroy();await new Promise(r=>relay.close(r));await f.close()}
 });
 
+
+test('Antigravity targets and transport survive discovery, send and reply validation',()=>{
+ const native=randomUUID(),agent='a:'+native,target={agent_id:agent,name:'Atlas',provider:'antigravity',project_id:'c'.repeat(64),project_label:'Fictional orchard',identity_revision:'d'.repeat(64)};
+ assert.equal(validArgs('list_agents',{provider:'antigravity'}),true);
+ assert.equal(validArgs('send_message',{agent_id:agent,identity_revision:target.identity_revision,text:'Fictional request.'}),true);
+ const directory={agents:[{...target,native_id:native,capability:'reachable',reason:'',supported_transport:'antigravity_messages'}],next_cursor:null,directory:{complete:true,reasons:[],refreshed_at:Date.now()/1000}};
+ assert.equal(safeResult('list_agents',directory).agents[0].supported_transport,'antigravity_messages');
+ const row={origin:'peer',request_id:randomUUID(),agent_id:agent,state:'answered',created_at:Date.now()/1000,target,duplicate:false,text_preview:'Fictional request.',reply:'Fictional reply.'};
+ assert.equal(safeResult('send_message',row).target.provider,'antigravity');
+ assert.equal(safeResult('get_reply',row).reply,'Fictional reply.');
+ assert.equal(safeResult('list_requests',{requests:[row],next_cursor:null}).requests[0].target.agent_id,agent);
+ for(const transport of ['antigravity','antigravity_messages ',null])assert.throws(()=>safeResult('list_agents',{...directory,agents:[{...directory.agents[0],supported_transport:transport}]}));
+ assert.match(nativeInstructions,/Antigravity can receive native requests through its optional messaging helper/);
+ assert.match(nativeInstructions,/Antigravity to Antigravity/);
+ assert.doesNotMatch(nativeInstructions,/native tools never send to or wake a native Antigravity chat/);
+});
 
 test('official SDK directory accepts only the explicit Claude mod transport addition',async()=>{
  const f=await fixture(),client=new Client({name:'fictional Claude mod directory host',version:'1'});let connected=false;

@@ -4,6 +4,8 @@ This module never opens a transcript body. The server's normal bounded tailer
 reads those records after discovery. Metadata is optional and grants no actions.
 """
 import json
+from datetime import datetime
+import math
 import os
 import re
 import sqlite3
@@ -142,6 +144,15 @@ def _workspace(value):
 
 
 def metadata(path, home):
+    return _metadata(path, home)
+
+
+def messaging_metadata(path, home):
+    """Fresh bounded native identity and eligibility; never read transcript text."""
+    return _metadata(path, home, messaging=True)
+
+
+def _metadata(path, home, messaging=False):
     """Read only allowlisted scalar columns for this exact native UUID.
 
     Read-only WAL access needs existing shared memory. Refuse a missing sidecar
@@ -152,6 +163,17 @@ def metadata(path, home):
     if not proof:
         return {}
     ident, root = proof
+    failed = {}
+    if messaging:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return {}
+        failed = dict(native_id=ident, path=os.path.abspath(os.fspath(path)), device=info.st_dev,
+                      inode=info.st_ino, project='', project_id='', name='Antigravity ' + ident[:8],
+                      parent='', nesting_depth=None, agent_name='', idle=None, last_modified=None,
+                      last_seen=info.st_mtime,
+                      reason='Antigravity chat metadata is unavailable.')
     database = os.path.join(root, 'conversation_summaries.db')
     conn = None
     try:
@@ -160,20 +182,21 @@ def metadata(path, home):
                 continue
             info = os.lstat(candidate)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(candidate) != os.path.abspath(candidate):
-                return {}
+                return failed
         if os.path.exists(database + '-wal') and not os.path.exists(database + '-shm'):
-            return {}
+            return failed
         conn = sqlite3.connect(Path(database).as_uri() + '?mode=ro', uri=True, timeout=.05)
         conn.execute('PRAGMA query_only=ON')
         deadline = time.monotonic() + .1
         conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        extra = ', substr(project_id,1,201), nesting_depth, substr(last_modified_time,1,81)' if messaging else ''
         rows = conn.execute('SELECT substr(title,1,201), substr(workspace_uris,1,8193), '
                             'substr(status,1,129), substr(agent_name,1,121), '
-                            'substr(parent_conversation_id,1,65), not_fully_idle '
-                            'FROM conversation_summaries WHERE conversation_id=? LIMIT 2', (ident,)).fetchall()
+                            'substr(parent_conversation_id,1,65), not_fully_idle' + extra +
+                            ' FROM conversation_summaries WHERE conversation_id=? LIMIT 2', (ident,)).fetchall()
         if len(rows) != 1:
-            return {}
-        title, workspaces, status, agent, parent, busy = rows[0]
+            return failed
+        title, workspaces, status, agent, parent, busy = rows[0][:6]
         out = {}
         name = _plain(title, 200) or _plain(agent, 120)
         if name:
@@ -189,9 +212,43 @@ def metadata(path, home):
                 out['idle'] = True
             elif status == 'CASCADE_RUN_STATUS_RUNNING' and busy == 1:
                 out['idle'] = False
-        return out
+        if not messaging:
+            return out
+        project_id, depth, modified = rows[0][6:]
+        fresh = os.stat(path)
+        if (fresh.st_dev, fresh.st_ino) != (failed['device'], failed['inode']) or identity(path, home) != proof:
+            return {}
+        result = dict(failed, name=out.get('name', failed['name']), project=os.path.realpath(cwd) if cwd else '',
+                      project_id=_plain(project_id, 200), parent=parent, nesting_depth=depth,
+                      agent_name=agent, idle=out.get('idle'))
+        try:
+            parsed = datetime.fromisoformat(modified.replace('Z', '+00:00')) if isinstance(modified, str) else None
+            stamp = parsed.timestamp() if parsed is not None and parsed.tzinfo is not None else None
+            if stamp is not None and math.isfinite(stamp) and stamp > 0:
+                result['last_modified'] = stamp
+        except (ValueError, OSError, OverflowError):
+            pass
+        copies = sum(os.path.lexists(os.path.join(candidate, 'brain', ident, *TRANSCRIPT)) for candidate in roots(home))
+        if copies != 1:
+            reason = 'Multiple local metadata files claim this native chat identity.'
+        elif root != roots(home)[0]:
+            reason = 'Only Antigravity desktop chats support messaging.'
+        elif not isinstance(parent, str) or parent:
+            reason = 'Antigravity chats with a parent cannot receive messages.'
+        elif type(depth) is not int or depth != 0:
+            reason = 'Antigravity nested chats cannot receive messages.'
+        elif not isinstance(agent, str) or agent:
+            reason = 'Antigravity named workers cannot receive messages.'
+        elif not cwd or not result['project_id']:
+            reason = 'Antigravity needs one verified workspace and project.'
+        elif result['idle'] is None or result['last_modified'] is None:
+            reason = 'Antigravity activity metadata cannot be verified.'
+        else:
+            reason = ''
+        result['reason'] = reason
+        return result
     except (OSError, sqlite3.Error, ValueError):
-        return {}
+        return failed
     finally:
         if conn is not None:
             conn.close()

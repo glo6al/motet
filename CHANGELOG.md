@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Antigravity chats can receive messages.** Turn on the separate messaging helper from Connection on an Antigravity desk, then enable it in Antigravity. You and agents using the cross-provider bridge can send to eligible chats once the helper is ready. Motet waits for the chat to be quiet and displays its checked reply. Messages appear as system notices. Navigation stays separate; steering, stopping, files and permission answers are unavailable. Windows and Linux still await a real-PC check.
+
 ## 0.6.1 — 2026-12-09
 
 - **Chats Motet guessed were related can be reached again.** On the stage, Motet marks some links between chats as guesses ("Related work · not a parent"), for example when one chat wrote the words another chat was started with. Motet treated such a guess as if the chat ran inside the other one and refused to reach it: "The selected chat's current chat or project doesn't match its connection, so nothing was sent." The checks below no longer let a guessed link refuse a chat that is otherwise eligible.

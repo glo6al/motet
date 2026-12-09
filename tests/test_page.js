@@ -2025,7 +2025,7 @@ const agStart=html.indexOf('/* Antigravity opening:');
 const agEnd=html.indexOf('/* end Antigravity opening state */',agStart);
 assert.ok(agStart>=0&&agEnd>agStart,'production navigation helper markers exist');
 const agSource=html.slice(agStart,agEnd);
-const agBindings=html.slice(agEnd+'/* end Antigravity opening state */'.length,html.indexOf('let ES=null',agEnd));
+const agBindings=html.slice(agEnd+'/* end Antigravity opening state */'.length,html.indexOf('/* Antigravity messaging:',agEnd));
 function antigravityFixture(source=agSource,nativeSource=nativeOpenSource){
   const t=responseFixture(),requests=[],listeners=[],now=()=>t.ctx.Date.now();
   const sid='11111111-2222-4333-8444-555555555555',other='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';

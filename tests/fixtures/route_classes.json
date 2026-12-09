@@ -6,6 +6,10 @@
         "/agent-capabilities",
         "/agent-message",
         "/agent-messages",
+        "/antigravity-messages/poll",
+        "/antigravity-messages/report",
+        "/antigravity-messages/setup",
+        "/antigravity-messages/status",
         "/antigravity-open/disconnect",
         "/antigravity-open/setup",
         "/antigravity-open/status",
@@ -74,7 +78,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "69a89c9195427867057156e48899c11d82de7ff9ad8d80ec8d1340007fc7413a"
+      "dispatch": "6a7e6ae5a9deb1b135d9ca2beb3ebc524212325b1b3dd9b431d83e77ebcfd49e"
     },
     "attachments_http": {
       "route_strings": [
@@ -194,6 +198,13 @@
         "/officer/fixes/folder"
       ],
       "dispatch": "53a181a5eb2a2eec96758cb19959d804756474a6dcd6b7c370c3a55cbcc5be5c"
+    },
+    "antigravity_messages": {
+      "route_strings": [
+        "/antigravity-messages/poll",
+        "/antigravity-messages/report"
+      ],
+      "dispatch": "491f4df5f25b2c09e95e6522bc7f4b68d4ff81fa37d0fce61b4b3ca447507108"
     }
   },
   "owner": [
@@ -595,6 +606,11 @@
     [
       "server",
       "GET",
+      "/antigravity-messages/status"
+    ],
+    [
+      "server",
+      "GET",
       "/antigravity-open/status"
     ],
     [
@@ -671,6 +687,11 @@
       "server",
       "POST",
       "/agent-message"
+    ],
+    [
+      "server",
+      "POST",
+      "/antigravity-messages/setup"
     ],
     [
       "server",
@@ -951,6 +972,14 @@
     [
       "POST",
       "/peer-reply/v1/receipt"
+    ],
+    [
+      "POST",
+      "/antigravity-messages/poll"
+    ],
+    [
+      "POST",
+      "/antigravity-messages/report"
     ]
   ],
   "rpc": {
@@ -994,6 +1023,11 @@
       "page",
       "GET",
       "/agent-messages"
+    ],
+    [
+      "page",
+      "GET",
+      "/antigravity-messages/status"
     ],
     [
       "page",
@@ -1244,6 +1278,11 @@
       "page",
       "POST",
       "/agent-message"
+    ],
+    [
+      "page",
+      "POST",
+      "/antigravity-messages/setup"
     ],
     [
       "page",
@@ -1684,6 +1723,16 @@
       "service",
       "GET",
       "/fs/preview/fictional.html"
+    ],
+    [
+      "service",
+      "POST",
+      "/antigravity-messages/poll"
+    ],
+    [
+      "service",
+      "POST",
+      "/antigravity-messages/report"
     ],
     [
       "service",

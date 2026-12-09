@@ -16,7 +16,8 @@ ID = 'a' * 32
 HEX = 'a' * 64
 VERBS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')
 MODULES = ('server', 'attachments_http', 'new_chat_http', 'managed_claude_http', 'peer_admin',
-           'native_observation', 'dictation_proxy', 'claude_mod', 'peer_bridge', 'peer_reply_delivery', 'peer_inbox', 'motet_fix_http')
+           'native_observation', 'dictation_proxy', 'claude_mod', 'peer_bridge', 'peer_reply_delivery', 'peer_inbox', 'motet_fix_http',
+           'antigravity_messages')
 DISPATCH = {'do_GET', 'do_POST', 'do_PUT', 'history_http', 'engines_http', 'officer_models_http',
             'engine_tool_http', 'officer_self_http', 'attachments_http', 'dictation_http', 'handle_http', 'handle_shared_http', 'rpc'}
 
@@ -94,9 +95,9 @@ def owner_cases():
     def add(module, method, *paths):
         cases.extend((module, method, path) for path in paths)
     add('server', 'GET', '/agent-messages', '/agent-capabilities?agent=x:' + UUID,
-        '/antigravity-open/status', '/app-icon/claude')
+        '/antigravity-open/status', '/antigravity-messages/status', '/app-icon/claude')
     add('server', 'POST', '/setup', '/watch', '/keep', '/unlink', '/presence', '/open', '/ask', '/decide',
-        '/agent-message', '/antigravity-open/setup', '/antigravity-open/disconnect',
+        '/agent-message', '/antigravity-open/setup', '/antigravity-open/disconnect', '/antigravity-messages/setup',
         '/peer-reply-setup', '/peer-reply-status', '/peer-reply-revoke', '/claude-mod-setup',
         '/claude-mod-setup-status', '/claude-mod-revoke', '/claude-mod-pair', '/officer/validate', '/officer/evidence')
     add('server', 'GET', *('/history/' + x for x in ('status','search','day','chats','projects','officer/days','officer/day','event/'+HEX)))
@@ -142,6 +143,7 @@ SERVICE = [('POST', '/hook'), ('POST','/permission'), ('POST','/officer/engine-t
            ('GET','/fs/preview/fictional.html')]
 SERVICE += [('POST','/claude-mod/'+name) for name in ('setup','register','enroll','connect','poll','event','disconnect','decision')]
 SERVICE += [('POST',prefix+name) for prefix in ('/bridge/v2/','/peer/','/peer-reply/v1/') for name in ('challenge','receipt' if prefix=='/peer-reply/v1/' else 'rpc')]
+SERVICE += [('POST','/antigravity-messages/'+name) for name in ('poll','report')]
 RPC = {'shared': ('list_agents','send_message','get_reply','list_requests',
                   'list_inboxes','send_inbox_message','get_inbox_reply','list_inbox_requests',
                   'check_inbox','claim_inbox_message','answer_inbox_message'),
@@ -161,7 +163,7 @@ STRUCTURAL = {
  'new_chat_http': {'/api/new-chat/'}, 'managed_claude_http': {'/api/managed-claude/'},
  'dictation_proxy': {'/api/dictation/'}, 'native_observation': {'/native/v1/agents/'},
  'claude_mod': {'/claude-mod/'}, 'peer_bridge': {'/challenge'}, 'peer_reply_delivery': {'/challenge'},
- 'peer_admin': set(), 'peer_inbox': set(), 'motet_fix_http': set(),
+ 'peer_admin': set(), 'peer_inbox': set(), 'motet_fix_http': set(), 'antigravity_messages': set(),
 }
 
 

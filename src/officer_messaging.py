@@ -92,13 +92,13 @@ def validate_question(question):
 
 
 def validate_target(agent, agents):
-    if not isinstance(agent, str) or agent[:2] not in ('x:', 'c:') or not valid_uuid(agent[2:]):
+    if not isinstance(agent, str) or agent[:2] not in ('x:', 'c:', 'a:') or not valid_uuid(agent[2:]):
         raise MessagingError(400, 'Select an exact local chat identifier. New named-chat delivery currently supports Codex only.')
     a = agents.get(agent)
     if not a:
         raise MessagingError(404, 'That agent is no longer on the stage.')
-    expected = 'Claude' if agent.startswith('c:') else 'Codex'
-    if a.get('runtime') != expected or a.get('observed') or (expected == 'Claude' and a.get('sub')):
+    expected = {'x:': 'Codex', 'c:': 'Claude', 'a:': 'Antigravity'}[agent[:2]]
+    if a.get('runtime') != expected or a.get('observed') or (expected != 'Codex' and a.get('sub')):
         raise MessagingError(400, 'That target is not an eligible local parent chat. New named-chat delivery currently supports Codex only.')
     return str(a.get('name') or agent)[:120]
 
@@ -357,7 +357,7 @@ class MessagingStore:
             for row in self._rows():
                 if row.get('transport') == claude_mod.TRANSPORT:
                     continue
-                if row['state'] == 'sending':
+                if row['state'] == 'sending' and row.get('transport') != 'antigravity_messages':
                     peer_meta = peer_bridge.transport_metadata(self.db, transport_ids=(row['request_id'],)).get(row['request_id'])
                     if peer_meta is not None and peer_meta['launched_at'] is None:
                         row.update(state='failed', settled=True, error='Motet restarted before peer dispatch was authorized. Nothing was sent.')
@@ -368,6 +368,8 @@ class MessagingStore:
             self.db.commit()
             self.peers = peer_bridge.PeerBridge(self)
             self.shared = peer_bridge.SharedBridge(self)
+            import antigravity_messages
+            self.antigravity = antigravity_messages.Messages(self, os.path.dirname(self.state_dir))
             import peer_reply_delivery
             self.reply_delivery = peer_reply_delivery.ReplyDelivery(self)
         except BaseException:
@@ -475,7 +477,7 @@ class MessagingStore:
                 if (decision.get('kind') == 'relay' and valid_uuid(ident)
                         and isinstance(target, dict) and isinstance(target.get('source_name'), str)
                         and isinstance(target.get('directory_revision'), str) and target['directory_revision']
-                        and isinstance(target.get('agent'), str) and target['agent'][:2] in ('x:', 'c:')
+                        and isinstance(target.get('agent'), str) and target['agent'][:2] in ('x:', 'c:', 'a:')
                         and valid_uuid(target['agent'][2:])):
                     if decision.get('loop') and (type(decision.get('rounds')) is not int or not 1 <= decision['rounds'] <= 3
                             or not isinstance(decision.get('directory_revision'), str) or not decision['directory_revision']
@@ -602,7 +604,7 @@ class MessagingStore:
                 if row.get('origin') == 'peer':
                     if (not self._timestamp(row.get('created')) or row.get('state') not in
                             ('sending', 'queued', 'awaiting_reply', 'quarantined', 'unknown', 'expired', 'failed', 'answered')
-                            or not isinstance(row.get('agent'), str) or row['agent'][:2] not in ('x:', 'c:')
+                            or not isinstance(row.get('agent'), str) or row['agent'][:2] not in ('x:', 'c:', 'a:')
                             or not valid_uuid(row['agent'][2:]) or type(row.get('launched')) is not bool):
                         raise ValueError()
                 rows.append(row)
@@ -772,6 +774,9 @@ class MessagingStore:
                 managed = self.managed.owner_snapshot()
             except Exception:
                 managed_error = 'Managed Claude state is unavailable; recovery is required.'
+        receiver = getattr(self, 'antigravity', None)
+        receiving = receiver.status() if receiver is not None else {}
+        antigravity_ready = receiving.get('ready') is True and not self.worker_failed
         managed_ready = bool(managed['available'])
         claude_ready = (self.mods.any_ready() or claude_channel.any_configured(self.channel_root)) and not self.worker_failed
         codex_ready = (self.available if self.codex_available is None else self.codex_available) and not self.worker_failed
@@ -782,10 +787,11 @@ class MessagingStore:
             retained = [r for r in controls if r['state'] == 'sending' or now - r['created'] <= RETENTION]
             return {'requests': self._chain_warnings([self._public_request(r) for r in sorted((r for r in self._rows() if r.get('origin') != 'peer'), key=lambda x: x['created'])] + managed_requests),
                     'controls': [self._public_control(r) for r in sorted(retained, key=lambda x: (x['created'], x['request_id']))],
-                    'available': codex_ready or claude_ready or managed_ready,
-                    'reason': '' if codex_ready or claude_ready or managed_ready else self._unavailable_reason(),
+                    'available': codex_ready or claude_ready or managed_ready or antigravity_ready,
+                    'reason': '' if codex_ready or claude_ready or managed_ready or antigravity_ready else self._unavailable_reason(),
                     'managed_error': managed_error,
                     'capabilities': {'codex': codex_ready, 'claude': claude_ready or managed_ready,
+                                     **({'antigravity': antigravity_ready} if receiving.get('installed') is True else {}),
                                      **({'claude_managed': managed_ready} if self.managed is not None else {})}}
 
     def _unavailable_reason(self):
@@ -809,6 +815,19 @@ class MessagingStore:
             validate_target(agent, agents)
         except MessagingError as error:
             reason = str(error)
+        if isinstance(agent, str) and agent.startswith('a:'):
+            import antigravity_messages
+            queue_reason = reason or ("Motet's delivery worker isn't running." if self.worker_failed else '' if self.antigravity.status()['ready'] else antigravity_messages.OFF)
+            if not queue_reason:
+                try:
+                    self.antigravity.owner_target(agent)
+                except (peer_bridge.PeerError, OSError, ValueError) as error:
+                    queue_reason = str(error) if isinstance(error, peer_bridge.PeerError) else 'The Antigravity chat could not be verified.'
+            return {'agent': agent, 'actions': {
+                'queue': {'available': not bool(queue_reason), 'reason': queue_reason, 'mode': 'queue'},
+                'steer': {'supported': False, 'reason': 'Live controls support local parent Codex desktop chats only.', 'mode': 'new_instruction'},
+                'interrupt': {'supported': False, 'reason': 'Live controls support local parent Codex desktop chats only.', 'mode': 'interrupt'},
+                'promote_queued': {'available': False, 'reason': 'Promoting an existing queued message is unavailable.', 'mode': 'queued_promotion'}}}
         codex = not reason and agent.startswith('x:')
         queue_reason = reason
         claude_setup = None
@@ -847,6 +866,13 @@ class MessagingStore:
         """Use the bridge's pinned identity, eligibility and transport for an owner request."""
         from chat_directory import DirectoryError, ContinuationCheckDeferred, DISCOVERY_PENDING
         target = None
+        if isinstance(agent, str) and agent.startswith('a:'):
+            try:
+                target = self.antigravity.owner_target(agent, revision)
+                return {agent: dict(runtime='Antigravity', name=target['name'], cwd=target['project'])}, self.antigravity.target(target)
+            except (peer_bridge.PeerError, OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, peer_bridge.PeerError) else 'The Antigravity chat could not be verified.'
+                raise MessageNotSubmitted(getattr(error, 'status', 409), _not_sent_reason(reason)) from None
         try:
             self.shared.ensure_directory()
             if self.shared.directory is None:
@@ -889,7 +915,7 @@ class MessagingStore:
                 raise peer_bridge.PeerRetry(error.status, str(error)) from None
             reason = 'Motet could not verify the selected chat' if isinstance(error, (OSError, ValueError)) else str(error)
             raise MessageNotSubmitted(getattr(error, 'status', 409), _not_sent_reason(reason)) from None
-        agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude'}[target['provider']],
+        agents = {agent: dict(runtime={'codex': 'Codex', 'claude': 'Claude', 'antigravity': 'Antigravity'}[target['provider']],
                               name=target['name'], cwd=target['project'])}
         validate_target(agent, agents)
         return agents, transport
@@ -902,6 +928,8 @@ class MessagingStore:
 
     def _check_directory_owner(self, agent, revision):
         # Cached identity only: no filesystem preflight while holding the store lock.
+        if isinstance(agent, str) and agent.startswith('a:') and self.antigravity.owner_pins.get(agent) == revision:
+            return
         directory = self.shared.directory
         if directory is not None:
             with directory.lock:
@@ -983,9 +1011,20 @@ class MessagingStore:
             validate_question(question)
             if (author != 'motet' or not isinstance(failure, dict) or not isinstance(failure.get('reason'), str)
                     or not failure['reason'].strip() or len(failure['reason']) > 500
-                    or not isinstance(agent, str) or agent[:2] not in ('x:', 'c:') or not valid_uuid(agent[2:])):
+                    or not isinstance(agent, str) or agent[:2] not in ('x:', 'c:', 'a:') or not valid_uuid(agent[2:])):
                 raise MessagingError(400, 'Invalid failed message receipt.')
         transport = None
+        if isinstance(agent, str) and agent.startswith('a:') and directory_revision is None and failure is None:
+            with self.lock:
+                old = self._existing_submission(agent, question, request_id, author,
+                                                 **({'admission': admission} if admission is not None else {}))
+                if old is not None:
+                    return old
+            try:
+                directory_revision = self.antigravity.owner_target(agent)['identity_revision']
+            except (peer_bridge.PeerError, OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, peer_bridge.PeerError) else 'The Antigravity chat could not be verified.'
+                raise MessageNotSubmitted(getattr(error, 'status', 409), _not_sent_reason(reason)) from None
         if directory_revision is not None and failure is None:
             with self.lock:
                 old = self._existing_submission(agent, question, request_id, author,
@@ -1063,6 +1102,8 @@ class MessagingStore:
         if transport is not None:
             row.update(transport, directory_revision=directory_revision,
                        envelope=envelope(request_id, question, version=3, author=author))
+            if row.get('runtime') == 'antigravity':
+                row['target_project'] = agents[agent]['cwd']
             return row
         if agent.startswith('c:'):
             ready, enrollment, reason = self.mods.capability(agent, agents[agent])
@@ -1445,7 +1486,7 @@ class MessagingStore:
                         blocked = True; break
                     if other['kind'] in ('relay', 'control'):
                         target = other.get('agent')
-                        if (not isinstance(target, str) or target[:2] not in ('x:', 'c:')
+                        if (not isinstance(target, str) or target[:2] not in ('x:', 'c:', 'a:')
                                 or not valid_uuid(target[2:]) or target == agent):
                             blocked = True; break
                         try:
@@ -1571,7 +1612,7 @@ class MessagingStore:
                 proof.eligible = False
 
     def _send(self, row, *, observations=None):
-        if row.get('transport') == claude_mod.TRANSPORT:
+        if row.get('transport') in (claude_mod.TRANSPORT, 'antigravity_messages'):
             return 'unknown', 'Official-mod requests are dispatched only by their atomic claim.'
         if row.get('runtime') == 'claude':
             return self._send_claude(row)
@@ -2122,6 +2163,10 @@ class MessagingStore:
         return not held
 
     def tick(self):
+        try:
+            self.antigravity.tick()
+        except (sqlite3.OperationalError, OwnerGuardError):
+            return  # A competing ordinary writer never kills delivery.
         # A competing owner CLI transaction is transient; never kill the owner worker.
         with self.lock:
             try:
@@ -2133,7 +2178,7 @@ class MessagingStore:
                 self.db.rollback()
                 return
         for row in rows:
-            if row.get('transport') == claude_mod.TRANSPORT:
+            if row.get('transport') in (claude_mod.TRANSPORT, 'antigravity_messages'):
                 continue  # HTTP claims/events exclusively own these rows; no stale tick writeback.
             if row.get('runtime') == 'codex' and not codex_records_checkable():
                 # Windows: a Codex row can only have come from a copy of a Mac's folder, since sending to Codex needs

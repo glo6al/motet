@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import codex_transcript
+import antigravity
 import continued_chats
 import continuation_storage
 import private_storage
@@ -253,13 +254,14 @@ class _MetadataRecord:
 
 class ChatDirectory:
     def __init__(self, codex_root, claude_root, *, policy=None, live_snapshot=None,
-                 codex_sessions=None, codex_index=None, now=time.time,
+                 codex_sessions=None, codex_index=None, antigravity_home=None, now=time.time,
                  cache_seconds=5, max_files=256, max_bytes=2097152,
                  max_scan_seconds=0.05, max_entries=100000):
         self.codex_root = os.path.realpath(os.fspath(codex_root))
         self.codex_sessions = os.path.realpath(codex_sessions or os.path.join(self.codex_root, 'sessions'))
         self.codex_index = os.path.abspath(codex_index or os.path.join(self.codex_root, 'session_index.jsonl'))
         self.claude_root = os.path.realpath(os.fspath(claude_root))
+        self.antigravity_home = os.path.realpath(os.fspath(antigravity_home)) if antigravity_home is not None else None
         self.policy = self._policy(policy or {})
         self.live_snapshot = live_snapshot or (lambda: {})
         self.now, self.cache_seconds = now, cache_seconds
@@ -306,7 +308,7 @@ class ChatDirectory:
         providers = policy.get('providers', ['codex', 'claude'])
         days = policy.get('history_days', 14)
         if (not isinstance(providers, (list, tuple)) or not providers
-                or any(p not in ('codex', 'claude') for p in providers) or len(set(providers)) != len(providers)
+                or any(p not in ('codex', 'claude', 'antigravity') for p in providers) or len(set(providers)) != len(providers)
                 or not (days == 'all' or type(days) is int and 1 <= days <= 36500)):
             raise ValueError('Invalid directory eligibility policy')
         result = {'providers': tuple(providers), 'history_days': days}
@@ -336,6 +338,22 @@ class ChatDirectory:
     def _provider_paths(self, providers=None, errors=None, include_old=False):
         broad = errors is None
         errors = self._walk_errors if broad else errors
+        if (self.antigravity_home is not None and 'antigravity' in self.policy['providers']
+                and (providers is None or 'antigravity' in providers)):
+            for root in antigravity.roots(self.antigravity_home):
+                folder = os.path.join(root, 'brain')
+                try:
+                    with os.scandir(folder) as items:
+                        for item in items:
+                            candidate = None
+                            if _uuid(item.name) and item.is_dir(follow_symlinks=False) and not _link(item):
+                                path = os.path.join(item.path, *antigravity.TRANSCRIPT)
+                                if antigravity.identity(path, self.antigravity_home):
+                                    candidate = 'antigravity', path, item.name
+                            yield candidate
+                except OSError:
+                    if os.path.lexists(folder):
+                        errors.add('Some Antigravity metadata directories could not be read.')
         for provider, root in (('codex', self.codex_sessions), ('claude', self.claude_root)):
             if provider not in self.policy['providers'] or providers is not None and provider not in providers:
                 continue
@@ -613,6 +631,14 @@ class ChatDirectory:
     def _read_chat_locked(self, provider, path, ident, budget, states=None, force_head=False,
                           selected_deadline=None):
         states = self._files if states is None else states
+        if provider == 'antigravity':
+            meta = antigravity.messaging_metadata(path, self.antigravity_home)
+            if not meta:
+                states.pop(path, None)
+                return budget, True
+            states[path] = dict(token=(meta['device'], meta['inode']), meta=meta, last_seen=meta['last_seen'],
+                                invalid=False, uncertain=False, done=True, pending=b'', skip=False)
+            return max(0, budget - 16384), True
         root = self.codex_sessions if provider == 'codex' else self.claude_root
         try:
             fd, st, s = self._state(root, path, states, claude=provider == 'claude')
@@ -704,6 +730,8 @@ class ChatDirectory:
             return {}
 
     def _entry(self, provider, path, ident, s, live, fresh_project=False):
+        if provider == 'antigravity':
+            return self._antigravity_entry(s['meta'], live)
         meta = s['meta']
         title = self._titles.get(ident) if provider == 'codex' else meta.get('name')
         project = meta.get('project')
@@ -778,6 +806,24 @@ class ChatDirectory:
         if _timestamp(s['last_seen']):
             result['last_seen'] = s['last_seen']
         return result
+
+    def _antigravity_entry(self, meta, live):
+        project, last_seen = meta['project'], meta['last_seen']
+        if not self._eligible(project, last_seen):
+            return None
+        aid = 'a:' + meta['native_id']
+        identity = {key: meta[key] for key in ('path', 'device', 'inode', 'project_id')}
+        facts = live.get(aid, live.get('__antigravity_transport__', {}))
+        facts = facts if isinstance(facts, dict) else {}
+        reason = meta['reason']
+        ready = not reason and facts.get('capability') == 'reachable'
+        reason = reason or ('' if ready else 'Messaging is off in Antigravity')
+        return dict(agent_id=aid, native_id=meta['native_id'], provider='antigravity', name=meta['name'],
+                    project=project, project_id=_hash(['watch-project-v1', project]),
+                    project_label=os.path.basename(project) if project else 'Unknown project',
+                    last_seen=last_seen, identity=identity, supported_transport='antigravity_messages',
+                    identity_revision=_hash(['antigravity', meta['native_id'], project, identity]),
+                    capability='reachable' if ready else 'unavailable', reason=reason)
 
     def _publish(self, live):
         entries, duplicates = {}, set()
@@ -1050,7 +1096,7 @@ class ChatDirectory:
 
     def list_agents(self, query=None, provider=None, project_id=None, cursor=None, limit=50):
         if (query is not None and (not isinstance(query, str) or len(query) > MAX_TITLE)
-                or provider is not None and provider not in ('codex', 'claude')
+                or provider is not None and provider not in ('codex', 'claude', 'antigravity')
                 or project_id is not None and (not isinstance(project_id, str) or len(project_id) != 64)
                 or type(limit) is not int or not 1 <= limit <= 50):
             raise DirectoryError(400, 'Invalid directory filter or page size.')
@@ -1394,11 +1440,23 @@ class ChatDirectory:
 
     def resolve(self, agent_id, identity_revision, require_reachable=True):
         """Freshly validate a pin; Claude also verifies only its own folder's continuation heads."""
-        if (not isinstance(agent_id, str) or agent_id[:2] not in ('x:', 'c:') or not _uuid(agent_id[2:])
+        if (not isinstance(agent_id, str) or agent_id[:2] not in ('x:', 'c:', 'a:') or not _uuid(agent_id[2:])
                 or not isinstance(identity_revision, str) or len(identity_revision) != 64):
             raise DirectoryError(400, 'Invalid selected chat identity.')
         if agent_id.startswith('c:'):
             return self._resolve_claude(agent_id, identity_revision, require_reachable)
+        if agent_id.startswith('a:'):
+            with self.lock:
+                old = copy.deepcopy(self._entries.get(agent_id))
+            if not old or old['identity_revision'] != identity_revision or self.antigravity_home is None:
+                raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
+            meta = antigravity.messaging_metadata(old['identity']['path'], self.antigravity_home)
+            fresh = self._antigravity_entry(meta, self._live()) if meta else None
+            if not fresh or fresh['identity_revision'] != identity_revision:
+                raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
+            if meta['reason'] or require_reachable and fresh['capability'] != 'reachable':
+                raise DirectoryError(409, 'Selected chat is unavailable: ' + fresh['reason'])
+            return copy.deepcopy(fresh)
         with self.lock:
             if agent_id in self._continued:
                 raise DirectoryError(409, continued_chats.CONTINUED)

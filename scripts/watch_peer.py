@@ -40,7 +40,7 @@ def parser():
     enroll.add_argument('--session', required=True)
     enroll.add_argument('--project', required=True)
     init = sub.add_parser('init', help='Initialize one shared service and private access credential')
-    init.add_argument('--providers', required=True, help='Comma-separated codex,claude provider selection')
+    init.add_argument('--providers', required=True, help='Comma-separated codex,claude,antigravity provider selection')
     init.add_argument('--history', default='14', help='History in days, or all')
     init.add_argument('--allow-project', action='append', default=[])
     init.add_argument('--deny-project', action='append', default=[])

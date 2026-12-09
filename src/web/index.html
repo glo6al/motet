@@ -3034,6 +3034,8 @@ html.workspace body #officer #ofLog #ofProgress:not([hidden])::before{content:''
   <p id="agInstructions">After setup, enable Motet Navigation in Antigravity's Customizations → Installed, then open it from Extensions in any existing chat.</p>
   <small>Opening a chat sends no message and starts no new work.</small>
   <div class="ag-actions"><button type="button" id="agInstall">Install connector</button><button type="button" id="agRefresh">Refresh</button><button type="button" id="agDisconnect" hidden>Disconnect</button></div>
+  <p id="agMessagesState" role="status">Messaging is off in Antigravity</p>
+  <div class="ag-actions"><button type="button" id="agMessagesEnable">Turn on messaging</button></div>
   <p id="agNotice" role="status"></p>
 </dialog>
 <section id="deckLog" role="dialog" aria-modal="true" aria-labelledby="deckTitle" hidden>
@@ -5256,6 +5258,7 @@ async function agOpenRefresh(force=false){
   finally{if(token===AGOPEN.read){AGOPEN.loading=false;agDialogPaint()}}
 }
 function agOpenSync(){
+  if(typeof agMessagesSync==='function')agMessagesSync();
   agOpenContext();agOpenApply(AGOPEN.value,AGOPEN.until);agDialogPaint();
   if(!document.hidden&&(agDialogForeground()||Object.values(A).some(a=>a.runtime==='Antigravity'&&!a.gone)))void agOpenRefresh();
 }
@@ -5286,7 +5289,7 @@ async function agOpenRequest(a){
   finally{if(token===AGOPEN.openToken){AGOPEN.opening=false;agOpenApply(AGOPEN.value,AGOPEN.until);AGOPEN.next=0}}
 }
 function agDialogShow(origin=document.activeElement){
-  agOpenContext();AGOPEN.target=focus;AGOPEN.returnFocus=origin;AGOPEN.notice='';const dialog=$('#agDialog');if(!dialog.open)dialog.showModal();responseInvalidate();$('#agClose').focus();agDialogPaint();void agOpenRefresh(true);
+  agOpenContext();AGOPEN.target=focus;AGOPEN.returnFocus=origin;AGOPEN.notice='';const dialog=$('#agDialog');if(!dialog.open)dialog.showModal();responseInvalidate();$('#agClose').focus();agDialogPaint();void agOpenRefresh(true);if(typeof agMessagesRefresh==='function')void agMessagesRefresh(true);
 }
 function agDialogClosed(){
   responseInvalidate();if(typeof workspaceSettingsResume==='function'&&workspaceSettingsResume())return;const target=locked?$('#unlock'):AGOPEN.returnFocus;
@@ -5297,6 +5300,52 @@ $('#deskAntigravityConnect').onclick=()=>agDialogShow($('#deskAntigravityConnect
 $('#agClose').onclick=()=>$('#agDialog').close();$('#agRefresh').onclick=()=>agOpenRefresh(true);$('#agInstall').onclick=()=>agConnectionAction('setup');$('#agDisconnect').onclick=()=>agConnectionAction('disconnect');
 $('#agDialog').addEventListener('close',agDialogClosed);$('#agDialog').addEventListener('keydown',event=>event.stopPropagation());
 addEventListener('visibilitychange',()=>{AGOPEN.read++;AGOPEN.loading=false;agOpenApply(AGOPEN.value,0);if(!document.hidden)void agOpenRefresh(true)});
+
+/* Antigravity messaging: a separate helper; queue capabilities alone authorize Send. */
+const AGMESSAGES={key:null,epoch:0,read:0,loading:false,setting:false,next:0,value:null};
+function agMessagesContext(){
+  const key=!DEMO&&KEY&&!locked&&!claiming?KEY:'';
+  if(AGMESSAGES.key!==key){AGMESSAGES.key=key;AGMESSAGES.epoch++;AGMESSAGES.read++;AGMESSAGES.loading=false;AGMESSAGES.setting=false;AGMESSAGES.next=0;AGMESSAGES.value=null;}
+  return !!key;
+}
+function agMessagesValue(value){
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).sort().join(',')!=='installed,ready'||typeof value.installed!=='boolean'||typeof value.ready!=='boolean'||value.ready&&!value.installed)throw Error('Invalid messaging status.');
+  return {installed:value.installed,ready:value.ready};
+}
+function agMessagesPaint(){
+  const allowed=agMessagesContext(),ready=allowed&&AGMESSAGES.value?.ready===true;
+  const state=$('#agMessagesState'),button=$('#agMessagesEnable');
+  txt(state,ready?'':'Messaging is off in Antigravity');state.hidden=!!ready;
+  button.hidden=!!ready;button.disabled=!allowed||AGMESSAGES.loading||AGMESSAGES.setting;
+}
+async function agMessagesRefresh(force=false){
+  if(!agMessagesContext()||AGMESSAGES.loading||AGMESSAGES.setting||!force&&Date.now()<AGMESSAGES.next)return;
+  const key=AGMESSAGES.key,epoch=AGMESSAGES.epoch,read=++AGMESSAGES.read;AGMESSAGES.loading=true;AGMESSAGES.next=Date.now()+4000;agMessagesPaint();
+  try{
+    const response=await fetch('/antigravity-messages/status',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(5000)});
+    if(!response.ok)throw Error('Messaging unavailable.');const value=agMessagesValue(await response.json());
+    if(read!==AGMESSAGES.read||epoch!==AGMESSAGES.epoch||key!==KEY||locked||claiming||DEMO)return;
+    AGMESSAGES.value=value;
+  }catch{if(read===AGMESSAGES.read&&epoch===AGMESSAGES.epoch&&key===KEY)AGMESSAGES.value=null;}
+  finally{if(read===AGMESSAGES.read){AGMESSAGES.loading=false;agMessagesPaint();}}
+}
+async function agMessagesEnable(){
+  if(!agMessagesContext()||AGMESSAGES.setting)return;
+  const key=AGMESSAGES.key,epoch=AGMESSAGES.epoch,read=++AGMESSAGES.read;AGMESSAGES.loading=false;AGMESSAGES.setting=true;agMessagesPaint();
+  try{
+    const response=await fetch('/antigravity-messages/setup',{method:'POST',headers:{'X-Live-Room-Key':key,'Content-Type':'application/json'},body:'{}',cache:'no-store',signal:AbortSignal.timeout(25000)});
+    if(!response.ok)throw Error('Messaging unavailable.');const value=agMessagesValue(await response.json());
+    if(read!==AGMESSAGES.read||epoch!==AGMESSAGES.epoch||key!==KEY||locked||claiming||DEMO)return;
+    AGMESSAGES.value=value;CU.capability=null;
+  }catch{if(read===AGMESSAGES.read&&epoch===AGMESSAGES.epoch&&key===KEY)AGMESSAGES.value=null;}
+  finally{if(read===AGMESSAGES.read){AGMESSAGES.setting=false;AGMESSAGES.next=0;agMessagesPaint();ofContextPaint();}}
+}
+function agMessagesSync(){
+  agMessagesPaint();
+  if(!document.hidden&&(agDialogForeground()||focus&&A[focus]?.runtime==='Antigravity'))void agMessagesRefresh();
+}
+$('#agMessagesEnable').onclick=agMessagesEnable;
+/* end Antigravity messaging state */
 
 let ES=null, authN=0;       /* one stream at a time; an answer about an older key never touches newer state */
 function connect(){
@@ -5436,7 +5485,7 @@ function cuEnvelopeMatch(it,agent,records){
   const motetV3=address+"Motet asks, at the owner's request (Motet's wording):\n"+r.question+codex+"Motet wrote this wording at the owner's request; it is not the owner's own words. It carries only the request the owner made of Motet, under your existing permissions, and adds no new tasks or permissions. Do not infer additional tasks or permissions. A status question asks only for information. For a progress question, inspect your own current state.";
   return text===ownerV3||text===motetV3||prefixes.some(prefix=>text===prefix+codex+guidance||text===prefix+codex+old||text===prefix+claude);
 }
-function cuDirectReason(id,a){return !a?'This station is no longer available.':a.observed?'This agent’s conversation stays in ChatGPT; direct messaging is unavailable.':!['x:','c:'].includes(String(id).slice(0,2))||a.runtime!==(String(id).startsWith('c:')?'Claude':'Codex')||(String(id).startsWith('c:')&&a.sub)?'Direct messaging is unavailable for this station. A verified connection is required for local Codex chats and parent Claude sessions.':''}
+function cuDirectReason(id,a){return !a?'This station is no longer available.':a.observed?'This agent’s conversation stays in ChatGPT; direct messaging is unavailable.':!['x:','c:','a:'].includes(String(id).slice(0,2))||a.runtime!==({'c:':'Claude','x:':'Codex','a:':'Antigravity'}[String(id).slice(0,2)])||(['c:','a:'].includes(String(id).slice(0,2))&&a.sub)?'Direct messaging is unavailable for this station. A verified connection is required for local Codex chats and parent Claude sessions.':''}
 function cuDraftKey(station,recipient,scope){return JSON.stringify([recipient==='watch'&&scope==='room'?'room':station||'room',recipient,recipient==='watch'?scope:'station'])}
 function cuVisible(context,station){return station?context?.scope==='station'&&context.agent===station:!context||context.scope==='room'}
 function cuLaneVisible(row,recipient,target,scope){if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&row.quietRelay&&workspaceQuietRelayCurrent(row.quietRelay))return false;if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&row.kind==='control')return recipient==='agent'&&typeof target==='string'&&!!target&&row.context?.agent===target;if(row.global)return true;if(row.kind==='source'||row.kind==='step'||row.kind==='message'||row.kind==='agent')return recipient==='agent'&&row.context?.agent===target;if(recipient!=='watch')return false;if(row.kind==='control')return scope==='room'||row.context?.agent===target;return cuVisible(row.context,scope==='station'?target:null)}

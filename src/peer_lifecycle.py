@@ -471,7 +471,7 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
         evidence.pop('hold', None)
     elif (hold_observed and valid_body and row['state'] == 'unknown' and capture != 'captured' and old
           and old['execution'] in ('reserved', 'submitted', 'running') and old['created'] == created
-          and launched is not None and target[:2] in ('x:', 'c:') and _canonical_uuid(target[2:])
+          and launched is not None and target[:2] in ('x:', 'c:', 'a:') and _canonical_uuid(target[2:])
           and _canonical_uuid(tid) and exact_admission(db, tid) == meta):
         begin_hold_episode(evidence, created=created, launched=launched, now=time.time())
     values = (tid, target, created, execution, capture, json.dumps(evidence, sort_keys=True))
@@ -496,7 +496,7 @@ def valid_payload(tid, row, meta):
             or row['created'] != created or type(row.get('launched')) is not bool
             or row['launched'] != (launched is not None)
             or row.get('state') not in ('sending', 'queued', 'awaiting_reply', 'quarantined', 'unknown', 'expired', 'failed', 'answered')
-            or row.get('runtime') != ('claude' if target.startswith('c:') else 'codex')):
+            or row.get('runtime') != {'c:': 'claude', 'x:': 'codex', 'a:': 'antigravity'}.get(target[:2])):
         return False
     for flag in ('settled', 'peer_mixed_input', 'peer_context_overflow', 'tracking_stopped', 'codex_gap_seen', 'codex_abort_seen'):
         if flag in row and type(row[flag]) is not bool:
