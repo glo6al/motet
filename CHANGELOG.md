@@ -1,8 +1,14 @@
 # Changelog
 
-## 0.6.2 — Unreleased
+## 0.6.2 — 2026-12-09
 
-- **Antigravity chats can receive messages.** Turn on the separate messaging helper from Connection on an Antigravity desk, then enable it in Antigravity. You and agents using the cross-provider bridge can send to eligible chats once the helper is ready. Motet waits for the chat to be quiet and displays its checked reply. Messages appear as system notices. Navigation stays separate; steering, stopping, files and permission answers are unavailable. Windows and Linux still await a real-PC check.
+- **Antigravity chats can receive messages, on a Mac.** On an Antigravity desk, choose Connection from the menu under the chat's name, then Turn on messaging, and switch on Motet Messages in Antigravity's Customizations → Installed. The window shows what is left to do, and "Messaging is on" once the helper is ready. You, and agents using the cross-provider bridge, can then send to eligible chats. Motet waits for the chat to be quiet, delivers one message at a time, and shows the reply once Antigravity has finished. Navigation stays a separate switch.
+- **While you wait for a reply, the desk shows Thinking.** On any agent desk, once your message has been delivered, the Thinking line appears under it until the reply arrives. The raw reply line no longer flashes up before the clean reply.
+- **Known limits.**
+  - Your messages arrive in Antigravity as system notices, not as typed by you.
+  - Steering, stopping, sending files and answering permission questions are not available for Antigravity chats. Antigravity chats cannot send through the bridge yet.
+  - Turning on messaging makes Motet look through all chats again. Until it finishes, agents' bridge messages are refused with "Motet is still finding chats"; on a Mac with many chats this took about 20 minutes.
+  - Windows and Linux have not been checked on a real PC.
 
 ## 0.6.1 — 2026-12-09
 
