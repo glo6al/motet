@@ -5302,10 +5302,10 @@ $('#agDialog').addEventListener('close',agDialogClosed);$('#agDialog').addEventL
 addEventListener('visibilitychange',()=>{AGOPEN.read++;AGOPEN.loading=false;agOpenApply(AGOPEN.value,0);if(!document.hidden)void agOpenRefresh(true)});
 
 /* Antigravity messaging: a separate helper; queue capabilities alone authorize Send. */
-const AGMESSAGES={key:null,epoch:0,read:0,loading:false,setting:false,next:0,value:null};
+const AGMESSAGES={key:null,epoch:0,read:0,loading:false,setting:false,next:0,value:null,setupFailed:false};
 function agMessagesContext(){
   const key=!DEMO&&KEY&&!locked&&!claiming?KEY:'';
-  if(AGMESSAGES.key!==key){AGMESSAGES.key=key;AGMESSAGES.epoch++;AGMESSAGES.read++;AGMESSAGES.loading=false;AGMESSAGES.setting=false;AGMESSAGES.next=0;AGMESSAGES.value=null;}
+  if(AGMESSAGES.key!==key){AGMESSAGES.key=key;AGMESSAGES.epoch++;AGMESSAGES.read++;AGMESSAGES.loading=false;AGMESSAGES.setting=false;AGMESSAGES.next=0;AGMESSAGES.value=null;AGMESSAGES.setupFailed=false;}
   return !!key;
 }
 function agMessagesValue(value){
@@ -5313,10 +5313,11 @@ function agMessagesValue(value){
   return {installed:value.installed,ready:value.ready};
 }
 function agMessagesPaint(){
-  const allowed=agMessagesContext(),ready=allowed&&AGMESSAGES.value?.ready===true;
+  const allowed=agMessagesContext(),installed=allowed&&AGMESSAGES.value?.installed===true,ready=installed&&AGMESSAGES.value?.ready===true;
   const state=$('#agMessagesState'),button=$('#agMessagesEnable');
-  txt(state,ready?'':'Messaging is off in Antigravity');state.hidden=!!ready;
-  button.hidden=!!ready;button.disabled=!allowed||AGMESSAGES.loading||AGMESSAGES.setting;
+  txt(state,AGMESSAGES.setting?'Messaging is off in Antigravity':AGMESSAGES.setupFailed?"Messaging couldn't be turned on.":ready?'Messaging is on':installed?"Switch on Motet Messages in Antigravity's Customizations → Installed.":'Messaging is off in Antigravity');state.hidden=false;
+  txt(button,AGMESSAGES.setting?'Turning on…':'Turn on messaging');
+  button.hidden=installed&&!AGMESSAGES.setting;button.disabled=!allowed||AGMESSAGES.loading||AGMESSAGES.setting;
 }
 async function agMessagesRefresh(force=false){
   if(!agMessagesContext()||AGMESSAGES.loading||AGMESSAGES.setting||!force&&Date.now()<AGMESSAGES.next)return;
@@ -5325,19 +5326,19 @@ async function agMessagesRefresh(force=false){
     const response=await fetch('/antigravity-messages/status',{headers:{'X-Live-Room-Key':key},cache:'no-store',signal:AbortSignal.timeout(5000)});
     if(!response.ok)throw Error('Messaging unavailable.');const value=agMessagesValue(await response.json());
     if(read!==AGMESSAGES.read||epoch!==AGMESSAGES.epoch||key!==KEY||locked||claiming||DEMO)return;
-    AGMESSAGES.value=value;
+    AGMESSAGES.value=value;AGMESSAGES.setupFailed=false;
   }catch{if(read===AGMESSAGES.read&&epoch===AGMESSAGES.epoch&&key===KEY)AGMESSAGES.value=null;}
   finally{if(read===AGMESSAGES.read){AGMESSAGES.loading=false;agMessagesPaint();}}
 }
 async function agMessagesEnable(){
   if(!agMessagesContext()||AGMESSAGES.setting)return;
-  const key=AGMESSAGES.key,epoch=AGMESSAGES.epoch,read=++AGMESSAGES.read;AGMESSAGES.loading=false;AGMESSAGES.setting=true;agMessagesPaint();
+  const key=AGMESSAGES.key,epoch=AGMESSAGES.epoch,read=++AGMESSAGES.read;AGMESSAGES.loading=false;AGMESSAGES.setting=true;AGMESSAGES.setupFailed=false;agMessagesPaint();
   try{
     const response=await fetch('/antigravity-messages/setup',{method:'POST',headers:{'X-Live-Room-Key':key,'Content-Type':'application/json'},body:'{}',cache:'no-store',signal:AbortSignal.timeout(25000)});
     if(!response.ok)throw Error('Messaging unavailable.');const value=agMessagesValue(await response.json());
     if(read!==AGMESSAGES.read||epoch!==AGMESSAGES.epoch||key!==KEY||locked||claiming||DEMO)return;
     AGMESSAGES.value=value;CU.capability=null;
-  }catch{if(read===AGMESSAGES.read&&epoch===AGMESSAGES.epoch&&key===KEY)AGMESSAGES.value=null;}
+  }catch{if(read===AGMESSAGES.read&&epoch===AGMESSAGES.epoch&&key===KEY){AGMESSAGES.value=null;AGMESSAGES.setupFailed=true;}}
   finally{if(read===AGMESSAGES.read){AGMESSAGES.setting=false;AGMESSAGES.next=0;agMessagesPaint();ofContextPaint();}}
 }
 function agMessagesSync(){
