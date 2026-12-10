@@ -279,13 +279,26 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.assertEqual(self.row(request_id)['state'], 'unknown')
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 1)
 
+    def test_bound_delivery_still_counts_in_the_one_per_chat_gate(self):
+        first = self.queue(); claim = self.claim(first)
+        self.assertEqual(self.row(first)['state'], 'queued', 'accepted is not a native binding')
+        self.bound(claim); self.service.tick()
+        self.assertEqual(self.row(first)['state'], 'awaiting_reply')
+        public = next(row for row in self.store.snapshot()['requests'] if row['request_id'] == first)
+        self.assertEqual(public['state'], 'awaiting_reply')
+        second = self.queue('Fictional request waiting behind a bound delivery.')
+        self.assertIsNone(self.service.poll())
+        self.assertFalse(self.row(second)['launched'])
+        self.assertEqual(self.row(second)['state'], 'sending')
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 1)
+
     def test_visible_answer_and_a_later_idle_read_are_both_required(self):
         request_id = self.queue(); claim = self.claim(request_id)
         self.service.tick()
         self.assertEqual(self.row(request_id)['state'], 'queued', 'idle before delivery is not completion')
         self.bound(claim); self.service.tick()
         self.assertEqual(self.row(request_id)['bound_turn'], 'step:1')
-        self.assertEqual(self.row(request_id)['state'], 'queued', 'idle after the bound step still needs an answer')
+        self.assertEqual(self.row(request_id)['state'], 'awaiting_reply', 'binding shows waiting without claiming completion')
         self.f.change('last_modified_time', '2026-12-09 19:03:18+00:00')
         self.answer(request_id); self.service.tick()
         self.assertNotEqual(self.row(request_id)['state'], 'answered', 'the earlier idle snapshot cannot close capture')
@@ -300,7 +313,7 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.append(1, 'SYSTEM_MESSAGE', claim['envelope'], 'SYSTEM')
         self.answer(request_id); self.service.tick()
         self.assertIsNone(self.row(request_id)['ag_bound'])
-        self.assertNotEqual(self.row(request_id)['state'], 'answered')
+        self.assertEqual(self.row(request_id)['state'], 'queued', 'an inexact wrapper cannot show delivered')
 
     def check_withheld_marker(self, marker):
         request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
@@ -323,10 +336,13 @@ class AntigravityMessagesTests(unittest.TestCase):
 
     def test_owner_input_after_the_bound_step_withholds_an_otherwise_matching_answer(self):
         request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
+        self.service.tick()
+        self.assertEqual(self.row(request_id)['state'], 'awaiting_reply')
         self.append(2, 'USER_INPUT', 'A separate fictional question.', 'USER_EXPLICIT')
         self.append(3, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + request_id + '\nFictional answer.')
         self.service.tick()
         row = self.row(request_id)
+        self.assertEqual(row['state'], 'unknown')
         self.assertEqual(row['reply'], '')
         self.assertEqual(row['capture_disposition'], 'withheld')
         self.assertIn('mixed', row['error'])
@@ -362,6 +378,8 @@ class AntigravityMessagesTests(unittest.TestCase):
                 if evidence != 'bound':
                     self.service.report(request_id, claim['token'], evidence)
                 self.bound(claim)
+                self.service.tick()
+                self.assertEqual(self.row(request_id)['state'], 'awaiting_reply')
                 self.now += 2
                 self.service.tick()
                 row = self.row(request_id)
@@ -425,7 +443,7 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.append(4, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + first + '\nFictional late answer.')
         self.service.tick()
         row = self.row(second)
-        self.assertEqual((row['state'], row['error']), ('queued', ''))
+        self.assertEqual((row['state'], row['error']), ('awaiting_reply', ''))
         self.assertFalse(row.get('tracking_stopped'))
         self.append(5, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + second + '\nFictional new answer.')
         self.service.tick()

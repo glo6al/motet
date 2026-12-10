@@ -268,6 +268,8 @@ class Messages:
                             if created.tzinfo is None or not math.isfinite(stamp) or stamp <= 0:
                                 self._withhold(row, 'The Antigravity step time could not be verified.'); return
                             row.update(ag_bound=index, bound_turn='step:' + str(index), ag_bound_at=stamp)
+                            if row['state'] != 'expired':
+                                row['state'] = 'awaiting_reply'
                     continue
                 if index <= row['ag_bound']:
                     continue
