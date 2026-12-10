@@ -140,3 +140,40 @@ test('helper readiness alone cannot enable the composer and queue proof is owner
   assert.equal((html.match(/id="agMessagesEnable"/g)||[]).length,1);
   assert.match(html,/<button type="button" id="agMessagesEnable">Turn on messaging<\/button>/);
 });
+test('raw reply rows hide only for this agent while open or exactly captured',()=>{
+  const code=html.slice(html.indexOf('function cuEnvelopeMatch('),html.indexOf('function cuDirectReason('));
+  const match=vm.runInNewContext(code+';cuEnvelopeMatch'),id='11111111-2222-4333-8444-555555555555';
+  for(const prefix of ['a:','x:','c:']){
+    const target=prefix+id,record={request_id:id,agent:target,state:'queued',reply:'Fictional reply.'},records=new Map([[id,record]]);
+    const row={t:'say',text:'WATCH_REPLY '+id+'\nFictional reply.'};
+    for(const state of ['sending','queued','awaiting_reply','answered']){
+      record.state=state;assert.equal(match(row,target,records),true,state);
+    }
+    assert.equal(match({...row,text:row.text+' extra'},target,records),false,'answered hiding remains exact');
+    for(const state of ['unknown','failed','expired','stopped','not_sent']){
+      record.state=state;assert.equal(match(row,target,records),false,state+' returns the native row');
+    }
+    record.state='queued';
+    assert.equal(match(row,target,new Map()),false,'unknown ids remain visible');
+    assert.equal(match(row,'a:another-fictional-chat',records),false,'another chat cannot hide this row');
+  }
+});
+test('the existing Thinking row follows delivered records for the selected agent only',()=>{
+  const source=html.slice(html.indexOf('function ofProgressPaint('),html.indexOf('function ofStatus('));
+  const progress={hidden:true,textContent:'',classList:{contains:()=>false},nextElementSibling:null},question={classList:{contains:()=>false}};
+  const log={children:[question],insertBefore(node,at){assert.equal(at,null);this.children=this.children.filter(n=>n!==node);this.children.push(node);node.parentNode=this;}};
+  const record={agent,state:'queued'},ctx={OF:{busy:false},OFUI:{recipient:'agent'},OFM:{records:new Map([['fictional-request',record]])},ofLog:log,
+    cuTarget:()=>agent,cuScrollSnapshot:()=>({near:false}),txt:(node,text)=>node.textContent=text,$:()=>progress,
+    cuVisible:()=>true,ofCurrent:()=>({context:{scope:'room'}}),ofScrollToLatest(){}};
+  const paint=vm.runInNewContext(source+';ofProgressPaint',ctx);
+  for(const state of ['sending','queued','answered','unknown','failed','expired','stopped']){
+    record.state=state;paint();assert.equal(progress.hidden,true,state);
+  }
+  record.state='awaiting_reply';paint();
+  assert.equal(progress.hidden,false);assert.equal(progress.textContent,'Thinking');
+  assert.equal(log.children.at(-1),progress);assert.equal(log.children.at(-2),question);
+  record.agent='c:another-fictional-chat';paint();assert.equal(progress.hidden,true);
+  ctx.OFUI.recipient='watch';ctx.OF.busy=true;paint();assert.equal(progress.hidden,false,'Motet thinking is unchanged');
+  ctx.OF.busy=false;paint();assert.equal(progress.hidden,true);
+  ctx.workspaceLiveDocumentsSending=()=>true;paint();assert.equal(progress.hidden,false,'Motet file sending is unchanged');
+});

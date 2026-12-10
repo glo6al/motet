@@ -5473,7 +5473,7 @@ function cuEnvelopeMatch(it,agent,records){
   if(it.t==='you'&&text.startsWith(hostPrefix)&&text.endsWith(hostSuffix))text=text.slice(hostPrefix.length,-hostSuffix.length);
   const match=text.match(/^WATCH_(REQUEST|REPLY) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\n/i);if(!match)return false;
   const r=records.get(match[2]);if(!r||r.agent!==agent)return false;
-  if(it.t==='say')return match[1]==='REPLY'&&r.state==='answered'&&text==='WATCH_REPLY '+r.request_id+'\n'+r.reply;
+  if(it.t==='say')return match[1]==='REPLY'&&(['sending','queued','awaiting_reply'].includes(r.state)||r.state==='answered'&&text==='WATCH_REPLY '+r.request_id+'\n'+r.reply);
   if(it.t!=='you'||match[1]!=='REQUEST')return false;
   const address='WATCH_REQUEST '+r.request_id+'\n';
   const prefixes=['The owner asks through Motet:', 'The owner asks through the Officer of the Watch:'].map(line=>address+line+'\n'+r.question);
@@ -6027,7 +6027,7 @@ ofIn.addEventListener('input',cuDraftSave);
 $('#compactDesk').addEventListener('pointerdown',()=>{moved=false;drop()});
 $('#compactDesk').addEventListener('scroll',()=>{if(focus&&A[focus]){A[focus].dirty=true;render()}},{passive:true});
 function ofProgressPaint(follow=false){
-  const p=$('#ofProgress'),c=OF.pending?.history,show=OFUI.recipient==='watch'&&(OF.busy&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null)||typeof workspaceLiveDocumentsSending==='function'&&workspaceLiveDocumentsSending()),bottom=follow||cuScrollSnapshot().near;
+  const p=$('#ofProgress'),c=OF.pending?.history,show=OFUI.recipient==='watch'&&(OF.busy&&cuVisible(c,ofCurrent().context.scope==='station'?cuTarget():null)||typeof workspaceLiveDocumentsSending==='function'&&workspaceLiveDocumentsSending())||OFUI.recipient==='agent'&&typeof OFM!=='undefined'&&[...OFM.records.values()].some(r=>r.agent===cuTarget()&&r.state==='awaiting_reply'),bottom=follow||cuScrollSnapshot().near;
   p.hidden=!show;txt(p,'Thinking');
   // Both card types sit after progress. Keep this shared boundary stable so a
   // repaint does not detach a pressed or keyboard-focused card just to restore it.
