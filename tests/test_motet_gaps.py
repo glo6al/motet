@@ -3,6 +3,7 @@ import copy
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from types import SimpleNamespace
 import unittest
 import uuid
@@ -105,6 +106,40 @@ class CodeFolderClockTests(unittest.TestCase):
 
 
 class CodexWakeTransportTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'The quiet Codex fixture uses POSIX private bridge state')
+    def test_owner_admission_uses_exact_bound_wording_and_writes_no_queue_row(self):
+        import peer_bridge
+        import officer_messaging
+        import test_peer_recovery
+        fixture = test_peer_recovery.CodexWakeRouteTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.long_tool_outputs(1)
+        with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            with self.assertRaises(officer_messaging.MessageNotSubmitted) as refusal:
+                fixture.store.owner_action('queue', fixture.aid, 'Motet: Inspect the fictional parser.',
+                    str(uuid.uuid4()), {}, author='motet', directory_revision=fixture.selected['identity_revision'])
+        self.assertEqual(str(refusal.exception), 'Cedar\u2019s last turn is too long for Motet to check, so nothing was sent. Send any message in Cedar\u2019s chat in Codex, then ask again.')
+        self.assertEqual(fixture.store._rows(), [])
+
+    @unittest.skipIf(os.name == 'nt', 'The quiet Codex fixture uses POSIX private bridge state')
+    def test_owner_worker_bound_refusal_does_not_repeat_admission_only_guidance(self):
+        import peer_bridge
+        import test_peer_recovery
+        fixture = test_peer_recovery.CodexWakeRouteTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        request_id = str(uuid.uuid4())
+        fixture.store.owner_action('queue', fixture.aid, 'Motet: Inspect the fictional parser.',
+            request_id, {}, author='motet', directory_revision=fixture.selected['identity_revision'])
+        fixture.long_tool_outputs(1)
+        with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            fixture.tick().assert_not_called()
+        [row] = fixture.store._rows()
+        self.assertEqual((row['request_id'], row['state']), (request_id, 'failed'))
+        self.assertNotIn('last turn is too long', row['error'])
+        self.assertNotIn('then ask again', row['error'])
+
     def test_scan_checks_waiting_messages_even_without_an_active_chain(self):
         import officer_wake
         class Stop:
@@ -269,8 +304,13 @@ class SendContextTests(unittest.TestCase):
         def model(body, **kwargs):
             self.calls.append(copy.deepcopy(body))
             if body.get('tools') == server.DISPATCH_TOOLS:
-                self.assertEqual(body['messages'], [dict(role='user', content=current)],
+                self.assertEqual(body['messages'][-1], dict(role='user', content=current),
                                  'Only current words choose the recipient or action')
+                recap = json.dumps(body['messages'][:-1])
+                self.assertIn('Prepare the fictional handoff.', recap)
+                for turn in prior:
+                    if turn.get('role') == 'assistant':
+                        self.assertNotIn(turn['content'], recap, 'Intent context contains only owner messages')
                 return intent(body) if intent else self.relay(needs_context=True)
             self.assertNotIn('tools', body, 'Composition has no tool or control authority')
             return composition(body)

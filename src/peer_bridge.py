@@ -25,7 +25,7 @@ import private_storage
 RETENTION = 86400
 TTL = 900
 QUIET_TAIL = 65536          # read-back step when looking for the latest stop or positive resumption
-QUIET_MAX = 8 * 1024 * 1024  # total read-back bound; a long last turn can push its start far back
+QUIET_MAX = 64 * 1024 * 1024  # total read-back bound; a long last turn can push its start far back
 DB_TIMEOUT = 0.25
 MAX_PEER_TEXT = 16000
 MAX_PEER_ENVELOPE = 100000  # Both Unicode codepoints and UTF-8 bytes.
@@ -48,6 +48,10 @@ class PeerError(Exception):
     def __init__(self, status, message):
         self.status = status
         super().__init__(message)
+
+
+class QuietCheckLimit(PeerError):
+    """A new send exhausted its quiet-chat read bound before reservation."""
 
 
 class PeerRetry(PeerError):
@@ -971,7 +975,7 @@ class SharedBridge:
                     except Exception:
                         status_now = None
                     refusal = self._wake_refusal(relaxed)
-                    evidence = self._quiet_evidence(relaxed, status_now) if isinstance(status_now, dict) else None
+                    evidence = self._quiet_evidence(relaxed, status_now, admission=admission) if isinstance(status_now, dict) else None
                     if evidence is not None:
                         return dict(relaxed, codex_quiet=evidence)
                     if admission and self._discovery_in_progress(status_now):
@@ -1027,7 +1031,7 @@ class SharedBridge:
                 and all(kind == 'user.text' for kind in kinds)
                 and all(item == {'provenance': {'type': 'user'}} for item in metadata))
 
-    def _quiet_evidence(self, target, status):
+    def _quiet_evidence(self, target, status, *, admission=False):
         """Fresh pinned, unarchived, unstopped Codex evidence; no age or idle proof.
 
         Scan backward, in QUIET_TAIL steps up to QUIET_MAX, to a stop or a
@@ -1061,21 +1065,31 @@ class SharedBridge:
                     return None                                # a record still being written
                 # Walk back step by step to the newest stop or resumption. A long
                 # last turn (large tool output) can put its start well past one step.
-                decision, pos, carry = None, size - 1, b''
+                decision, pos, carry = None, size - 1, []
                 while decision is None:
                     if pos <= 0:
-                        lines, at_start = ([carry] if carry else []), True
+                        lines, at_start = ([b''.join(reversed(carry))] if carry else []), True
                     else:
                         step = min(QUIET_TAIL, pos, QUIET_MAX - (size - pos))
                         if step <= 0:
+                            if admission:
+                                name = self._wake_subject(target)
+                                raise QuietCheckLimit(409, f'{name}\u2019s last turn is too long for Motet to check, so nothing was sent. Send any message in {name}\u2019s chat in Codex, then ask again.')
                             return None                        # beyond the bound with no decision
                         source.seek(pos - step)
                         chunk = source.read(step)
                         if len(chunk) != step:
                             return None
                         pos -= step
-                        parts = (chunk + carry).split(b'\n')
-                        carry, lines, at_start = parts[0], parts[1:], False
+                        parts = chunk.split(b'\n')
+                        if len(parts) == 1:
+                            carry.append(chunk)
+                            lines = []
+                        else:
+                            # Hold backwards fragments without repeatedly copying a long record.
+                            parts[-1] += b''.join(reversed(carry))
+                            carry, lines = ([parts[0]] if parts[0] else []), parts[1:]
+                        at_start = False
                     for line in reversed(lines):
                         record = json.loads(line)
                         if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
@@ -1217,7 +1231,7 @@ class SharedBridge:
                 status = self.directory.status()
             except Exception:
                 status = None
-            if not isinstance(status, dict) or self._quiet_evidence(again, status) is None:
+            if not isinstance(status, dict) or self._quiet_evidence(again, status, admission=True) is None:
                 raise self._wake_refusal(again)
         with transaction(self.store.db, self.store.lock):
             db = self.store.db

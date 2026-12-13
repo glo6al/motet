@@ -739,7 +739,88 @@ class CodexWakeRouteTests(unittest.TestCase):
         for _ in range(3 * peer_bridge.QUIET_TAIL // 32):
             self.append('event_msg', {'type': 'token_count'})
         with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
-            self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+            self.assert_refused('Cedar\u2019s last turn is too long for Motet to check, so nothing was sent. Send any message in Cedar\u2019s chat in Codex, then ask again.')
+
+    def long_tool_outputs(self, count=6):
+        for number in range(count):
+            self.append('response_item', {'type': 'function_call_output', 'call_id': str(number),
+                                         'output': 'x' * (2 * 1024 * 1024)})
+
+    def test_start_over_eight_mib_back_is_admitted_with_the_production_bound(self):
+        self.assertEqual(peer_bridge.QUIET_MAX, 64 * 1024 * 1024)
+        self.assertEqual(peer_bridge.QUIET_TAIL, 65536)
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-long-turn'})
+        self.long_tool_outputs()
+        self.assertGreater(self.path.stat().st_size, 8 * 1024 * 1024)
+        _, transport = self.send()
+        self.assertIsInstance(self.row(transport)['codex_quiet'], dict)
+
+    def test_stop_inside_a_large_last_turn_is_still_refused(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-long-turn'})
+        self.long_tool_outputs(3)
+        self.append('event_msg', {'type': 'task_aborted'})
+        self.long_tool_outputs(3)
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_one_record_crossing_the_production_bound_has_admission_only_wording(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        with self.path.open('ab') as source:
+            source.write(b'{"type":"response_item","payload":{"type":"function_call_output","output":"')
+            for _ in range(65):
+                source.write(b'x' * (1024 * 1024))
+            source.write(b'"}}\n')
+        self.assertGreater(self.path.stat().st_size, peer_bridge.QUIET_MAX)
+        self.assert_refused('Cedar\u2019s last turn is too long for Motet to check, so nothing was sent. Send any message in Cedar\u2019s chat in Codex, then ask again.')
+        target = self.directory.resolve(self.aid, self.selected['identity_revision'], require_reachable=False)
+        self.assertIsNone(self.store.shared._quiet_evidence(target, {'complete': True}))
+        self.assertEqual(self.store._rows(), [])
+
+    def test_json_escaped_stop_type_is_decoded_before_deciding(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        with self.path.open('ab') as source:
+            source.write(b'{"type":"event_msg","payload":{"type":"turn_\\u0061borted"}}\n')
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_malformed_record_without_decision_keywords_still_refuses(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        with self.path.open('ab') as source:
+            source.write(b'{"unexpected":not_json}\n')
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_malformed_decisive_record_still_refuses(self):
+        self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})
+        with self.path.open('ab') as source:
+            source.write(b'{"type":"event_msg","payload":{"type":"turn_aborted"}\n')
+        self.assert_refused("Motet couldn't confirm Cedar is available. Nothing was sent.")
+
+    def test_tool_output_quoting_a_start_cannot_clear_a_stop(self):
+        self.append('event_msg', {'type': 'turn_aborted'})
+        self.append('response_item', {'type': 'function_call_output', 'output': 'task_started'})
+        self.assert_refused("Cedar's last turn was stopped, so Motet didn't send this. Nothing was sent.")
+
+    def test_worker_bound_refusal_does_not_claim_a_reserved_message_was_unsent(self):
+        _, transport = self.send()
+        self.long_tool_outputs(1)
+        with patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            self.tick().assert_not_called()
+        row = self.row(transport)
+        self.assertEqual(row['state'], 'failed')
+        self.assertNotIn('last turn is too long', row['error'])
+        self.assertEqual(len(self.store._rows()), 1)
+
+    def test_bound_after_rejoining_before_reservation_still_uses_admission_wording(self):
+        original, calls = self.store.shared._resolve, []
+        def resolve(*args, **kwargs):
+            if kwargs.get('admission'):
+                calls.append(True)
+                if len(calls) == 2:
+                    self.followed = True
+                    self.long_tool_outputs(1)
+            return original(*args, **kwargs)
+        with patch.object(self.store.shared, '_resolve', side_effect=resolve), \
+                patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            self.assert_refused('Cedar\u2019s last turn is too long for Motet to check, so nothing was sent. Send any message in Cedar\u2019s chat in Codex, then ask again.')
+        self.assertEqual(len(calls), 2)
 
     def test_stop_split_across_read_steps_with_an_older_start_is_refused_as_stopped(self):
         self.append('event_msg', {'type': 'task_started', 'turn_id': 'fictional-older-turn'})

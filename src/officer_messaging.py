@@ -897,7 +897,7 @@ class MessagingStore:
             else:
                 if (quiet and target.get('provider') == 'codex'
                         and (target.get('capability') == 'reachable' or target.get('outside_room') is True)):
-                    target = self.shared._resolve(agent, revision, quiet=True, admission=True)
+                    target = self.shared._resolve(agent, revision, quiet=True, admission=quiet != 'recheck')
                     if 'codex_quiet' not in target and quiet == 'recheck':
                         if self.shared._quiet_evidence(target, self.shared.directory.status()) is None:
                             raise MessagingError(409, "Motet couldn't confirm the chat is available. Nothing was sent.")
@@ -909,6 +909,8 @@ class MessagingStore:
         except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
+            if isinstance(error, peer_bridge.QuietCheckLimit):
+                raise MessageNotSubmitted(error.status, str(error)) from None
             if (retry_deferred and isinstance(error, DirectoryError)
                     and (isinstance(error, ContinuationCheckDeferred)
                          or error.status == 409 and str(error) == DISCOVERY_PENDING)):
@@ -938,7 +940,7 @@ class MessagingStore:
                     return
         raise MessageNotSubmitted(409, 'The selected chat changed, so nothing was sent.')
 
-    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None):
+    def owner_action(self, action, agent, text, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None, ordinary_only=False):
         """The authenticated owner gateway. Replay checks precede new-send eligibility.
 
         The ledger methods own atomic duplicate/conflict checks and dispatch preflight;
@@ -951,20 +953,24 @@ class MessagingStore:
         directory = {'directory_revision': directory_revision} if directory_revision is not None else {}
         if action == 'queue':
             return self.submit(agent, text, request_id, agents, author=author, **directory,
+                               **({'ordinary_only': True} if ordinary_only else {}),
                                **({'admission': admission} if admission is not None else {}),
                                **({'failure': failure} if failure is not None else {}))
         if action in ('steer', 'interrupt'):
             return self.submit_control(action, agent, text, request_id, agents, author=author, **directory)
         raise MessagingError(400, 'Unsupported owner action. Promoting queued messages is unavailable.')
 
-    def _existing_submission(self, agent, question, request_id, author, admission=None, failure=None):
+    def _existing_submission(self, agent, question, request_id, author, admission=None, failure=None, ordinary_only=False):
         self._reject_attachment_reservation(request_id)
         self._reject_expired_control(request_id)
-        if self.managed is not None:
+        if self.managed is not None and not (ordinary_only and self.db.execute(
+                'SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()):
             try:
                 retained = self.managed.lookup_message(request_id)
                 owned = self.managed.owns_agent(agent)
                 if retained or owned and failure is None:
+                    if ordinary_only:
+                        raise MessageNotSubmitted(409, "The selected chat's connection changed, so nothing was sent.")
                     if (self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone()
                             or self.db.execute('SELECT 1 FROM controls WHERE id=?', (request_id,)).fetchone()):
                         raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
@@ -1002,7 +1008,7 @@ class MessagingStore:
         if newer is not None:
             raise MessagingError(409, continued_chats.CONTINUED)
 
-    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None):
+    def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None, ordinary_only=False):
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
         if author not in AUTHORS:
@@ -1017,6 +1023,7 @@ class MessagingStore:
         if isinstance(agent, str) and agent.startswith('a:') and directory_revision is None and failure is None:
             with self.lock:
                 old = self._existing_submission(agent, question, request_id, author,
+                                                 **({'ordinary_only': True} if ordinary_only else {}),
                                                  **({'admission': admission} if admission is not None else {}))
                 if old is not None:
                     return old
@@ -1028,6 +1035,7 @@ class MessagingStore:
         if directory_revision is not None and failure is None:
             with self.lock:
                 old = self._existing_submission(agent, question, request_id, author,
+                                                 **({'ordinary_only': True} if ordinary_only else {}),
                                                  **({'admission': admission} if admission is not None else {}))
                 if old is not None:
                     return old
@@ -1035,6 +1043,7 @@ class MessagingStore:
             agents, transport = self._prepare_directory_owner(agent, directory_revision, quiet=True)
         with self.lock:
             old = self._existing_submission(agent, question, request_id, author,
+                                             **({'ordinary_only': True} if ordinary_only else {}),
                                              **({'admission': admission} if admission is not None else {}),
                                              **({'failure': failure} if failure is not None else {}))
             if old is not None:
