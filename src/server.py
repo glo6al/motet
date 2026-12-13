@@ -5162,9 +5162,6 @@ def officer_dispatch_context(turns):
     return context
 
 
-UNSENT_SCOPE_WARNING = 'Retry status uses the latest send across all Motet conversations.'
-
-
 def officer_intent_recap(turns, user_text):
     earlier = turns[:-1] if turns and turns[-1].get('role') == 'user' and turns[-1].get('content') == user_text else turns
     rows = [dict(role='user', content=t['content']) for t in earlier
@@ -5192,6 +5189,9 @@ def officer_last_unsent(exclude=None):
                 continue
             decision = json.loads(raw)
             if not isinstance(decision, dict):
+                return None
+            if (decision.get('kind') == 'control' or decision.get('kind') == 'clarify'
+                    and not decision.get('unsent_status') and not decision.get('retry_notice')):
                 return None
             if decision.get('kind') != 'relay' or decision.get('retry_from'):
                 continue
@@ -5373,7 +5373,7 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                                 decision['unsent_status'] = True
                         elif tool.get('name') == 'retry_unsent':
                             saved = officer_last_unsent(exclude=request_id)
-                            decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.'}
+                            decision = {'kind': 'clarify', 'text': 'Please name the agent you want me to ask. Nothing was sent.', 'retry_notice': True}
                             if isinstance(tool.get('input'), dict) and not inp and saved and officer_retry_words(user_text):
                                 decision = dict(kind='relay', agent=saved['agent'], name=saved['name'], question=saved['question'],
                                                 ordinary_send=True, retry_from=saved['request_id'])
@@ -5458,10 +5458,9 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                 route_output['job'] = 'summary' if decision.get('officer_job') == 'summary' else 'qa'
             return None
         if decision['kind'] == 'clarify':
-            return {'text': decision['text'], 'actions': [], 'cites': [],
-                    **({'warnings': [UNSENT_SCOPE_WARNING]} if decision.get('unsent_status') else {})}
+            return {'text': decision['text'], 'actions': [], 'cites': []}
         if decision.get('refusal'):
-            return dict(decision['refusal'], **({'warnings': [UNSENT_SCOPE_WARNING]} if decision.get('retry_from') else {}))
+            return dict(decision['refusal'])
         if decision.get('chain_end'):
             return {'text': decision['chain_end']['text'], 'actions': [], 'cites': []}
         if not MESSAGING:
@@ -5474,7 +5473,7 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                                                          'motet', ordinary_only=True)
             if retained is not None:
                 return dict(text='The message and its delivery status are shown here.', messages=[retained],
-                            actions=[], cites=[], warnings=[UNSENT_SCOPE_WARNING])
+                            actions=[], cites=[])
             aid, revision, clarification = officer_message_target(decision['agent'], cue=True)
             if clarification or aid != decision['agent']:
                 raise MessageNotSubmitted(409, clarification or 'The selected chat is unavailable or changed. Nothing was sent.')
@@ -5503,8 +5502,7 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
         # Only the queue writer may enter the erasure gate, after preflight and through commit.
         result = MESSAGING.owner_action('queue', decision['agent'], decision['question'], request_id, dict(AGENTS), author='motet', **directory, **admission)
         return {'text': 'The message and its delivery status are shown here.',
-                'messages': [result], 'actions': [], 'cites': [],
-                **({'warnings': [UNSENT_SCOPE_WARNING]} if decision.get('retry_from') else {})}
+                'messages': [result], 'actions': [], 'cites': []}
     except MessageNotSubmitted as e:
         # This exact subclass guarantees the ordinary queue insert was not attempted.
         out = {'error': str(e), 'delivery': 'not_submitted', 'request_id': request_id}
@@ -5514,8 +5512,6 @@ def officer_dispatch(user_text, request_id, call, model_snapshot=None, route_out
                 officer_record_unsent(request_id, decision, e)
             except (OSError, sqlite3.Error, MessagingError, ValueError, KeyError, TypeError):
                 pass  # A failed record write cannot offer a retry or change the proven refusal.
-            if decision.get('retry_from'):
-                out['warnings'] = [UNSENT_SCOPE_WARNING]
         return out
     except MessagingError as e:
         return {'error': str(e)}

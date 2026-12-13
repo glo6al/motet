@@ -911,6 +911,17 @@ class MessagingStore:
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
             if isinstance(error, peer_bridge.QuietCheckLimit):
                 raise MessageNotSubmitted(error.status, str(error)) from None
+            if (quiet == 'recheck' and isinstance(target, dict) and target.get('provider') == 'codex'
+                    and isinstance(error, (MessagingError, peer_bridge.PeerError))
+                    and str(error) in (str(self.shared._wake_refusal(target)),
+                                       "Motet couldn't confirm the chat is available. Nothing was sent.")):
+                try:
+                    status = self.shared.directory.status()
+                except Exception:
+                    status = None
+                if self.shared._discovery_in_progress(status):
+                    subject = self.shared._wake_subject(target)
+                    raise MessageNotSubmitted(error.status, f'Motet is still finding chats, so nothing was sent to {subject}.') from None
             if (retry_deferred and isinstance(error, DirectoryError)
                     and (isinstance(error, ContinuationCheckDeferred)
                          or error.status == 409 and str(error) == DISCOVERY_PENDING)):

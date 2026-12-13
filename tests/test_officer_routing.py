@@ -1134,9 +1134,12 @@ class FollowupRetryTests(unittest.TestCase):
         self.assertEqual(self.store._rows(), before)
         return request_id, question
 
-    def retry(self, text='try again', arguments=None):
-        return server.officer_dispatch(text, str(uuid.uuid4()),
-            lambda *a, **k: self.tool('retry_unsent', arguments))
+    def retry(self, text='try again', arguments=None, calls=None):
+        def model(body, **kwargs):
+            if calls is not None:
+                calls.append(copy.deepcopy(body))
+            return self.tool('retry_unsent', arguments)
+        return server.officer_dispatch(text, str(uuid.uuid4()), model)
 
     def test_owner_only_intent_recap_is_bounded_labelled_and_current_words_remain_alone_last(self):
         turns = [dict(role='user', content='OWNER_' + str(i) + ': ' + 'x' * 540) for i in range(7)]
@@ -1203,7 +1206,7 @@ class FollowupRetryTests(unittest.TestCase):
             with self.subTest(current=current), patch.object(self.store, 'owner_action') as queue:
                 result = self.retry(current)
                 self.assertEqual(result['text'], 'The message to Atlas wasn’t sent. Say “try again” to send it now.')
-                self.assertIn('Retry status uses the latest send across all Motet conversations.', result['warnings'])
+                self.assertFalse(result.get('warnings'))
                 queue.assert_not_called()
 
     def test_each_plain_explicit_retry_sends_the_exact_saved_text_once(self):
@@ -1217,7 +1220,7 @@ class FollowupRetryTests(unittest.TestCase):
                 self.assertNotEqual(row['request_id'], request_id)
                 self.assertEqual((row['agent'], row['question']), (self.aid, question))
                 self.assertTrue(any(call.args[0] == self.aid for call in resolve.call_args_list))
-                self.assertIn('Retry status uses the latest send across all Motet conversations.', result['warnings'])
+                self.assertFalse(result.get('warnings'))
                 before = len(self.store._rows())
                 with patch.object(self.store, 'owner_action') as queue:
                     second = self.retry(current)
@@ -1289,7 +1292,7 @@ class FollowupRetryTests(unittest.TestCase):
         self.assertEqual(result['messages'][0]['name'], 'Bram')
         self.assertEqual(result['messages'][0]['question'], 'Motet: The latest fictional result.')
         self.assertEqual(len(self.store._rows()), 1)
-        self.assertIn('Retry status uses the latest send across all Motet conversations.', result['warnings'])
+        self.assertFalse(result.get('warnings'))
 
     def test_a_newer_successful_send_does_not_resurrect_an_older_unsent_send(self):
         self.refused()
@@ -1432,6 +1435,108 @@ class FollowupRetryTests(unittest.TestCase):
         managed.owner_send.assert_not_called()
         self.assertEqual(self.store._rows(), [])
         self.assertEqual(len(self.retry()['messages']), 1, 'Refusing a managed reroute leaves the ordinary unsent source available')
+
+    def test_a_newer_refused_control_blocks_retrying_the_older_send(self):
+        bram = 'x:' + str(uuid.uuid4())
+        server.AGENTS[bram] = dict(runtime='Codex', name='Bram')
+        for action, current, arguments in (
+                ('steer_agent', 'Steer Bram now: focus on the fixture.', dict(agent='Bram', instruction='Focus on the fixture.')),
+                ('interrupt_agent', 'Interrupt Bram now', dict(agent='Bram'))):
+            with self.subTest(action=action):
+                self.refused()
+                with patch.object(self.store, 'owner_action', side_effect=MessageNotSubmitted(409, 'Fictional control refused.')) as control:
+                    server.officer_dispatch(current, str(uuid.uuid4()), lambda *a, **k: self.tool(action, arguments))
+                control.assert_called_once()
+                calls = []
+                with patch.object(self.store, 'owner_action') as queue:
+                    result = self.retry(calls=calls)
+                queue.assert_not_called()
+                self.assertFalse(result and result.get('messages'))
+                self.assertNotIn('Last send in this conversation:', json.dumps(calls))
+
+    def test_a_newer_send_to_an_unresolved_target_blocks_retrying_the_older_send(self):
+        self.refused()
+        request_id = str(uuid.uuid4())
+        current = 'Tell Cleo: check the fictional parser.'
+        clarified = server.officer_dispatch(current, request_id,
+            lambda *a, **k: self.tool('relay_question', dict(agent='Cleo', question='Check the fictional parser.')))
+        self.assertIn('could not find', clarified['text'])
+        self.assertIn('Cleo', clarified['text'])
+        self.assertEqual(self.store.claim_ask(request_id, current)['kind'], 'clarify')
+        self.assertEqual(self.store._rows(), [])
+        calls = []
+        with patch.object(self.store, 'owner_action') as queue:
+            result = self.retry(calls=calls)
+        queue.assert_not_called()
+        self.assertFalse(result and result.get('messages'))
+        self.assertNotIn('Last send in this conversation:', json.dumps(calls))
+
+    def test_a_newer_send_clarification_blocks_retrying_the_older_send(self):
+        self.refused()
+        clarified = server.officer_dispatch('Tell Cleo the result.', str(uuid.uuid4()),
+            lambda *a, **k: self.tool('clarify_relay', dict(text='Which Cleo chat?')))
+        self.assertEqual(clarified['text'], 'Which Cleo chat?')
+        calls = []
+        with patch.object(self.store, 'owner_action') as queue:
+            result = self.retry(calls=calls)
+        queue.assert_not_called()
+        self.assertFalse(result and result.get('messages'))
+        self.assertNotIn('Last send in this conversation:', json.dumps(calls))
+
+    def test_an_ordinary_stage_question_keeps_the_unsent_send_available_with_model_only_scope(self):
+        self.refused()
+        question = server.officer_dispatch('What happened on the stage?', str(uuid.uuid4()),
+            lambda *a, **k: ({'content': [{'type': 'text', 'text': '{"officer_job":"summary"}'}]}, ''))
+        self.assertIsNone(question)
+        calls = []
+        result = self.retry(calls=calls)
+        self.assertEqual(len(result['messages']), 1)
+        self.assertFalse(result.get('warnings'))
+        self.assertIn('Last send in this conversation: to Atlas, not sent', json.dumps(calls))
+        self.assertIn('Scope: latest send overall.', json.dumps(calls))
+
+    def test_fixed_status_and_invalid_retry_notices_do_not_block_a_later_plain_retry(self):
+        self.refused()
+        status = self.retry("it's awake")
+        self.assertEqual(status['text'], 'The message to Atlas wasn’t sent. Say “try again” to send it now.')
+        self.assertFalse(status.get('warnings'))
+        refused = self.retry(arguments={'agent': 'Bram'})
+        self.assertFalse(refused.get('messages'))
+        self.assertFalse(refused.get('warnings'))
+        calls = []
+        result = self.retry(calls=calls)
+        self.assertEqual(len(result['messages']), 1)
+        self.assertIn('Scope: latest send overall.', json.dumps(calls))
+        self.assertFalse(result.get('warnings'))
+
+    def test_real_quiet_bound_refusal_then_fresh_native_start_retries_the_original_message_once(self):
+        import peer_bridge
+        import test_peer_recovery
+        fixture = test_peer_recovery.CodexWakeRouteTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.long_tool_outputs(1)
+        question = 'Motet: Inspect the fictional parser.'
+        refused_id, retry_id = str(uuid.uuid4()), str(uuid.uuid4())
+        with patch.object(server, 'MESSAGING', fixture.store), patch.object(server, 'AGENTS', {}), \
+                patch.object(server, 'HISTORY', None), patch.object(peer_bridge, 'QUIET_MAX', 2 * peer_bridge.QUIET_TAIL):
+            refused = server.officer_dispatch('Ask Cedar to inspect the fictional parser.', refused_id,
+                lambda *a, **k: self.tool('relay_question', dict(agent='Cedar', question=question)),
+                model_snapshot=('fictional-model', False))
+            self.assertEqual(refused['delivery'], 'not_submitted')
+            self.assertEqual(refused['error'], 'Cedar’s last turn is too long for Motet to check, so nothing was sent. Send any message in Cedar’s chat in Codex, then ask again.')
+            self.assertEqual(fixture.store._rows(), [])
+            fixture.append('event_msg', dict(type='task_started', turn_id='fictional-fresh-start'))
+            result = server.officer_dispatch('try again', retry_id, lambda *a, **k: self.tool('retry_unsent'),
+                model_snapshot=('fictional-model', False))
+            self.assertFalse(result.get('warnings'))
+            self.assertEqual(result['messages'][0]['request_id'], retry_id)
+            [row] = fixture.store._rows()
+            self.assertEqual((row['agent'], row['question'], row['request_id']), (fixture.aid, question, retry_id))
+            self.assertNotEqual(row['request_id'], refused_id)
+            fixture.tick().assert_called_once()
+            fixture.tick().assert_not_called()
+            self.assertEqual(len(fixture.store._rows()), 1)
 
 
 class ContextTests(unittest.TestCase):

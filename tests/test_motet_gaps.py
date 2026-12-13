@@ -140,6 +140,30 @@ class CodexWakeTransportTests(unittest.TestCase):
         self.assertNotIn('last turn is too long', row['error'])
         self.assertNotIn('then ask again', row['error'])
 
+    @unittest.skipIf(os.name == 'nt', 'The quiet Codex fixture uses POSIX private bridge state')
+    def test_owner_worker_keeps_discovery_wording_without_admission_only_guidance(self):
+        import test_peer_recovery
+        for rejoined in (False, True):
+            with self.subTest(rejoined=rejoined):
+                fixture = test_peer_recovery.CodexWakeRouteTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                request_id = str(uuid.uuid4())
+                fixture.store.owner_action('queue', fixture.aid, 'Motet: Inspect the fictional parser.',
+                    request_id, {}, author='motet', directory_revision=fixture.selected['identity_revision'])
+                fixture.followed = rejoined
+                status = dict(complete=False, reasons=[fixture.directory_module._WALK_PENDING])
+                with patch.object(fixture.directory, 'status', return_value=status), \
+                        patch.object(fixture.store.shared, '_quiet_evidence',
+                                     wraps=fixture.store.shared._quiet_evidence) as scan:
+                    fixture.tick().assert_not_called()
+                scan.assert_called_once()
+                self.assertIs(scan.call_args.kwargs.get('admission', False), False)
+                [row] = fixture.store._rows()
+                self.assertEqual((row['request_id'], row['state']), (request_id, 'failed'))
+                self.assertEqual(row['error'], 'Motet is still finding chats, so nothing was sent to Cedar.')
+                self.assertFalse(row.get('launched'))
+
     def test_scan_checks_waiting_messages_even_without_an_active_chain(self):
         import officer_wake
         class Stop:
