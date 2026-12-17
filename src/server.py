@@ -9164,6 +9164,7 @@ if __name__ == '__main__':
         from officer_usage import UsageLedger
         OFFICER_USAGE = UsageLedger(os.path.join(HOME, '.live-room'))
     print('Motet answers: ' + ('off: ' + OFFICER_WHY if not OFFICER_KEY else 'unavailable: ' + OFFICER_MODEL_ERROR if OFFICER_MODEL_ERROR else 'on (%s)' % OFFICER_MODEL))
+    print('Agent messaging: ' + ('on' if MESSAGING is not None else 'off: ' + MESSAGING_WHY), flush=True)
     threading.Thread(target=engine_allowance_loop, daemon=True).start()
     OFFICER_CHAINS_STOP.clear()
     threading.Thread(target=officer_chain_loop, args=(OFFICER_CHAINS_STOP,), daemon=True).start()

@@ -320,16 +320,16 @@ class PosixFiles:
 
 @unittest.skipIf(os.name == 'nt', 'checks POSIX itself')
 class PosixCopiedWitnessTests(PosixFiles, FenceBase, unittest.TestCase):
-    """POSIX keeps its own refusal of copied records: the generic storage reason, as before."""
+    """POSIX reports the checked mismatch without claiming the records came from another computer."""
 
     def windows(self):
         return nullcontext()
 
-    def test_a_copied_witness_keeps_the_posix_reason(self):
+    def test_a_copied_witness_reports_the_posix_record_mismatch(self):
         self.witnessed()
         store, reason = self.start_messaging(self.copied_home())
         self.assertIsNone(store)
-        self.assertEqual(reason, server.MESSAGING_STORAGE_WHY)
+        self.assertEqual(reason, 'Agent messaging cannot start: the records in its state folder do not match the files there.')
 
 
 @unittest.skipIf(os.name == 'nt', SIMULATED_WHY)

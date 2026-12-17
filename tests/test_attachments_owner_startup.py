@@ -649,5 +649,68 @@ class StartupTests(unittest.TestCase):
         self.assertNotIn('MESSAGING.close()', final)
 
 
+class MessagingStartupStatusTests(unittest.TestCase):
+    def test_namespace_refusals_reach_startup_with_platform_specific_words(self):
+        from attachments_native_namespace import NamespaceError
+        for windows in (False, True):
+            for reason in ('foreign', 'busy', None, 'unknown'):
+                with self.subTest(windows=windows, reason=reason):
+                    def refused(*args, **kwargs):
+                        with messaging.foreign_records_refused():
+                            raise NamespaceError(reason=reason)
+                    with patch.object(messaging.private_storage, 'WIN', windows), \
+                            patch.object(server, 'MessagingStore', side_effect=refused), \
+                            patch.object(server, 'HOME', 'fictional-home'):
+                        store, why = server.start_messaging()
+                    self.assertIsNone(store)
+                    if reason == 'foreign':
+                        expected = ('Agent messaging cannot start here: its state folder holds attachment records made by Motet '
+                                    'on another computer or in another folder, and they cannot be used here.' if windows else
+                                    'Agent messaging cannot start: the records in its state folder do not match the files there.')
+                    elif reason == 'busy':
+                        expected = messaging.RETAINED_STATE_BUSY
+                    else:
+                        expected = server.MESSAGING_STORAGE_WHY
+                    self.assertEqual(why, expected)
+
+    def test_other_namespace_refusals_are_not_reclassified(self):
+        from attachments_native_namespace import NamespaceError
+        for windows in (False, True):
+            error = NamespaceError(reason=None)
+            with self.subTest(windows=windows), patch.object(messaging.private_storage, 'WIN', windows):
+                with self.assertRaises(NamespaceError) as caught:
+                    with messaging.foreign_records_refused():
+                        raise error
+                self.assertIs(caught.exception, error)
+
+    def test_startup_prints_flushed_messaging_status_immediately_after_answers(self):
+        tree = ast.parse(Path(server.__file__).read_text())
+        main = next(node for node in tree.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "__name__ == '__main__'")
+        index = next(index for index, node in enumerate(main.body)
+                     if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                     and isinstance(node.value.func, ast.Name) and node.value.func.id == 'print'
+                     and any(isinstance(part, ast.Constant) and part.value == 'Motet answers: '
+                             for part in ast.walk(node)))
+        statements = main.body[index:index + 2]
+        self.assertEqual(len(statements), 2)
+        for statement in statements:
+            self.assertIsInstance(statement, ast.Expr)
+            self.assertIsInstance(statement.value, ast.Call)
+            self.assertIsInstance(statement.value.func, ast.Name)
+            self.assertEqual(statement.value.func.id, 'print')
+        code = compile(ast.Module(body=statements, type_ignores=[]), '<startup-status>', 'exec')
+        for store, reason in ((object(), None), (None, 'Fictional storage reason.')):
+            with self.subTest(messaging_on=store is not None):
+                events = []
+                def output(*parts, **kwargs):
+                    events.append((' '.join(str(part) for part in parts), kwargs))
+                exec(code, dict(print=output, MESSAGING=store, MESSAGING_WHY=reason,
+                                OFFICER_KEY='fictional', OFFICER_WHY='', OFFICER_MODEL_ERROR='',
+                                OFFICER_MODEL='fictional-model'))
+                self.assertEqual(events, [('Motet answers: on (fictional-model)', {}),
+                    ('Agent messaging: ' + ('on' if store is not None else 'off: ' + reason), {'flush': True})])
+
+
 if __name__ == '__main__':
     unittest.main()

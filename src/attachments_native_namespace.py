@@ -11,7 +11,7 @@ through a handle that can write (``FlushFileBuffers`` refuses a read-only one); 
 attachment store resolves them, and the owner database's name is compared ignoring case and slashes, then by
 identity.
 """
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import ntpath
 import os
@@ -353,15 +353,96 @@ class NativeNamespaceFence:
                     except OSError:
                         pass            # not held: closing is all that is left
 
+    @staticmethod
+    def _anchor_value(value):
+        _require(set(value) == {'v', 'owner', 'db', 'authority', 'host', 'root'}
+                 and type(value['v']) is int and value['v'] == 1 and _nonce(value['owner'])
+                 and all(_identity(value[key]) for key in ('db', 'authority', 'host', 'root')))
+
+    @staticmethod
+    def _authority_values(values, owner):
+        _require(1 <= len(values) <= 3 and type(values[0].get('v')) is int
+                 and set(values[0]) == {'v', 'state', 'owner'} and values[0]['v'] == 1
+                 and values[0]['state'] == 'never_created')
+        _require(values[0]['owner'] == owner, 'foreign')
+        if len(values) > 1:
+            intent = values[1]
+            _require(set(intent) == {'state', 'nonce'} and intent['state'] == 'creating' and _nonce(intent['nonce']))
+        if len(values) == 3:
+            ready = values[2]
+            _require(set(ready) == {'state', 'nonce', 'files'} and ready['state'] == 'initialized'
+                     and ready['nonce'] == intent['nonce'] and type(ready['files']) is dict
+                     and set(ready['files']) == {MANAGED, REGISTRY, REGISTRY_LOCK, REGISTRY_EXPECTED, MANAGED_EXPECTED}
+                     and all(_identity(value) for value in ready['files'].values()))
+
+    def _rebase_device(self, hostfd):
+        """Reconcile saved boot labels only after proving every inode and owner."""
+        if ps.WIN:
+            return
+        with ExitStack() as held:
+            def opened(path, directory=False):
+                return held.enter_context(_open(path, flags=os.O_RDONLY if directory else os.O_RDWR,
+                                                directory=directory))
+            rootfd, root = opened(self.root, True)
+            anchorfd, anchor_id = opened(self.anchor)
+            authorityfd, authority_id = opened(self.authority)
+            values = _records(anchorfd)
+            _require(len(values) == 1)
+            record = values[0]
+            self._anchor_value(record)
+            authority = _records(authorityfd)
+            self._authority_values(authority, record['owner'])
+            dbfd, db_id = opened(self.owner)
+            live = dict(root=root, host=_validate_fd(self.host, hostfd), authority=authority_id, db=db_id)
+            pairs = [(record[key], identity) for key, identity in live.items()]
+            handles = [(self.root, rootfd, True), (self.host, hostfd, False), (self.anchor, anchorfd, False),
+                       (self.authority, authorityfd, False), (self.owner, dbfd, False)]
+            state = authority[-1]
+            managed = {}
+            if state['state'] == 'initialized':
+                paths = {MANAGED: self.root / MANAGED, REGISTRY: self.registry,
+                         REGISTRY_LOCK: self.root / MANAGED / REGISTRY_LOCK,
+                         REGISTRY_EXPECTED: self.root / MANAGED / REGISTRY_EXPECTED,
+                         MANAGED_EXPECTED: self.root / MANAGED_EXPECTED}
+                for name, path in paths.items():
+                    fd, identity = opened(path, name == MANAGED)
+                    managed[name] = identity
+                    pairs.append((state['files'][name], identity))
+                    handles.append((path, fd, name == MANAGED))
+            if all(saved == current for saved, current in pairs):
+                return
+            _require(anchor_id[0] == root[0] and all(saved[1] == current[1] and current[0] == root[0]
+                         for saved, current in pairs), 'foreign')
+            candidate = dict(record, **live)
+            with self._owner_reader(candidate):
+                pass
+            if managed:
+                with _reader(self.registry, managed[REGISTRY]) as db:
+                    self._registry_identity(db, dict(state, files=managed))
+            # Verify all names still refer to the held descriptors before either write.
+            for path, fd, directory in handles:
+                _validate_fd(path, fd, directory=directory)
+            def publish(path, fd, data):
+                _validate_fd(path, fd)
+                os.lseek(fd, 0, os.SEEK_SET)
+                _write(fd, data)
+                os.ftruncate(fd, len(data))
+                os.fsync(fd)
+                _sync_directory(self.root)
+            if managed and state['files'] != managed:
+                state['files'] = managed
+                publish(self.authority, authorityfd, b''.join(map(_line, authority)))
+            if record != candidate:
+                publish(self.anchor, anchorfd, _line(candidate))
+
     def _anchor(self, hostfd):
         _require(hostfd is not None)
+        self._rebase_device(hostfd)
         with _open(self.anchor) as (fd, _), _open(self.root, directory=True) as (_, root):
             values = _records(fd)
             _require(len(values) == 1)
             value = values[0]
-            _require(set(value) == {'v', 'owner', 'db', 'authority', 'host', 'root'}
-                     and type(value['v']) is int and value['v'] == 1 and _nonce(value['owner'])
-                     and all(_identity(value[key]) for key in ('db', 'authority', 'host', 'root')))
+            self._anchor_value(value)
             _require(value['root'] == root and value['host'] == _validate_fd(self.host, hostfd), 'foreign')
             _flush(self.anchor, fd)
         _sync_directory(self.root)
@@ -384,19 +465,7 @@ class NativeNamespaceFence:
         with _open(self.authority) as (fd, identity):
             _require(identity == record['authority'], 'foreign')
             values = _records(fd)
-            _require(1 <= len(values) <= 3 and type(values[0].get('v')) is int
-                     and set(values[0]) == {'v', 'state', 'owner'} and values[0]['v'] == 1
-                     and values[0]['state'] == 'never_created')
-            _require(values[0]['owner'] == record['owner'], 'foreign')
-            if len(values) > 1:
-                intent = values[1]
-                _require(set(intent) == {'state', 'nonce'} and intent['state'] == 'creating' and _nonce(intent['nonce']))
-            if len(values) == 3:
-                ready = values[2]
-                _require(set(ready) == {'state', 'nonce', 'files'} and ready['state'] == 'initialized'
-                         and ready['nonce'] == intent['nonce'] and type(ready['files']) is dict
-                         and set(ready['files']) == {MANAGED, REGISTRY, REGISTRY_LOCK, REGISTRY_EXPECTED, MANAGED_EXPECTED}
-                         and all(_identity(value) for value in ready['files'].values()))
+            self._authority_values(values, record['owner'])
             _flush(self.authority, fd)
         return values[-1]
 

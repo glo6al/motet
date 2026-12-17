@@ -54,6 +54,7 @@ RETAINED_STATE_UNAVAILABLE = ('Agent messaging cannot start here: its state fold
                               'records that this system cannot check safely yet.')
 RETAINED_STATE_FOREIGN = ('Agent messaging cannot start here: its state folder holds attachment records made by Motet '
                           'on another computer or in another folder, and they cannot be used here.')
+RETAINED_STATE_MISMATCH = 'Agent messaging cannot start: the records in its state folder do not match the files there.'
 RETAINED_STATE_BUSY = ('Agent messaging could not start: another program was using its attachment records. '
                        'Restart Motet to try again.')
 STATE_FOLDER_REFUSED = 'Messaging state directory must be private and owned by you.'
@@ -205,22 +206,17 @@ def codex_records_checkable():
 
 @contextmanager
 def foreign_records_refused():
-    """Windows: the attachment namespace fence's refusals that have their own words, shown as they are. Records
-    whose identities or nonce do not match this folder's files give RETAINED_STATE_FOREIGN: a Windows-made witness
-    records the identities of the files it was made with, which a start on the same files matches, so only records
-    copied from another computer or folder (or files replaced since) get it. Another holder keeping the fence's lock
-    past its short wait gives RETAINED_STATE_BUSY, which a later start can clear. Any other refusal (a record the
-    walk refused for its access list or a sharing violation, a malformed one, or a lost witness) passes on and gets
-    the storage reason. POSIX keeps its own refusal (the storage reason for all of them)."""
-    if not private_storage.WIN:
-        yield
-        return
+    """Show the namespace's identity mismatch or busy lock; other refusals keep the storage reason.
+
+    Windows retains its existing foreign-record wording. POSIX describes the mismatched files without
+    claiming they came from another computer. Neither message changes the namespace's decision.
+    """
     from attachments_native_namespace import NamespaceError
     try:
         yield
     except NamespaceError as error:
         if error.reason == 'foreign':
-            raise MessagingStorageUnavailable(RETAINED_STATE_FOREIGN) from None
+            raise MessagingStorageUnavailable(RETAINED_STATE_FOREIGN if private_storage.WIN else RETAINED_STATE_MISMATCH) from None
         if error.reason == 'busy':
             raise MessagingStorageUnavailable(RETAINED_STATE_BUSY) from None
         raise
