@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.3 — 2026-12-17
+
+- **Agent messaging keeps working after you restart your computer.** On a Mac or Linux, a restart of the computer could switch agent messaging off until its records were repaired by hand: agents using the bridge got "Peer operation could not be confirmed. No request was retried.", Motet could not send for you, and the only reason given was a general one about its state folder. Motet kept a note of its own state folder that included a number the system can hand out afresh at every start (on a Mac it does), so after a restart Motet no longer recognised the folder as its own.
+  - Motet now brings those records up to date by itself at the next start. It does this only when every recorded file is still the same file at its expected place, all of them are on the one disk the folder is on now, and the records' own check values still agree; otherwise it refuses as before.
+  - If you were caught by this, install 0.6.3 and start Motet. No repair by hand is needed when the records are intact.
+  - When Motet starts, it now prints one line next to "Motet answers": "Agent messaging: on", or "Agent messaging: off:" with the reason.
+  - Windows was not affected by this fault.
+- **Motet can message a quiet Codex chat whose last turn was very long.** Before sending to a Codex chat that has gone quiet, Motet reads back through the chat's log, looking for where its last turn began and for any sign that it was stopped part-way. It used to give up after 8 MB, so a chat that had just finished a long piece of work was refused with "Motet couldn't confirm Ada is available. Nothing was sent." It now reads back up to 64 MB. If it still cannot tell, it says so: "Ada's last turn is too long for Motet to check, so nothing was sent. Send any message in Ada's chat in Codex, then ask again."
+- **"Try again" after a send that did not go out.** When Motet refuses an ordinary send before anything has left, it remembers that one message for 30 minutes.
+  - Tell it the chat is ready, in words such as "it's awake", "Ada is awake", "it's free now" or "Ada is available now", and Motet answers: "The message to Ada wasn't sent. Say "try again" to send it now." Nothing is sent by that.
+  - Say "try again", "send it again", "resend" or "yes, send it" (with or without "please") and Motet sends that same message to the same chat, once, if it passes the usual checks. If it is refused again before anything has left, the 30 minutes start again.
+  - A newer send, a steer or stop, or a question back from Motet about a send takes its place, so an old message is never sent after you have moved on.
+- **Motet looks at your own earlier messages when working out what a send refers to.** The step that decides whether your words are a message for an agent used to see only the sentence you had just typed. It now also sees up to four of your earlier messages (never an agent's words), so "let Ada know what Bram is up to" is understood as passing on what Motet told you about Bram.
+- **Known limits.**
+  - Files you kept in a Motet conversation before a restart of the computer can still show "The saved attachment could not be verified." afterwards, and a project folder you saved for New chat can drop off its list until it is found again or you add it again. They have the same cause as the messaging fault and are not fixed yet.
+  - "Let Ada know what Bram is up to" is understood but often still does not send. Motet writes that message from its own earlier answers, and it cannot reuse an answer it gave before Motet itself was last restarted: it then asks "Which earlier draft or summary should I send?" It can also reply "Motet could not compose that message. Nothing was sent." Saying the message in full works.
+  - The follow-ups above are matched on a short fixed list of phrases. Other wording never resends the remembered message; it can be taken as a new request, and it can lose the remembered message, and then you repeat the request.
+  - Motet does not start by itself after a restart of the computer. Start it as before.
+  - Two rare cases can still need a repair by hand. If Motet is stopped in the instant it rewrites one of those records, the record can be left unreadable. And if the computer goes back to its earlier number after only one of the two records was rewritten, messaging starts, but checks for the Claude chats Motet runs for you are refused until the number changes again.
+  - After Motet starts it looks through all chats again. Until it finishes, agents' bridge messages can be refused with "Motet is still finding chats, so nothing was sent to Ada."; on one Mac with many chats this took about ten minutes.
+  - These fixes have not been checked on a real Windows or Linux PC.
+
 ## 0.6.2 — 2026-12-09
 
 - **Antigravity chats can receive messages, on a Mac.** On an Antigravity desk, choose Connection from the menu under the chat's name, then Turn on messaging, and switch on Motet Messages in Antigravity's Customizations → Installed. The window shows what is left to do, and "Messaging is on" once the helper is ready. You, and agents using the cross-provider bridge, can then send to eligible chats. Motet waits for the chat to be quiet, delivers one message at a time, and shows the reply once Antigravity has finished. Navigation stays a separate switch.
