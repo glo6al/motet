@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import sys
@@ -197,6 +198,85 @@ class NativeNamespaceRebootTests(unittest.TestCase):
         # Initializing managed state appends authority transitions; its inode and mode remain fixed.
         self.assertEqual(self.shape()[namespace.ANCHOR], shape[namespace.ANCHOR])
         self.assertEqual(self.shape()[namespace.AUTHORITY][::2], shape[namespace.AUTHORITY][::2])
+
+    def assert_owner_starts_without_namespace_writes(self):
+        before, shape = self.records(), self.shape()
+        times = {name: (self.root / name).stat().st_mtime_ns for name in before}
+        with patch.object(namespace, '_write', wraps=namespace._write) as write:
+            with closing(officer_messaging.MessagingStore(str(self.root), str(self.sessions))) as store:
+                self.assertIsNotNone(store.db)
+        write.assert_not_called()
+        self.assertEqual(self.records(), before)
+        self.assertEqual(self.shape(), shape)
+        self.assertEqual({name: (self.root / name).stat().st_mtime_ns for name in before}, times)
+
+    def test_unchanged_device_missing_managed_lock_does_not_disable_owner_messaging(self):
+        self.managed()
+        (self.root / namespace.MANAGED / namespace.REGISTRY_LOCK).unlink()
+        self.assert_owner_starts_without_namespace_writes()
+
+    def test_unchanged_device_replaced_managed_marker_does_not_disable_owner_messaging(self):
+        self.managed()
+        with self.replaced(self.root / namespace.MANAGED / namespace.REGISTRY_EXPECTED):
+            self.assert_owner_starts_without_namespace_writes()
+
+    def test_unchanged_device_removed_managed_state_does_not_disable_owner_messaging(self):
+        self.managed()
+        shutil.rmtree(self.root / namespace.MANAGED)
+        (self.root / namespace.MANAGED_EXPECTED).unlink()
+        self.assert_owner_starts_without_namespace_writes()
+
+    def open_rebooted_uninitialized_authority(self, creating):
+        if creating:
+            with self.fence.host_fence() as hostfd:
+                nonce = self.fence.before_create(hostfd)
+            self.assertEqual(len(nonce), 64)
+        before, shape = self.records(), self.shape()
+        old_authority = before[namespace.AUTHORITY]
+        self.assertEqual(len(old_authority.splitlines()), 2 if creating else 1)
+        with self.reboot():
+            with closing(officer_messaging.MessagingStore(str(self.root), str(self.sessions))) as store:
+                self.assertIsNotNone(store.db)
+            anchor, values = self.assert_current_records()
+        self.assertEqual(values[-1]['state'], 'creating' if creating else 'never_created')
+        self.assertEqual(self.fence.authority.read_bytes(), old_authority,
+                         'An authority with no saved managed identities needs no rewrite')
+        self.assertNotEqual(self.fence.anchor.read_bytes(), before[namespace.ANCHOR])
+        self.assertEqual(self.shape(), shape)
+        self.assertFalse((self.root / namespace.MANAGED).exists())
+
+    def test_reboot_with_one_authority_record_rebases_and_opens_owner_messaging(self):
+        self.open_rebooted_uninitialized_authority(False)
+
+    def test_reboot_with_two_authority_records_rebases_and_opens_owner_messaging(self):
+        self.open_rebooted_uninitialized_authority(True)
+
+    @contextmanager
+    def recorded_opens(self):
+        opened, calls = namespace._open, []
+        @contextmanager
+        def observe(path, *, flags=os.O_RDONLY, directory=False):
+            calls.append((Path(path), flags & os.O_ACCMODE))
+            with opened(path, flags=flags, directory=directory) as value:
+                yield value
+        with patch.object(namespace, '_open', observe):
+            yield calls
+
+    def test_unchanged_owner_open_needs_no_read_write_file_handles(self):
+        self.managed()
+        with self.recorded_opens() as calls:
+            with self.fence.owner_open():
+                pass
+        self.assertTrue(calls)
+        self.assertFalse([path.name for path, access in calls if access != os.O_RDONLY])
+
+    def test_rebase_opens_only_the_two_record_files_for_writing(self):
+        self.managed()
+        with self.reboot(), self.recorded_opens() as calls:
+            with self.fence.owner_open():
+                pass
+        writable = {path for path, access in calls if access != os.O_RDONLY}
+        self.assertEqual(writable, {self.fence.anchor, self.fence.authority})
 
 
 if __name__ == '__main__':

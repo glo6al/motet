@@ -9,7 +9,8 @@ through the held folder (``create``) and appended through an append-only handle 
 through a handle that can write (``FlushFileBuffers`` refuses a read-only one); and the host lock is the byte lock
 ``private_storage.try_lock`` takes. The folders above the state folder are resolved once (``anchored``), as the
 attachment store resolves them, and the owner database's name is compared ignoring case and slashes, then by
-identity.
+identity. On POSIX, saved boot device numbers are rebased under the host lock only after the inodes and owner
+values have been proved unchanged.
 """
 from contextlib import ExitStack, closing, contextmanager
 import json
@@ -381,8 +382,7 @@ class NativeNamespaceFence:
             return
         with ExitStack() as held:
             def opened(path, directory=False):
-                return held.enter_context(_open(path, flags=os.O_RDONLY if directory else os.O_RDWR,
-                                                directory=directory))
+                return held.enter_context(_open(path, directory=directory))
             rootfd, root = opened(self.root, True)
             anchorfd, anchor_id = opened(self.anchor)
             authorityfd, authority_id = opened(self.authority)
@@ -390,10 +390,12 @@ class NativeNamespaceFence:
             _require(len(values) == 1)
             record = values[0]
             self._anchor_value(record)
-            authority = _records(authorityfd)
-            self._authority_values(authority, record['owner'])
             dbfd, db_id = opened(self.owner)
             live = dict(root=root, host=_validate_fd(self.host, hostfd), authority=authority_id, db=db_id)
+            if all(record[key] == identity for key, identity in live.items()):
+                return
+            authority = _records(authorityfd)
+            self._authority_values(authority, record['owner'])
             pairs = [(record[key], identity) for key, identity in live.items()]
             handles = [(self.root, rootfd, True), (self.host, hostfd, False), (self.anchor, anchorfd, False),
                        (self.authority, authorityfd, False), (self.owner, dbfd, False)]
@@ -409,8 +411,6 @@ class NativeNamespaceFence:
                     managed[name] = identity
                     pairs.append((state['files'][name], identity))
                     handles.append((path, fd, name == MANAGED))
-            if all(saved == current for saved, current in pairs):
-                return
             _require(anchor_id[0] == root[0] and all(saved[1] == current[1] and current[0] == root[0]
                          for saved, current in pairs), 'foreign')
             candidate = dict(record, **live)
@@ -424,10 +424,11 @@ class NativeNamespaceFence:
                 _validate_fd(path, fd, directory=directory)
             def publish(path, fd, data):
                 _validate_fd(path, fd)
-                os.lseek(fd, 0, os.SEEK_SET)
-                _write(fd, data)
-                os.ftruncate(fd, len(data))
-                os.fsync(fd)
+                with _open(path, flags=os.O_RDWR) as (writer, identity):
+                    _require(identity == descriptor_identity(fd), 'foreign')
+                    _write(writer, data)
+                    os.ftruncate(writer, len(data))
+                    os.fsync(writer)
                 _sync_directory(self.root)
             if managed and state['files'] != managed:
                 state['files'] = managed
