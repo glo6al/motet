@@ -58,7 +58,7 @@ const replay=await owner('/ask',ask);assert.equal(replay.status,200);assert(!rep
 for(let n=0;n<5;n++)await api.tick();
 assert.equal(submissions.length,2,'same-ID HTTP retries must not submit again');
 const before=(await owner('/fixture/state',{})).value;
-assert.equal(before.model_calls,1,'same-ID relay retry must not reinterpret intent');
+assert.equal(before.model_calls,4,'fresh answering loops replay the same durable action decision');
 assert.deepEqual(before.stale_decisions,[askId],'real decide_ask must invalidate the previously current directory');
 assert.equal(before.bound_runtime,true);
 assert.equal(before.request_insertions.filter(id=>id===directId).length,1);
@@ -98,7 +98,7 @@ assert.equal(submissions.filter(id=>id===uncertainId).length,1);
 const uncertainReplay=await owner('/ask',uncertainAsk);assert(!uncertainReplay.value.error,JSON.stringify(uncertainReplay));
 for(let n=0;n<5;n++)await api.tick();
 const final=(await owner('/fixture/state',{})).value;
-assert.equal(final.model_calls,3,'lost-response replay must retain the original intent decision');
+assert.equal(final.model_calls,10,'each fresh answering loop ends after its one action result');
 assert.equal(final.request_insertions.filter(id=>id===uncertainId).length,1);
 assert.equal(submissions.length,3,'lost-response retry must not send twice');
 await owner('/claude-mod-revoke',{});

@@ -51,6 +51,35 @@ class LegacyTests(unittest.TestCase):
 
     def test_release_032_real_prompt_and_mcp_goldens_all_rosters(self):
         expected = json.loads((ROOT / 'tests/fixtures/legacy_prompt_032.json').read_text(encoding='utf-8'))
+        # Keep every frozen release byte except the explicitly retired routing
+        # paragraph and its replacement conversation/context instructions.
+        old_start = 'Explicit requests to ask an agent are handled separately before this log-reading conversation.'
+        old_end = 'You cannot approve anything or change project work.'
+        old_context = ("unavailable historical station is not the current subject. Never infer action authority or a messaging target from\n"
+                       "selection or historical labels. An instruction to 'ask it' still needs an explicit named recipient.")
+        new_context = ("unavailable historical station is not the current subject. Selection and historical labels do not grant action\n"
+                       "authority. Understand recipient references from the current request and the retained conversation; ask when ambiguous.")
+        def overlay(value):
+            if isinstance(value, str):
+                if old_start not in value:
+                    return value
+                start = value.index(old_start)
+                end = value.index(old_end, start) + len(old_end)
+                value = value.replace(value[start:end], 'Messaging follows the conversation rules below.')
+                value = value.replace('\nTrusted local calendar metadata:', prompt.CONVERSATION_SYSTEM + '\nTrusted local calendar metadata:')
+                value = value.replace('\nThe following JSON envelope', prompt.CONVERSATION_SYSTEM + '\nThe following JSON envelope') if 'Trusted local calendar metadata:' not in value else value
+                return value.replace(old_context, new_context)
+            if isinstance(value, dict):
+                return {key: overlay(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [overlay(item) for item in value]
+            return value
+        # The developer argument is escaped TOML; overlay the decoded original
+        # prompt before re-encoding so its original escaping remains exact.
+        for mode, golden in expected.items():
+            raw = golden['developer_arg'][len('developer_instructions='):]
+            golden['developer_arg'] = 'developer_instructions=' + engines.toml_string(overlay(json.loads(raw)))
+            expected[mode] = overlay(golden)
         for mode in ('packaged', 'partial', 'zero', 'fallback'):
             if mode == 'partial':
                 for name in list(instructions._SKILL_FILES)[1:]: (self.root / 'skills' / (name + '.md')).unlink()

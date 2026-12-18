@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.4 — Unreleased
+
+- Motet keeps the conversation so you can say "tell him" or "send that", allows at most one action per message, and shows who it sent to and the text.
+
 ## 0.6.3 — 2026-12-17
 
 - **Agent messaging keeps working after you restart your computer.** On a Mac or Linux, a restart of the computer could switch agent messaging off until its records were repaired by hand: agents using the bridge got "Peer operation could not be confirmed. No request was retried.", Motet could not send for you, and the only reason given was a general one about its state folder. Motet kept a note of its own state folder that included a number the system can hand out afresh at every start (on a Mac it does), so after a restart Motet no longer recognised the folder as its own.

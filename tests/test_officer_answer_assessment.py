@@ -98,9 +98,11 @@ class AnswerAssessmentTests(unittest.TestCase):
         f.add('Earlier removed material.', chat='x:demo-ada', name='Ada')
         f.add('Fresh surviving report.', chat='x:demo-bram', name='Bram')
         f.settle_archive()
+        # Capture the new conversation only after the erasure; erasing during
+        # a model call correctly invalidates that call's retained context.
+        f.history.delete(chat_id='x:demo-ada')
         def model(body):
             if len(f.calls) == 1:
-                f.history.delete(chat_id='x:demo-ada')
                 return message([tool('evidence_query', f.query())])
             return message([f.finish(f.supplied(body)[0], include_quantity=False)])
         result = f.execute(model)
@@ -275,18 +277,20 @@ class AnswerAssessmentTests(unittest.TestCase):
         text = 'The earlier retained population contained one record.'
         receipt = sign_receipt(text, dict(refs=[], fingerprints={}, archive_used=True,
                                           fallback_refs=['deck:' + f.history.search()['events'][0]['id']]), session.generation(), server.BOOT)
-        original_replay = server.officer_replay
-        def erase_after_replay(turns, evidence):
-            out = original_replay(turns, evidence)
-            self.assertIn(text, str(out))
-            f.history.delete(all=True)
-            return out
         turns = [dict(role='user', content='Earlier question'), dict(role='assistant', content=text, receipt=receipt), dict(role='user', content='Follow up')]
-        with patch.object(server, 'officer_replay', side_effect=erase_after_replay):
-            result = f.execute(lambda body: self.fail('Deleted replay input must not reach a paid call'), turns=turns)
-        self.assertEqual(len(f.calls), 0)
-        self.assertEqual(result['verification'], 'filtered')
-        self.assertNotIn(text, result['text'])
+        replayed, _ = server.officer_replay(turns, session)
+        self.assertIn(text, str(replayed))
+        self.assertEqual(session._officer_archive_dependencies,
+                         [receipt['payload']['generation']])
+        self.assertEqual(session._officer_replay_fallback,
+                         receipt['payload']['evidence']['fallback_refs'])
+        f.history.delete(all=True)
+        assessment = server.officer_receipt_assessment(receipt, text)
+        self.assertEqual(assessment['status'], 'filtered')
+        replayed, _ = server.officer_replay(turns, server.officer_evidence_session())
+        self.assertEqual([turn['role'] for turn in replayed], ['user', 'user'])
+        self.assertNotIn(text, str(replayed))
+        self.assertEqual(f.calls, [])
 
 
 if __name__ == '__main__':

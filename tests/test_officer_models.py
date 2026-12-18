@@ -320,7 +320,7 @@ class OfficerModelTests(unittest.TestCase):
         self.assertEqual([b['model'] for b in calls], ['claude-fixture-a', 'claude-fixture-a'])
         with self.assertRaises(ValueError): server.officer_model_snapshot()
 
-    def test_one_snapshot_pins_dispatcher_and_all_tool_rounds(self):
+    def test_one_snapshot_pins_all_answer_tool_rounds(self):
         self.cache()
         server.MESSAGING = None
         calls = []
@@ -329,16 +329,14 @@ class OfficerModelTests(unittest.TestCase):
             calls.append(copy.deepcopy(body))
             if len(calls) == 1:
                 self.assertEqual(server.select_officer_model('claude-fixture-b')[0], 200)
-                return {'content': [], 'stop_reason': 'end_turn'}, ''
-            if len(calls) == 2:
                 return {'content': [opaque_thinking, {'type': 'tool_use', 'id': 'read', 'name': 'list_agents', 'input': {}}], 'stop_reason': 'tool_use'}, ''
             self.assertEqual(body['messages'][-2]['content'][0], opaque_thinking)
             return {'content': [{'type': 'text', 'text': json.dumps(dict(text='Recorded answer.', references=[], assertions=[]))}], 'stop_reason': 'end_turn'}, ''
         result = server.officer_ask([{'role': 'user', 'content': 'What happened?'}], call=call, request_id=str(uuid.uuid4()), context={'scope': 'room'})
         self.assertEqual(result['text'], 'Recorded answer.')
-        self.assertEqual([b['model'] for b in calls], ['claude-fixture-a'] * 3)
+        self.assertEqual([b['model'] for b in calls], ['claude-fixture-a'] * 2)
         # Exact settings per round: effort only, until a recorded read makes the last round ask for the checked form.
-        self.assertEqual([b['output_config'] for b in calls[:-1]], [{'effort': 'low'}] * 2)
+        self.assertEqual([b['output_config'] for b in calls[:-1]], [{'effort': 'low'}])
         self.assertEqual(calls[-1]['output_config'], {'effort': 'low', 'format': {'type': 'json_schema', 'schema': server.ANSWER_SCHEMA}})
         following = []
         server.officer_ask([{'role': 'user', 'content': 'Next question'}], call=lambda body, **kwargs: (following.append(body) or {'content': [{'type': 'text', 'text': 'Next.'}], 'stop_reason': 'end_turn'}, ''), context={'scope': 'room'})
@@ -351,7 +349,7 @@ class ModelGuardMutationTests(unittest.TestCase):
         cases = [
             ('officer_catalog', "query['after_id'] = cursor", "query['wrong_cursor'] = cursor", 'test_paginated_catalog_complete_cache_and_key_binding'),
             ('officer_request_options', 'if snapshot[1] else {}', 'if True else {}', 'test_capabilities_are_positive_and_null_or_old_metadata_omits_effort'),
-            ('_officer_exchange_live', 'officer_request_options(model_snapshot)', 'officer_request_options(officer_model_snapshot())', 'test_one_snapshot_pins_dispatcher_and_all_tool_rounds'),
+            ('_officer_exchange_live', 'body = {**api_options,', 'body = {**officer_request_options(officer_model_snapshot()),', 'test_one_snapshot_pins_all_answer_tool_rounds'),
         ]
         for attribute, before, after, method in cases:
             original = getattr(server, attribute)
@@ -362,7 +360,8 @@ class ModelGuardMutationTests(unittest.TestCase):
                 result = unittest.TestResult()
                 if attribute == '_officer_exchange_live':
                     # Mutate the implementation while retaining the public
-                    # capture wrapper on the real officer_ask call path.
+                    # capture wrapper on the real officer_ask call path. Re-read
+                    # the selection per request body, bypassing its pinned options.
                     with patch.object(server, 'officer_exchange', wraps=server.officer_exchange) as wrapper:
                         OfficerModelTests(method).run(result)
                     self.assertGreater(wrapper.call_count, 0)

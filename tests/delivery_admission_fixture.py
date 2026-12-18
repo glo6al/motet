@@ -190,10 +190,12 @@ class DeliveryFixture:
     def model(self, body, **kwargs):
         self.model_calls += 1
         text = body['messages'][-1]['content']
+        if isinstance(text, list) and any(item.get('type') == 'tool_result' for item in text):
+            return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'The server receipt is recorded.'}]}, ''
         if 'Atlas' not in text:
             raise AssertionError('Fixture model only handles explicit fictional Atlas requests.')
         question = text.partition(':')[2].strip() or 'Report fictional progress.'
-        return {'content': [{'type': 'tool_use', 'name': 'relay_question',
+        return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'fictional-relay', 'name': 'relay_question',
                              'input': {'agent': 'Atlas', 'question': question}}]}, ''
 
     def state(self):

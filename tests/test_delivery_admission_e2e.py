@@ -23,7 +23,7 @@ class DeliveryAdmissionE2E(unittest.TestCase):
             self.assertEqual(len(set(result['native_submissions'])), 3)
             self.assertEqual(sorted(result['native_submissions']), sorted(result['request_insertions']))
             self.assertEqual(len(result['stale_decisions']), 3)
-            self.assertEqual(result['model_calls'], 3)
+            self.assertEqual(result['model_calls'], 10)
             self.assertTrue(all(row['agent'] == AGENT and row['state'] == 'answered'
                                 and row['reply'] == 'Fictional Atlas reply.' for row in result['answered']))
             self.assertEqual(fixture.store.db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 3)
