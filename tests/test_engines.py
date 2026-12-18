@@ -1556,6 +1556,65 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn('Unverified private evidence.', str(out))
         self.assertEqual(out['answer']['actions'], [])
 
+    def test_manual_http_resume_records_only_its_final_published_fallback(self):
+        first = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance')))
+        draft, fallback = 'UNPUBLISHED_RESUME_DRAFT', 'The fictional resumed answer could not be published.'
+
+        def resume(*args, **kwargs):
+            self.assertIn('No action receipt exists for this turn.', args[4])
+            self.assertTrue({t['name'] for t in args[7]}.isdisjoint(
+                {'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
+            self.assertIn('error', args[8]('relay_question', {'agent': 'Atlas', 'question': 'Must not send.'}))
+            return {'result': draft}
+
+        with patch.object(engines, 'run_claude', side_effect=resume) as run, \
+                patch.object(server, 'officer_publish_answer', return_value=dict(text=fallback, actions=[], cites=[])):
+            code, response = self.engine_handler('/officer/engines/retry', {'source': 'claude'}).engines_http('POST')
+        self.assertEqual(code, 200)
+        answer = response['answer']
+        self.assertEqual(answer['request_id'], first['request_id'])
+        self.assertEqual(answer['text'], fallback)
+        self.assertNotIn('_history_publication', answer)
+        self.assertNotIn('messages', answer); self.assertNotIn('controls', answer)
+        entries = self.f.history.officer_conversation({'scope': 'room'})['entries']
+        [recorded] = [entry for entry in entries if entry['request_id'] == first['request_id']]
+        self.assertEqual(recorded['answer'], fallback)
+        self.assertEqual(recorded['actions'], [])
+        self.assertNotIn(draft, json.dumps(entries))
+        run.assert_called_once()
+
+    def test_automatic_http_delivery_records_the_last_no_receipt_fallback(self):
+        first = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 900)))
+        draft = 'UNPUBLISHED_AUTOMATIC_RESUME_DRAFT'
+
+        def resume(*args, **kwargs):
+            self.assertIn('No action receipt exists for this turn.', args[4])
+            self.assertTrue({t['name'] for t in args[7]}.isdisjoint(
+                {'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
+            self.assertIn('error', args[8]('relay_question', {'agent': 'Atlas', 'question': 'Must not send.'}))
+            return {'result': draft}
+
+        with patch.object(engines, 'run_claude', side_effect=resume) as run:
+            server.engine_allowance_tick()
+        before_delivery = self.f.history.officer_conversation({'scope': 'room'})['entries']
+        self.assertNotIn(draft, json.dumps(before_delivery))
+        with patch.object(server, 'officer_publish_answer', return_value=dict(text='INTERMEDIATE_FALLBACK', actions=[], cites=[])):
+            code, response = self.read_engines()
+        self.assertEqual(code, 200)
+        answer = response['answer']
+        self.assertEqual(answer['request_id'], first['request_id'])
+        self.assertEqual(answer['text'], 'The held answer could not be verified. Ask again.')
+        self.assertNotIn('_history_publication', answer)
+        self.assertNotIn('messages', answer); self.assertNotIn('controls', answer)
+        entries = self.f.history.officer_conversation({'scope': 'room'})['entries']
+        [recorded] = [entry for entry in entries if entry['request_id'] == first['request_id']]
+        self.assertEqual(recorded['answer'], answer['text'])
+        self.assertEqual(recorded['actions'], [])
+        self.assertNotIn(draft, json.dumps(entries))
+        self.assertNotIn('INTERMEDIATE_FALLBACK', json.dumps(entries))
+        self.assertNotIn('answer', self.read_engines()[1])
+        run.assert_called_once()
+
     def test_obsolete_background_answer_is_discarded(self):
         self.manager.completed_answer = (self.manager.generation - 1, dict(text='Obsolete answer.'))
         self.assertNotIn('answer', self.read_engines()[1])

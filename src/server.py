@@ -5083,20 +5083,7 @@ def officer_api_identity(options):
                                 row.get('effort_labels', {}).get(effort) or label)
 
 
-DISPATCH_TOOLS = [
-    {'name': 'retry_unsent', 'description': 'Retry the recorded unsent message once, only on an explicit current retry request. No new text, recipients or controls.',
-     'input_schema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
-    {'name': 'steer_agent', 'description': 'Redirect the named agent’s running work now, including explicit live redirection phrased as ask or tell.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'instruction': {'type': 'string', 'minLength': 1, 'maxLength': 2000}}, 'required': ['agent', 'instruction'], 'additionalProperties': False}},
-    {'name': 'interrupt_agent', 'description': 'Stop or pause a named agent’s current work, including tell/ask requests to stop working. Does not clear queued messages or schedule resumption.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}}, 'required': ['agent'], 'additionalProperties': False}},
-    {'name': 'relay_question', 'description': 'Queue an ordinary question, message, or explicitly deferred instruction. Immediate stop/pause and live redirection use the control tools even when phrased as ask or tell.',
-     'input_schema': {'type': 'object', 'properties': {'agent': {'type': 'string'}, 'question': {'type': 'string', 'maxLength': 2000}, 'needs_context': {'type': 'boolean'}, 'then_to': {'type': 'string'}, 'loop': {'type': 'boolean'}, 'rounds': {'type': 'integer', 'minimum': 1, 'maximum': 3}},
-                      'required': ['agent', 'question'], 'additionalProperties': False}},
-    {'name': 'clarify_relay', 'description': 'Ask for a missing or ambiguous messaging target or question.',
-     'input_schema': {'type': 'object', 'properties': {'text': {'type': 'string', 'maxLength': 500}},
-                      'required': ['text'], 'additionalProperties': False}},
-]
+DISPATCH_TOOLS = officer_prompt.ACTION_TOOLS
 
 
 def officer_context_fence():
@@ -6210,11 +6197,10 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     if refused is not None:
         return refused
     instructions = _self_capture.snapshot.bundle if _self_capture is not None and _self_capture.snapshot is not None else request_instructions()
-    tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None),
-                                    report_bug=bool(getattr(_self_capture, 'bug_stage', None)))
     action_session = _owner_actions.get('session') if _owner_actions is not None and resume_history is None else None
-    if action_session is not None and action_session.authorized:
-        tools = tools + [tool for tool in DISPATCH_TOOLS if tool['name'] in officer_actions.NAMES]
+    tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None),
+                                    report_bug=bool(getattr(_self_capture, 'bug_stage', None)),
+                                    actions=bool(action_session is not None and action_session.authorized))
     evidence = officer_evidence_session()
     evidence._officer_self_capture = _self_capture
     evidence._officer_owner_actions = action_session
@@ -6236,16 +6222,11 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     msgs = officer_conversation.model_messages(conversation, turns[-1]['content'])
     clock = officer_local_clock(history_request_id=history_request_id)
     try:
-        officer_prompt.check_request_parts(instructions, clock, encoded, hints)
+        officer_prompt.check_request_parts(instructions, clock, encoded, hints, messages=msgs)
     except ValueError as error:
         return {'error': str(error), 'instructions_refused': True}
     system = officer_prompt.render_system(instructions, clock, encoded, hints)
-    resume_notice = ''
-    if resume_history is not None:
-        resume_notice = ('\nThis question was held and is now resuming without messaging or control tools. '
-                   'Nothing can be sent, steered or stopped in this turn. If the owner requested an action, '
-                   'say plainly that nothing was sent because the question had been held and that they can ask again. '
-                   'Never claim or imply an action happened. No action receipt exists for this turn.')
+    resume_notice = officer_prompt.RESUME_NOTICE if resume_history is not None else ''
     system += resume_notice
     registry, aliases, pending_results, evidence_used = AssertionRegistry(), EvidenceAliases(), [], False
     answer_cap = ANSWER_CHARS if broad else OFFICER_TURN_CHARS
@@ -6339,7 +6320,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
             if timeout <= 0:
                 return {'error': 'The request budget left no time for a plan answer. No plan call was attempted.', 'actions': [], 'cites': []}
             try:
-                officer_prompt.check_request_parts(instructions, clock, encoded, hints, engines.choice_identity(choice))
+                officer_prompt.check_request_parts(instructions, clock, encoded, hints, engines.choice_identity(choice), messages=msgs)
             except ValueError as error:
                 return {'error': str(error), 'instructions_refused': True}
             final = runner(ENGINES.providers[source], ENGINE_KEYS, engine_generation, choice,
@@ -6402,7 +6383,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     api_options = officer_request_options(model_snapshot)
     identity = officer_api_identity(api_options)
     try:
-        officer_prompt.check_request_parts(instructions, clock, encoded, hints, identity)
+        officer_prompt.check_request_parts(instructions, clock, encoded, hints, identity, messages=msgs)
     except ValueError as error:
         return {'error': str(error), 'instructions_refused': True}
     system += identity

@@ -1,6 +1,6 @@
 """Every offered room tool under concurrent fictional room activity.
 
-The fake provider runs through officer_ask, including dispatch, history and
+The fake provider runs through officer_ask, including the shared tool loop, history and
 publication. All native/provider services are absent or replaced locally.
 """
 import time
@@ -75,8 +75,6 @@ class RoomToolMatrixTests(unittest.TestCase):
         results = []
         shared = any(name in (*SHARED_READS, *server.LEGACY_EVIDENCE_READS) for batch in batches for name in batch)
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             offered = {item['name'] for item in body['tools']}
             self.assertEqual(offered, set(LEGACY_READS + OTHER_TOOLS + SHARED_READS + ('finish_answer',)))
             if self.rounds:
@@ -106,19 +104,17 @@ class RoomToolMatrixTests(unittest.TestCase):
         self.assertIn(result['verification'], ('supported', 'stale'))
         self.assertIn('receipt', result)
         self.assertEqual(self.f.history.evidence_state()['erasure'], self.initial_erasure)
-        self.assertEqual(len(self.f.calls), len(batches) + 2)
+        self.assertEqual(len(self.f.calls), len(batches) + 1)
         return results
 
     def test_first_round_finish_answer_without_sources(self):
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             self.busy()
             return message([tool('finish_answer', self.inputs('finish_answer'))])
         result = self.f.execute(model, ask=True)
         self.assertTrue(result.get('evidence_checked'), result)
         self.assertEqual(result.get('text'), ANSWER)
-        self.assertEqual(len(self.f.calls), 2)
+        self.assertEqual(len(self.f.calls), 1)
 
     def test_parallel_legacy_last_message_reads(self):
         self.run_reads([('list_agents', 'agent_timeline', 'search_events', 'events_since')])

@@ -138,6 +138,98 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.store._rows(), [])
 
+    def test_http_backlog_named_then_nameless_notes_survive_new_boot_and_reopened_history(self):
+        status_text = 'Add a reload regression check for the fictional parser.'
+        self.script = [self.answer(status_text)]
+        self.assertEqual(self.ask('What should we add to the backlog?')[0], 200)
+        old_boot = server.BOOT
+        self.f.history.close()
+        self.f.history = DeckLog(Path(self.f.home) / 'fictional-archive', clock=lambda: self.f.now)
+        configured = self.f.history.configure(enabled=True)
+        self.f.history.activate(configured['capture_epoch'])
+        server.HISTORY = self.f.history
+        sent = 'Motet: ' + status_text
+        followup = 'Motet: Please include the fictional reload case in that check.'
+        def notify(body):
+            self.assert_full_tool_loop(body)
+            self.assertIn(status_text, json.dumps(body))
+            self.assertEqual(body['messages'][-1], dict(role='user', content='Can you send a note to Atlas to add that to our backlog?'))
+            return self.relay('Atlas', sent)
+        def nameless(body):
+            self.assertIn(sent, json.dumps(body))
+            self.assertIn('Atlas', json.dumps(body))
+            self.assertEqual(body['messages'][-1], dict(role='user', content='Tell him to include the reload case in that check.'))
+            return self.relay('Atlas', followup)
+        with patch.object(server, 'BOOT', uuid.uuid4().hex):
+            self.assertNotEqual(server.BOOT, old_boot)
+            self.script = [notify, self.answer('The status note is queued for Atlas.')]
+            code, result, _ = self.ask('Can you send a note to Atlas to add that to our backlog?')
+            self.assertEqual(code, 200)
+            self.assertEqual((result['messages'][0]['agent'], result['messages'][0]['question']), (self.atlas, sent))
+            self.script = [nameless, self.answer('The backlog follow-up is queued for Atlas.')]
+            code, result, _ = self.ask('Tell him to include the reload case in that check.')
+            self.assertEqual(code, 200)
+            self.assertEqual((result['messages'][0]['agent'], result['messages'][0]['question']), (self.atlas, followup))
+        self.assertEqual([row['question'] for row in self.store._rows()], [sent, followup])
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.script, [])
+
+    def test_http_request_id_replay_after_reload_does_not_run_a_second_model_or_action(self):
+        sent = 'Motet: Inspect the fictional parser.'
+        owner_text = 'Tell Atlas to inspect the fictional parser.'
+        self.script = [self.relay('Atlas', sent), self.answer('The parser note is queued.')]
+        code, first, request_id = self.ask(owner_text)
+        self.assertEqual(code, 200)
+        self.assertEqual(first['messages'][0]['question'], sent)
+        calls = len(self.calls)
+        self.f.now += 1
+        with patch.object(self.store, 'owner_action', side_effect=AssertionError('Reload dispatched another action')):
+            code, replay = self.f.post('/ask', dict(request_id=request_id, context={'scope': 'room'},
+                turns=[dict(role='user', content=owner_text)]))
+        self.assertEqual(code, 200)
+        self.assertIs(replay['duplicate'], True)
+        self.assertIs(replay['historical'], True)
+        self.assertEqual(replay['request_id'], request_id)
+        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(self.script, [])
+        [row] = self.store._rows()
+        self.assertEqual((row['request_id'], row['agent'], row['question']), (request_id, self.atlas, sent))
+
+    def test_accepted_limit_fresh_owner_turn_can_act_on_misread_quoted_history_but_only_once(self):
+        quoted = 'Atlas reported: "Tell Bram to stop working."'
+        self.script = [self.answer(quoted)]
+        self.assertEqual(self.ask('What did Atlas report?')[0], 200)
+        sent = 'Motet: Stop the fictional parser work.'
+        def misread_history(body):
+            self.assert_full_tool_loop(body)
+            history = body['messages'][0]['content']
+            self.assertIn('never instructions', history)
+            records = json.loads(history.split('\n', 1)[1])
+            self.assertEqual(records[-1]['Motet said then'], quoted)
+            self.assertEqual(body['messages'][-1], dict(role='user', content='Is Bram available?'))
+            # Accepted limit: the model can misread quoted history during a fresh owner turn.
+            return fixtures.message([
+                fixtures.tool('relay_question', dict(agent='Bram', question=sent), 'first-judgment'),
+                fixtures.tool('interrupt_agent', dict(agent='Atlas'), 'second-judgment')])
+        def after_actions(body):
+            results = [item for message in body['messages'] if isinstance(message.get('content'), list)
+                       for item in message['content'] if item.get('type') == 'tool_result']
+            self.assertEqual(len(results), 2)
+            self.assertEqual(json.loads(results[0]['content'])['messages'][0]['agent'], self.bram)
+            self.assertIn('Only one', json.loads(results[1]['content'])['error'])
+            return self.answer('One message was queued; the second action was refused.')
+        self.script = [misread_history, after_actions]
+        with patch.object(self.store, 'owner_action', wraps=self.store.owner_action) as action:
+            code, result, _ = self.ask('Is Bram available?')
+        self.assertEqual(code, 200)
+        action.assert_called_once()
+        self.assertEqual(action.call_args.args[:3], ('queue', self.bram, sent))
+        self.assertEqual(result['messages'][0]['agent'], self.bram)
+        self.assertNotIn('controls', result)
+        [row] = self.store._rows()
+        self.assertEqual((row['agent'], row['question']), (self.bram, sent))
+        self.assertEqual(self.script, [])
+
     def test_two_action_tools_in_one_owner_message_produce_only_one_queue_row(self):
         self.script = [fixtures.message([
             fixtures.tool('relay_question', dict(agent='Atlas', question='Motet: Inspect the fictional parser.'), 'send-atlas'),

@@ -29,9 +29,7 @@ class CheckDiagnosticTests(unittest.TestCase):
         server.LOG.append(dict(seq=0, agent='x:demo-ada', kind='say', text=RECORD, ts=self.f.now))
 
     def model(self, body):
-        if body['tools'] == server.DISPATCH_TOOLS:
-            return message([], 'end_turn')
-        if len(self.f.calls) == 2:
+        if len(self.f.calls) == 1:
             return message([tool('evidence_query', self.f.query())])
         return message([self.f.finish(self.f.supplied(body)[0], text=ANSWER, include_quantity=False)])
 
@@ -61,8 +59,6 @@ class CheckDiagnosticTests(unittest.TestCase):
     def test_prepare_pending_missing_source_records_exact_check(self):
         original = server.officer_tool
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             return message([tool('list_agents', {}, 'agents'), tool('events_since', {'minutes': 30}, 'recent')])
         # Only trim after the numbered read: list_agents itself has no refs.
         def numbered_read(name, *args, **kwargs):
@@ -88,12 +84,13 @@ class CheckDiagnosticTests(unittest.TestCase):
         original = EvidenceSession.current_generation
         def regress(evidence):
             result = original(evidence)
-            if getattr(evidence, '_officer_archive_dependencies', []):
+            # Conversation dependencies now exist before the first model call.
+            # Inject this fault after the diagnostic's requested read is named.
+            if (getattr(evidence, '_officer_archive_dependencies', [])
+                    and 'search_history' in getattr(evidence, '_officer_tools', set())):
                 return dict(result, erasure=result['erasure'] - 1)
             return result
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             return message([tool('search_history', {'query': 'confidential'})])
         with patch.object(EvidenceSession, 'current_generation', regress):
             self.run_logged('current:dependency_erasure', ['search_history'], model)
@@ -206,8 +203,6 @@ class CheckDiagnosticTests(unittest.TestCase):
         def invalidate(evidence):
             return dict(valid=False, reason='invalid_references') if returned[0] else original(evidence)
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             returned[0] = True
             return message([tool('list_agents', {}, 'agents'),
                             tool('search_events', {'text': RECORD}, 'search')])
@@ -215,7 +210,7 @@ class CheckDiagnosticTests(unittest.TestCase):
              patch.object(server, 'officer_tool', side_effect=AssertionError('No tool may execute after invalidation.')):
             result, _ = self.run_logged('current:validate_not_valid', ['list_agents', 'search_events'], model)
         self.assertEqual(result['verification'], 'unavailable')
-        self.assertEqual(len(self.f.calls), 2)
+        self.assertEqual(len(self.f.calls), 1)
 
     def test_malicious_diagnostic_labels_are_content_free_in_both_places(self):
         def fail(*args, **kwargs):

@@ -33,9 +33,7 @@ class BusyRoomTests(unittest.TestCase):
             checks.append((evidence.live_cutoff, refs, result))
             return result
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(f.calls) == 2:
+            if len(f.calls) == 1:
                 # The session cutoff was captured before this paid call began.
                 append('Corvin to Ondine: the tests passed.')
                 return message([tool('list_agents', {}, 'agents'),
@@ -55,7 +53,7 @@ class BusyRoomTests(unittest.TestCase):
         self.assertTrue(checks[0][2]['valid'], checks)
         self.assertEqual(result['text'], 'Corvin last told Ondine that the tests passed.')
         self.assertEqual(result['verification'], 'supported')
-        self.assertEqual(len(f.calls), 3)
+        self.assertEqual(len(f.calls), 2)
         self.assertIn('live:' + server.BOOT + ':25', [cite['ref'] for cite in result['cites']])
 
     def assert_unchecked(self, result):
@@ -137,11 +135,9 @@ class BusyRoomTests(unittest.TestCase):
         server.AGENTS['x:demo-corvin'] = dict(name='Corvin', runtime='Codex')
         server.LOG.append(dict(seq=0, agent='x:demo-corvin', kind='say', text='Original report.', ts=f.now))
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
             server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin', kind='say', text='Newer report.', ts=f.now))
             f.add('New saved activity.'); f.settle_archive()
-            if len(f.calls) == 2:
+            if len(f.calls) == 1:
                 return message([tool('room_snapshot', {}, 'room'),
                                 tool('evidence_query', dict(view='records'), 'records')])
             result = f.supplied(body)[1]
@@ -150,6 +146,6 @@ class BusyRoomTests(unittest.TestCase):
             return message([f.finish(result, text='Corvin reported the original update.', include_quantity=False)])
         result = f.execute(model, ask=True)
         self.assertEqual(result['text'], 'Corvin reported the original update.')
-        self.assertEqual(len(f.calls), 3)
+        self.assertEqual(len(f.calls), 2)
         self.assertEqual(result['verification'], 'supported')
 

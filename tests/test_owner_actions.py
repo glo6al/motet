@@ -29,7 +29,8 @@ class OwnerActionsTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         legacy_host = patch.multiple(server, HOME=str(self.base), CLAUDE_MANAGED=None,
-                                     CLAUDE_MANAGED_ENABLED=False, CLAUDE_MANAGED_FAILED=False)
+                                     CLAUDE_MANAGED_ENABLED=False, CLAUDE_MANAGED_FAILED=False,
+                                     HISTORY=None, ENGINE_CHOICE=None, OFFICER_USAGE=None)
         legacy_host.start()
         self.addCleanup(legacy_host.stop)
         self.sessions = self.base / 'sessions'; self.sessions.mkdir()
@@ -43,6 +44,9 @@ class OwnerActionsTests(unittest.TestCase):
         self.store.available = True
         self.previous = server.MESSAGING, server.KEY, server.PORT, dict(server.AGENTS), list(server.OFFICER_ASKS)
         self.officer_key = server.OFFICER_KEY
+        self.scripted, self.model_steps = {}, {}
+        self.ask_defaults = server.officer_ask.__defaults__
+        server.officer_ask.__defaults__ = (self.model,) + self.ask_defaults[1:]
         server.OFFICER_KEY = 'fixture-enabled'
         server.MESSAGING, server.KEY = self.store, 'fixture-owner-key'
         server.AGENTS.clear(); server.AGENTS.update({self.aid:{'runtime':'Codex','name':'Atlas'}, self.cid:{'runtime':'Claude','name':'Mira'}})
@@ -54,11 +58,14 @@ class OwnerActionsTests(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
         server.OFFICER_KEY = self.officer_key
+        server.officer_ask.__defaults__ = self.ask_defaults
         server.MESSAGING, server.KEY, server.PORT = self.previous[:3]
         server.AGENTS.clear(); server.AGENTS.update(self.previous[3]); server.OFFICER_ASKS[:] = self.previous[4]
         self.store.close(); self.tmp.cleanup()
 
     def request(self, method, path, body=None, **headers):
+        if path == '/ask' and body is not None:
+            self.model_steps[body['turns'][-1]['content']] = 0
         h = {'X-Live-Room-Key':server.KEY}; h.update(headers)
         c = http.client.HTTPConnection('127.0.0.1',server.PORT,timeout=3)
         c.request(method,path,body=json.dumps(body) if body is not None else None,headers=h)
@@ -71,9 +78,26 @@ class OwnerActionsTests(unittest.TestCase):
         return dict(agent=agent or self.aid,question='Report progress',request_id=str(uuid.uuid4()))
 
     def freeze(self, decision):
-        rid = str(uuid.uuid4()); text = 'Explicit owner fixture request'
-        self.store.claim_ask(rid,text); self.store.decide_ask(rid,decision)
+        rid = str(uuid.uuid4()); text = 'Explicit owner fixture request ' + rid
+        if decision['kind'] == 'relay':
+            tool, arguments = 'relay_question', dict(agent=decision['agent'], question=decision['question'])
+        else:
+            tool = 'steer_agent' if decision['action'] == 'steer' else 'interrupt_agent'
+            arguments = dict(agent=decision['agent'])
+            if tool == 'steer_agent':
+                arguments['instruction'] = decision['instruction']
+        self.scripted[text] = dict(type='tool_use', id='fixture-' + rid, name=tool, input=arguments)
         return {'turns':[{'role':'user','content':text}], 'request_id':rid}
+
+    def model(self, body, **kwargs):
+        text = next((item['content'] for item in body['messages']
+                     if item['role'] == 'user' and isinstance(item['content'], str)
+                     and item['content'] in self.scripted), None)
+        self.assertIsNotNone(text, 'Every full-loop request needs an explicit fictional tool script')
+        step = self.model_steps.get(text, 0); self.model_steps[text] = step + 1
+        self.assertLess(step, 2, 'No extra model step may contact a real provider')
+        return (dict(stop_reason='tool_use', content=[self.scripted[text]]) if step == 0 else
+                dict(stop_reason='end_turn', content=[dict(type='text', text='The owner action and status are shown.')])), ''
 
     def test_capability_auth_bounds_schema_and_no_native_reads(self):
         path = '/agent-capabilities?agent='+self.aid
@@ -124,7 +148,6 @@ class OwnerActionsTests(unittest.TestCase):
 
     def test_direct_and_officer_claude_fail_before_discover_or_request_write(self):
         body = self.freeze({'kind':'relay','agent':self.cid,'question':'Report progress'})
-        before = self.store.db.total_changes
         with patch.object(messaging.claude_channel,'discover',side_effect=AssertionError('discovery')), patch.object(self.store,'_save',side_effect=AssertionError('request write')):
             status,out,_ = self.request('POST','/agent-message',self.payload(self.cid))
             self.assertEqual(status, 503)
@@ -134,12 +157,16 @@ class OwnerActionsTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(out['error'], 'Claude needs to be set up once in Motet, so nothing was sent.')
             self.assertEqual(out['delivery'], 'not_submitted')
-        self.assertEqual(self.store.db.total_changes,before)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM controls').fetchone()[0], 0)
         self.assertEqual(self.store._rows(),[])
 
     def test_actual_interpreter_claude_gate_and_no_control_fallback(self):
+        steps = []
         def model(*args,**kwargs):
-            return {'content':[{'type':'tool_use','name':'relay_question','input':{'agent':'Mira','question':'Report progress'}}]},''
+            steps.append(True)
+            return (dict(stop_reason='tool_use', content=[dict(type='tool_use', id='fictional-claude-gate',
+                name='relay_question', input=dict(agent='Mira', question='Report progress'))]) if len(steps) == 1 else
+                dict(stop_reason='end_turn', content=[dict(type='text', text='The connection needs setup.')])), ''
         old = server.officer_ask.__defaults__
         server.officer_ask.__defaults__ = (model,)+old[1:]
         try:
@@ -201,7 +228,9 @@ class OwnerActionsTests(unittest.TestCase):
             first = self.request('POST','/ask',body)
             self.assertEqual(first[1]['controls'][0]['state'],'unknown')
             server.AGENTS.clear()
-            self.assertEqual(self.request('POST','/ask',body),first)
+            replay = self.request('POST','/ask',body)
+            self.assertEqual((replay[0], replay[2]), (first[0], first[2]))
+            self.assertEqual(replay[1]['controls'], first[1]['controls'])
             self.assertEqual(bridge.call_count,1)
         self.assertEqual(self.store._rows(),[])
 
@@ -291,6 +320,7 @@ class GuardedRelayTests(unittest.TestCase):
     request = OwnerActionsTests.request
     payload = OwnerActionsTests.payload
     freeze = OwnerActionsTests.freeze
+    model = OwnerActionsTests.model
 
     def bind(self):
         with patch.object(OwnerAttachmentRuntime, 'start'):

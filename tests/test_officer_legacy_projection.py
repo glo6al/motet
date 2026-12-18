@@ -51,9 +51,7 @@ class LegacyProjectionTests(unittest.TestCase):
         server.LOG.append(dict(seq=0, agent='x:demo-corvin', kind='say',
                                text='Corvin to Ondine: the tests passed.', ts=f.now))
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(f.calls) == 2:
+            if len(f.calls) == 1:
                 for kind in ('perm', 'perm_end', 'waiting', 'forget', 'see'):
                     server.LOG.append(dict(seq=len(server.LOG), agent='x:demo-corvin',
                                            kind=kind, text='Fictional room activity.', ts=f.now))
@@ -71,7 +69,7 @@ class LegacyProjectionTests(unittest.TestCase):
             self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
             return message([dict(type='text', text=json.dumps(dict(text='Corvin told Ondine that the tests passed.', references=supplied['references'], assertions=[])))], 'end_turn')
         result = f.execute(model, ask=True, turns=[dict(role='user', content='What was the last message Corvin sent Ondine?')])
-        self.assertEqual(len(f.calls), 3)
+        self.assertEqual(len(f.calls), 2)
         self.assertTrue(result['evidence_checked'], result)
         self.assertEqual(result['verification'], 'supported')
         self.assertEqual(result['text'], 'Corvin told Ondine that the tests passed.')

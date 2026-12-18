@@ -34,9 +34,7 @@ class SupplyLimitTests(unittest.TestCase):
             prepared.append(len(refs))
             return prepare(session, refs)
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(f.calls) == 2:
+            if len(f.calls) == 1:
                 return message(calls)
             results = f.supplied(body)
             if inspect:
@@ -57,7 +55,7 @@ class SupplyLimitTests(unittest.TestCase):
              patch.object(EvidenceSession, 'track_refs', track_spy), \
              patch.object(EvidenceSession, 'prepare_pending_refs', prepare_spy):
             result = f.execute(model, ask=True)
-        self.assertEqual(len(f.calls), 3)
+        self.assertEqual(len(f.calls), 2)
         self.assertTrue(result['evidence_checked'], result)
         self.assertIn(result['verification'], ('supported', 'stale'))
         self.assertTrue(result['partial'], result)
@@ -133,16 +131,14 @@ class SupplyLimitTests(unittest.TestCase):
                 f.history.delete(all=True)
             return validate(session, results)
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            self.assertEqual(len(f.calls), 2, 'Erased results must never reach another model call.')
+            self.assertEqual(len(f.calls), 1, 'Erased results must never reach another model call.')
             return message([tool('evidence_query', f.query(), str(i)) for i in range(65)])
         budget = lambda: RequestBudget(BudgetPolicy(max_queries=100, max_query_rows=100000000,
             max_evidence_rows=100000, max_evidence_bytes=10000000, max_input_bytes=10000000))
         with patch.object(server, 'officer_budget', side_effect=budget), \
              patch.object(EvidenceSession, 'validate_pending', erase_before_supply):
             result = f.execute(model, ask=True)
-        self.assertEqual(len(f.calls), 2)
+        self.assertEqual(len(f.calls), 1)
         self.assertEqual(result['verification'], 'filtered')
         self.assertNotIn(secret, str(result))
         self.assertEqual(result['cites'], [])

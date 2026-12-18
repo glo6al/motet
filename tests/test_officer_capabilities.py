@@ -580,7 +580,7 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.history.delete(all=True)
         self.assertEqual(server.officer_replay(turns, server.officer_evidence_session())[0], turns[:1])
 
-    def test_filtered_middle_assistant_preserves_actual_message_context_indexes(self):
+    def test_erased_conversation_ignores_all_prior_page_messages_and_preserves_current_context(self):
         prior = self.answered()
         self.history.delete(all=True)
         ada, bram = 'c:' + str(uuid.uuid4()), 'x:' + str(uuid.uuid4())
@@ -595,11 +595,11 @@ class OfficerCapabilityTests(unittest.TestCase):
             ]
             original = copy.deepcopy(turns)
             def model(body):
-                self.assertEqual(body['messages'], [{'role': 'user', 'content': 'Ada question'}, {'role': 'user', 'content': 'Bram question'}])
+                self.assertEqual(body['messages'], [{'role': 'user', 'content': 'Bram question'}])
                 envelope = json.loads(body['system'].split('<context_data>\n', 1)[1].split('\n</context_data>', 1)[0])
-                self.assertEqual([row['turn'] for row in envelope['turn_contexts']], [0, 1])
-                self.assertEqual([row['context']['agent'] for row in envelope['turn_contexts']], [ada, bram])
-                self.assertEqual([row['context']['name'] for row in envelope['turn_contexts']], ['Ada', 'Bram'])
+                self.assertEqual([row['turn'] for row in envelope['turn_contexts']], [0])
+                self.assertEqual([row['context']['agent'] for row in envelope['turn_contexts']], [bram])
+                self.assertEqual([row['context']['name'] for row in envelope['turn_contexts']], ['Bram'])
                 return message([{'type': 'text', 'text': 'Context-only reply.'}], 'end_turn')
             result = self.execute(model, turns=turns)
             self.assertNotIn('error', result)
@@ -797,50 +797,46 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.assertFalse(value['publication']['valid'])
         self.assertTrue(value['publication']['publication'])
 
-    def test_strict_budget_blocks_intent_before_any_api_or_action(self):
+    def test_strict_budget_blocks_answer_before_any_api_or_action(self):
         os.environ['OFFICER_REQUEST_USD'] = '0.01'
-        result = self.execute(lambda body: self.fail('Denied intent must not call provider'), ask=True)
-        self.assertIn('No model call', result['error'])
-        self.assertIn('agent action', result['error'])
+        result = self.execute(lambda body: self.fail('Denied answer must not call provider'), ask=True)
+        self.assertIn('budget', (result.get('error') or result.get('text', '')).lower())
+        self.assertFalse(result.get('messages')); self.assertFalse(result.get('controls'))
         self.assertEqual(self.calls, [])
         self.assertEqual(result['budget']['calls'], 0)
 
-    def test_normal_budget_includes_dispatch_and_answer_rounds(self):
+    def test_normal_budget_includes_answer_tool_rounds(self):
         self.seed()
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(self.calls) == 2:
+            if len(self.calls) == 1:
                 return message([tool('evidence_query', self.query())])
             return message([self.finish(self.supplied(body)[0])])
         result = self.execute(model, ask=True)
         self.assertTrue(result.get('evidence_checked'), result)
-        self.assertEqual(len(self.calls), 3)
-        self.assertEqual(result['budget']['calls'], 3)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(result['budget']['calls'], 2)
         self.assertEqual(result['budget']['queries'], 1)
 
     def test_catalog_query_expand_finish_fits_everyday_request_budget(self):
         self.seed()
         selected = {}
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(self.calls) == 2:
+            if len(self.calls) == 1:
                 return message([tool('room_snapshot', {'scope': SCOPE, 'limit': 10})])
             result = self.supplied(body)[0]
-            if len(self.calls) == 3:
+            if len(self.calls) == 2:
                 ids = [subject['chat_id'] for subject in result['subjects']]
                 return message([tool('evidence_query', self.query(scope=dict(SCOPE, chat_ids=ids), view='records', limit=1))])
-            if len(self.calls) == 4:
+            if len(self.calls) == 3:
                 selected['query'] = result
                 return message([tool('evidence_expand', {'refs': [result['evidence'][0]['ref']], 'mode': 'context', 'before': 1, 'after': 1})])
-            self.assertEqual(len(self.calls), 5)
+            self.assertEqual(len(self.calls), 4)
             final = self.finish(selected['query'])
             final['input']['references'] = [row['ref'] for row in result['evidence']]
             return message([final])
         result = self.execute(model, ask=True)
         self.assertTrue(result.get('evidence_checked'), result)
-        self.assertEqual(result['budget']['calls'], 5)
+        self.assertEqual(result['budget']['calls'], 4)
         self.assertEqual(result['budget']['queries'], 3)
         self.assertLessEqual(result['budget']['query_rows'], 3000000)
 
@@ -989,9 +985,7 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.seed()
         server.OFFICER_USAGE = types.SimpleNamespace(begin=lambda *args: None, finish=lambda *args: False)
         def model(body):
-            if body['tools'] == server.DISPATCH_TOOLS:
-                return message([], 'end_turn')
-            if len(self.calls) == 2:
+            if len(self.calls) == 1:
                 return message([tool('evidence_query', self.query())])
             return message([self.finish(self.supplied(body)[0])])
         result = self.execute(model, ask=True)
@@ -999,7 +993,7 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.assertTrue(server.officer_receipt_valid(result['receipt'], result['text']), result)
 
     @unittest.skipIf(os.name == 'nt', 'Production MessagingStore privacy boundary is POSIX only')
-    def test_real_intent_claim_budget_denial_is_frozen_non_action(self):
+    def test_answer_budget_denial_is_recorded_without_an_action_claim(self):
         sessions = Path(self.home) / 'fictional-sessions'; sessions.mkdir()
         store = MessagingStore(Path(self.home) / 'fictional-message-state', str(sessions))
         server.MESSAGING = store
@@ -1011,14 +1005,12 @@ class OfficerCapabilityTests(unittest.TestCase):
         try:
             first = server.officer_ask(turns, call=no_call, request_id=identity, context={'scope': 'room'})
             row = store.db.execute('SELECT decision FROM asks WHERE id=?', (identity,)).fetchone()
-            self.assertIsNotNone(row)
-            self.assertIsNotNone(row[0], 'Admission denial must not leave an uncertain interpretation claim')
-            decision = json.loads(row[0])
-            self.assertEqual(decision['kind'], 'clarify')
-            self.assertIn('budget', decision['text'].lower())
+            self.assertIsNone(row, 'A budget-refused answer must not claim action authority')
+            self.assertIn('budget', json.dumps(first).lower())
             os.environ.pop('OFFICER_REQUEST_USD')
             second = server.officer_ask(turns, call=no_call, request_id=identity, context={'scope': 'room'})
-            self.assertNotIn('already started', json.dumps(second))
+            self.assertTrue(second['duplicate'])
+            self.assertTrue(second['read_only'])
             self.assertIn('budget', json.dumps(second).lower())
             self.assertEqual(store.snapshot()['requests'], [])
         finally:
