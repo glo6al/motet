@@ -88,8 +88,8 @@ class LegacyTests(unittest.TestCase):
             with self.subTest(mode=mode): self.assertEqual(self.capture(), expected[mode])
 
     def test_upgrade_keeps_uncatalogued_local_vocabulary_and_live_card(self):
-        path = self.root / 'VOCABULARY.md'; path.write_text(path.read_text(encoding='utf-8') + '\nFictional local vocabulary.\n')
-        card = self.root / 'skills/shift-report.md'; card.write_text(card.read_text(encoding='utf-8') + '\nFictional local card.\n')
+        path = self.root / 'VOCABULARY.md'; path.write_text(path.read_text(encoding='utf-8') + '\nFictional local vocabulary.\n', encoding='utf-8')
+        card = self.root / 'skills/shift-report.md'; card.write_text(card.read_text(encoding='utf-8') + '\nFictional local card.\n', encoding='utf-8')
         before = {p: p.read_bytes() for p in (path, card)}
         answer = self.capture()
         self.assertIn('Fictional local vocabulary.', answer['system'])
@@ -101,7 +101,7 @@ class LegacyTests(unittest.TestCase):
         catalog_path = self.root / 'TEMPLATE_DIGESTS.json'
         catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
         for name in ('VOCABULARY.md', 'skills/shift-report.md'):
-            p = self.root / name; p.write_text(p.read_text(encoding='utf-8') + '\nFictional released refresh.\n')
+            p = self.root / name; p.write_text(p.read_text(encoding='utf-8') + '\nFictional released refresh.\n', encoding='utf-8')
             catalog['shipped'][name].append(hashlib.sha256(p.read_bytes()).hexdigest())
         catalog_path.write_text(json.dumps(catalog))
         self.assertEqual(self.capture(), before)

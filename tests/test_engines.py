@@ -23,13 +23,13 @@ TOOL = dict(name='room_snapshot', description='Read fictional evidence.', input_
 
 
 def fixture(name):
-    return json.loads((FIXTURES / name).read_text())
+    return json.loads((FIXTURES / name).read_text(encoding='utf-8'))
 
 
 def fake_program(directory, source='claude'):
     path = Path(directory) / ('fake-' + source)
     prefix = '#!' + sys.executable + '\nfrom pathlib import Path\nFIXTURES = Path(' + repr(str(FIXTURES.resolve())) + ')\nSOURCE = ' + repr(source) + '\n'
-    path.write_text(prefix + (FIXTURES / 'fake_engine.py').read_text())
+    path.write_text(prefix + (FIXTURES / 'fake_engine.py').read_text(encoding='utf-8'), encoding='utf-8')
     path.chmod(0o700)
     return str(path)
 
@@ -137,7 +137,7 @@ class CatalogTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[2] / 'engines-s2-inputs' / 'claude-init.json'
         if not path.exists():
             self.skipTest('Owner initialize fixture is supplied separately')
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding='utf-8'))
         items = raw['models']
         default = next(item for item in items if item['value'] == 'default')
         model = default['resolvedModel']
@@ -760,7 +760,7 @@ class RunTests(unittest.TestCase):
         self.assertIn('--permission-prompts', self.provider.unsupported_flags)
 
     def test_real_help_fixture_accepts_flags_and_missing_safety_flags_fail_closed(self):
-        help_text = (FIXTURES / 'claude-2.1.323-help.txt').read_text()
+        help_text = (FIXTURES / 'claude-2.1.323-help.txt').read_text(encoding='utf-8')
         self.assertIn('Disable all skills and commands', help_text)
         self.provider.check(launch=True)
         self.assertEqual(self.provider.unsupported_flags, [])

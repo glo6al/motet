@@ -1684,7 +1684,7 @@ class DeckTests(unittest.TestCase):
 class MutationTests(unittest.TestCase):
     def test_critical_guards_are_exercised(self):
         import types
-        source = pathlib.Path(d.__file__).read_text()
+        source = pathlib.Path(d.__file__).read_text(encoding='utf-8')
         cases = [
             ('local preview capability', "clean = LOCAL_CAPABILITY.sub('[local link omitted]', value)", 'clean = value', 'test_preview_capabilities_do_not_survive_prose_metadata_or_fts'),
             ('record receipt', 'if cursor.rowcount == 0:', 'if False:', 'test_f1_whole_record_dedupe_and_empty_receipt'),

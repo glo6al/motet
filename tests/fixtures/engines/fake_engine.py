@@ -11,7 +11,7 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 def fixture(name):
-    return json.loads((FIXTURES / name).read_text())
+    return json.loads((FIXTURES / name).read_text(encoding='utf-8'))
 
 if '--version' in args:
     print('2.1.323' if SOURCE == 'claude' else '0.167.0')
@@ -20,7 +20,7 @@ elif args[:2] == ['auth', 'status']:
 elif args[:2] == ['login', 'status']:
     print('Logged in using ChatGPT', file=sys.stderr)
 elif '--help' in args:
-    print((FIXTURES / 'claude-2.1.323-help.txt').read_text())
+    print((FIXTURES / 'claude-2.1.323-help.txt').read_text(encoding='utf-8'))
 elif '--input-format' in args and '--allowedTools' not in args:
     request = json.loads(sys.stdin.readline())
     emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': request['request_id'], 'response': fixture('claude-init.json')}})
@@ -43,7 +43,7 @@ else:
         init = fixture('claude-structured-init.json')
     stdin_tail = sys.stdin.read()
     system_path = Path(args[args.index('--system-prompt-file') + 1])
-    system_text = system_path.read_text()
+    system_text = system_path.read_text(encoding='utf-8')
     if mode == 'extra-tool':
         init['tools'].append('Bash')
     if mode == 'bad-server':
@@ -59,7 +59,7 @@ else:
         emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': '4:00 PM'}})
     if mode == 'mcp':
         import subprocess
-        config = json.loads(Path(args[args.index('--mcp-config') + 1]).read_text())['mcpServers']['motet']
+        config = json.loads(Path(args[args.index('--mcp-config') + 1]).read_text(encoding='utf-8'))['mcpServers']['motet']
         child = subprocess.Popen([config['command']] + config['args'], env=dict(os.environ, **config.get('env', {})),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'room_snapshot', 'arguments': {}}}
@@ -70,7 +70,7 @@ else:
     path = Path(args[args.index('--mcp-config') + 1])
     result['result'] = 'Fictional answer.'
     result['launch_probe'] = {'cwd': str(Path.cwd()), 'config': str(path), 'mode': stat.S_IMODE(path.stat().st_mode),
-                              'env': dict(os.environ), 'mcp': json.loads(path.read_text()), 'stdin': stdin_tail, 'args': args,
+                              'env': dict(os.environ), 'mcp': json.loads(path.read_text(encoding='utf-8')), 'stdin': stdin_tail, 'args': args,
                               'system_file': str(system_path), 'system_mode': stat.S_IMODE(system_path.stat().st_mode),
                               'system_text': system_text, 'system_bytes': len(system_text.encode('utf-8')), 'prompt_chars': len(mode),
                               'prompt_bytes': len(mode.encode('utf-8'))}

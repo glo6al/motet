@@ -75,9 +75,9 @@ class ConversationPromptTests(unittest.TestCase):
 
     def test_shipped_active_bundle_describes_the_actual_answering_tools(self):
         folder = Path(__file__).resolve().parents[1] / 'motet'
-        catalog = json.loads((folder / 'TEMPLATE_DIGESTS.json').read_text())
-        texts = {name: (folder / name).read_text() for name in catalog['current']}
-        built = (folder / 'BUILT.md').read_text()
+        catalog = json.loads((folder / 'TEMPLATE_DIGESTS.json').read_text(encoding='utf-8'))
+        texts = {name: (folder / name).read_text(encoding='utf-8') for name in catalog['current']}
+        built = (folder / 'BUILT.md').read_text(encoding='utf-8')
         from motet_self import _read_release
         import hashlib
         checked_catalog, built_raw, checked_built = _read_release(str(folder.parent))
