@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 import copy
 import sqlite3
 import threading
+import officer_conversation
 
 from officer_messaging import MessagingError, MessageNotSubmitted, message_author, validate_question, validate_target
 
@@ -30,7 +31,7 @@ class Session:
         with self.history.lock if self.history is not None else nullcontext():
             current = (self.history.officer_conversation(self.scope, request_id=self.request_id)
                        if self.history is not None else dict(entries=[], version=None, digest=None))
-            if r.HISTORY is not self.history or current != self.conversation:
+            if r.HISTORY is not self.history or not officer_conversation.current(current, self.conversation):
                 raise MessageNotSubmitted(409, r.OFFICER_CONTEXT_CHANGED)
             with (r.officer_retry_admission(self.request_id, self.decision)
                   if self.decision.get('retry_from') else nullcontext()):
@@ -62,7 +63,7 @@ class Session:
                     with store.lock, self.history.lock if self.history is not None else nullcontext():
                         current = (self.history.officer_conversation(self.scope, request_id=self.request_id)
                                    if self.history is not None else dict(entries=[], version=None, digest=None))
-                        if r.HISTORY is self.history and current == self.conversation:
+                        if r.HISTORY is self.history and officer_conversation.current(current, self.conversation):
                             r.officer_record_unsent(self.request_id, decision, error)
                 except (OSError, sqlite3.Error, MessagingError, ValueError, KeyError, TypeError):
                     pass
@@ -91,7 +92,7 @@ class Session:
             try:
                 with self.history.lock:
                     current = self.history.officer_conversation(self.scope, request_id=self.request_id)
-                    if self.runtime.HISTORY is self.history and current == self.conversation:
+                    if self.runtime.HISTORY is self.history and officer_conversation.current(current, self.conversation):
                         row = dict(request_id=self.request_id, agent=self.decision['agent'],
                             name=self.decision.get('name', ''), question=self.decision['question'],
                             state='rejected', author='motet')

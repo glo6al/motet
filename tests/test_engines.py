@@ -1425,7 +1425,7 @@ class OfficerEngineTests(unittest.TestCase):
                     self.f.history.delete(all=True)
                 else:
                     with self.f.history.lock, self.f.history.db:
-                        self.f.history.db.execute('DELETE FROM officer_entries WHERE request_id=?', (first['request_id'],))
+                        self.f.history.db.execute('DELETE FROM officer_window WHERE request_id=?', (first['request_id'],))
                 with patch.object(engines, 'run_claude') as run:
                     self.assertIsNone(server.engine_allowance_tick())
                 run.assert_not_called()

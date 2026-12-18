@@ -230,6 +230,55 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertEqual((row['agent'], row['question']), (self.bram, sent))
         self.assertEqual(self.script, [])
 
+    def test_window_removes_exact_stage_private_values_without_rewriting_other_words(self):
+        secret = server.KEY
+        words = '- A `sample` path /fictional/source.py and private value ' + secret
+        self.script = [self.answer(words)]
+        self.assertEqual(self.ask('Show a fictional sample.')[0], 200)
+        [entry] = self.f.history.officer_conversation({'scope': 'room'})['entries']
+        self.assertNotIn(secret, entry['answer'])
+        self.assertIn('[private value omitted]', entry['answer'])
+        self.assertIn('- A `sample` path /fictional/source.py', entry['answer'])
+
+    def test_verbatim_window_survives_recording_off_and_send_that_uses_its_words(self):
+        self.f.history.configure(enabled=False)
+        words = 'Here is the stage:\n- Atlas runs `pytest` in /work/fictional-parser\n- Bram is idle\nDraft: rerun `make check`.'
+        self.script = [self.answer(words)]
+        self.assertEqual(self.ask('Who is on the stage?')[0], 200)
+        def send(body):
+            self.assertEqual(json.loads(body['messages'][0]['content'].split('\n', 1)[1])[-1]['Motet said then'], words)
+            return self.relay('Bram', words)
+        self.script = [send, self.answer('The draft is queued for Bram.')]
+        status, result, _ = self.ask('Send that to the idle one.')
+        self.assertEqual(status, 200)
+        self.assertEqual(result['messages'][0]['question'], words)
+        self.assertEqual(result['messages'][0]['agent'], self.bram)
+        self.assertEqual(self.f.history.db.execute('SELECT COUNT(*) FROM officer_entries').fetchone()[0], 0)
+
+    def test_delivery_updates_and_an_earlier_window_finishing_do_not_invalidate_answers_or_sends(self):
+        self.script = [self.relay('Atlas', 'Run the fictional parser.'), self.answer('The parser note is queued.')]
+        self.assertEqual(self.ask('Ask Atlas to run the parser.')[0], 200)
+        self.f.now += 1
+        earlier = self.f.history.officer_begin(str(uuid.uuid4()), 'Earlier window question.', {'scope': 'room'})
+        def updated(body):
+            self.f.history.officer_finish(earlier, {'text': 'Another window finished.'})
+            row = dict(self.store._rows()[0], state='awaiting_reply')
+            self.store._save(row)
+            return self.answer('The earlier note is awaiting its reply.')
+        self.script = [updated]
+        code, answer, _ = self.ask('What is happening?')
+        self.assertEqual(code, 200)
+        self.assertEqual(answer['text'], 'The earlier note is awaiting its reply.')
+        def followup(body):
+            row = dict(self.store._rows()[0], state='answered', reply='A fictional reply.')
+            self.store._save(row)
+            return self.relay('Atlas', 'Also run the fictional linter.')
+        self.script = [followup, self.answer('The linter note is queued.')]
+        code, result, _ = self.ask('Tell him to also run the linter.')
+        self.assertEqual(code, 200)
+        self.assertEqual(result['messages'][0]['question'], 'Also run the fictional linter.')
+        self.assertEqual(len(self.store._rows()), 2)
+
     def test_two_action_tools_in_one_owner_message_produce_only_one_queue_row(self):
         self.script = [fixtures.message([
             fixtures.tool('relay_question', dict(agent='Atlas', question='Motet: Inspect the fictional parser.'), 'send-atlas'),

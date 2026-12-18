@@ -477,7 +477,7 @@ class DeckTests(unittest.TestCase):
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertTrue(store.available, store.reason)
-            self.assertEqual(self.stored_version(store.path), 5)
+            self.assertEqual(self.stored_version(store.path), d.SCHEMA_VERSION)
             self.assertEqual(store.status()['settings']['retention_days'], 14)
             self.assertEqual(store.status()['settings']['excluded_projects'], [excluded])
             self.assertEqual([e['text'] for e in store.search()['events']], ['entry from 0.1.0'])
@@ -531,7 +531,7 @@ class DeckTests(unittest.TestCase):
         store = d.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertTrue(store.available, store.reason)
-            self.assertEqual(self.stored_version(store.path), 5)
+            self.assertEqual(self.stored_version(store.path), d.SCHEMA_VERSION)
             self.assertEqual([e['text'] for e in store.search()['events']], ['entry first'])
             self.assertTrue(self.cross_record(store, 'second'), store.status())
         finally:
@@ -563,7 +563,7 @@ class DeckTests(unittest.TestCase):
             self.assertIn('attribution', [r[1] for r in database.execute('PRAGMA table_info(events)')])
         finally:
             database.close()
-        self.assertEqual(self.stored_version(path), 5)
+        self.assertEqual(self.stored_version(path), d.SCHEMA_VERSION)
         store = old.DeckLog(root, clock=lambda: self.now)
         try:
             self.assertFalse(store.available, 'the reported hazard: 0.1.0 would open it and lose every write')
@@ -582,7 +582,7 @@ class DeckTests(unittest.TestCase):
         self.store.close()
         database = sqlite3.connect(self.store.path)
         try:
-            database.execute("UPDATE settings SET value='6' WHERE key='schema_version'")
+            database.execute("UPDATE settings SET value=? WHERE key='schema_version'", (str(d.SCHEMA_VERSION + 1),))
             database.execute('DROP TABLE erase_floors')   # a newer layout this build would otherwise "repair"
             database.commit()
         finally:
@@ -656,14 +656,14 @@ class DeckTests(unittest.TestCase):
         self.assertEqual(self.archive_files(), before, 'every byte of the archive and its sidecars is kept')
 
     def test_newer_wal_archive_is_refused_untouched(self):
-        self.closed_archive(6, wal=True)
+        self.closed_archive(d.SCHEMA_VERSION + 1, wal=True)
         self.assertEqual(pathlib.Path(self.store.path).read_bytes()[18:20], b'\2\2')
         self.refused_untouched('archive_from_newer_motet')
         self.assertEqual(pathlib.Path(self.store.path).read_bytes()[18:20], b'\2\2', 'still in WAL mode')
 
     @unittest.skipIf(os.name == 'nt', 'the fixture copies files SQLite holds open, with POSIX modes')
     def test_newer_wal_archive_with_its_sidecars_is_refused_untouched(self):
-        self.closed_archive(6, wal=True)
+        self.closed_archive(d.SCHEMA_VERSION + 1, wal=True)
         left = self.keep_as_left(lambda database: database.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall())
         self.assertEqual(left, ['', '-shm', '-wal'])
         self.assertEqual(os.path.getsize(self.store.path + '-wal'), 0)
@@ -672,7 +672,7 @@ class DeckTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'the fixture copies files SQLite holds open, with POSIX modes')
     def test_changes_waiting_in_a_wal_file_are_left_untouched(self):
         """This build never writes in WAL mode; changes waiting in a -wal file belong to whatever wrote them."""
-        self.closed_archive(5, wal=True)
+        self.closed_archive(d.SCHEMA_VERSION, wal=True)
         def write(database):
             database.execute('PRAGMA wal_autocheckpoint=0')
             database.execute('INSERT INTO fixture_spill VALUES (x\'00\')')
@@ -682,14 +682,14 @@ class DeckTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'the fixture copies files SQLite holds open, with POSIX modes')
     def test_newer_archive_with_a_hot_journal_is_refused_untouched(self):
-        self.closed_archive(6)
+        self.closed_archive(d.SCHEMA_VERSION + 1)
         self.assertEqual(self.keep_as_left(self.spill), ['', '-journal'])
         self.refused_untouched('archive_from_newer_motet')
 
     @unittest.skipIf(os.name == 'nt', 'the fixture copies files SQLite holds open, with POSIX modes')
     def test_a_hot_journal_is_rolled_back_then_the_archive_opens(self):
         """The rule for a crash: SQLite rolls the unfinished write back, as any reader would, then the version is checked."""
-        self.closed_archive(5)
+        self.closed_archive(d.SCHEMA_VERSION)
         self.assertEqual(self.keep_as_left(self.spill), ['', '-journal'])
         self.store = d.DeckLog(self.root, clock=lambda: self.now)
         self.assertTrue(self.store.available, self.store.reason)
@@ -699,7 +699,7 @@ class DeckTests(unittest.TestCase):
 
     def test_the_schema_check_still_refuses_when_the_probe_cannot_read(self):
         """Behind the read-only probe, the writable open checks the version before setting the journal mode."""
-        self.closed_archive(6, wal=True)
+        self.closed_archive(d.SCHEMA_VERSION + 1, wal=True)
         before = pathlib.Path(self.store.path).read_bytes()
         with patch.object(d.DeckLog, '_probe_version', lambda store: None):
             self.store = d.DeckLog(self.root, clock=lambda: self.now)
@@ -737,14 +737,14 @@ class DeckTests(unittest.TestCase):
 
     def test_the_probe_itself_refuses_a_newer_archive(self):
         """Runs on every system, Windows included: the read-only probe reads the version and refuses on its own."""
-        self.closed_archive(6)
+        self.closed_archive(d.SCHEMA_VERSION + 1)
         bare = d.DeckLog.__new__(d.DeckLog)
         bare.path = self.store.path
         with self.assertRaises(d.UnsupportedArchiveVersion):
             bare._probe_version()
         database = sqlite3.connect(self.store.path)
         try:
-            database.execute("UPDATE settings SET value='5' WHERE key='schema_version'")
+            database.execute("UPDATE settings SET value=? WHERE key='schema_version'", (str(d.SCHEMA_VERSION),))
             database.commit()
         finally:
             database.close()
@@ -754,7 +754,7 @@ class DeckTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'the fixture copies files SQLite holds open, with POSIX modes')
     def test_a_torn_version_seen_by_the_probe_is_left_to_recovery(self):
         """Mid-commit, the main file can hold a half-written settings page; rolling the journal back repairs it."""
-        self.closed_archive(5)
+        self.closed_archive(d.SCHEMA_VERSION)
         def torn(database):
             database.execute('PRAGMA cache_size=2')
             database.execute('BEGIN')
@@ -769,7 +769,7 @@ class DeckTests(unittest.TestCase):
             seen.close()
         self.store = d.DeckLog(self.root, clock=lambda: self.now)
         self.assertTrue(self.store.available, self.store.reason)
-        self.assertEqual(self.stored_version(self.store.path), 5)
+        self.assertEqual(self.stored_version(self.store.path), d.SCHEMA_VERSION)
         self.assertEqual([e['text'] for e in self.store.search()['events']], ['kept as it is'])
 
     def test_certainty_persists_independently_of_outcome(self):
@@ -1098,7 +1098,7 @@ class DeckTests(unittest.TestCase):
             self.assertTrue(store.available, store.reason)
             self.assertEqual(store.reason, '')
             ran_short.assert_not_called()   # room came first, so no step of the upgrade ever ran out of it
-            self.assertEqual(self.stored_version(path), 5)
+            self.assertEqual(self.stored_version(path), d.SCHEMA_VERSION)
             self.assertIn('attribution', [r[1] for r in store.db.execute('PRAGMA table_info(events)')])
             saved = {r[0] for r in store.db.execute('SELECT key FROM source_records')}
             self.assertFalse(saved & {r['key'] for r in expired}, 'expired history goes first')
@@ -1558,7 +1558,7 @@ class DeckTests(unittest.TestCase):
         shutil.copyfile(path, os.path.join(newer, 'deck-log.sqlite3'))
         os.chmod(os.path.join(newer, 'deck-log.sqlite3'), 0o600)
         database = sqlite3.connect(os.path.join(newer, 'deck-log.sqlite3'))
-        database.execute("UPDATE settings SET value='6' WHERE key='schema_version'")
+        database.execute("UPDATE settings SET value=? WHERE key='schema_version'", (str(d.SCHEMA_VERSION + 1),))
         database.commit()
         database.close()
         untouched = pathlib.Path(newer, 'deck-log.sqlite3').read_bytes()
@@ -1649,7 +1649,7 @@ class DeckTests(unittest.TestCase):
         opened = d.DeckLog(root, clock=lambda: self.now, limits=self.SMALL)     # the disk has room again
         try:
             self.assertTrue(opened.available, opened.reason)
-            self.assertEqual(self.stored_version(path), 5)
+            self.assertEqual(self.stored_version(path), d.SCHEMA_VERSION)
             self.assertIn(kept[-1]['key'], {r[0] for r in opened.db.execute('SELECT key FROM source_records')})
         finally:
             opened.close()
@@ -1692,8 +1692,8 @@ class MutationTests(unittest.TestCase):
             ('erased record ledger', "if self.db.execute('SELECT 1 FROM erased_records WHERE key=?', (record['key'],)).fetchone():", 'if False:', 'test_delete_barrier_scope_fts_cleanup_and_no_resurrection'),
             ('future-clock age', "age = min(record['source_ts'], observed)", "age = record['source_ts']", 'test_retention_source_age_future_clock_cannot_extend'),
             ('certainty preservation', "int(redacted), c.get('certainty', 'recorded')", "int(redacted), 'recorded'", 'test_certainty_persists_independently_of_outcome'),
-            ('schema version bump', 'SCHEMA_VERSION = 5', 'SCHEMA_VERSION = 4', 'test_released_0_1_0_archive_upgrades_and_0_1_0_then_refuses_it_untouched'),
-            ('relabel unreleased layout', 'SCHEMA_VERSION = 5', 'SCHEMA_VERSION = 4', 'test_unreleased_22_column_schema_4_archive_is_relabelled_so_0_1_0_stops_cleanly'),
+            ('schema version bump', 'SCHEMA_VERSION = 6', 'SCHEMA_VERSION = 4', 'test_released_0_1_0_archive_upgrades_and_0_1_0_then_refuses_it_untouched'),
+            ('relabel unreleased layout', 'SCHEMA_VERSION = 6', 'SCHEMA_VERSION = 4', 'test_unreleased_22_column_schema_4_archive_is_relabelled_so_0_1_0_stops_cleanly'),
             ('label before the column', "self._save_setting('schema_version', SCHEMA_VERSION)\n            self.db.commit()", 'pass', 'test_upgrade_stopped_after_the_column_is_added_still_shuts_out_0_1_0'),
             ('newer version gate', "        self._stored_version()\n        self.db.execute('PRAGMA journal_mode=DELETE')", "        self.db.execute('PRAGMA journal_mode=DELETE')", 'test_the_schema_check_still_refuses_when_the_probe_cannot_read'),
             ('newer version reason', "    reason = 'archive_from_newer_motet'", "    reason = 'private_storage_unavailable'", 'test_newer_archive_is_refused_before_anything_is_written'),

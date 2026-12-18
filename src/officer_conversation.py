@@ -3,6 +3,36 @@ import json
 import sqlite3
 
 
+def current(snapshot, captured):
+    """Only erasure or changes to the exchanges actually read invalidate a turn."""
+    try:
+        def version(value):
+            saved = value['version']
+            return None if saved is None else (saved.get('store'), saved['erasure'])
+        if version(snapshot) != version(captured):
+            return False
+        entries = {}
+        for entry in snapshot['entries']:
+            key = (entry['id'], entry['request_id'])
+            if key in entries:
+                return False
+            entries[key] = entry
+        action_fields = ('kind', 'request_id', 'agent', 'action', 'name', 'text')
+        for old in captured['entries']:
+            now = entries.get((old['id'], old['request_id']))
+            if now is None or any(now[key] != old[key] for key in ('question', 'answer')):
+                return False
+            actions = [tuple(action.get(key) for key in action_fields) for action in now['actions']]
+            for action in old['actions']:
+                saved = tuple(action.get(key) for key in action_fields)
+                if saved not in actions:
+                    return False
+                actions.remove(saved)
+        return True
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def read_snapshot(history, scope, request_id=None):
     """Unavailable history is empty; the browser's earlier turns are never a source."""
     if history is not None:

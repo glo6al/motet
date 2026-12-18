@@ -1,5 +1,6 @@
 """The rendered prompt follows the current conversation contract, including old self text."""
 from pathlib import Path
+import copy
 import json
 import sys
 import unittest
@@ -10,6 +11,48 @@ import officer_instructions as instructions
 import officer_prompt as prompt
 import engines
 import engine_mcp
+import officer_conversation
+
+
+class StableConversationTests(unittest.TestCase):
+    def snapshot(self):
+        return dict(version=dict(store='fictional-private-store', erasure=4), digest='old', entries=[
+            dict(id='exchange-one', request_id='request-one', question='What passed?', answer='The parser passed.',
+                 started_at=1, updated_at=2, actions=[dict(kind='message', request_id='message-one',
+                 agent='x:fictional', action=None, name='Atlas', text='Check the parser.',
+                 outcome='queued', observed_at='earlier')])])
+
+    def test_delivery_fields_and_new_exchanges_are_not_conversation_erasure(self):
+        captured = self.snapshot(); current = copy.deepcopy(captured)
+        current.update(digest='new')
+        current['entries'][0].update(started_at=3, updated_at=4, state='answered')
+        current['entries'][0]['actions'][0].update(outcome='answered', observed_at='later', observation_status='recorded')
+        current['entries'].append(dict(id='exchange-two', request_id='request-two',
+            question='Another question.', answer='Another answer.', actions=[]))
+        self.assertTrue(officer_conversation.current(current, captured))
+
+    def test_every_captured_exchange_and_action_identity_or_text_remains_required(self):
+        captured = self.snapshot()
+        for field in ('id', 'request_id', 'question', 'answer'):
+            with self.subTest(exchange=field):
+                current = copy.deepcopy(captured); current['entries'][0][field] = 'Changed.'
+                self.assertFalse(officer_conversation.current(current, captured))
+        for field in ('kind', 'request_id', 'agent', 'action', 'name', 'text'):
+            with self.subTest(action=field):
+                current = copy.deepcopy(captured); current['entries'][0]['actions'][0][field] = 'Changed.'
+                self.assertFalse(officer_conversation.current(current, captured))
+        for entries in ([], [dict(captured['entries'][0], actions=[])]):
+            with self.subTest(entries=entries):
+                self.assertFalse(officer_conversation.current(dict(captured, entries=entries), captured))
+
+    def test_store_replacement_and_erasure_refuse_even_when_text_is_unchanged(self):
+        captured = self.snapshot()
+        for field in ('store', 'erasure'):
+            current = copy.deepcopy(captured); current['version'][field] = 'changed'
+            self.assertFalse(officer_conversation.current(current, captured))
+        self.assertFalse(officer_conversation.current(dict(entries=[], version=None, digest=None), captured))
+        empty = dict(entries=[], version=None, digest=None)
+        self.assertTrue(officer_conversation.current(empty, empty))
 
 
 class ConversationPromptTests(unittest.TestCase):

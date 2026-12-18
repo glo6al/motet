@@ -211,6 +211,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_history.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_officer_window.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_officer_conversation.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_one_conversation.py

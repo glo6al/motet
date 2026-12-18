@@ -23,7 +23,9 @@ class ActionTests(unittest.TestCase):
         self.store = self.f.store
         self.store._unreserved = lambda column: '1'
         self.f.db.execute('CREATE TABLE asks(id TEXT PRIMARY KEY,user_text TEXT,created REAL,decision TEXT)')
-        self.snapshot = dict(entries=[{'question': 'Fictional earlier question.', 'answer': 'The parser passed.'}],
+        self.snapshot = dict(entries=[{'id': 'fictional-entry', 'request_id': str(uuid.uuid4()),
+                                      'question': 'Fictional earlier question.', 'answer': 'The parser passed.',
+                                      'actions': []}],
                              version={'erasure': 0}, digest='a' * 64)
         self.history = SimpleNamespace(lock=threading.RLock(), officer_outcome=Mock(),
             officer_conversation=Mock(side_effect=lambda *a, **k: copy.deepcopy(self.snapshot)))
@@ -103,13 +105,27 @@ class ActionTests(unittest.TestCase):
                          (agent, 'Inspect the fictional parser.'))
 
     def test_erased_conversation_refuses_at_real_queue_commit_and_receipt_survives_model_failure(self):
-        session = self.session(); self.snapshot['digest'] = 'c' * 64
+        session = self.session(); self.snapshot['version']['erasure'] += 1
         out = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.'})
         self.assertEqual(out['delivery'], 'not_submitted')
         self.assertEqual(self.f.count('requests'), 0)
         self.assertEqual(session.attach({'error': 'Model timed out.'})['delivery'], 'not_submitted')
         self.runtime.officer_record_unsent.assert_not_called()
         self.history.officer_outcome.assert_not_called()
+
+    def test_delivery_update_and_second_window_finish_do_not_refuse_real_queue_commit(self):
+        action = dict(kind='message', request_id=str(uuid.uuid4()), agent=self.other,
+                      name='Bram', text='The parser passed.', outcome='queued', observed_at='earlier')
+        self.snapshot['entries'][0]['actions'] = [action]
+        session = self.session()
+        self.snapshot['entries'][0]['updated_at'] = 'later'
+        action.update(outcome='answered', observed_at='later', observation_status='recorded')
+        self.snapshot['entries'].append(dict(id='second-window', request_id=str(uuid.uuid4()),
+            question='Another question.', answer='Another answer.', actions=[]))
+        self.snapshot['digest'] = 'd' * 64
+        out = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.'})
+        self.assertIn('messages', out)
+        self.assertEqual(self.f.count('requests'), 1)
 
     def test_success_receipt_and_post_commit_lost_response_survive_host_error(self):
         session = self.session()

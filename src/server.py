@@ -4531,7 +4531,8 @@ def start_engines():
 
 
 def engine_resume_available(history):
-    if not history or history['token'].get('status') != 'recorded':
+    if not history or (history['token'].get('status') != 'recorded'
+                       and history['token'].get('window', {}).get('status') != 'recorded'):
         return True
     try:
         available = HISTORY is not None and HISTORY.officer_resume_available(history['token'])
@@ -5629,7 +5630,7 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
 def officer_history_outcome(row, kind='message'):
     if HISTORY is not None:
         try:
-            HISTORY.officer_outcome(row, kind)
+            HISTORY.officer_outcome(history_private(row), kind)
         except (OSError, ValueError, TypeError, sqlite3.Error):
             history_gap('officer_outcome_storage_unavailable')
 
@@ -5728,7 +5729,10 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
     try:
         scope = officer_context(context)
         if HISTORY is not None and _resume_history is None:
-            token = HISTORY.officer_begin(request_id, history_private(turns[-1]['content']), scope, fingerprint_text=turns[-1]['content'])
+            with LOCK:
+                cwd = str(AGENTS.get(scope.get('agent'), {}).get('cwd') or '') if scope['scope'] == 'station' else ''
+            project_id = HISTORY.opaque_identity('project', os.path.normcase(os.path.abspath(cwd))) if cwd else None
+            token = HISTORY.officer_begin(request_id, history_private(turns[-1]['content']), scope, fingerprint_text=turns[-1]['content'], **({'project_id': project_id} if project_id else {}))
     except (ValueError, TypeError, KeyError, IndexError) as error:
         return dict(error='Invalid Motet history request.', request_id=request_id)
     except (OSError, sqlite3.Error):
@@ -6256,7 +6260,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     def current():
         if not engine_resume_available(resume_history):
             return False
-        if officer_conversation.read_snapshot(HISTORY, scope, history_request_id) != conversation:
+        if not officer_conversation.current(officer_conversation.read_snapshot(HISTORY, scope, history_request_id), conversation):
             failure_reason[0] = 'current:dependency_erasure'
             return False
         state = evidence.validate()

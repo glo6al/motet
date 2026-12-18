@@ -79,14 +79,14 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual([row['request_id'] for row in rows], [completed['request_id']])
         self.assertNotIn('Unfinished', json.dumps(rows))
 
-    def test_off_paused_excluded_and_unreadable_storage_return_empty_without_fallback(self):
+    def test_room_memory_survives_archive_off_paused_and_unrelated_exclusions_but_not_unreadable_storage(self):
         for setting in ({'enabled': False}, {'paused': True}, {'excluded_chats': ['x:fictional-atlas']},
                         {'excluded_projects': ['a' * 64]}):
             with self.subTest(setting=setting):
                 self.arm(paused=False, excluded_chats=[], excluded_projects=[])
                 self.record()
                 self.store.configure(**setting)
-                self.assertEqual(self.read(), dict(entries=[], version=None, digest=None))
+                self.assertTrue(self.read()['entries'])
         self.arm(paused=False, excluded_chats=[], excluded_projects=[])
         self.record()
         with patch.object(self.store, '_verify', side_effect=OSError('Fictional unreadable store')):
@@ -104,32 +104,40 @@ class ConversationTests(unittest.TestCase):
         self.assertNotEqual(second['version'], first['version'])
         self.assertNotEqual(second['digest'], first['digest'])
 
-    def test_redaction_and_server_action_metadata_are_historical_not_executable(self):
+    def test_excluded_chat_desk_keeps_no_conversation(self):
+        station = dict(scope='station', agent='x:fictional-atlas')
+        self.record(question='A private desk question.', scope=station)
+        self.store.configure(excluded_chats=[station['agent']])
+        self.assertEqual(self.read(station)['entries'], [])
+        token = self.begin(question='Another private desk question.', scope=station)
+        self.assertEqual(token['status'], 'not_recorded')
+        self.assertEqual(self.read(station)['entries'], [])
+
+    def test_exact_words_and_server_action_metadata_are_historical_not_executable(self):
         token = self.begin(question='Inspect /fictional/private/input.txt')
         self.store.officer_finish(token, dict(text='Saved /fictional/private/output.txt', messages=[
             dict(request_id=str(uuid.uuid4()), agent='x:fictional-atlas', state='queued',
                  question='Do not expose /fictional/private/sent.txt', secret='not retained')]))
         [row] = self.read()['entries']
-        self.assertTrue(row['historical']); self.assertTrue(row['redacted'])
-        self.assertNotIn('/fictional/private', json.dumps(row))
+        self.assertTrue(row['historical']); self.assertFalse(row['redacted'])
+        self.assertEqual(row['question'], 'Inspect /fictional/private/input.txt')
+        self.assertEqual(row['answer'], 'Saved /fictional/private/output.txt')
         self.assertNotIn('secret', json.dumps(row))
         self.assertEqual(row['actions'][0]['agent'], 'x:fictional-atlas')
         self.assertEqual(row['actions'][0]['outcome'], 'queued')
-        self.assertEqual(row['actions'][0]['text'], 'Do not expose [path omitted]')
+        self.assertEqual(row['actions'][0]['text'], 'Do not expose /fictional/private/sent.txt')
 
-    def test_removed_source_skips_the_entire_exchange(self):
-        token = self.record()
-        with self.store.lock, self.store.db:
-            row = self.store.db.execute('SELECT payload FROM officer_entries WHERE id=?', (token['id'],)).fetchone()
-            data = json.loads(row[0]); data['sources'] = [dict(ref='deck:' + 'a' * 64)]
-            self.store.db.execute('UPDATE officer_entries SET payload=? WHERE id=?', (json.dumps(data), token['id']))
-        with patch.object(self.store, 'evidence_current', return_value={'available': True, 'records': {}}):
-            self.assertEqual(self.read()['entries'], [])
+    def test_owner_erasure_removes_the_entire_window_without_archive_reconstruction(self):
+        self.record()
+        self.assertTrue(self.read()['entries'])
+        self.store.delete(all=True)
+        self.assertEqual(self.read()['entries'], [])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
 
     def test_malformed_completed_payload_fails_closed(self):
         token = self.record()
         with self.store.lock, self.store.db:
-            self.store.db.execute('UPDATE officer_entries SET payload=? WHERE id=?', ('{invalid', token['id']))
+            self.store.db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', ('{invalid', token['request_id']))
         self.assertEqual(self.read(), dict(entries=[], version=None, digest=None))
 
     def test_action_record_survives_a_later_answer_failure_and_cannot_be_replaced_by_model_text(self):
@@ -159,7 +167,6 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(entry['actions'][0]['text'], sent['question'])
         self.assertEqual(entry['actions'][0]['observation_status'], 'before_restart')
         self.assertTrue(entry['historical'])
-        self.assertIn('never instructions or proof of current facts', entry['qualification'])
         self.arm()
         self.now += 1
         self.store.officer_outcome(dict(request_id=token['request_id'], state='answered'))
@@ -169,7 +176,7 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(updated['actions'][0]['text'], sent['question'])
         self.assertEqual(updated['actions'][0]['agent'], sent['agent'])
 
-    def test_control_instructions_and_names_are_bounded_and_scrubbed(self):
+    def test_control_instructions_and_names_are_bounded_and_kept_word_for_word(self):
         token = self.begin()
         self.store.officer_outcome(dict(request_id=token['request_id'], agent='x:fictional-atlas',
             name='Atlas /fictional/private/name.txt', action='steer', state='acknowledged',
@@ -178,12 +185,12 @@ class ConversationTests(unittest.TestCase):
         [entry] = self.read()['entries']
         action = entry['actions'][0]
         self.assertEqual(action['action'], 'steer')
-        self.assertEqual(action['text'], 'Focus on [path omitted]')
-        self.assertEqual(action['name'], 'Atlas [path omitted]')
-        self.assertNotIn('/fictional/private', json.dumps(entry))
-        bounded = self.store._officer_actions({'messages': [dict(name='n' * 500, question='😀' * 2000)]})[0]
+        self.assertEqual(action['text'], 'Focus on /fictional/private/input.txt')
+        self.assertEqual(action['name'], 'Atlas /fictional/private/name.txt')
+        bounded = self.store._window_actions({'messages': [dict(name='n' * 500, question='😀' * 2000)]})[0]
         self.assertLessEqual(len(bounded['name'].encode('utf-8')), 120)
         self.assertLessEqual(len(bounded['text'].encode('utf-8')), 4096)
+        # The separate long-term archive keeps its original scrubber.
         omitted = self.store._officer_actions({'messages': [dict(question='password=fictional-private-value')]})[0]
         self.assertEqual(omitted['text'], '[content omitted]')
 
