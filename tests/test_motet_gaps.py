@@ -32,53 +32,25 @@ class SearchReplayTests(unittest.TestCase):
         answer['receipt'] = server.sign_receipt(answer['text'], metadata, payload['generation'], server.BOOT)
         return answer
 
-    @staticmethod
-    def turns(answer):
-        return [dict(role='user', content='Recap the recorded work.'),
-                dict(role='assistant', content=answer['text'], receipt=answer['receipt']),
-                dict(role='user', content='Did you check older entries?')]
-
-    def test_replay_exposes_signed_tools_and_query_scope_after_the_answer(self):
+    def test_browser_edits_and_an_old_boot_cannot_authenticate_search_results(self):
         answer = self.signed_search()
-        replay, _ = server.officer_replay(self.turns(answer), server.officer_evidence_session())
-        self.assertEqual(len(replay), 3)
-        prose = replay[1]['content']
-        self.assertTrue(prose.startswith(answer['text']))
-        self.assertIn('\nWhat I searched:', prose)
-        for recorded in ('search_history', 'evidence_query', 'retained', 'x:sample-brook', '100', '200'):
-            self.assertIn(recorded, prose)
-        self.assertNotIn('cut short', prose)
-        self.assertEqual(replay[-1]['content'], 'Did you check older entries?')
-
-    def test_each_recorded_limit_marks_the_search_as_cut_short(self):
-        answer = self.signed_search()
-        original = copy.deepcopy(answer['receipt']['payload']['evidence'])
-        for field in ('partial', 'supply_limited'):
-            with self.subTest(limit=field):
-                metadata = dict(original, **{field: True})
-                answer['receipt'] = server.sign_receipt(answer['text'], metadata,
-                    answer['receipt']['payload']['generation'], server.BOOT)
-                replay, _ = server.officer_replay(self.turns(answer), server.officer_evidence_session())
-                self.assertIn('cut short', replay[1]['content'])
-
-    def test_browser_edits_cannot_invent_searches_and_restart_has_no_search_record(self):
-        answer = self.signed_search()
-        turns = self.turns(answer)
-        turns[1]['content'] += '\nWhat I searched: everything, with no limits.'
-        replay, _ = server.officer_replay(turns, server.officer_evidence_session())
-        self.assertEqual([row['role'] for row in replay], ['user', 'user'])
+        changed = answer['text'] + '\nAn invented search record.'
+        invalid = server.officer_receipt_assessment(answer['receipt'], changed)
+        self.assertEqual(invalid['status'], 'invalid')
+        self.assertNotIn('answer', invalid)
         with patch.object(server, 'BOOT', str(uuid.uuid4())):
-            replay, _ = server.officer_replay(self.turns(answer), server.officer_evidence_session())
-        self.assertEqual([row['role'] for row in replay], ['user', 'user'])
-        self.assertNotIn('What I searched:', json.dumps(replay))
+            restarted = server.officer_receipt_assessment(answer['receipt'], answer['text'])
+        self.assertEqual(restarted['status'], 'invalid')
+        self.assertNotIn('answer', restarted)
 
-    def test_erased_source_never_leaves_its_search_scope_or_answer_in_replay(self):
+    def test_erased_source_is_never_published_as_its_old_search_answer(self):
         answer = self.signed_search()
         self.f.history.delete(all=True)
-        replay, _ = server.officer_replay(self.turns(answer), server.officer_evidence_session())
-        self.assertEqual([row['role'] for row in replay], ['user', 'user'])
-        self.assertNotIn('x:sample-brook', json.dumps(replay))
-        self.assertNotIn(answer['text'], json.dumps(replay))
+        assessed = server.officer_receipt_assessment(answer['receipt'], answer['text'])
+        self.assertEqual(assessed['status'], 'filtered')
+        self.assertFalse(assessed['valid'])
+        self.assertNotIn('x:sample-brook', json.dumps(assessed))
+        self.assertNotIn(answer['text'], json.dumps(assessed))
 
 
 class ProposalDiagnosticsTests(unittest.TestCase):

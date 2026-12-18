@@ -251,3 +251,32 @@ test('authoritative placement updates the rendered CU row even when its change m
  assert.equal(c.CU.nodes.get('self:change:2').el,el,'updating placement keeps the existing line node');assert.equal(row.ts,12);assert.deepEqual(plain(row.context),placement.context);
  c.workspaceSelfPaint();assert.equal(row.ts,12,'a later poll does not move the line again');
 });
+
+
+test('ordinary error immediately merges server receipts while preserving error and held handoff',async()=>{
+ for(const held of [false,true]){
+  const h=harness(),messages=[{request_id:'fictional-message',state:'queued'}],controls=[{request_id:'fictional-control',state:'acknowledged'}];
+  let handoffs=0;h.c.officerEngineHeld=(answer)=>{handoffs++;assert.equal(!!answer.engine_state,held);};
+  h.c.ofMessageMerge=rows=>h.calls.push(['messages',rows]);h.c.ofControlMerge=rows=>h.calls.push(['controls',rows]);
+  h.c.post=async(route,body)=>{h.calls.push(['post',route,body]);return {ok:true,json:async()=>({error:'Fictional answer failed.',messages,controls,...(held?{engine_state:{state:'held'}}:{})})};};
+  h.input.value='Ask Atlas.';await h.c.ofSendOrdinary();
+  assert.equal(handoffs,1);assert.equal(h.calls.filter(row=>row[0]==='post').length,1);
+  assert.deepEqual(h.calls.find(row=>row[0]==='messages')[1],messages);assert.deepEqual(h.calls.find(row=>row[0]==='controls')[1],controls);
+  assert(h.calls.some(row=>row[0]==='row'&&row[2].includes('Fictional answer failed.')));
+  assert.equal(h.calls.filter(row=>row[0]==='answer').length,0,'No invented successful answer replaces the error.');
+ }
+});
+
+test('automatic engine error immediately merges receipts and refuses stale owner projection',async()=>{
+ for(const stale of [false,true]){
+  const h=harness(),request={dispatchId:'fictional-answer',history:{scope:'room'},evidenceEpoch:0};
+  h.c.OENGINE={pending:request};h.c.ofMessageMerge=rows=>h.calls.push(['messages',rows]);h.c.ofControlMerge=rows=>h.calls.push(['controls',rows]);
+  vm.runInContext(between('async function officerEngineAnswer(','function officerEngineHeld('),h.c);
+  const messages=[{request_id:'fictional-message',state:'queued'}],controls=[{request_id:'fictional-control',state:'acknowledged'}];
+  await h.c.officerEngineAnswer({request_id:'fictional-answer',error:'Fictional engine failed.',messages,controls},stale?'another-owner':h.c.KEY);
+  assert.equal(h.calls.filter(row=>row[0]==='messages').length,stale?0:1);assert.equal(h.calls.filter(row=>row[0]==='controls').length,stale?0:1);
+  if(!stale){assert.deepEqual(h.calls.find(row=>row[0]==='messages')[1],messages);assert.deepEqual(h.calls.find(row=>row[0]==='controls')[1],controls);}
+  assert(h.calls.some(row=>row[0]==='row'&&row[2].includes('Fictional engine failed.')));
+  assert.equal(h.calls.filter(row=>row[0]==='post').length,0);assert.equal(h.c.OENGINE.pending,null);
+ }
+});

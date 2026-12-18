@@ -2,9 +2,11 @@ Version: 1
 Q&A model: claude-haiku-5-5
 Summary model: claude-sonnet-5-5
 
-Automatic by job uses Haiku for direct questions and the isolated intent check.
-It uses Sonnet for shift reports, handovers, recaps, and broader synthesis.
-The server classifies only the current owner's question before reading stage evidence.
-Automatic routing is the normal behavior, including when upgrading an older installation.
-Only a new explicit manual model choice overrides routing for the entire question.
+Automatic (shown as Auto) uses the stronger Summary model for the whole conversation.
+One answering loop holds the conversation and can use its messaging and control tools.
+There is no separate intent check, sorter or message-writing model call.
+The Version 1 labels stay compatible: Summary selects Automatic's conversation model;
+Q&A remains for legacy compatibility, not per-question classification.
+Automatic is the normal behavior, including when upgrading an older installation.
+Only a new explicit manual model choice overrides it for the entire question.
 This policy controls Motet only. It never changes an agent's model or permissions.

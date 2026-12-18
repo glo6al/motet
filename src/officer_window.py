@@ -232,7 +232,7 @@ class OfficerWindowMixin:
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 return
 
-    def window_read(self, scope, *, request_id=None):
+    def window_read(self, scope, *, request_id=None, captured=None):
         place = scope_key(scope)
         with self.lock:
             try:
@@ -252,6 +252,9 @@ class OfficerWindowMixin:
                         end = anchor[0]
                     rows = self.db.execute('SELECT * FROM officer_window WHERE place=? AND started' +
                         ('<' if request_id is not None else '<=') + '? ORDER BY started DESC,request_id DESC', (place, end)).fetchall()
+                    if captured is not None:
+                        ids = {entry['request_id'] for entry in captured['entries']}
+                        rows = [row for row in rows if row['request_id'] in ids]
                     entries = []
                     for row in rows:
                         data = json.loads(row['payload'])
@@ -279,7 +282,7 @@ class OfficerWindowMixin:
                         if len(entries) == MAX_EXCHANGES:
                             break
                     entries.reverse()
-                    while entries and len(json.dumps(entries, ensure_ascii=False).encode('utf-8')) > MAX_BYTES:
+                    while captured is None and entries and len(json.dumps(entries, ensure_ascii=False).encode('utf-8')) > MAX_BYTES:
                         entries.pop(0)
                     version = dict(store=hmac.new(self.key, b'officer-window', hashlib.sha256).hexdigest(),
                                    erasure=self._window_generation())

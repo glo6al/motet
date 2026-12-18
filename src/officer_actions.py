@@ -1,6 +1,7 @@
 """One fresh owner's action, shared by both conversation tool drivers. No import-time I/O."""
 from contextlib import contextmanager, nullcontext
 import copy
+import json
 import sqlite3
 import threading
 import officer_conversation
@@ -8,6 +9,36 @@ import officer_conversation
 from officer_messaging import MessagingError, MessageNotSubmitted, message_author, validate_question, validate_target
 
 NAMES = frozenset(('relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'))
+
+
+def receipts(runtime, request_id, decision=None, *, report_status=False):
+    """Read exact server-bound results without claiming or executing an action."""
+    store = runtime.MESSAGING
+    if store is None:
+        return {'receipt_status': 'unavailable'} if report_status else {}
+    try:
+        with store.lock:
+            if decision is None:
+                saved = store.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
+                decision = json.loads(saved[0]) if saved and saved[0] else None
+            if not isinstance(decision, dict) or decision.get('kind') not in ('relay', 'control'):
+                return {'receipt_status': 'none'} if report_status else {}
+            control = decision['kind'] == 'control'
+            field = 'controls' if control else 'messages'
+            snapshot = store.snapshot()
+            rows = snapshot['controls' if control else 'requests']
+            retained = [row for row in rows if row.get('request_id') == request_id
+                and row.get('agent') == decision['agent'] and row.get('origin') != 'peer'
+                and message_author(row) in ('motet', 'unknown')
+                and (row.get('instruction') == decision['instruction'] and row.get('action') == decision['action']
+                     if control else row.get('question') == decision['question'])]
+            result = {field: copy.deepcopy(retained)} if retained else {}
+            if report_status:
+                failed = not control and str(decision['agent']).startswith('c:') and snapshot.get('managed_error')
+                result['receipt_status'] = 'available' if retained else 'unavailable' if failed else 'none'
+            return result
+    except (MessagingError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return {'receipt_status': 'unavailable'} if report_status else {}
 
 
 class Session:
@@ -29,8 +60,7 @@ class Session:
     def admission(self):
         r = self.runtime
         with self.history.lock if self.history is not None else nullcontext():
-            current = (self.history.officer_conversation(self.scope, request_id=self.request_id)
-                       if self.history is not None else dict(entries=[], version=None, digest=None))
+            current = officer_conversation.read_snapshot(self.history, self.scope, self.request_id, captured=self.conversation)
             if r.HISTORY is not self.history or not officer_conversation.current(current, self.conversation):
                 raise MessageNotSubmitted(409, r.OFFICER_CONTEXT_CHANGED)
             with (r.officer_retry_admission(self.request_id, self.decision)
@@ -61,8 +91,7 @@ class Session:
                 out['agent'] = decision['agent']
                 try:
                     with store.lock, self.history.lock if self.history is not None else nullcontext():
-                        current = (self.history.officer_conversation(self.scope, request_id=self.request_id)
-                                   if self.history is not None else dict(entries=[], version=None, digest=None))
+                        current = officer_conversation.read_snapshot(self.history, self.scope, self.request_id, captured=self.conversation)
                         if r.HISTORY is self.history and officer_conversation.current(current, self.conversation):
                             r.officer_record_unsent(self.request_id, decision, error)
                 except (OSError, sqlite3.Error, MessagingError, ValueError, KeyError, TypeError):
@@ -91,7 +120,7 @@ class Session:
         if out.get('delivery') == 'not_submitted' and self.decision and self.decision.get('kind') == 'relay':
             try:
                 with self.history.lock:
-                    current = self.history.officer_conversation(self.scope, request_id=self.request_id)
+                    current = officer_conversation.read_snapshot(self.history, self.scope, self.request_id, captured=self.conversation)
                     if self.runtime.HISTORY is self.history and officer_conversation.current(current, self.conversation):
                         row = dict(request_id=self.request_id, agent=self.decision['agent'],
                             name=self.decision.get('name', ''), question=self.decision['question'],
@@ -106,11 +135,11 @@ class Session:
             return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
         fields = {'retry_unsent': (set(), set()), 'interrupt_agent': ({'agent'}, {'agent'}),
                   'steer_agent': ({'agent', 'instruction'}, {'agent', 'instruction'}),
-                  'relay_question': ({'agent', 'question', 'then_to', 'loop', 'rounds', 'needs_context'}, {'agent', 'question'})}
+                  'relay_question': ({'agent', 'question', 'then_to', 'loop', 'rounds'}, {'agent', 'question'})}
         allowed, required = fields[name]
         if (set(inp) - allowed or not required <= set(inp)
                 or any(key in inp and not isinstance(inp[key], str) for key in ('agent', 'question', 'instruction', 'then_to'))
-                or any(key in inp and type(inp[key]) is not bool for key in ('loop', 'needs_context'))
+                or 'loop' in inp and type(inp['loop']) is not bool
                 or 'rounds' in inp and (type(inp['rounds']) is not int or not 1 <= inp['rounds'] <= 3)):
             return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
         if name == 'retry_unsent':
@@ -211,19 +240,11 @@ class Session:
         if self.decision is not None and self.decision.get('kind') in ('relay', 'control'):
             try:
                 with self.runtime.MESSAGING.lock:
-                    snapshot = self.runtime.MESSAGING.snapshot()
-                    control = self.decision['kind'] == 'control'
-                    field = 'controls' if control else 'messages'
-                    rows = snapshot['controls' if control else 'requests']
-                    retained = [row for row in rows if row.get('request_id') == self.request_id
-                        and row.get('agent') == self.decision['agent'] and row.get('origin') != 'peer'
-                        and message_author(row) in ('motet', 'unknown')
-                        and (row.get('instruction') == self.decision['instruction'] and row.get('action') == self.decision['action']
-                             if control else row.get('question') == self.decision['question'])]
+                    retained = receipts(self.runtime, self.request_id, self.decision)
                     if retained:
-                        result[field] = retained
+                        result.update(retained)
                         result.pop('delivery', None)
-                        self._record({field: retained})
+                        self._record(retained)
             except (MessagingError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 pass
         # Cached receipts are returned but never written over a newer observer status.

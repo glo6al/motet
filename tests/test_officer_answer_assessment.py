@@ -110,20 +110,11 @@ class AnswerAssessmentTests(unittest.TestCase):
         self.assertEqual(result['warnings'], [])
         self.assertEqual(result['receipt']['payload']['generation']['erasure'], 1)
         self.assertTrue(server.officer_receipt_valid(result['receipt'], result['text']))
-        turns = [dict(role='user', content='Earlier question'), dict(role='assistant', content=result['text'], receipt=result['receipt'])]
-        replay, _ = server.officer_replay(turns, server.officer_evidence_session())
-        self.assertEqual(len(replay), 2)
-        answer, separator, searched = replay[1]['content'].partition('\nWhat I searched: ')
-        self.assertEqual(answer, result['text'])
-        self.assertTrue(separator, 'Replay keeps the signed search record after the exact answer')
-        metadata = result['receipt']['payload']['evidence']
-        cut_short = bool(metadata.get('partial') or metadata.get('supply_limited'))
-        self.assertEqual(searched.endswith(' (cut short)'), cut_short)
-        if cut_short:
-            searched = searched[:-len(' (cut short)')]
-        self.assertEqual(json.loads(searched), dict(tools=metadata.get('tool_names', []),
-            queries=metadata.get('queries', []), partial=bool(metadata.get('partial')),
-            supply_limited=bool(metadata.get('supply_limited'))))
+        assessed = server.officer_receipt_assessment(result['receipt'], result['text'], server.officer_evidence_session())
+        self.assertEqual(assessed['status'], 'supported')
+        self.assertTrue(assessed['valid'])
+        self.assertEqual(assessed['answer']['text'], result['text'])
+        self.assertEqual(assessed['answer']['receipt'], result['receipt'])
 
     def archive_change_answer(self, change, *, expire_cited=False):
         f = self.f
@@ -272,24 +263,19 @@ class AnswerAssessmentTests(unittest.TestCase):
         self.assertIn('; source)', result['text'])
         self.assertNotIn('time not recorded', result['text'])
 
-    def test_count_only_replay_retains_independent_archive_erasure_dependency(self):
+    def test_count_only_receipt_keeps_independent_archive_erasure_dependency(self):
         f = self.f; f.seed(); session = server.officer_evidence_session()
         text = 'The earlier retained population contained one record.'
         receipt = sign_receipt(text, dict(refs=[], fingerprints={}, archive_used=True,
                                           fallback_refs=['deck:' + f.history.search()['events'][0]['id']]), session.generation(), server.BOOT)
-        turns = [dict(role='user', content='Earlier question'), dict(role='assistant', content=text, receipt=receipt), dict(role='user', content='Follow up')]
-        replayed, _ = server.officer_replay(turns, session)
-        self.assertIn(text, str(replayed))
-        self.assertEqual(session._officer_archive_dependencies,
-                         [receipt['payload']['generation']])
-        self.assertEqual(session._officer_replay_fallback,
-                         receipt['payload']['evidence']['fallback_refs'])
+        assessed = server.officer_receipt_assessment(receipt, text, session)
+        self.assertEqual(assessed['status'], 'supported')
+        self.assertTrue(assessed['valid'])
+        self.assertEqual(assessed['answer']['text'], text)
         f.history.delete(all=True)
         assessment = server.officer_receipt_assessment(receipt, text)
         self.assertEqual(assessment['status'], 'filtered')
-        replayed, _ = server.officer_replay(turns, server.officer_evidence_session())
-        self.assertEqual([turn['role'] for turn in replayed], ['user', 'user'])
-        self.assertNotIn(text, str(replayed))
+        self.assertNotIn(text, json.dumps(assessment))
         self.assertEqual(f.calls, [])
 
 

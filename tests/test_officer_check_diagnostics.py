@@ -86,7 +86,8 @@ class CheckDiagnosticTests(unittest.TestCase):
             result = original(evidence)
             # Conversation dependencies now exist before the first model call.
             # Inject this fault after the diagnostic's requested read is named.
-            if (getattr(evidence, '_officer_archive_dependencies', [])
+            if (any(dependency.get('store') == result.get('store')
+                    for dependency in getattr(evidence, '_officer_archive_dependencies', []))
                     and 'search_history' in getattr(evidence, '_officer_tools', set())):
                 return dict(result, erasure=result['erasure'] - 1)
             return result

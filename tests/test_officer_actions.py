@@ -7,7 +7,7 @@ import sys
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -58,7 +58,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(json.loads(raw)['question'], 'The parser passed.')
             return write(row, *args, **kwargs)
         self.store._write_request = inspected
-        out = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.', 'needs_context': True})
+        out = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.'})
         self.assertEqual(out['messages'][0]['question'], 'The parser passed.')
         decision = json.loads(self.f.db.execute('SELECT decision FROM asks').fetchone()[0])
         self.assertEqual(decision['context_fence'], dict(identity='fictional-boot', erasure=0))
@@ -75,6 +75,21 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(attached['messages'][0]['state'], 'answered')
         self.history.officer_outcome.assert_called_once_with(row, 'message')
 
+    def test_receipt_lookup_failure_is_unknown_and_never_runs_an_action(self):
+        session = self.session()
+        accepted = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.'})
+        self.assertEqual(officer_actions.receipts(self.runtime, session.request_id, report_status=True)['receipt_status'], 'available')
+        self.store.owner_action = Mock(side_effect=AssertionError('Receipt lookup cannot act'))
+        snapshot = self.store.snapshot
+        self.store.snapshot = Mock(side_effect=OSError('Fictional unavailable ledger'))
+        try:
+            failed = officer_actions.receipts(self.runtime, session.request_id, report_status=True)
+            self.assertEqual(failed, {'receipt_status': 'unavailable'})
+        finally:
+            self.store.snapshot = snapshot
+        self.store.owner_action.assert_not_called()
+        self.assertEqual(len(accepted['messages']), 1)
+
     def test_parallel_tool_calls_use_one_server_permission(self):
         session = self.session(); results = []
         workers = [threading.Thread(target=lambda: results.append(session.call('relay_question',
@@ -84,6 +99,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(sum('messages' in result for result in results), 1)
         self.assertEqual(sum('error' in result for result in results), 1)
         self.assertEqual(self.f.count('requests'), 1)
+
+    def test_managed_receipt_snapshot_failure_does_not_prove_no_action(self):
+        decision = dict(kind='relay', agent='c:11111111-1111-4111-8111-111111111111', question='Check the fictional parser.')
+        with patch.object(self.store, 'snapshot', return_value=dict(requests=[], controls=[], managed_error='Fictional unavailable store.')):
+            result = officer_actions.receipts(self.runtime, 'fictional-request', decision, report_status=True)
+        self.assertEqual(result, {'receipt_status': 'unavailable'})
+        self.assertEqual(self.f.count('requests'), 0)
 
     def test_retained_receipt_replay_keeps_the_original_decision_and_bypasses_new_admission(self):
         first = self.session()
@@ -231,6 +253,7 @@ class ActionTests(unittest.TestCase):
 
     def test_invalid_tool_shapes_never_queue_and_do_not_allow_a_second_action(self):
         for name, inp in (('relay_question', {'agent': 'Atlas', 'question': 'Check.', 'loop': 'yes'}),
+                          ('relay_question', {'agent': 'Atlas', 'question': 'Check.', 'needs_context': True}),
                           ('retry_unsent', {'agent': 'Atlas'}), ('interrupt_agent', {'agent': None})):
             with self.subTest(name=name):
                 session = self.session(); self.assertIn('text', session.call(name, inp))

@@ -106,8 +106,8 @@ class OfficerHistoryMixin:
         self.window_outcome(row, kind)
         return self._archive_officer_outcome(row, kind)
 
-    def officer_conversation(self, scope, *, request_id=None):
-        return self.window_read(scope, request_id=request_id)
+    def officer_conversation(self, scope, *, request_id=None, captured=None):
+        return self.window_read(scope, request_id=request_id, captured=captured)
 
     def _archive_officer_begin(self, request_id, question, scope, *, fingerprint_text=None):
         """Claim once; returned duplicate records never execute or authorize anything."""

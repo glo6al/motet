@@ -122,9 +122,9 @@ class RoutingPolicyTests(unittest.TestCase):
                 return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'read', 'name': 'list_agents', 'input': {}}]}, ''
             return self.answer()
         result = self.ask(call)
-        self.assertEqual([body['model'] for body in calls], ['claude-haiku-5-5'] * 2)
-        self.assertTrue(all(body.get('output_config', {}).get('effort') == 'low' for body in calls))
-        self.assertEqual((result['model'], result['job']), ('claude-haiku-5-5', 'qa'))
+        self.assertEqual([body['model'] for body in calls], ['claude-sonnet-5-5'] * 2)
+        self.assertTrue(all('effort' not in body.get('output_config', {}) for body in calls))
+        self.assertEqual((result['model'], result['job']), ('claude-sonnet-5-5', 'conversation'))
         self.assertEqual(result['budget']['calls'], 2)
         self.assertIn('list_agents', {tool['name'] for tool in calls[0]['tools']})
 
@@ -151,19 +151,19 @@ class RoutingPolicyTests(unittest.TestCase):
             {'role': 'user', 'content': 'What happened to Atlas?'}], call, request_id=str(uuid.uuid4()), context={'scope': 'room'})
         self.assertEqual(len(calls), 1)
         self.assertNotIn('PRIVATE_PAGE_CONTEXT', json.dumps(calls))
-        self.assertEqual(calls[0]['model'], 'claude-haiku-5-5')
-        self.assertEqual(result['job'], 'qa')
+        self.assertEqual(calls[0]['model'], 'claude-sonnet-5-5')
+        self.assertEqual(result['job'], 'conversation')
 
 
-    def test_no_request_id_compatibility_uses_qa_without_extra_call(self):
+    def test_no_request_id_compatibility_uses_the_conversation_model_without_extra_call(self):
         calls = []
         def call(body, **kwargs):
             calls.append(body)
             return self.answer()
         result = self.ask(call, request_id=False)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]['model'], 'claude-haiku-5-5')
-        self.assertEqual(result['job'], 'qa')
+        self.assertEqual(calls[0]['model'], 'claude-sonnet-5-5')
+        self.assertEqual(result['job'], 'conversation')
 
     def test_invalid_policy_blocks_auto_visibly_but_manual_recovers(self):
         with patch.object(server, 'load_policy', side_effect=ValueError(policy.POLICY_ERROR)):
@@ -204,8 +204,8 @@ class RoutingPolicyTests(unittest.TestCase):
                 def call(body, **kwargs):
                     calls.append(copy.deepcopy(body)); return self.answer()
                 result = server.officer_ask([{'role': 'user', 'content': question}], call, request_id=str(uuid.uuid4()))
-                self.assertEqual([body['model'] for body in calls], ['claude-haiku-5-5'])
-                self.assertEqual(result['job'], 'qa'); self.assertEqual(path.read_bytes(), original)
+                self.assertEqual([body['model'] for body in calls], ['claude-sonnet-5-5'])
+                self.assertEqual(result['job'], 'conversation'); self.assertEqual(path.read_bytes(), original)
 
 
     @unittest.skipIf(os.name == 'nt', 'POSIX Officer persistence boundary')

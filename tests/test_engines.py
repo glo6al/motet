@@ -1561,7 +1561,7 @@ class OfficerEngineTests(unittest.TestCase):
         draft, fallback = 'UNPUBLISHED_RESUME_DRAFT', 'The fictional resumed answer could not be published.'
 
         def resume(*args, **kwargs):
-            self.assertIn('No action receipt exists for this turn.', args[4])
+            self.assertIn('without messaging or control tools', args[4])
             self.assertTrue({t['name'] for t in args[7]}.isdisjoint(
                 {'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
             self.assertIn('error', args[8]('relay_question', {'agent': 'Atlas', 'question': 'Must not send.'}))
@@ -1583,23 +1583,32 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn(draft, json.dumps(entries))
         run.assert_called_once()
 
-    def test_automatic_http_delivery_records_the_last_no_receipt_fallback(self):
+    def test_automatic_http_delivery_revalidates_without_republishing_or_rewriting_produced_memory(self):
         first = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 900)))
         draft = 'UNPUBLISHED_AUTOMATIC_RESUME_DRAFT'
 
         def resume(*args, **kwargs):
-            self.assertIn('No action receipt exists for this turn.', args[4])
+            self.assertIn('without messaging or control tools', args[4])
             self.assertTrue({t['name'] for t in args[7]}.isdisjoint(
                 {'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
             self.assertIn('error', args[8]('relay_question', {'agent': 'Atlas', 'question': 'Must not send.'}))
             return {'result': draft}
 
-        with patch.object(engines, 'run_claude', side_effect=resume) as run:
-            server.engine_allowance_tick()
-        before_delivery = self.f.history.officer_conversation({'scope': 'room'})['entries']
-        self.assertNotIn(draft, json.dumps(before_delivery))
-        with patch.object(server, 'officer_publish_answer', return_value=dict(text='INTERMEDIATE_FALLBACK', actions=[], cites=[])):
-            code, response = self.read_engines()
+        with patch.object(engines, 'run_claude', side_effect=resume) as run, \
+                patch.object(server, 'officer_publish_answer', wraps=server.officer_publish_answer) as publish, \
+                patch.object(self.f.history, 'officer_finish', wraps=self.f.history.officer_finish) as finish:
+            produced = server.engine_allowance_tick()
+            self.assertIn(draft, produced['text'])
+            self.assertNotIn('_history_publication', produced)
+            before_delivery = self.f.history.officer_conversation({'scope': 'room'})['entries']
+            [recorded] = [entry for entry in before_delivery if entry['request_id'] == first['request_id']]
+            self.assertEqual(recorded['answer'], produced['text'])
+            self.assertEqual(publish.call_count, 1)
+            self.assertEqual(finish.call_count, 1)
+            with patch.object(server, 'officer_publication', return_value=dict(status='invalid', warnings=[])):
+                code, response = self.read_engines()
+            self.assertEqual(publish.call_count, 1, 'GET must not repeat self or bug publication')
+            self.assertEqual(finish.call_count, 1, 'GET must not finish the exchange again')
         self.assertEqual(code, 200)
         answer = response['answer']
         self.assertEqual(answer['request_id'], first['request_id'])
@@ -1608,12 +1617,25 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn('messages', answer); self.assertNotIn('controls', answer)
         entries = self.f.history.officer_conversation({'scope': 'room'})['entries']
         [recorded] = [entry for entry in entries if entry['request_id'] == first['request_id']]
-        self.assertEqual(recorded['answer'], answer['text'])
+        self.assertEqual(recorded['answer'], produced['text'])
         self.assertEqual(recorded['actions'], [])
-        self.assertNotIn(draft, json.dumps(entries))
-        self.assertNotIn('INTERMEDIATE_FALLBACK', json.dumps(entries))
         self.assertNotIn('answer', self.read_engines()[1])
         run.assert_called_once()
+
+    def test_automatic_answer_is_conversation_memory_before_any_page_collects_it(self):
+        first = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 900)))
+        words = 'The fictional parser needs a second fixture.'
+        with patch.object(engines, 'run_claude', return_value={'result': words}):
+            produced = server.engine_allowance_tick()
+        self.assertIsNotNone(self.manager.completed_answer, 'No page has collected the result')
+        [entry] = [item for item in self.f.history.officer_conversation({'scope': 'room'})['entries']
+                   if item['request_id'] == first['request_id']]
+        self.assertEqual(entry['answer'], produced['text'])
+        self.f.now += 1
+        def next_answer(*args, **kwargs):
+            self.assertIn(words, args[5])
+            return {'result': 'That parser fixture was the last answer.'}
+        self.assertEqual(self.ask(next_answer)['text'], 'That parser fixture was the last answer.')
 
     def test_obsolete_background_answer_is_discarded(self):
         self.manager.completed_answer = (self.manager.generation - 1, dict(text='Obsolete answer.'))

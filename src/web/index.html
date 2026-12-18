@@ -5744,7 +5744,7 @@ function officerEngineSelected(){
   const missing=!automatic&&!!id&&!row&&(c&&!c.legacy&&!reading.error||
     source==='api'&&(reading?.read_at!=null&&!reading.error||OMODEL.complete&&!OMODEL.models.some(m=>m.id===id)));
   const state=missing?'no_longer_offered':reading?.state||'running';
-  const name=automatic?'Automatic by job':(state==='no_longer_offered'&&c?.display_name)||row?.display_name||
+  const name=automatic?'Automatic':(state==='no_longer_offered'&&c?.display_name)||row?.display_name||
     (source==='api'&&id===OMODEL.selected&&OMODEL.name)||c?.display_name||id||officerModelDisplayName();
   const effortLabel=automatic?'Automatic':row?officerEngineLabel(row,c?.effort):c?.effort_label||'';
   return {source,model:id,row,name,effort:c?.effort??null,effortLabel,legacy:c?.legacy,state,reason:reading?.reason||''};
@@ -5827,7 +5827,7 @@ function officerEngineMenuPaint(){
           },{selected:chosen,disabled});
         };
         const automatic=models.find(m=>m.id==='@automatic');
-        if(automatic)target.append(row({...automatic,display_name:'Automatic by job'}),officerEngineRule());
+        if(automatic)target.append(row({...automatic,display_name:'Automatic'}),officerEngineRule());
         for(const model of models)if(model.id!=='@automatic'&&(selected.source!=='api'||selected.state!=='no_longer_offered'||model.id!==selected.model))target.append(row(model));
       }
     }
@@ -5954,7 +5954,7 @@ async function officerEngineAnswer(answer,key){
   const pending=OENGINE.pending,matched=!!pending&&!!answer.request_id&&pending.dispatchId===answer.request_id;
   const request=matched?pending:{...ofSnapshot(answer.context?.scope,answer.context?.agent,A,-1),dispatchId:answer.request_id,evidenceEpoch:OFE.eraseEpoch};
   if(matched&&!answer.engine_state)OENGINE.pending=null;
-  if(answer.error){ofAdd('of',ofAttributed(request.history,'<p class="k">'+esc(answer.error)+'</p>'),{context:request.history,ts:Date.now()/1000});return;}
+  if(answer.error){if(key===KEY&&!locked&&!claiming){if(Array.isArray(answer.messages))ofMessageMerge(answer.messages);if(Array.isArray(answer.controls))ofControlMerge(answer.controls);}ofAdd('of',ofAttributed(request.history,'<p class="k">'+esc(answer.error)+'</p>'),{context:request.history,ts:Date.now()/1000});return;}
   const r=await ofAcceptEvidence(answer,request.evidenceEpoch);if(!r||key!==KEY||locked||claiming)return;
   request.replyUI=cuTurnMeta();OF.turns.push({role:'assistant',content:String(r.text||'').slice(0,12000),context:request.history,ui:request.replyUI,...(r.receipt&&ofReceipt(r.receipt)?{receipt:ofReceipt(r.receipt)}:{}),...(ofVerification(r.verification)?{verification:r.verification}:{}),...(ofWarnings(r.warnings).length?{warnings:ofWarnings(r.warnings)}:{})});OF.turns=OF.turns.slice(-40);ofShow(r,request);ofSave();
 }
@@ -6374,7 +6374,7 @@ async function ofSendOrdinary(suggestion=null){
     request.evidenceEpoch=OFE.eraseEpoch;
     const res=await post('/ask',{turns:ofRequestHistory(OF.turns.filter(t=>cuVisible(t.context,request.context.scope==='station'?request.context.agent:null))),context:request.context,...(request_id?{request_id}:{}),...(replyApproval?{approve:replyApproval}:{})});
     if(!res.ok){let t=await res.text();if(replyApproval){try{const failure=JSON.parse(t);t=typeof failure?.error==='string'?failure.error:'The self change could not be confirmed.';}catch(_){t='The self change could not be confirmed.';}if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,null,Object.assign(Error(t),{status:res.status}),request);}ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(t||('Motet could not answer ('+res.status+').'))}</p>`),{context:request.history,ts:Date.now()/1000});if(typeof WORKSPACE!=='undefined'&&WORKSPACE&&res.status===503&&!replyApproval){if(requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')workspaceOfficerReportOff(t||'Motet could not answer (503).',requestKey)}else ofStatus(res.status===503?'off':'listening');return}
-    const answer=await res.json();if(replyApproval&&(requestKey!==KEY||locked||claiming))return;if(replyApproval&&answer?.self_change&&typeof answer.text!=='string'){request.replyUI=cuTurnMeta();if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,answer,null,request);ofSave();return;}if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){if(typeof officerEngineHeld==='function')officerEngineHeld(answer,request);ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
+    const answer=await res.json();if(replyApproval&&(requestKey!==KEY||locked||claiming))return;if(replyApproval&&answer?.self_change&&typeof answer.text!=='string'){request.replyUI=cuTurnMeta();if(typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,answer,null,request);ofSave();return;}if(answer&&((answer.historical!==undefined&&answer.historical!==false)||(answer.read_only!==undefined&&answer.read_only!==false))){remove();if(requestKey===KEY&&!locked&&!claiming)workspaceOfficerHistoricalPacket(answer);ofSave();return}if(answer.error){if(typeof officerEngineHeld==='function')officerEngineHeld(answer,request);if(requestKey===KEY&&!locked&&!claiming){if(Array.isArray(answer.messages))ofMessageMerge(answer.messages);if(Array.isArray(answer.controls))ofControlMerge(answer.controls);}ofSave();ofAdd('of',ofAttributed(request.history,`<p class="k">${esc(answer.error)}</p>`),{context:request.history,ts:Date.now()/1000});return}
     const r=await ofAcceptEvidence(answer,request.evidenceEpoch);if(!r){ofSave();return}
     request.replyUI=cuTurnMeta();OF.turns.push({role:'assistant',content:String(r.text||'').slice(0,12000),context:request.history,ui:request.replyUI,...(r.receipt&&ofReceipt(r.receipt)?{receipt:ofReceipt(r.receipt)}:{}),...(ofVerification(r.verification)?{verification:r.verification}:{}),...(ofWarnings(r.warnings).length?{warnings:ofWarnings(r.warnings)}:{})});OF.turns=OF.turns.slice(-40);ofShow(r,request);ofSave();
   }catch(err){if(replyApproval&&typeof workspaceSelfReplyResult==='function')workspaceSelfReplyResult(replyApproval,null,err,request);/* workspace reachability notice */ const workspaceFailure=typeof WORKSPACE!=='undefined'&&WORKSPACE;ofSave();ofAdd('of',ofAttributed(request.history,workspaceFailure?'<p class="k workspace-unreachable"><b>Motet could not be reached.</b> <span>If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</span></p>':'<p class="k">Motet could not be reached. If you asked it to message or control an agent, check message/control status. Do not repeat the request while its outcome is uncertain.</p>'),{context:request.history,ts:Date.now()/1000});if(workspaceFailure&&requestKey===KEY&&request.epoch===OFUI.epoch&&OFUI.recipient==='watch')ofStatus('could not be reached')}
@@ -6467,7 +6467,7 @@ function officerEngineDemoCatalog(){
       {low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max'}),
     codex:source([['gpt-6.2-sol','GPT-6.2-Sol'],['gpt-6.2-astra','GPT-6.2-Astra'],['gpt-6.1-terra','GPT-6.1 Terra']],
       {low:'Low',medium:'Medium',high:'High',xhigh:'Extra High',max:'Max',ultra:'Ultra'},'cant_run','Out of allowance'),
-    api:source([['@automatic','Automatic by job'],['claude-haiku-5-5','Claude Haiku 5.5'],['claude-sonnet-5-5','Claude Sonnet 5.5'],['claude-opus-5-5','Claude Opus 5.5']],{})
+    api:source([['@automatic','Automatic'],['claude-haiku-5-5','Claude Haiku 5.5'],['claude-sonnet-5-5','Claude Sonnet 5.5'],['claude-opus-5-5','Claude Opus 5.5']],{})
   }};
 }
 function demo(){

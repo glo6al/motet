@@ -91,6 +91,7 @@ Pass-ons and review loops use the existing tool options and limits. Replies cann
 Carry the current request faithfully; do not add tasks or approvals. Reserved decisions still require the owner.
 Describe only the server's receipt: queued, acknowledged and answered are different outcomes, never completion
 of the requested work. If messaging tools are absent, no messaging action is available for this answer.
+Never say a message was sent, steered or stopped unless the tool returned that it was; the receipt shown by the page is the record.
 These rules replace older self text that describes a separate messaging step or no messaging tools.
 '''
 
@@ -128,7 +129,6 @@ ACTION_TOOLS = [{'name': 'retry_unsent',
   'input_schema': {'type': 'object',
                    'properties': {'agent': {'type': 'string'},
                                   'question': {'type': 'string', 'maxLength': 2000},
-                                  'needs_context': {'type': 'boolean'},
                                   'then_to': {'type': 'string'},
                                   'loop': {'type': 'boolean'},
                                   'rounds': {'type': 'integer', 'minimum': 1, 'maximum': 3}},
@@ -137,9 +137,10 @@ ACTION_TOOLS = [{'name': 'retry_unsent',
 
 RESUME_NOTICE = (
     "\nThis question was held and is now resuming without messaging or control tools. "
-    "Nothing can be sent, steered or stopped in this turn. If the owner requested an action, "
-    "say plainly that nothing was sent because the question had been held and that they can ask again. "
-    "Never claim or imply an action happened. No action receipt exists for this turn."
+    "Nothing can be sent, steered or stopped in this turn. The prior_action_receipts field contains "
+    "the server's receipts for actions already taken for this question. Report those receipts honestly: "
+    "queued is not completed work. Only say nothing was sent when receipt_status is 'none'. If lookup is unavailable, say the earlier outcome cannot be confirmed; do not infer absence. "
+    "If a new action is wanted, say they can ask again. Never imply this resumed turn performed one."
 )
 
 MAX_CONTEXT_ENVELOPE_BYTES = 65536

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -73,7 +73,7 @@ class OneConversationHTTPTests(unittest.TestCase):
         names = {tool['name'] for tool in body['tools']}
         self.assertIn('relay_question', names)
         self.assertIn('list_agents', names)
-        self.assertNotEqual(body['tools'], server.DISPATCH_TOOLS, 'No separate intent-model call remains')
+        self.assertNotEqual(body['tools'], server.officer_prompt.ACTION_TOOLS, 'No separate intent-model call remains')
 
     def test_named_then_nameless_followups_send_the_prior_answer_from_server_history(self):
         backlog = 'Add a reload regression check for the fictional parser.'
@@ -240,6 +240,59 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertIn('[private value omitted]', entry['answer'])
         self.assertIn('- A `sample` path /fictional/source.py', entry['answer'])
 
+    def test_subscription_resume_reports_the_prior_queue_receipt_without_new_action_permission(self):
+        provider = Mock()
+        provider.unsupported_flags = []
+        provider.catalog.return_value = [server.engines.model_row('fictional-subscription-model', 'Fictional', [])]
+        manager = server.engines.Catalog({'claude': provider}, lambda: [])
+        choice = dict(source='claude', model='fictional-subscription-model', effort=None)
+        manager.choice = choice
+        sent = 'Motet: Inspect the fictional parser.'
+        calls = []
+        receipt = []
+
+        def run(actual, keys, generation, selected, system, conversation, schema, tools, engine_call, **kwargs):
+            calls.append(system)
+            names = {tool['name'] for tool in tools}
+            if len(calls) == 1:
+                self.assertIn('relay_question', names)
+                receipt.append(engine_call('relay_question', dict(agent='Atlas', question=sent))['messages'][0])
+                raise server.engines.EngineFailure('allowance')
+            self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
+            self.assertNotIn('No action receipt exists for this turn.', system)
+            encoded = system.split('<context_data>\n', 1)[1].split('\n</context_data>', 1)[0]
+            prior = json.loads(encoded)['prior_action_receipts']
+            self.assertEqual(len(prior.get('messages', [])), 1)
+            self.assertEqual((prior['messages'][0]['request_id'], prior['messages'][0]['agent'], prior['messages'][0]['question']),
+                             (receipt[0]['request_id'], self.atlas, sent))
+            self.assertIn('error', engine_call('relay_question', dict(agent='Bram', question='Must not send another note.')))
+            return dict(result='The earlier parser note is already queued for Atlas; no new message was sent.')
+
+        with patch.multiple(server, ENGINES=manager, ENGINE_CHOICE=choice, OFFICER_KEY=''), \
+                patch.object(manager, 'prepare', return_value=(choice, manager.generation)), \
+                patch.object(server.engines, 'run_claude', side_effect=run), \
+                patch.object(self.store, 'owner_action', wraps=self.store.owner_action) as action:
+            code, first, request_id = self.ask('Tell Atlas to inspect the parser.')
+            self.assertEqual(code, 200)
+            self.assertEqual(first['messages'][0]['request_id'], request_id)
+            self.assertEqual(first['messages'][0]['question'], sent)
+            self.assertEqual(first['engine_state']['reason_code'], 'allowance')
+            self.assertIsNotNone(manager.pending_question)
+            code, response = self.f.post('/officer/engines/retry', {'source': 'claude'})
+            self.assertEqual(code, 200)
+            resumed = response['answer']
+            self.assertEqual(resumed['messages'][0]['request_id'], request_id)
+            self.assertEqual(resumed['messages'][0]['question'], sent)
+            self.assertIn('already queued for Atlas', resumed['text'])
+            self.assertNotIn('controls', resumed)
+            action.assert_called_once()
+        self.assertEqual(len(calls), 2)
+        [row] = self.store._rows()
+        self.assertEqual((row['request_id'], row['agent'], row['question']), (request_id, self.atlas, sent))
+        [entry] = [row for row in self.f.history.officer_conversation({'scope': 'room'})['entries']
+                   if row['request_id'] == request_id]
+        self.assertEqual(entry['actions'][0]['text'], sent)
+
     def test_verbatim_window_survives_recording_off_and_send_that_uses_its_words(self):
         self.f.history.configure(enabled=False)
         words = 'Here is the stage:\n- Atlas runs `pytest` in /work/fictional-parser\n- Bram is idle\nDraft: rerun `make check`.'
@@ -321,7 +374,7 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertEqual(token['status'], 'recorded')
         held = dict(request_id=request_id, token=token)
         def attempt(body):
-            self.assertIn('because the question had been held', str(body['system']))
+            self.assertIn('without messaging or control tools', str(body['system']))
             names = {tool['name'] for tool in body['tools']}
             self.assertIn('list_agents', names)
             self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
@@ -429,6 +482,26 @@ class OneConversationHTTPTests(unittest.TestCase):
             return self.answer('That was the published fallback.')
         self.script = [followup]
         self.assertEqual(self.ask('What did you just say?')[0], 200)
+
+    def test_published_fallback_records_check_diagnostic_without_returning_private_fields(self):
+        fallback = 'The fictional answer could not be checked.'
+        diagnostic = dict(reason='publication:unavailable', tools=['evidence_query', 'finish_answer'])
+        self.script = [self.answer('A fictional draft that will not be published.')]
+        with patch.object(server, 'officer_publish_answer', return_value=dict(
+                text=fallback, actions=[], cites=[], _check_failure=diagnostic)):
+            status, result, request_id = self.ask('What happened in the fictional room?')
+        self.assertEqual(status, 200)
+        self.assertEqual(result['text'], fallback)
+        self.assertNotIn('_check_failure', result)
+        self.assertNotIn('_history_publication', result)
+        self.assertNotIn('check_failure', result)
+        with self.f.history.lock:
+            row = self.f.history.db.execute('SELECT payload FROM officer_entries WHERE request_id=?',
+                                           (request_id,)).fetchone()
+        self.assertIsNotNone(row)
+        recorded = json.loads(row[0])
+        self.assertEqual(recorded['answer'], fallback)
+        self.assertEqual(recorded['check_failure'], diagnostic)
 
 
 if __name__ == '__main__':

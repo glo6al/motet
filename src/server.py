@@ -4352,6 +4352,30 @@ def officer_finish_publication(out, holder):
     return out
 
 
+def officer_prior_receipts(request_id, saved=None):
+    value = officer_actions.receipts(sys.modules[__name__], request_id, report_status=True)
+    if value.get('receipt_status') != 'available':
+        for field in ('messages', 'controls'):
+            if (saved or {}).get(field):
+                value[field] = saved[field]
+                value['receipt_status'] = 'previously_recorded'
+    return value
+
+
+def officer_complete_publication(out, holder):
+    out = officer_publish_answer(out)
+    if holder and holder.get('session') is not None:
+        out = holder['session'].attach(out)
+    if holder and holder.get('resumed') and not out.get('question_refused'):
+        prior = officer_prior_receipts(holder['request_id'], holder.get('prior_receipts'))
+        for field in ('messages', 'controls'):
+            if prior.get(field):
+                out[field] = prior[field]
+    out = officer_finish_publication(out, holder)
+    out.pop('_check_failure', None)
+    return out
+
+
 def officer_publish_answer(out):
     """The shared final boundary for fresh, manually resumed and automatic answers."""
     out = dict(out)
@@ -4373,6 +4397,8 @@ def officer_publish_answer(out):
             return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
         if out.get('receipt'):
             publication = officer_publication(out['receipt'], out.get('text', ''))
+            if publication.get('_check_failure'):
+                out['_check_failure'] = publication['_check_failure']
             fallback = fallback or publication.get('status') == 'filtered'
             if publication.get('answer'):
                 out.update(publication['answer'])
@@ -4396,7 +4422,6 @@ def officer_publish_answer(out):
             out['self_notice'] = 'The self change could not be confirmed. Your working copies were not changed; run motet_self.py check.'
         finally:
             SELF_GATE.end()
-    out.pop('_check_failure', None)
     return out
 
 
@@ -4565,10 +4590,11 @@ def engine_resume_question(manager, pending, generation, *, busy_held=False):
     try:
         history = pending.get('history') or {
             'request_id': pending['request_id'], 'token': dict(status='not_recorded', reason='storage_unavailable')}
-        publication = {'authorized': False, 'session': None}
+        publication = {'authorized': False, 'session': None, 'resumed': True,
+                       'prior_receipts': history.get('receipts', {})}
         out = officer_ask(pending['turns'], context=pending['context'], expected_engine_generation=generation,
                           _resume_history=history, _resume_claim=claim, _owner_actions=publication)
-        out['_history_publication'] = publication
+        out = officer_complete_publication(out, publication)
         out.update(request_id=pending['request_id'], context=pending['context'])
         if not out.get('engine_state'):
             manager.set_question(None, generation, claim, pending['request_id'])
@@ -5084,8 +5110,6 @@ def officer_api_identity(options):
                                 row.get('effort_labels', {}).get(effort) or label)
 
 
-DISPATCH_TOOLS = officer_prompt.ACTION_TOOLS
-
 
 def officer_context_fence():
     return dict(identity=BOOT, erasure=officer_evidence_session().current_generation().get('erasure'))
@@ -5500,38 +5524,6 @@ def officer_erasure_notice():
         emit('', 'memory_changed', False, identity=BOOT, erasure_generation=generation.get('erasure'))
 
 
-def officer_replay(turns, session):
-    """Owner text survives; unsupported or erased assistant prose never becomes evidence."""
-    messages, hints = [], []
-    for turn in turns:
-        retained = {'role': turn['role'], 'content': turn['content']}
-        if 'context' in turn:
-            retained['context'] = turn['context']
-        if turn['role'] == 'user':
-            messages.append(retained)
-        else:
-            assessment = officer_receipt_assessment(turn.get('receipt'), turn['content'], session)
-            safe = assessment.get('answer', {})
-            if assessment.get('status') in ('supported', 'filtered') and isinstance(safe.get('text'), str) and (assessment['status'] == 'supported' or receipt_refs(safe.get('receipt'))):
-                # Track replay dependencies too: later erasure must stop the next
-                # paid request from containing an opaque prior narrative.
-                refs = receipt_refs(safe.get('receipt'))
-                if session.track_refs(refs):
-                    payload = safe['receipt']['payload']
-                    metadata = payload.get('evidence', {})
-                    if metadata.get('archive_used'):
-                        evidence_dependencies = getattr(session, '_officer_archive_dependencies', [])
-                        evidence_dependencies.append(payload['generation'])
-                        session._officer_archive_dependencies = evidence_dependencies
-                    session._officer_replay_fallback = list(dict.fromkeys(getattr(session, '_officer_replay_fallback', []) + metadata.get('fallback_refs', refs)))[:100]
-                    retained['content'] = safe['text']
-                    if any(key in metadata for key in ('tool_names', 'queries', 'partial', 'supply_limited')):
-                        search = dict(tools=metadata.get('tool_names', []), queries=metadata.get('queries', []),
-                                      partial=bool(metadata.get('partial')), supply_limited=bool(metadata.get('supply_limited')))
-                        retained['content'] += '\nWhat I searched: ' + json.dumps(search, sort_keys=True, ensure_ascii=True) + (' (cut short)' if search['partial'] or search['supply_limited'] else '')
-                    messages.append(retained)
-                    hints.extend(refs)
-    return messages, list(dict.fromkeys(hints))[-100:]
 
 
 def officer_budget():
@@ -5549,7 +5541,7 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
     """Keep observations tied to the snapshot actually supplied, not later values."""
     state = evidence.validate()
     if state.get('valid') is not True or state.get('needs_fallback'):
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason='evidence_answer:not_valid')
+        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending), actions=actions, check_reason='evidence_answer:not_valid')
     text = checked['text']
     if len(text) > cap:
         return officer_check_failure({'text': 'The checked answer exceeded its output allowance. No shortened factual summary was published.', 'partial': True, 'actions': actions, 'cites': []}, 'size', evidence)
@@ -5565,7 +5557,7 @@ def officer_evidence_answer(checked, evidence, registry, actions, cap):
             if row is not None:
                 proofs[ref] = record_fingerprint(row)
     if any(item['status'] == 'removed' for item in assessed['refs'].values()):
-        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason='evidence_answer:source_removed')
+        return officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending), actions=actions, check_reason='evidence_answer:source_removed')
     metadata = evidence.receipt()
     metadata['tool_names'] = officer_diagnostic('fallback:unknown', getattr(evidence, '_officer_tools', []))['tools']
     if getattr(evidence, '_officer_history_request_id', None):
@@ -5823,6 +5815,12 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                     pending['history'] = {'request_id': request_id, 'token': token}
         if _owner_actions is not None and _owner_actions.get('session') is not None:
             out = _owner_actions['session'].attach(out)
+            if ENGINES is not None:
+                with ENGINES.lock:
+                    pending = ENGINES.pending_question
+                    if pending and pending.get('request_id') == request_id and pending.get('history'):
+                        pending['history']['receipts'] = json.loads(json.dumps({field: out[field]
+                            for field in ('messages', 'controls') if out.get(field)}))
         out['request_id'] = request_id
         out['history_status'] = token['status']
         if _owner_actions is not None:
@@ -5998,10 +5996,9 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
     refused = self_refusal()
     if refused is not None:
         return refused
-    job = 'qa' if routing.automatic else 'manual'
-    answer_snapshot = routing.summary if job == 'summary' else routing.qa
-    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
-    out.update(model=answer_snapshot[0], job=job)
+    answer_snapshot = routing.summary if routing.automatic else routing.qa
+    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
+    out.update(model=answer_snapshot[0], job='conversation' if routing.automatic else 'manual')
     if selection_generation is not None:
         out['selection_generation'] = selection_generation
     out['budget'] = budget.receipt()
@@ -6210,7 +6207,6 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     evidence._officer_owner_actions = action_session
     evidence.receipt_fingerprinter = record_fingerprint
     evidence._officer_archive_dependencies = []
-    evidence._officer_replay_fallback = []
     scope = officer_context(context)
     conversation = (action_session.conversation if action_session is not None else
                     officer_conversation.read_snapshot(HISTORY, scope, history_request_id))
@@ -6222,6 +6218,9 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     envelope = officer_context_envelope(replayed, context)
     if _self_capture is not None and _self_capture.reply is not None:
         envelope['self_proposal'] = _self_capture.reply
+    if resume_history is not None:
+        envelope['prior_action_receipts'] = history_private(officer_prior_receipts(history_request_id,
+            _owner_actions.get('prior_receipts') if _owner_actions is not None else None))
     encoded = json.dumps(scrub(envelope), ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e')
     msgs = officer_conversation.model_messages(conversation, turns[-1]['content'])
     clock = officer_local_clock(history_request_id=history_request_id)
@@ -6254,13 +6253,13 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
             return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
         # An actual erasure ends the opaque model context. No paid retry or
         # further model call can replay possibly erased intermediate prose.
-        result = officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending) + getattr(evidence, '_officer_replay_fallback', []), actions=actions, check_reason=reason or failure_reason[0])
+        result = officer_surviving_answer(evidence, list(evidence.supplied) + list(evidence.pending), actions=actions, check_reason=reason or failure_reason[0])
         result['_self_fallback'] = True
         return result
     def current():
         if not engine_resume_available(resume_history):
             return False
-        if not officer_conversation.current(officer_conversation.read_snapshot(HISTORY, scope, history_request_id), conversation):
+        if not officer_conversation.current(officer_conversation.read_snapshot(HISTORY, scope, history_request_id, captured=conversation), conversation):
             failure_reason[0] = 'current:dependency_erasure'
             return False
         state = evidence.validate()
@@ -7125,9 +7124,15 @@ class H(BaseHTTPRequestHandler):
                     current = completed is not None and completed[0] == ENGINES.generation
                 if current:
                     original = dict(completed[1])
-                    holder = original.pop('_history_publication', None)
-                    result = officer_publish_answer(original)
-                    if not result.get('receipt'):
+                    result = dict(original)
+                    if result.get('receipt'):
+                        publication = officer_publication(result['receipt'], result.get('text', ''))
+                        if publication.get('answer'):
+                            result.update(publication['answer'])
+                        else:
+                            result.pop('receipt', None)
+                            result['cites'] = []
+                    if not result.get('receipt') and not result.get('error'):
                         if result.get('question_refused'):
                             result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
                         elif result.get('instructions_refused'):
@@ -7135,7 +7140,11 @@ class H(BaseHTTPRequestHandler):
                         else:
                             result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
                     result.update({key: original.get(key) for key in ('request_id', 'context')})
-                    out['answer'] = officer_finish_publication(result, holder)
+                    for field in ('messages', 'controls'):
+                        if original.get(field):
+                            result[field] = original[field]
+                    result.pop('_check_failure', None)
+                    out['answer'] = result
                 return answer(200, out)
             data = self.body()
             if not isinstance(data, dict):
@@ -7159,8 +7168,7 @@ class H(BaseHTTPRequestHandler):
                 with ENGINES.lock:
                     generation = ENGINES.generation
                 resumed = engine_resume_question(ENGINES, pending, generation)
-                holder = resumed.pop('_history_publication', None)
-                out['answer'] = officer_finish_publication(officer_publish_answer(resumed), holder)
+                out['answer'] = resumed
             out.update(engine_view())
             return answer(200, out)
         except engines.ProbeBusy as failure:
@@ -7814,11 +7822,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 out = officer_ask(turns, request_id=request_id, context=context,
                                   _owner_actions=owner_actions, _screen_owner_text=turns[-1]['content'], **({'_self_reply': reply} if reply is not None else {}))
-                out = officer_publish_answer(out)
-                if owner_actions['session'] is not None:
-                    out = owner_actions['session'].attach(out)
-                out = officer_finish_publication(out, owner_actions)
-                out.pop('_check_failure', None)
+                out = officer_complete_publication(out, owner_actions)
             finally:
                 OFFICER_BUSY.release()
             return self.send(200, json.dumps(out).encode(), 'application/json')

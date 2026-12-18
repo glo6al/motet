@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from deck_log import DeckLog
 from officer_history import CONVERSATION_BYTES
+import officer_conversation
 import test_officer_history as fixtures
 
 
@@ -57,6 +58,40 @@ class ConversationTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(rows, ensure_ascii=False).encode('utf-8')), CONVERSATION_BYTES)
         self.assertTrue(rows[-1]['question'].startswith('Question 11:'))
         self.assertTrue(all(len(row['answer']) > 7000 for row in rows))
+
+    def test_rotation_and_expiry_after_read_do_not_invalidate_an_unchanged_conversation(self):
+        for index in range(12):
+            self.record(question='Question ' + str(index) + '.')
+            self.now += 1
+        captured = self.read()
+        self.assertEqual(len(captured['entries']), 12)
+        self.record(question='New window question.')
+        self.assertTrue(officer_conversation.current(self.store.officer_conversation(
+            {'scope': 'room'}, captured=captured), captured))
+        self.now += 86401
+        expired = self.store.officer_conversation({'scope': 'room'}, captured=captured)
+        self.assertEqual(expired['entries'], [])
+        self.assertTrue(officer_conversation.current(expired, captured))
+        self.store.delete(all=True)
+        self.assertFalse(officer_conversation.current(self.read(), captured))
+
+    def test_byte_displaced_live_captured_rows_are_rechecked_for_text_changes(self):
+        for index in range(4):
+            self.record(question='Question ' + str(index) + ': ' + 'q' * 2000, answer='a' * 5000)
+            self.now += 1
+        captured = self.read()
+        self.assertEqual(len(captured['entries']), 4)
+        oldest = captured['entries'][0]['request_id']
+        self.record(question='New question: ' + 'q' * 2000, answer='a' * 5000)
+        self.assertNotIn(oldest, [entry['request_id'] for entry in self.read()['entries']])
+        checked = self.store.officer_conversation({'scope': 'room'}, captured=captured)
+        self.assertTrue(officer_conversation.current(checked, captured))
+        with self.store.lock, self.store.db:
+            raw = self.store.db.execute('SELECT payload FROM officer_window WHERE request_id=?', (oldest,)).fetchone()[0]
+            data = json.loads(raw); data['answer'] = 'Altered earlier answer.'
+            self.store.db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (json.dumps(data), oldest))
+        self.assertFalse(officer_conversation.current(self.store.officer_conversation(
+            {'scope': 'room'}, captured=captured), captured))
 
     def test_request_anchor_excludes_itself_concurrent_and_later_questions(self):
         earlier = self.record()

@@ -1,5 +1,6 @@
 """Server-recorded conversation context for the ordinary answering loop."""
 import json
+import inspect
 import sqlite3
 
 
@@ -9,7 +10,8 @@ def current(snapshot, captured):
         def version(value):
             saved = value['version']
             return None if saved is None else (saved.get('store'), saved['erasure'])
-        if version(snapshot) != version(captured):
+        live_version, old_version = version(snapshot), version(captured)
+        if live_version != old_version:
             return False
         entries = {}
         for entry in snapshot['entries']:
@@ -20,7 +22,15 @@ def current(snapshot, captured):
         action_fields = ('kind', 'request_id', 'agent', 'action', 'name', 'text')
         for old in captured['entries']:
             now = entries.get((old['id'], old['request_id']))
-            if now is None or any(now[key] != old[key] for key in ('question', 'answer')):
+            if now is None:
+                if any(entry['id'] == old['id'] or entry['request_id'] == old['request_id']
+                       for entry in entries.values()):
+                    return False
+                if (live_version is None or not isinstance(live_version[0], str) or not live_version[0]
+                        or type(live_version[1]) is not int):
+                    return False
+                continue  # Ordinary bounded retention is not an owner erasure.
+            if any(now[key] != old[key] for key in ('question', 'answer')):
                 return False
             actions = [tuple(action.get(key) for key in action_fields) for action in now['actions']]
             for action in old['actions']:
@@ -33,11 +43,19 @@ def current(snapshot, captured):
         return False
 
 
-def read_snapshot(history, scope, request_id=None):
+def read_snapshot(history, scope, request_id=None, *, captured=None):
     """Unavailable history is empty; the browser's earlier turns are never a source."""
     if history is not None:
         try:
-            return history.officer_conversation(scope, request_id=request_id)
+            kwargs = dict(request_id=request_id)
+            if captured is not None:
+                try:
+                    inspect.signature(history.officer_conversation).bind(scope, captured=captured, **kwargs)
+                except TypeError:
+                    pass  # Older read-only fixture adapters have no captured keyword.
+                else:
+                    kwargs['captured'] = captured
+            return history.officer_conversation(scope, **kwargs)
         except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
             pass
     return dict(entries=[], version=None, digest=None)

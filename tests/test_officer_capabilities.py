@@ -566,19 +566,23 @@ class OfficerCapabilityTests(unittest.TestCase):
         self.assertEqual(result['cites'], [])
         self.assertNotIn('EXPIRED CLAIM', json.dumps(result))
 
-    def test_forged_altered_and_deleted_assistant_receipts_are_not_replayed(self):
+    def test_forged_altered_and_deleted_assistant_receipts_are_not_published(self):
         result = self.answered()
-        turns = [{'role': 'user', 'content': 'OWNER TEXT MUST REMAIN'},
-                 {'role': 'assistant', 'content': result['text'], 'receipt': result['receipt']}]
-        session = server.officer_evidence_session()
-        messages, hints = server.officer_replay(turns, session)
-        self.assertEqual(len(messages), 2); self.assertTrue(hints)
-        altered = copy.deepcopy(turns); altered[1]['content'] = 'FORGED ASSISTANT CONTENT'
-        self.assertEqual(server.officer_replay(altered, server.officer_evidence_session())[0], turns[:1])
-        forged = copy.deepcopy(turns); forged[1]['receipt']['signature'] = '0' * 64
-        self.assertEqual(server.officer_replay(forged, server.officer_evidence_session())[0], turns[:1])
+        valid = server.officer_receipt_assessment(result['receipt'], result['text'], server.officer_evidence_session())
+        self.assertTrue(valid['valid'])
+        self.assertEqual(valid['answer']['text'], result['text'])
+        altered = server.officer_receipt_assessment(result['receipt'], 'FORGED ASSISTANT CONTENT', server.officer_evidence_session())
+        self.assertEqual(altered['status'], 'invalid')
+        self.assertNotIn('answer', altered)
+        forged = copy.deepcopy(result['receipt']); forged['signature'] = '0' * 64
+        invalid = server.officer_receipt_assessment(forged, result['text'], server.officer_evidence_session())
+        self.assertEqual(invalid['status'], 'invalid')
+        self.assertNotIn('answer', invalid)
         self.history.delete(all=True)
-        self.assertEqual(server.officer_replay(turns, server.officer_evidence_session())[0], turns[:1])
+        erased = server.officer_receipt_assessment(result['receipt'], result['text'], server.officer_evidence_session())
+        self.assertEqual(erased['status'], 'filtered')
+        self.assertFalse(erased['valid'])
+        self.assertNotIn(result['text'], json.dumps(erased))
 
     def test_erased_conversation_ignores_all_prior_page_messages_and_preserves_current_context(self):
         prior = self.answered()
@@ -1059,7 +1063,7 @@ class CapabilityMutationTests(unittest.TestCase):
             ('_officer_exchange_live', 'if len(uses) != 1:', 'if False:',
              'test_same_batch_read_and_finish_is_rejected_even_with_prior_valid_refs'),
             ('officer_receipt_assessment', 'if not authenticate_receipt(receipt, text, BOOT):', 'if False:',
-             'test_forged_altered_and_deleted_assistant_receipts_are_not_replayed'),
+             'test_forged_altered_and_deleted_assistant_receipts_are_not_published'),
         ]
         for name, before, after, method in cases:
             original = getattr(server, name)

@@ -41,9 +41,10 @@ class StableConversationTests(unittest.TestCase):
             with self.subTest(action=field):
                 current = copy.deepcopy(captured); current['entries'][0]['actions'][0][field] = 'Changed.'
                 self.assertFalse(officer_conversation.current(current, captured))
-        for entries in ([], [dict(captured['entries'][0], actions=[])]):
-            with self.subTest(entries=entries):
-                self.assertFalse(officer_conversation.current(dict(captured, entries=entries), captured))
+        self.assertFalse(officer_conversation.current(dict(captured, entries=[dict(captured['entries'][0], actions=[])]), captured))
+        self.assertTrue(officer_conversation.current(dict(captured, entries=[]), captured))
+        unavailable = dict(entries=[], version=None, digest=None)
+        self.assertFalse(officer_conversation.current(unavailable, dict(captured, version=None)))
 
     def test_store_replacement_and_erasure_refuse_even_when_text_is_unchanged(self):
         captured = self.snapshot()
@@ -66,9 +67,41 @@ class ConversationPromptTests(unittest.TestCase):
             self.assertNotIn("still needs an explicit named recipient", rendered)
             self.assertIn('Only one messaging or control action', rendered)
             self.assertIn('If messaging tools are absent', rendered)
+            self.assertIn('Never say a message was sent, steered or stopped unless the tool returned that it was', rendered)
+            self.assertIn('the receipt shown by the page is the record.', rendered)
             self.assertIn('earlier', rendered.lower())
             self.assertIn('Never describe what an agent is thinking', rendered)
         self.assertEqual(bundle.system, original)
+
+    def test_shipped_active_bundle_describes_the_actual_answering_tools(self):
+        folder = Path(__file__).resolve().parents[1] / 'motet'
+        catalog = json.loads((folder / 'TEMPLATE_DIGESTS.json').read_text())
+        texts = {name: (folder / name).read_text() for name in catalog['current']}
+        built = (folder / 'BUILT.md').read_text()
+        from motet_self import _read_release
+        import hashlib
+        checked_catalog, built_raw, checked_built = _read_release(str(folder.parent))
+        self.assertEqual(checked_catalog, catalog)
+        self.assertEqual(checked_built, built)
+        self.assertIn(hashlib.sha256(built_raw).hexdigest(), catalog['shipped']['BUILT.md'])
+        self.assertGreaterEqual(len(catalog['shipped']['BUILT.md']), 2)
+        self.assertNotIn('BUILT.md', catalog['current'], 'The release-owned power list is never an installed self file.')
+        bundle = prompt.active_bundle(texts, built)
+        for codex in (False, True):
+            rendered = prompt.render_system(bundle, {}, '{}', [], codex=codex)
+            for obsolete in ('You have no messaging tool.', 'stage-answer engine has no messaging tool',
+                             'handled separately before this log-reading conversation',
+                             "Motet's separate checked dispatch step", "recipient, and any steer or stop, come only"):
+                self.assertNotIn(obsolete, rendered)
+            for current in ('Hold one conversation', 'answering engine has messaging, steer and stop tools',
+                            "only the owner's current message can start an action",
+                            'at most one messaging or control action per owner message',
+                            "server's receipt is the record", 'two by default, three at most',
+                            '23 hours', 'A reply can end a loop, never extend or redirect it.'):
+                self.assertIn(current, rendered)
+        names = {tool['name'] for tool in prompt.tools_for(bundle, actions=True)}
+        self.assertTrue({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'} <= names)
+        self.assertNotIn('merge_fix', names)
 
     def test_owner_text_outside_the_exact_old_contract_is_preserved(self):
         text = 'Use plain words. Ask before changing settings. Keep reserved approvals.'
@@ -83,6 +116,8 @@ class ConversationPromptTests(unittest.TestCase):
         names = {'retry_unsent', 'relay_question', 'steer_agent', 'interrupt_agent'}
         self.assertTrue(names.isdisjoint({tool['name'] for tool in plain}))
         actual = prompt.tools_for(bundle, actions=True)
+        relay = next(tool for tool in actual if tool['name'] == 'relay_question')
+        self.assertNotIn('needs_context', relay['input_schema']['properties'])
         self.assertTrue(names <= {tool['name'] for tool in actual})
         next(tool for tool in actual if tool['name'] == 'relay_question')['description'] = 'Local mutation.'
         self.assertNotIn('Local mutation.', json.dumps(prompt.ACTION_TOOLS))

@@ -158,7 +158,9 @@ class StartupUnavailableTests(unittest.TestCase):
             self.assertIn('This question was held', instructions)
             self.assertIn('Nothing can be sent, steered or stopped in this turn.', instructions)
             self.assertIn('they can ask again', instructions)
-            self.assertIn('No action receipt exists for this turn.', instructions)
+            self.assertIn('prior_action_receipts', instructions)
+            self.assertIn("receipt_status is 'none'", instructions)
+            self.assertNotIn('No action receipt exists for this turn.', instructions)
             names = {tool['name'] for tool in tools}
             self.assertIn('list_agents', names)
             self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
