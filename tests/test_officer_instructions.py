@@ -111,7 +111,8 @@ class CoreInstructionsTests(InstructionFixture):
                                       context={'scope': 'room'}, model_snapshot=('fictional-test-model', False))
         self.assertEqual(out['text'], 'Recorded answer.')
         self.assertEqual(calls[0], calls[1])
-        self.assertTrue(calls[0].startswith(instructions.BUILTIN_OFFICER_SYSTEM + instructions.CORE_AUTHORITY))
+        self.assertTrue(calls[0].startswith(server.officer_prompt.conversation_system(
+            instructions.BUILTIN_OFFICER_SYSTEM + instructions.CORE_AUTHORITY)))
         self.assertIn(server.EVIDENCE_SYSTEM, calls[0])
 
     def test_token_limit_is_visible_without_running_partial_tool_blocks(self):

@@ -213,7 +213,11 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_conversation.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_officer_one_conversation.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_officer_conversation_context.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_officer_conversation_prompt.py
         if: ${{ !cancelled() }}
       - run: python tests/test_private_storage.py
         if: ${{ !cancelled() }}

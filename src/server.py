@@ -61,6 +61,8 @@ from officer_request import BudgetPolicy, RequestBudget, BudgetExceeded, Asserti
 import antigravity
 import engines
 import officer_prompt
+import officer_actions
+import officer_conversation
 import officer_self
 import officer_self_control
 import officer_self_staging
@@ -6051,7 +6053,7 @@ def officer_question_not_held():
                 question_refused=True, actions=[], cites=[])
 
 
-def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None, _self_reply=None):
+def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, *, expected_engine_generation=None, _resume_history=None, _resume_claim=None, _screen_owner_text=None, _self_reply=None, _owner_actions=None):
     """Capture authoritative requests; historical records never replay model/actions."""
     if not engine_resume_available(_resume_history):
         return {'error': 'The held question was removed from history.', 'question_refused': True, 'actions': [], 'cites': []}
@@ -6081,26 +6083,36 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                     error='That request identifier belongs to different text or scope.' if token['status']=='conflict' else None,
                     duplicate=token['status']=='duplicate', request_id=request_id, actions=[], cites=[],
                     historical=True, read_only=True, history_status=token['status'])
+    if _owner_actions is not None:
+        _owner_actions.update(history_token=token, actual_model=None)
     replayed_self = officer_self_request_replay(request_id)
     if replayed_self is not None:
         out = dict(text='The earlier request is recorded or unavailable. Nothing was rerun; inspect its recorded self-change status.',
                    duplicate=True, request_id=request_id, actions=[], cites=[], historical=True, read_only=True,
                    history_status=token['status'], **replayed_self)
-        if HISTORY is not None:
+        if HISTORY is not None and _owner_actions is None:
             try:
                 HISTORY.officer_finish(token, history_private(out), None)
             except (OSError, ValueError, TypeError, sqlite3.Error):
                 history_gap('officer_history_storage_unavailable')
         return out
+    if (_owner_actions is not None and _owner_actions.get('authorized') is True
+            and _resume_history is None and _resume_claim is None and expected_engine_generation is None):
+        with HISTORY.lock if HISTORY is not None else nullcontext():
+            snapshot = officer_conversation.read_snapshot(HISTORY, scope, request_id)
+            _owner_actions['session'] = officer_actions.Session(sys.modules[__name__], request_id,
+                turns[-1]['content'], scope, snapshot, authorized=True)
     actual = [None]
     def observed(body, **kwargs):
         response, error = call(body, **kwargs)
         if isinstance(response, dict) and isinstance(response.get('model'), str):
             actual[0] = response['model']
+            if _owner_actions is not None:
+                _owner_actions['actual_model'] = actual[0]
         return response, error
     try:
         out = _officer_ask_live(turns, observed, dispatch_id, context, history_request_id=request_id,
-                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history, resume_claim=_resume_claim, **({'self_reply': _self_reply} if _self_reply is not None else {}))
+                                expected_engine_generation=expected_engine_generation, resume_history=_resume_history, resume_claim=_resume_claim, _owner_actions=_owner_actions, **({'self_reply': _self_reply} if _self_reply is not None else {}))
         if self_problem or SELF_SERVICE is not None and SELF_SERVICE.notice:
             out['self_notice'] = self_problem or SELF_SERVICE.notice
         if out.get('engine'):
@@ -6147,9 +6159,13 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                     # Keep the original private history token. Finish can update
                     # that row, but cannot recreate it after erasure or a policy change.
                     pending['history'] = {'request_id': request_id, 'token': token}
+        if _owner_actions is not None and _owner_actions.get('session') is not None:
+            out = _owner_actions['session'].attach(out)
         out['request_id'] = request_id
         out['history_status'] = token['status']
-        if HISTORY is not None:
+        if _owner_actions is not None:
+            _owner_actions['actual_model'] = actual[0]
+        if HISTORY is not None and _owner_actions is None:
             try:
                 with HISTORY.lock:
                     # Finish shares the same gate as source erasure; an erased row
@@ -6160,9 +6176,22 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
             except (OSError, ValueError, TypeError, sqlite3.Error):
                 history_gap('officer_history_storage_unavailable')
                 out['history_status'] = 'unavailable'
-        out.pop('_check_failure', None)
+        if _owner_actions is None:
+            out.pop('_check_failure', None)
         return officer_screen_actions(out, _screen_owner_text if not _resume_history and _resume_claim is None and expected_engine_generation is None else None)
-    except BaseException:
+    except BaseException as error:
+        session = _owner_actions.get('session') if _owner_actions is not None else None
+        if isinstance(error, Exception) and session is not None and session.used:
+            out = session.attach(dict(error='Motet could not answer: the model gave no confirmed answer.',
+                                      request_id=request_id, actions=[], cites=[]))
+            if _owner_actions is not None:
+                _owner_actions['actual_model'] = actual[0]
+            if HISTORY is not None and _owner_actions is None:
+                try:
+                    HISTORY.officer_finish(token, history_private(out), actual[0])
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    history_gap('officer_history_storage_unavailable')
+            return out
         if HISTORY is not None:
             try:
                 HISTORY.officer_finish(token, {'error': 'Request ended without a confirmed result.'}, actual[0])
@@ -6213,7 +6242,7 @@ def officer_dispatch_request(user_text, request_id, routing, route_output, budge
 
 
 def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFICER_CONTEXT_MISSING, history_request_id=None,
-                      expected_engine_generation=None, resume_history=None, resume_claim=None, self_reply=None):
+                      expected_engine_generation=None, resume_history=None, resume_claim=None, self_reply=None, _owner_actions=None):
     """Only current user text grants dispatch authority; ordinary log tools cannot send."""
     try:
         officer_context_envelope(turns, context)
@@ -6243,30 +6272,6 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                 return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
             generation = ENGINES.generation
         if (source != 'api' or self_refusal() is not None) and fresh:
-            user_text = turns[-1]['content']
-            routing = None
-            if OFFICER_KEY:
-                try:
-                    # The API's Automatic by job policy supplies the intent model
-                    # while the subscription choice is pinned for any answer.
-                    routing = officer_routing_snapshot(AUTOMATIC, check_saved_error=False)
-                except ValueError:
-                    pass  # The plan can still answer when the API route cannot be used.
-            if routing is not None:
-                try:
-                    plan_budget = officer_budget()
-                except (ValueError, TypeError):
-                    return {'error': 'The Motet request budget is invalid. No model call or action was attempted.'}
-                admitted, plan_complete = officer_admitted_calls(call, plan_budget)
-                routed = officer_dispatch_request(user_text, request_id, routing, {}, plan_budget, admitted, plan_complete, plan=True, turns=turns[:-1])
-                if routed is not None:
-                    # A recorded dispatch outcome belongs to the owner request,
-                    # even if the subscription choice changed during the check.
-                    return routed
-            else:
-                routed = officer_dispatch(user_text, request_id, None, plan=True, check_unavailable=True)
-                if routed is not None:
-                    return routed
             refused = self_refusal()
             if refused is not None:
                 return refused
@@ -6315,7 +6320,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
                     return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
                 self_capture = officer_answer_capture(history_request_id, self_reply)
             out = officer_exchange(turns, None, context=context, budget=budget,
-                                   history_request_id=history_request_id, engine=(choice, generation), resume_history=resume_history, _self_capture=self_capture)
+                                   history_request_id=history_request_id, engine=(choice, generation), resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
             out.update(engine=source, model=choice['model'], effort=choice['effort'],
                        engine_generation=generation, job='qa')
             if out.get('error'):
@@ -6347,20 +6352,14 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
     except (ValueError, TypeError):
         return {'error': 'The Motet request budget is invalid. No model call or action was attempted.'}
     admitted, complete = officer_admitted_calls(call, budget)
-    route_output = {} if routing.automatic else None
-    if fresh:
-        routed = officer_dispatch_request(turns[-1]['content'], request_id, routing,
-                                          route_output, budget, admitted, complete, turns=turns[:-1])
-        if routed is not None:
-            return routed
     if selection_generation is not None and selection_generation != ENGINES.generation:
         return {'error': 'The model choice changed. Ask again.', 'actions': [], 'cites': []}
     refused = self_refusal()
     if refused is not None:
         return refused
-    job = route_output.get('job', 'qa') if route_output is not None else 'manual'
+    job = 'qa' if routing.automatic else 'manual'
     answer_snapshot = routing.summary if job == 'summary' else routing.qa
-    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture)
+    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, broad=job == 'summary', history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
     out.update(model=answer_snapshot[0], job=job)
     if selection_generation is not None:
         out['selection_generation'] = selection_generation
@@ -6412,6 +6411,10 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
     results, evidence_used = [], False
     name = str(u.get('name') or '')
     inp = u.get('input') if isinstance(u.get('input'), dict) else {}
+    if name in officer_actions.NAMES:
+        session = getattr(evidence, '_officer_owner_actions', None)
+        r = session.call(name, u.get('input')) if session is not None else {'error': 'Messaging actions are unavailable for this question.'}
+        return {'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps(r)}, round_items, False, None
     if index >= 64 or round_items >= round_allowance:
         evidence._officer_partial = True
         results.append({'type': 'tool_result', 'tool_use_id': u['id'], 'content': json.dumps({
@@ -6518,13 +6521,13 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
 
 
 def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None,
-                     broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None):
+                     broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
     if _self_capture is None:
         with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
             _self_capture = officer_answer_capture(history_request_id)
     out = _officer_exchange_live(turns, call, context=context, model_snapshot=model_snapshot, budget=budget,
                                  broad=broad, history_request_id=history_request_id, engine=engine,
-                                 resume_history=resume_history, _self_capture=_self_capture)
+                                 resume_history=resume_history, _self_capture=_self_capture, _owner_actions=_owner_actions)
     if (isinstance(out, dict) and out.get('receipt') and not out.get('_self_fallback')
             and out.get('verification') != 'filtered'):
         out['_self_selection'] = _self_capture.selection
@@ -6533,8 +6536,8 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     return out
 
 
-def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None):
-    """The whole exchange for one question: the conversation so far (bounded, from the page), the tool loop (bounded
+def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
+    """The whole exchange for one question: the bounded recorded conversation, the tool loop (bounded
     in rounds and in time), and the answer with the log entries consulted and the room actions to perform on the page."""
     if budget is None:
         try:
@@ -6559,19 +6562,28 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     instructions = _self_capture.snapshot.bundle if _self_capture is not None and _self_capture.snapshot is not None else request_instructions()
     tools = officer_prompt.tools_for(instructions, self_change=bool(_self_capture is not None and _self_capture.stage is not None),
                                     report_bug=bool(getattr(_self_capture, 'bug_stage', None)))
+    action_session = _owner_actions.get('session') if _owner_actions is not None and resume_history is None else None
+    if action_session is not None and action_session.authorized:
+        tools = tools + [tool for tool in DISPATCH_TOOLS if tool['name'] in officer_actions.NAMES]
     evidence = officer_evidence_session()
     evidence._officer_self_capture = _self_capture
+    evidence._officer_owner_actions = action_session
     evidence.receipt_fingerprinter = record_fingerprint
     evidence._officer_archive_dependencies = []
     evidence._officer_replay_fallback = []
-    replayed, hints = officer_replay(turns, evidence)
+    scope = officer_context(context)
+    conversation = (action_session.conversation if action_session is not None else
+                    officer_conversation.read_snapshot(HISTORY, scope, history_request_id))
+    if conversation.get('version') is not None:
+        evidence._officer_archive_dependencies.append(conversation['version'])
+    replayed, hints = [turns[-1]], []
     evidence._officer_history_request_id = history_request_id
     evidence._officer_tools = set()
     envelope = officer_context_envelope(replayed, context)
     if _self_capture is not None and _self_capture.reply is not None:
         envelope['self_proposal'] = _self_capture.reply
     encoded = json.dumps(scrub(envelope), ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e')
-    msgs = [{'role': t['role'], 'content': t['content']} for t in replayed]
+    msgs = officer_conversation.model_messages(conversation, turns[-1]['content'])
     clock = officer_local_clock(history_request_id=history_request_id)
     try:
         officer_prompt.check_request_parts(instructions, clock, encoded, hints)
@@ -6605,6 +6617,9 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
         return result
     def current():
         if not engine_resume_available(resume_history):
+            return False
+        if officer_conversation.read_snapshot(HISTORY, scope, history_request_id) != conversation:
+            failure_reason[0] = 'current:dependency_erasure'
             return False
         state = evidence.validate()
         generation = evidence.current_generation()
@@ -8137,6 +8152,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, json.dumps({'error': str(e), 'context_unavailable': True}).encode(), 'application/json')
             except ValueError as e:
                 return self.send(400, str(e).encode())
+            request_id = d.get('request_id')
+            if request_id is None:
+                request_id = str(uuid.uuid4())
+            elif not valid_uuid(request_id):
+                return self.send(400, b'A valid request identifier is required.')
             with OFFICER_LOCK:
                 now = time.time()
                 OFFICER_ASKS[:] = [t for t in OFFICER_ASKS if now - t < 60]
@@ -8145,12 +8165,25 @@ class H(BaseHTTPRequestHandler):
                 OFFICER_ASKS.append(now)
             if not OFFICER_BUSY.acquire(blocking=False):
                 return self.send(429, b'Motet is already on two questions; ask again in a moment')
+            owner_actions = {'authorized': True, 'session': None}
             try:
-                out = officer_ask(turns, request_id=d.get('request_id'), context=context,
-                                  _screen_owner_text=turns[-1]['content'], **({'_self_reply': reply} if reply is not None else {}))
+                out = officer_ask(turns, request_id=request_id, context=context,
+                                  _owner_actions=owner_actions, _screen_owner_text=turns[-1]['content'], **({'_self_reply': reply} if reply is not None else {}))
+                out = officer_publish_answer(out)
+                if owner_actions['session'] is not None:
+                    out = owner_actions['session'].attach(out)
+                token = owner_actions.get('history_token')
+                if HISTORY is not None and token is not None:
+                    try:
+                        with HISTORY.lock:
+                            saved = HISTORY.officer_finish(token, history_private(out), owner_actions['actual_model'])
+                            out['history_status'] = ('not_recorded' if token['status'] == 'recorded' and not saved else token['status'])
+                    except (OSError, ValueError, TypeError, sqlite3.Error):
+                        history_gap('officer_history_storage_unavailable')
+                        out['history_status'] = 'unavailable'
+                out.pop('_check_failure', None)
             finally:
                 OFFICER_BUSY.release()
-            out = officer_publish_answer(out)
             return self.send(200, json.dumps(out).encode(), 'application/json')
         if route == '/decide':
             if not isinstance(d.get('allow'), bool):

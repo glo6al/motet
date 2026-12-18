@@ -176,7 +176,8 @@ class HistoryTests(unittest.TestCase):
     def test_backend_ask_restart_http_read_zero_actions(self):
         ident = str(uuid.uuid4())
         def scripted(body, **kwargs):
-            return {'model':'actual-model', 'content':[{'type':'tool_use','name':'clarify_relay','input':{'text':'A fictional recorded answer'}}]}, None
+            return {'model':'actual-model', 'stop_reason':'end_turn',
+                    'content':[{'type':'text','text':'A fictional recorded answer'}]}, None
         from unittest.mock import Mock
         live = Mock(side_effect=scripted)
         with patch.object(server, 'HISTORY', self.store), patch.object(server, 'MESSAGING', None), patch.object(server, 'OFFICER_USAGE', None):
