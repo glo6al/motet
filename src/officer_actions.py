@@ -207,24 +207,25 @@ class Session:
             return out
         result = result or {}
         out = dict(out)
-        if (self.decision is not None and self.decision.get('kind') in ('relay', 'control')
-                and not result.get('messages') and not result.get('controls')):
+        if self.decision is not None and self.decision.get('kind') in ('relay', 'control'):
             try:
-                snapshot = self.runtime.MESSAGING.snapshot()
-                control = self.decision['kind'] == 'control'
-                field = 'controls' if control else 'messages'
-                rows = snapshot['controls' if control else 'requests']
-                retained = [row for row in rows if row.get('request_id') == self.request_id
-                    and row.get('agent') == self.decision['agent'] and row.get('origin') != 'peer'
-                    and message_author(row) in ('motet', 'unknown')
-                    and (row.get('instruction') == self.decision['instruction'] and row.get('action') == self.decision['action']
-                         if control else row.get('question') == self.decision['question'])]
-                if retained:
-                    result[field] = retained
-                    result.pop('delivery', None)
+                with self.runtime.MESSAGING.lock:
+                    snapshot = self.runtime.MESSAGING.snapshot()
+                    control = self.decision['kind'] == 'control'
+                    field = 'controls' if control else 'messages'
+                    rows = snapshot['controls' if control else 'requests']
+                    retained = [row for row in rows if row.get('request_id') == self.request_id
+                        and row.get('agent') == self.decision['agent'] and row.get('origin') != 'peer'
+                        and message_author(row) in ('motet', 'unknown')
+                        and (row.get('instruction') == self.decision['instruction'] and row.get('action') == self.decision['action']
+                             if control else row.get('question') == self.decision['question'])]
+                    if retained:
+                        result[field] = retained
+                        result.pop('delivery', None)
+                        self._record({field: retained})
             except (MessagingError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 pass
-        self._record(result)
+        # Cached receipts are returned but never written over a newer observer status.
         for field in ('messages', 'controls', 'delivery', 'agent'):
             if field in result:
                 out[field] = copy.deepcopy(result[field])

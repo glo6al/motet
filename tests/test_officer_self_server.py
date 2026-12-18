@@ -1,4 +1,4 @@
-"""Suspension is after dispatch and before engine preparation or answer holds."""
+"""Suspension fences the answering loop before preparation, tools or answer holds."""
 import json
 from pathlib import Path
 import sys
@@ -19,8 +19,6 @@ class SelfServerTests(unittest.TestCase):
         self.settings = patch.multiple(server, SELF_SNAPSHOT=self.snapshot, ENGINE_CHOICE={'source': 'claude'},
                                        ENGINES=self.manager, OFFICER_KEY='', LEGACY_CATALOG=None)
         self.settings.start(); self.addCleanup(self.settings.stop)
-        self.dispatch = patch.object(server, 'officer_dispatch', return_value=None)
-        self.dispatch.start(); self.addCleanup(self.dispatch.stop)
         self.turns = [{'role': 'user', 'content': 'What happened?'}]
 
     def assert_refused(self, out):
@@ -39,11 +37,13 @@ class SelfServerTests(unittest.TestCase):
         self.assert_refused(server.engine_resume_question(self.manager, {'turns': self.turns}, 1))
         self.manager.claim_question.assert_not_called()
 
-    def test_tell_dispatch_still_returns_before_suspension(self):
-        with patch.object(server, 'officer_dispatch', return_value={'text': 'Fictional delivery result'}) as dispatch:
-            out = server._officer_ask_live(self.turns, request_id='fictional-request')
-        self.assertEqual(out['text'], 'Fictional delivery result'); dispatch.assert_called_once()
-        self.manager.prepare.assert_not_called()
+    def test_owner_action_permission_cannot_bypass_suspension(self):
+        session = Mock(authorized=True)
+        turns = [{'role': 'user', 'content': 'Tell Atlas to inspect the fictional parser.'}]
+        with patch.object(server, 'officer_exchange', side_effect=AssertionError('No suspended answering loop')):
+            self.assert_refused(server._officer_ask_live(turns, request_id='fictional-request',
+                _owner_actions={'authorized': True, 'session': session}))
+        session.call.assert_not_called()
 
     def test_selected_api_unavailable_cannot_hold_while_suspended(self):
         self.manager.choice = {'source': 'api'}
@@ -51,20 +51,17 @@ class SelfServerTests(unittest.TestCase):
         with patch.object(server, 'ENGINE_CHOICE', {'source': 'api'}):
             self.assert_refused(server._officer_ask_live(self.turns, request_id='fictional-request'))
             self.assert_refused(server._officer_ask_live(self.turns, expected_engine_generation=1, resume_history={}))
-        with patch.object(server, 'ENGINE_CHOICE', {'source': 'api'}), \
-             patch.object(server, 'officer_dispatch', return_value={'text': 'Fictional API delivery'}):
-            self.assertEqual(server._officer_ask_live(self.turns, request_id='fictional-request')['text'], 'Fictional API delivery')
+            self.assert_refused(server._officer_ask_live(
+                [{'role': 'user', 'content': 'Tell Atlas to inspect the fictional parser.'}], request_id='fictional-request'))
 
-    def test_api_gate_and_tell_routing(self):
+    def test_api_answer_and_message_requests_share_the_suspension_gate(self):
         with patch.multiple(server, ENGINE_CHOICE=None, ENGINES=None), \
              patch.object(server, 'officer_routing_snapshot', return_value=SimpleNamespace(automatic=False)), \
-             patch.object(server, 'officer_dispatch_request', return_value=None), \
              patch.object(server, 'officer_exchange', side_effect=AssertionError('No stage exchange')):
-            self.assertTrue(server._officer_ask_live(self.turns, request_id='fictional-request')['self_suspended'])
-        with patch.multiple(server, ENGINE_CHOICE=None, ENGINES=None), \
-             patch.object(server, 'officer_routing_snapshot', return_value=SimpleNamespace(automatic=False)), \
-             patch.object(server, 'officer_dispatch_request', return_value={'text': 'Fictional sent result'}):
-            self.assertEqual(server._officer_ask_live(self.turns, request_id='fictional-request')['text'], 'Fictional sent result')
+            for text in ('What happened?', 'Tell Atlas to inspect the fictional parser.'):
+                with self.subTest(text=text):
+                    self.assertTrue(server._officer_ask_live(
+                        [{'role': 'user', 'content': text}], request_id='fictional-request')['self_suspended'])
 
     def test_direct_exchange_cannot_bypass_gate(self):
         call = Mock(side_effect=AssertionError('No stage model'))

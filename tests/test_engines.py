@@ -1406,6 +1406,10 @@ class OfficerEngineTests(unittest.TestCase):
         with patch.object(engines, 'run_claude', return_value={'result': 'Recovered once.'}):
             recovered = server.engine_allowance_tick()
         self.assertEqual(recovered['request_id'], first['request_id'])
+        # The automatic answer is not history until its last GET publication check.
+        published = self.read_engines()[1]['answer']
+        self.assertNotIn('_history_publication', published)
+        self.assertEqual(published['request_id'], first['request_id'])
         with self.f.history.lock:
             self.assertEqual(self.f.history.db.execute('SELECT COUNT(*) FROM officer_entries').fetchone()[0], before)
             data = json.loads(self.f.history.db.execute('SELECT payload FROM officer_entries WHERE request_id=?',
@@ -1766,7 +1770,7 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertTrue(first['text'].startswith('The effort is now steady.'), first)
         self.assertNotIn('effort is now', second['text'])
 
-    def test_api_dispatch_and_answer_identify_the_model_and_effort_after_a_switch(self):
+    def test_api_answer_identifies_the_model_and_effort_after_a_switch(self):
         self.f.routing_patch.stop()
         models = [dict(rows()[0], low_effort=True),
                   dict(engines.model_row('fictional-lark', 'Lark', []), low_effort=False)]
@@ -1780,9 +1784,8 @@ class OfficerEngineTests(unittest.TestCase):
                 with patch.object(server, 'ENGINE_CHOICE', None), patch.object(server, 'OFFICER_MODEL', model):
                     server.officer_ask(self.turns, call=answer, request_id=request_id, context={'scope': 'room'})
         self.assertEqual([[line for line in system if line.startswith('You are running on')] for system in received],
-                         [[], ['You are running on "Orbit" at "Low" effort.'],
-                          [], ['You are running on "Lark" at "Automatic" effort.']])
-        self.assertTrue(all('\n'.join(received[i]) == server.DISPATCH_SYSTEM for i in (0, 2)))
+                         [['You are running on "Orbit" at "Low" effort.'],
+                          ['You are running on "Lark" at "Automatic" effort.']])
 
 
 class EngineSocketTests(unittest.TestCase):

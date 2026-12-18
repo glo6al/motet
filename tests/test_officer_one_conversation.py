@@ -180,6 +180,7 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertEqual(token['status'], 'recorded')
         held = dict(request_id=request_id, token=token)
         def attempt(body):
+            self.assertIn('because the question had been held', str(body['system']))
             names = {tool['name'] for tool in body['tools']}
             self.assertIn('list_agents', names)
             self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
@@ -248,6 +249,27 @@ class OneConversationHTTPTests(unittest.TestCase):
                 self.assertIn('request', json.dumps(result).lower())
                 self.assertEqual(self.calls, [])
                 self.assertEqual(self.store._rows(), [])
+
+    def test_resumed_publication_records_only_displayed_answer_and_no_action_receipt(self):
+        for fallback in ('The held answer could not be verified. Ask again.', 'The model choice changed. Ask again.'):
+            with self.subTest(fallback=fallback):
+                request_id = str(uuid.uuid4())
+                token = self.f.history.officer_begin(request_id, 'Tell Atlas the parser passed.', {'scope': 'room'})
+                holder = {'authorized': False, 'session': None}
+                self.script = [self.answer('Nothing was sent because the question had been held. Ask again.')]
+                draft = server.officer_ask([dict(role='user', content='Tell Atlas the parser passed.')],
+                    context={'scope': 'room'}, _resume_history=dict(request_id=request_id, token=token),
+                    _owner_actions=holder)
+                self.assertIsNone(holder['session'])
+                self.assertNotIn('messages', draft)
+                result = server.officer_finish_publication(dict(text=fallback, actions=[], cites=[],
+                    _history_publication=holder), holder)
+                self.assertNotIn('_history_publication', result)
+                self.assertNotIn('messages', result)
+                entry = next(item for item in self.f.history.officer_conversation({'scope': 'room'})['entries'] if item['request_id'] == request_id)
+                self.assertEqual(entry['answer'], fallback)
+                self.assertEqual(entry['actions'], [])
+        self.assertEqual(self.store._rows(), [])
 
     def test_next_question_reads_the_published_fallback_instead_of_an_unpublished_draft(self):
         draft = 'UNPUBLISHED_DRAFT: add the fictional parser check to the backlog.'

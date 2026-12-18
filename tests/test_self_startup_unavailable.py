@@ -111,16 +111,65 @@ class StartupUnavailableTests(unittest.TestCase):
         self.assertNotIn('propose_self_change', {tool['name'] for tool in calls[0]['tools']})
         self.assert_confirmed_read_only()
 
-    def test_tell_dispatch_remains_available_without_self_writes(self):
+    def test_owner_message_tool_remains_available_without_self_writes(self):
         with patch.object(server, 'SelfStore', side_effect=OSError('Fictional unavailable store')):
             server.start_officer_self()
-        with patch.object(server, 'officer_dispatch_request', return_value={'text': 'Fictional Tell dispatch completed.'}) as dispatch, \
-                patch.object(server, 'officer_exchange', side_effect=AssertionError('Tell uses its existing dispatch path')), \
-                patch.object(control.motet_self, 'self_change', side_effect=AssertionError('Tell cannot write self files')):
-            out = server._officer_ask_live([{'role': 'user', 'content': 'Tell the fictional agent to check its work.'}],
-                                         request_id=str(uuid.uuid4()))
-        dispatch.assert_called_once()
-        self.assertEqual(out['text'], 'Fictional Tell dispatch completed.')
+        request_id = str(uuid.uuid4())
+        words = 'Inspect the fictional parser.'
+        session = Mock(authorized=True)
+        session.conversation = server.officer_conversation.read_snapshot(server.HISTORY, {'scope': 'room'}, request_id)
+        session.call.return_value = {'messages': [{'request_id': request_id, 'state': 'queued'}]}
+        calls = []
+
+        def api(body, **kwargs):
+            calls.append(body)
+            names = {tool['name'] for tool in body['tools']}
+            self.assertIn('relay_question', names)
+            self.assertNotIn('propose_self_change', names)
+            for name in ('IDENTITY.md', 'SOUL.md', 'VOCABULARY.md', 'RULES.md'):
+                self.assertIn(self.confirmed.bodies[name].strip(), body['system'])
+            if len(calls) == 1:
+                return evidence_fixtures.message([evidence_fixtures.tool('relay_question',
+                    {'agent': 'Atlas', 'question': words})])
+            return evidence_fixtures.message([{'type': 'text', 'text': 'The fictional message is queued.'}], 'end_turn')
+
+        with patch.object(control.motet_self, 'self_change', side_effect=AssertionError('Messaging cannot write self files')):
+            out = server.officer_exchange([{'role': 'user', 'content': 'Tell Atlas to check its work.'}], api,
+                context={'scope': 'room'}, model_snapshot=(evidence_fixtures.MODEL, False),
+                history_request_id=request_id, _owner_actions={'session': session})
+            out = server.officer_publish_answer(out)
+        session.call.assert_called_once_with('relay_question', {'agent': 'Atlas', 'question': words})
+        self.assertEqual(out['text'], 'The fictional message is queued.')
+        self.assertEqual(len(calls), 2)
+        self.assert_confirmed_read_only()
+
+    def test_resumed_codex_instructions_say_no_action_or_receipt_exists(self):
+        with patch.object(server, 'SelfStore', side_effect=OSError('Fictional unavailable store')):
+            server.start_officer_self()
+        provider = object()
+        manager = server.engines.Catalog({'codex': provider}, lambda: [])
+        choice = dict(source='codex', model='fictional-subscription-model', effort=None)
+        manager.choice = choice
+        request_id = str(uuid.uuid4())
+        held = dict(request_id=request_id, token=dict(status='not_recorded', reason='storage_unavailable'))
+
+        def run(actual, keys, generation, selected, instructions, conversation, schema, tools, engine_call, **kwargs):
+            self.assertIs(actual, provider)
+            self.assertIn('This question was held', instructions)
+            self.assertIn('Nothing can be sent, steered or stopped in this turn.', instructions)
+            self.assertIn('they can ask again', instructions)
+            self.assertIn('No action receipt exists for this turn.', instructions)
+            names = {tool['name'] for tool in tools}
+            self.assertIn('list_agents', names)
+            self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
+            return dict(result='The held question did not send a message; please ask again.')
+
+        with patch.object(server, 'ENGINES', manager), patch.object(server.engines, 'run_codex', side_effect=run) as runner:
+            out = server.officer_exchange([{'role': 'user', 'content': 'Tell Atlas to check the parser.'}], None,
+                context={'scope': 'room'}, history_request_id=request_id,
+                engine=(choice, manager.generation), resume_history=held)
+        runner.assert_called_once()
+        self.assertNotIn('error', out)
         self.assert_confirmed_read_only()
 
 

@@ -445,18 +445,18 @@ class ChainDispatchTests(unittest.TestCase):
         self.assertEqual(observed[0]['agent'], self.fixture.atlas)
         self.assertEqual(observed[0]['directory_revision'], 'e' * 64)
 
-    def test_explicit_go_back_words_authorize_default_rounds_but_names_alone_do_not(self):
+    def test_model_loop_choice_freezes_default_rounds_without_a_phrase_gate(self):
         self.dispatch('Ask Atlas for the result, Brook reviews, back to Atlas until GO.', 'Brook', loop=True)
         saved = list(self.fixture.ledger.decisions.values())[-1]
         self.assertTrue(saved['loop']); self.assertEqual(saved['rounds'], 2)
-        self.dispatch('Ask Atlas for the result, then pass it to Brook.', 'Brook', loop=True)
+        self.dispatch('Please continue the review.', 'Brook')
         self.assertNotIn('loop', list(self.fixture.ledger.decisions.values())[-1])
 
     def test_rounds_higher_than_three_or_invalid_clarify_before_first_message(self):
         for rounds in (0, 4, True, '2'):
             with self.subTest(rounds=rounds):
                 out = self.dispatch('Ask Atlas for the result, Brook reviews, back to Atlas until GO.', 'Brook', loop=True, rounds=rounds)
-                self.assertIn('three review rounds', out['text'])
+                self.assertFalse(out.get('messages')); self.assertIn('Nothing was sent.', out['text'])
                 self.assertEqual(self.fixture.ledger.sent, [])
 
     def test_missing_first_pin_refuses_the_whole_chain_before_sending(self):
@@ -466,22 +466,18 @@ class ChainDispatchTests(unittest.TestCase):
             out = self.dispatch('Ask Atlas for the result, then pass it to Brook.', 'Brook')
         self.assertFalse(out.get('messages')); self.assertEqual(self.fixture.ledger.sent, [])
 
-    def test_second_recipient_must_be_named_now_and_unambiguous(self):
-        clarification = 'Please name the agent to pass the reply to. Nothing was sent.'
-        for following in (None, '', 'Brook'):
+    def test_second_recipient_may_come_from_context_but_must_resolve_unambiguously(self):
+        result = self.dispatch('Pass the answer to him.', 'Brook')
+        self.assertEqual(result['messages'][0]['agent'], self.fixture.atlas)
+        self.fixture.ledger.sent.clear()
+        for following in (None, ''):
             with self.subTest(following=following):
                 result = self.dispatch('Ask Atlas for the parser result.', following)
-                self.assertEqual(result['text'], clarification)
-                self.assertFalse(result.get('messages'))
-                self.assertEqual(self.fixture.ledger.sent, [])
+                self.assertFalse(result.get('messages')); self.assertEqual(self.fixture.ledger.sent, [])
         resolver = server.officer_message_target
         with patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
-                          (None, None, None) if name == 'Brook' else resolver(name, **kwargs)):
-            result = self.dispatch('Ask Atlas for the parser result, then pass it to Brook.', 'Brook')
-        self.assertEqual(result['text'], clarification)
-        with patch.object(server, 'officer_message_target', side_effect=lambda name, **kwargs:
                           (None, None, 'Which Brook do you mean?') if name == 'Brook' else resolver(name, **kwargs)):
-            result = self.dispatch('Ask Atlas for the parser result, then pass it to Brook.', 'Brook')
+            result = self.dispatch('Pass the answer to him.', 'Brook')
         self.assertEqual(result['text'], 'Which Brook do you mean?')
         self.assertEqual(self.fixture.ledger.sent, [])
 

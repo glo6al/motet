@@ -33,13 +33,11 @@ class OfficerAccountingTests(unittest.TestCase):
         self.ledger.close()
         self.tmp.cleanup()
 
-    def test_dispatch_and_every_answer_round_are_counted_once(self):
+    def test_every_answer_round_is_counted_once_without_a_sorter_call(self):
         calls = []
         def call(body, **kwargs):
             calls.append(copy.deepcopy(body))
             if len(calls) == 1:
-                return response(''), ''
-            if len(calls) == 2:
                 return response(tools=[{'type': 'tool_use', 'id': 'fleet', 'name': 'list_agents', 'input': {}}]), ''
             self.assertEqual(body['output_config']['format']['schema'], server.ANSWER_SCHEMA)
             return response(json.dumps(dict(text='Recorded answer.', references=[], assertions=[]))), ''
@@ -48,33 +46,28 @@ class OfficerAccountingTests(unittest.TestCase):
                  'claude-haiku-5-5', ('claude-haiku-5-5', False), ('claude-haiku-5-5', False))):
             result = server.officer_ask([{'role': 'user', 'content': 'What is recorded?'}], call,
                                         request_id=str(uuid.uuid4()))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(result['text'], 'Recorded answer.')
-        self.assertEqual(result['usage_tracking'], {'enabled': True, 'recorded_calls': 3, 'tracking_incomplete': False})
+        self.assertEqual(result['usage_tracking'], {'enabled': True, 'recorded_calls': 2, 'tracking_incomplete': False})
         summary = self.ledger.summary()
-        self.assertEqual(summary['calls'], 3)
-        self.assertEqual(summary['observed_tokens']['input_tokens'], 300)
-        self.assertEqual(summary['priced_calls'], 3)
+        self.assertEqual(summary['calls'], 2)
+        self.assertEqual(summary['observed_tokens']['input_tokens'], 200)
+        self.assertEqual(summary['priced_calls'], 2)
         self.assertEqual([row[0] for row in self.ledger.db.execute('SELECT stage FROM calls ORDER BY started')],
-                         ['dispatch', 'answer', 'answer'])
+                         ['answer', 'answer'])
 
     def test_storage_failure_preserves_authoritative_control_and_never_retries(self):
         control = {'text': 'Codex confirmed interruption.', 'controls': [{'state': 'interrupted'}], 'actions': [], 'cites': []}
-        def dispatch(text, request_id, call, **kwargs):
-            call({'model': 'claude-haiku-5-5', 'max_tokens': 1200}, end=time.monotonic() + 30)
-            return copy.deepcopy(control)
         for failure in ('begin', 'finish'):
             with self.subTest(failure=failure), patch.object(self.ledger, failure, side_effect=OSError('synthetic write failure')), \
-                 patch.object(server, 'OFFICER_USAGE', self.ledger), patch.object(server, 'officer_dispatch', side_effect=dispatch), \
-                 patch.object(server, 'officer_routing_snapshot', return_value=server.RoutingSnapshot(
-                     'manual', ('claude-haiku-5-5', False), ('claude-haiku-5-5', False))), \
-                 patch.object(server, 'officer_exchange', side_effect=AssertionError('A control cannot become an answer request')):
+                 patch.object(server, 'OFFICER_USAGE', self.ledger):
                 calls = []
                 def call(body, **kwargs):
                     calls.append(body)
                     return response(), ''
-                result = server.officer_ask([{'role': 'user', 'content': 'Interrupt Atlas.'}], call,
-                                            request_id=str(uuid.uuid4()))
+                wrapped, complete = server.officer_accounting(call, self.ledger)
+                wrapped('answer')({'model': 'claude-haiku-5-5', 'max_tokens': 1200}, end=time.monotonic() + 30)
+                result = complete(copy.deepcopy(control))
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(result['controls'], control['controls'])
                 self.assertTrue(result['text'].startswith(control['text']))
@@ -103,7 +96,7 @@ class OfficerAccountingTests(unittest.TestCase):
             raise RuntimeError('synthetic failure')
         wrapped, _ = server.officer_accounting(call, self.ledger)
         with self.assertRaises(RuntimeError):
-            wrapped('dispatch')({'model': 'claude-haiku-5-5'})
+            wrapped('answer')({'model': 'claude-haiku-5-5'})
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.ledger.summary()['unknown_calls'], 1)
 

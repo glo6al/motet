@@ -473,7 +473,7 @@ class CoordinatorTests(unittest.TestCase):
             with self.subTest(source=source), mock.patch.multiple(server,
                     ENGINE_CHOICE={'source':source,'model':'fictional-plan-model','effort':None},
                     OFFICER_MODEL='fictional-api-model',OFFICER_MODEL_ERROR='old API selection unavailable'), \
-                    mock.patch.object(server,'officer_dispatch',side_effect=AssertionError('cue dispatch called')), \
+                    mock.patch.object(server.officer_actions.Session,'call',side_effect=AssertionError('conversation action called')), \
                     mock.patch.object(server,'officer_exchange',side_effect=AssertionError('ordinary answer called')):
                 choice=copy.deepcopy(server.ENGINE_CHOICE)
                 self.c.selected_model=server.officer_document_selected_model

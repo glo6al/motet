@@ -63,6 +63,16 @@ class ActionTests(unittest.TestCase):
         recorded = self.history.officer_outcome.call_args.args[0]
         self.assertEqual((recorded['name'], recorded['question']), ('Sample', 'The parser passed.'))
 
+    def test_attachment_refreshes_delivery_without_recording_an_old_queued_status(self):
+        session = self.session()
+        first = session.call('relay_question', {'agent': 'Atlas', 'question': 'The parser passed.'})
+        row = dict(first['messages'][0], state='answered', reply='Confirmed.')
+        self.store.snapshot = lambda: dict(requests=[row], controls=[])
+        self.history.officer_outcome.reset_mock()
+        attached = session.attach({'error': 'Model answer unavailable.'})
+        self.assertEqual(attached['messages'][0]['state'], 'answered')
+        self.history.officer_outcome.assert_called_once_with(row, 'message')
+
     def test_parallel_tool_calls_use_one_server_permission(self):
         session = self.session(); results = []
         workers = [threading.Thread(target=lambda: results.append(session.call('relay_question',
