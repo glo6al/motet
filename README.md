@@ -81,9 +81,9 @@ Motet is not another model plan, and it does not sit between you and one. Your a
 
 Your agents keep their own sign-ins. An engine is your Claude or ChatGPT plan answering for Motet. Motet uses a separate profile you sign in to. If you pick the Anthropic API, you supply the key and Anthropic bills that account.
 
-Answers on a plan use that plan’s allowance. With an Anthropic API key set up, Motet first checks each new ordinary message on the API. Your plan answers if the check finds a question for Motet. Anthropic may charge your API account for the check.
+Answers and cues through a selected plan use that plan’s allowance. With the API selected, Anthropic may charge your API account for the answering loop. Motet makes no separate API intent-check call before a plan answers.
 
-Cues need your Anthropic API key with any model selected. File questions use the key and your file-reading spending limit, including when a plan is selected. The plan never sees the files.
+The selected answering model can cue an agent through its messaging and control tools. File questions require your Anthropic API key and file-reading spending limit, including when a plan is selected. The plan never sees the files.
 
 File questions also need a local spending policy. Watching, messaging an agent directly, sending files and starting chats need neither Anthropic key. See [Usage and cost](docs/MOTET.md#motet-usage-and-cost).
 
