@@ -141,6 +141,7 @@ class OfficerHistoryMixin:
 
     @staticmethod
     def _officer_actions(result):
+        from deck_log import _prose
         out = []
         for kind, field in (('message', 'messages'), ('control', 'controls'), ('screen_suggestion', 'actions')):
             items = result.get(field, [])
@@ -160,8 +161,15 @@ class OfficerHistoryMixin:
                 agent = item.get('agent')
                 agent = agent if isinstance(agent, str) and re.fullmatch(r'[xckaep]:[A-Za-z0-9_.:-]{1,196}', agent) else None
                 action = item.get('action') if item.get('action') in ('steer', 'interrupt', 'queue') else None
-                out.append(dict(kind=kind, request_id=ident, agent=agent, action=action, outcome=state,
-                                qualification='Historical record only. Queue acceptance and acknowledgement do not establish that work was completed.'))
+                saved = dict(kind=kind, request_id=ident, agent=agent, action=action, outcome=state,
+                             qualification='Historical record only. Queue acceptance and acknowledgement do not establish that work was completed.')
+                if kind in ('message', 'control'):
+                    if isinstance(item.get('name'), str):
+                        saved['name'] = _prose(item['name'], 120)[0]
+                    text = item.get('question') if kind == 'message' else item.get('instruction')
+                    if isinstance(text, str):
+                        saved['text'] = _prose(text, 4096)[0]
+                out.append(saved)
         return out[:32]
 
     def officer_resume_available(self, token):
@@ -266,6 +274,13 @@ class OfficerHistoryMixin:
                 return
             data = json.loads(found['payload'])
             actions = self._officer_actions({'controls' if kind == 'control' else 'messages': [row]})
+            for action in actions:
+                old = next((item for item in data.get('actions', []) if item.get('kind') == action['kind']
+                            and item.get('request_id') == action['request_id']), None)
+                if old is not None:
+                    for field in ('agent', 'action', 'name', 'text'):
+                        if action.get(field) is None and field in old:
+                            action[field] = old[field]
             previous = [{key: value for key, value in item.items()
                          if key not in ('observed_at', 'observation_status')}
                         for item in data.get('actions', [])]
@@ -309,8 +324,8 @@ class OfficerHistoryMixin:
     def officer_conversation(self, scope, *, request_id=None):
         """Bounded historical exchanges and a digest to recheck under the history gate.
 
-        Actions contain the existing server-owned outcome metadata. Exact sent text
-        is not yet retained by the history writer and is therefore not reconstructed.
+        Action names and sent text are bounded, scrubbed server-owned records,
+        never executable permissions or evidence of current delivery.
         """
         from deck_log import _prose
         empty = dict(entries=[], version=None, digest=None)
@@ -356,11 +371,16 @@ class OfficerHistoryMixin:
                     for action in data['actions']:
                         if (not isinstance(action, dict) or action.get('kind') not in ('message', 'control', 'screen_suggestion')
                                 or action.get('outcome') not in STATES
-                                or any(value is not None and (not isinstance(value, str) or len(value) > 500)
-                                       for value in action.values())):
+                                or any(value is not None and (not isinstance(value, str)
+                                       or len(value.encode('utf-8')) > (4096 if key == 'text' else 120 if key == 'name' else 500))
+                                       for key, value in action.items())):
                             return empty
-                        fields = ('kind', 'request_id', 'agent', 'action', 'outcome', 'observed_at', 'observation_status')
-                        actions.append({key: action[key] for key in fields if key in action})
+                        fields = ('kind', 'request_id', 'agent', 'action', 'name', 'text', 'outcome', 'observed_at', 'observation_status')
+                        saved = {key: action[key] for key in fields if key in action}
+                        for field, limit in (('name', 120), ('text', 4096)):
+                            if isinstance(saved.get(field), str):
+                                saved[field] = _prose(saved[field], limit)[0]
+                        actions.append(saved)
                     question, q_redacted = _prose(data['question'], 4096)
                     answer, a_redacted = _prose(data['answer'], 8192)
                     entries.append(dict(id=row['id'], request_id=row['request_id'], started_at=data['started_at'],

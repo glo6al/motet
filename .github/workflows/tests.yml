@@ -119,6 +119,9 @@ jobs:
       - run: python tests/test_control_admission.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      - run: python tests/test_officer_actions.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       - run: python tests/test_motet_gaps.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -209,6 +212,8 @@ jobs:
       - run: python tests/test_officer_history.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_conversation.py
+        if: ${{ !cancelled() }}
+      - run: python tests/test_officer_conversation_context.py
         if: ${{ !cancelled() }}
       - run: python tests/test_private_storage.py
         if: ${{ !cancelled() }}

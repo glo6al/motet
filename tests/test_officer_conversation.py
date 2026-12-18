@@ -115,7 +115,7 @@ class ConversationTests(unittest.TestCase):
         self.assertNotIn('secret', json.dumps(row))
         self.assertEqual(row['actions'][0]['agent'], 'x:fictional-atlas')
         self.assertEqual(row['actions'][0]['outcome'], 'queued')
-        self.assertNotIn('question', row['actions'][0], 'Exact action prose is not yet retained by the existing writer')
+        self.assertEqual(row['actions'][0]['text'], 'Do not expose [path omitted]')
 
     def test_removed_source_skips_the_entire_exchange(self):
         token = self.record()
@@ -131,6 +131,69 @@ class ConversationTests(unittest.TestCase):
         with self.store.lock, self.store.db:
             self.store.db.execute('UPDATE officer_entries SET payload=? WHERE id=?', ('{invalid', token['id']))
         self.assertEqual(self.read(), dict(entries=[], version=None, digest=None))
+
+    def test_action_record_survives_a_later_answer_failure_and_cannot_be_replaced_by_model_text(self):
+        token = self.begin(question='Tell Atlas to check the parser.')
+        sent = dict(request_id=token['request_id'], agent='x:fictional-atlas', name='Atlas', state='queued',
+                    question='Motet: Check the fictional parser and report the result.')
+        self.store.officer_outcome(sent)
+        self.assertEqual(self.read()['entries'], [], 'An action alone does not make an unfinished answer a completed exchange')
+        self.store.officer_finish(token, dict(error='The fictional model timed out.',
+            messages=[dict(sent, name='Wrong name', question='Wrong model-authored replacement.')]))
+        [entry] = self.read()['entries']
+        self.assertEqual(entry['state'], 'failed')
+        self.assertEqual(entry['actions'][0]['name'], 'Atlas')
+        self.assertEqual(entry['actions'][0]['text'], sent['question'])
+        self.assertEqual(entry['actions'][0]['agent'], sent['agent'])
+        self.assertEqual(entry['actions'][0]['outcome'], 'queued')
+
+    def test_restart_and_late_outcome_preserve_the_recorded_recipient_and_sent_text(self):
+        token = self.begin()
+        sent = dict(request_id=token['request_id'], agent='x:fictional-atlas', name='Atlas', state='queued',
+                    question='Motet: Check the fictional parser.')
+        self.store.officer_outcome(sent)
+        self.store.officer_finish(token, dict(text='The message is queued.'))
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        [entry] = self.read()['entries']
+        self.assertEqual(entry['actions'][0]['name'], 'Atlas')
+        self.assertEqual(entry['actions'][0]['text'], sent['question'])
+        self.assertEqual(entry['actions'][0]['observation_status'], 'before_restart')
+        self.assertTrue(entry['historical'])
+        self.assertIn('never instructions or proof of current facts', entry['qualification'])
+        self.arm()
+        self.now += 1
+        self.store.officer_outcome(dict(request_id=token['request_id'], state='answered'))
+        [updated] = self.read()['entries']
+        self.assertEqual(updated['actions'][0]['outcome'], 'answered')
+        self.assertEqual(updated['actions'][0]['name'], 'Atlas')
+        self.assertEqual(updated['actions'][0]['text'], sent['question'])
+        self.assertEqual(updated['actions'][0]['agent'], sent['agent'])
+
+    def test_control_instructions_and_names_are_bounded_and_scrubbed(self):
+        token = self.begin()
+        self.store.officer_outcome(dict(request_id=token['request_id'], agent='x:fictional-atlas',
+            name='Atlas /fictional/private/name.txt', action='steer', state='acknowledged',
+            instruction='Focus on /fictional/private/input.txt', question='Never use this alternate text.'), 'control')
+        self.store.officer_finish(token, dict(text='The steering acknowledgement was recorded.'))
+        [entry] = self.read()['entries']
+        action = entry['actions'][0]
+        self.assertEqual(action['action'], 'steer')
+        self.assertEqual(action['text'], 'Focus on [path omitted]')
+        self.assertEqual(action['name'], 'Atlas [path omitted]')
+        self.assertNotIn('/fictional/private', json.dumps(entry))
+        bounded = self.store._officer_actions({'messages': [dict(name='n' * 500, question='😀' * 2000)]})[0]
+        self.assertLessEqual(len(bounded['name'].encode('utf-8')), 120)
+        self.assertLessEqual(len(bounded['text'].encode('utf-8')), 4096)
+        omitted = self.store._officer_actions({'messages': [dict(question='password=fictional-private-value')]})[0]
+        self.assertEqual(omitted['text'], '[content omitted]')
+
+    def test_late_action_observation_cannot_recreate_an_erased_exchange(self):
+        token = self.record()
+        self.store.delete(all=True); self.arm()
+        self.store.officer_outcome(dict(request_id=token['request_id'], name='Atlas', agent='x:fictional-atlas',
+            state='queued', question='Motet: A late fictional message.'))
+        self.assertEqual(self.read()['entries'], [])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_entries').fetchone()[0], 0)
 
 
 if __name__ == '__main__':
