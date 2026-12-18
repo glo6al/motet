@@ -1485,6 +1485,34 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertIsNone(self.manager.pending_question)
         run.assert_called_once()
 
+    def test_reopened_conversation_preserves_only_the_catalogs_actual_held_question(self):
+        from deck_log import DeckLog
+        words = '- The fictional parser uses `sample()` at /fictional/parser.py.'
+        self.ask(lambda *a, **kw: {'result': words})
+        self.f.now += 1
+        self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 1100)))
+        pending = self.manager.pending_question
+        token = pending['history']['token']['window']
+        previous = self.f.history
+        previous.close()
+        self.f.history = DeckLog(previous.root, clock=lambda: self.f.now, pending_window=token)
+        with patch.object(server, 'HISTORY', self.f.history):
+            self.f.now += 3 * 86400
+            self.now = 1101
+            with self.f.history.lock:
+                self.f.history._purge()
+            self.assertEqual(self.f.history.officer_conversation({'scope': 'room'})['entries'], [])
+            self.assertIs(server.engine_pending_question(self.manager), pending)
+            def resume(*args, **kwargs):
+                self.assertIn(words, args[5])
+                self.assertTrue({t['name'] for t in args[7]}.isdisjoint(server.officer_actions.NAMES))
+                return {'result': 'The genuinely held answer.'}
+            with patch.object(engines, 'run_claude', side_effect=resume) as run:
+                out = server.engine_allowance_tick()
+            self.assertIn('The genuinely held answer.', out['text'])
+            self.assertIsNone(self.manager.pending_question)
+            run.assert_called_once()
+
     def test_background_reset_without_time_stays_held_until_try_again(self):
         self.manager.pending_question = {'turns': self.turns, 'context': {'scope': 'room'}}
         self.manager.stop('claude', engines.EngineFailure('allowance'))

@@ -191,7 +191,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.store.window_finish(token, {'error': 'Plan allowance used.', 'engine_state': 'allowance'}))
         self.now += 3 * 86400
         self.assertEqual(self.read()['entries'], [])
-        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now, pending_window=token)
         self.assertEqual(self.read(request_id=token['request_id'])['entries'][0]['answer'], prose)
         self.assertTrue(self.store.officer_resume_available({'window': token}))
         self.assertTrue(self.store.window_finish(token, {'text': 'The resumed answer.'}))
@@ -305,7 +305,37 @@ class WindowTests(unittest.TestCase):
         self.store = DeckLog(self.root, clock=lambda: self.now)
         self.assertTrue(self.store.available)
         rows = self.store.window_db.execute('SELECT request_id FROM officer_window').fetchall()
-        self.assertEqual([row[0] for row in rows], [held['request_id']])
+        self.assertEqual(rows, [])
+
+    def test_restart_without_runtime_pending_proof_strips_snapshot_before_normal_expiry(self):
+        self.record(answer='The earlier words belong only to this bounded window.')
+        self.now += 1
+        held = self.begin(); self.assertTrue(self.store.window_hold(held))
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        raw = json.loads(self.store.window_db.execute('SELECT payload FROM officer_window WHERE request_id=?', (held['request_id'],)).fetchone()[0])
+        self.assertNotIn('held', raw)
+        self.assertNotIn('held_snapshot', raw)
+        self.now += 86401
+        with self.store.lock:
+            self.store._purge()
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
+        self.assertFalse(self.store.officer_resume_available({'window': held}))
+
+    def test_wrong_pending_request_or_generation_cannot_keep_an_old_held_snapshot(self):
+        for field in ('request_id', 'generation'):
+            with self.subTest(field=field):
+                self.record(answer='Earlier bounded words.')
+                self.now += 1
+                held = self.begin(); self.assertTrue(self.store.window_hold(held))
+                wrong = dict(held)
+                wrong[field] = str(uuid.uuid4()) if field == 'request_id' else held['generation'] + 1
+                if field == 'request_id':
+                    wrong['id'] = wrong['request_id']
+                self.store.close()
+                self.now += 3 * 86400
+                self.store = DeckLog(self.root, clock=lambda: self.now, pending_window=wrong)
+                self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
+                self.assertFalse(self.store.officer_resume_available({'window': held}))
 
 
 if __name__ == '__main__':

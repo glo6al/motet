@@ -164,7 +164,7 @@ class StorageReserveShort(OSError):
 
 
 class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
-    def __init__(self, state_dir, *, clock=time.time, limits=None):
+    def __init__(self, state_dir, *, clock=time.time, limits=None, pending_window=None):
         self.clock, self.limits = clock, dict(LIMITS, **(limits or {}))
         self.path = os.path.join(os.path.abspath(state_dir), 'deck-log.sqlite3')
         self.root = os.path.dirname(self.path)
@@ -186,6 +186,10 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
         self.closed = False
         self.db = None
         self.window_db = None
+        # A process restart has no restored engine question. Only an actual
+        # surviving pending token can retain a hold across a storage reopen.
+        pending_key = self._window_hold_key(pending_window)
+        self._window_holds = {pending_key} if pending_key is not None else set()
         self.window_path = os.path.join(self.root, 'officer-window.sqlite3')
         self.key = secrets.token_bytes(32)
         self.dropped = 0

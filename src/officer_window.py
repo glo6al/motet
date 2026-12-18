@@ -36,6 +36,18 @@ def scope_key(scope):
 
 
 class OfficerWindowMixin:
+    @staticmethod
+    def _window_hold_key(token):
+        try:
+            if (not isinstance(token, dict) or token.get('status') != 'recorded'
+                    or type(token['generation']) is not int or token['generation'] < 0
+                    or str(uuid.UUID(token['request_id'])) != token['request_id']
+                    or token.get('id') != token['request_id']):
+                return None
+            return token['request_id'], token['generation']
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return None
+
     def _window_open(self):
         self._unlinked_ancestors()
         self._private(self.root, True)
@@ -74,9 +86,15 @@ class OfficerWindowMixin:
                 self._window_purge()
                 for row in db.execute('SELECT * FROM officer_window').fetchall():
                     data = self._window_payload(row)
+                    if (data.get('held') is True and
+                            ((row['request_id'], row['generation']) not in self._window_holds
+                             or data['held_snapshot']['version'] != self._window_version())):
+                        data.pop('held', None)
+                        data.pop('held_snapshot', None)
                     for action in data['actions']:
                         action['observation_status'] = 'before_restart'
                     db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (json.dumps(data), row['request_id']))
+                self._window_purge()
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self.window_db = None
             db.close()
@@ -211,6 +229,7 @@ class OfficerWindowMixin:
             self.window_db.executemany('DELETE FROM officer_window WHERE request_id=?', rows[MAX_EXCHANGES:])
 
     def _window_erase(self, *args):
+        self._window_holds.clear()
         try:
             if self.window_db is not None:
                 with self.window_db:
@@ -253,6 +272,9 @@ class OfficerWindowMixin:
                         data['held'] = True
                         data['held_snapshot'] = captured
                         self.window_db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (json.dumps(data), token['request_id']))
+                key = self._window_hold_key(token)
+                if key is not None and data['state'] == 'pending':
+                    self._window_holds.add(key)
                 return True
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 return False
@@ -374,6 +396,7 @@ class OfficerWindowMixin:
                     if data.pop('held', False):
                         data['completed_at'] = self.clock()
                     data.pop('held_snapshot', None)
+                    self._window_holds.discard(self._window_hold_key(token))
                     data.update(answer=bounded(result.get('text') or result.get('error') or '', 8192),
                         state='failed' if result.get('error') else 'answered',
                         selected_model=bounded(result['model'], 120) if isinstance(result.get('model'), str) else None,
