@@ -34,6 +34,7 @@ class AnswerPublicationHttpTests(unittest.TestCase):
         if boundary == 'manual':
             status, value = self.request('POST', '/officer/engines/retry', {'source': 'claude'})
         else:
+            fixture.produce()
             status, value = self.request('GET', '/officer/engines')
         return status, value.get('answer', {})
 
@@ -77,7 +78,7 @@ class AnswerPublicationHttpTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(answer['text'], 'Fictional verified answer.')
                 self.assertNotIn('error', answer)
-                fixture.verifier.assert_called_once()
+                self.assertEqual(fixture.verifier.call_count, 2 if boundary == 'automatic' else 1)
                 self.assertEqual(fixture.publications, [])
                 self.assertFalse(self.gate.in_flight)
 

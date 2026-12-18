@@ -168,13 +168,21 @@ class SelfHttpTests(unittest.TestCase):
                         'answer': {'text': 'Fictional verified answer.', 'receipt': receipt}}
             verifier = stack.enter_context(patch.object(server, 'officer_publication', side_effect=verify))
             answer = stack.enter_context(patch.object(server, 'officer_ask', return_value=result))
-            resume = stack.enter_context(patch.object(server, 'engine_resume_question', return_value=result))
-            if boundary == 'automatic':
-                manager.completed_answer = (manager.generation, result)
+            # engine_resume_question now publishes before returning. Mock that
+            # completed boundary while retaining the real publication/writer.
+            resume = stack.enter_context(patch.object(server, 'engine_resume_question',
+                side_effect=lambda *a, **kw: server.officer_complete_publication(result, None)))
+            produced = []
+            def produce():
+                if not produced:
+                    value = server.officer_complete_publication(result, None)
+                    produced.append(value)
+                    manager.completed_answer = (manager.generation, value)
+                return produced[0]
             if fault == 'selection':
                 server.OFFICER_ROUTING_REVISION += 1
             yield SimpleNamespace(manager=manager, request_id=request_id, publications=publications,
-                                  verifier=verifier, answer=answer, resume=resume, result=result)
+                                  verifier=verifier, answer=answer, resume=resume, result=result, produce=produce)
 
     def exercise_publication(self, boundary, fault=None):
         with self.publication_fixture(boundary, fault) as fixture:
@@ -191,6 +199,8 @@ class SelfHttpTests(unittest.TestCase):
                 fixture.resume.assert_called_once_with(fixture.manager, fixture.manager.pending_question, 0)
                 fixture.answer.assert_not_called()
             else:
+                fixture.produce()
+                self.assertNotIn('_self_capture', fixture.manager.completed_answer[1])
                 status, value = self.request('GET', '/officer/engines')
                 answer = value.get('answer', {})
                 self.assertIsNone(fixture.manager.completed_answer)
@@ -206,7 +216,7 @@ class SelfHttpTests(unittest.TestCase):
                 self.assertEqual(answer['self_proposals'][0]['file'], 'RULES.md')
                 self.assertEqual(self.service.snapshot.running_generation, 2)
                 self.assertEqual(len(fixture.publications), 1)
-                fixture.verifier.assert_called_once()
+                self.assertEqual(fixture.verifier.call_count, 2 if boundary == 'automatic' else 1)
                 self.assertEqual(self.store.unseen()[0]['generation'], 2)
             else:
                 self.assertNotIn('self_change', answer)

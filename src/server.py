@@ -7126,18 +7126,19 @@ class H(BaseHTTPRequestHandler):
                     original = dict(completed[1])
                     result = dict(original)
                     if result.get('receipt'):
-                        publication = officer_publication(result['receipt'], result.get('text', ''))
+                        with ENGINES.lock, OFFICER_LOCK:
+                            publication = officer_publication(result['receipt'], result.get('text', ''))
                         if publication.get('answer'):
                             result.update(publication['answer'])
                         else:
                             result.pop('receipt', None)
                             result['cites'] = []
-                    if not result.get('receipt') and not result.get('error'):
+                    if not result.get('receipt'):
                         if result.get('question_refused'):
                             result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
                         elif result.get('instructions_refused'):
                             result = dict(error=result['error'], instructions_refused=True, actions=[], cites=[])
-                        else:
+                        elif not result.get('error'):
                             result = dict(text='The held answer could not be verified. Ask again.', actions=[], cites=[])
                     result.update({key: original.get(key) for key in ('request_id', 'context')})
                     for field in ('messages', 'controls'):
