@@ -964,7 +964,8 @@ class MessagingStore:
                                **({'admission': admission} if admission is not None else {}),
                                **({'failure': failure} if failure is not None else {}))
         if action in ('steer', 'interrupt'):
-            return self.submit_control(action, agent, text, request_id, agents, author=author, **directory)
+            return self.submit_control(action, agent, text, request_id, agents, author=author, **directory,
+                                       **({'admission': admission} if admission is not None else {}))
         raise MessagingError(400, 'Unsupported owner action. Promoting queued messages is unavailable.')
 
     def _existing_submission(self, agent, question, request_id, author, admission=None, failure=None, ordinary_only=False):
@@ -1223,7 +1224,7 @@ class MessagingStore:
             raise MessagingError(409, 'That request identifier already belongs to a queued message.')
         return None
 
-    def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None):
+    def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None, admission=None):
         if action not in ('steer', 'interrupt') or not valid_uuid(request_id) or not isinstance(agent, str) or author not in AUTHORS:
             raise MessagingError(400, 'Invalid control request.')
         if action == 'steer':
@@ -1266,15 +1267,21 @@ class MessagingStore:
                 row = dict(request_id=request_id, action=action, agent=agent, instruction=instruction, author=author,
                            name=str(agents.get(agent, {}).get('name') or agent)[:120], state='failed',
                            error=str(error) if isinstance(error, MessagingError) else 'The active turn could not be verified. No control was sent.', created=now)
-                with self.db:
-                    self.db.execute('INSERT INTO controls VALUES (?,?)', (request_id, json.dumps(row)))
+                with ExitStack() as held:
+                    with self.db:
+                        if admission is not None:
+                            held.enter_context(admission())
+                        self.db.execute('INSERT INTO controls VALUES (?,?)', (request_id, json.dumps(row)))
                 self._history_outcome(row, 'control')
                 return self._public_control(row)
             row = dict(request_id=request_id, action=action, agent=agent, instruction=instruction, author=author,
                        name=str(agents[agent].get('name') or agent)[:120], expected_turn_id=turn, cwd=cwd, transcript=transcript,
                        state='sending', error='', created=now)
-            with self.db:
-                self.db.execute('INSERT INTO controls VALUES (?,?)', (request_id, json.dumps(row)))
+            with ExitStack() as held:
+                with self.db:
+                    if admission is not None:
+                        held.enter_context(admission())
+                    self.db.execute('INSERT INTO controls VALUES (?,?)', (request_id, json.dumps(row)))
             self._history_outcome(row, 'control')
         # The bridge may block; no room or store lock spans its I/O. Once reserved,
         # every exception is uncertain and must never trigger another dispatch.
