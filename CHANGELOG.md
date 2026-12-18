@@ -2,7 +2,10 @@
 
 ## 0.6.4 — Unreleased
 
-- Motet keeps the conversation so you can say "tell him" or "send that", allows at most one action per message, and shows who it sent to and the text.
+- **One conversation, with tools.** Motet can understand "tell him" or "send that" from the conversation. The answering model also has messaging, steer and stop tools. Only your current message can start an action; the server allows at most one messaging or control action per message and shows its receipt, including the recipient and exact text. A held question resumes without these action tools.
+- **A short private conversation record.** Motet keeps your words, its replies and its action receipts in a small owner-only file beside the archive. Exact private values from the running stage are removed; ordinary bullets, code and paths stay as written. This works with archive recording off or paused. The last twelve completed exchanges in each place are kept for at most twenty-four hours, then removed. Deleting saved memory in **Memory** clears the conversation too. Excluded chat and project desks are not kept; a stage conversation mentioning an excluded chat can remain until its window ends. Held questions keep their own conversation boundary until they resume or you remove them. The archive's format is unchanged, so 0.6.3 can still open saved archive history.
+- **Automatic uses the stronger model throughout.** Under API, Auto uses the configured Summary model for every conversation, with a larger answer allowance. This can cost more than the earlier quick-model choice. An explicit model choice still overrides Auto. There is no separate API intent check before a plan answers.
+- **Accepted limit.** Quoted agent or tool text can mislead the model into using its one action during your message. The server limits and checks the action, but cannot guarantee that the model understood your intent correctly.
 
 ## 0.6.3 — 2026-12-17
 

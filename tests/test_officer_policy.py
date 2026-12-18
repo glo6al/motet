@@ -126,6 +126,7 @@ class RoutingPolicyTests(unittest.TestCase):
         self.assertTrue(all('effort' not in body.get('output_config', {}) for body in calls))
         self.assertEqual((result['model'], result['job']), ('claude-sonnet-5-5', 'conversation'))
         self.assertEqual(result['budget']['calls'], 2)
+        self.assertTrue(all(body['max_tokens'] == 3000 for body in calls))
         self.assertIn('list_agents', {tool['name'] for tool in calls[0]['tools']})
 
 

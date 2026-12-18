@@ -182,7 +182,7 @@ def main(argv=None):
                 def admitted(body, **kwargs):
                     return budget.call(transport, body, 'answer', **kwargs)
                 run['result'] = server.officer_exchange(turns, admitted, context={'scope': 'room'},
-                                                         model_snapshot=(args.model[0], False), budget=budget, broad=True)
+                                                         model_snapshot=(args.model[0], False), budget=budget, answer_tokens=3000)
                 run['budget'] = budget.receipt()
                 if identity == 'broad_summary':
                     prior_checked = run['result'].get('evidence_checked') is True and isinstance(run['result'].get('receipt'), dict)

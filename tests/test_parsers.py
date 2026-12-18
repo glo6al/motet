@@ -1527,8 +1527,8 @@ def test_officer():
             return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': json.dumps({'text': 'Rowan read the server file a minute ago.', 'references': supplied['references'], 'assertions': []})}]}, ''
         out = server.officer_ask([{'role': 'user', 'content': "what's Rowan doing?"}], call=fake_api)
         check('the loop runs the tool and returns the answer with exactly the entries the model was sent', out['text'].startswith('Rowan read') and len(out['cites']) == 3 and all(c['agent'] == 'Rowan' and c['aid'] == 'c:aaaaaaaa-1' for c in out['cites']) and out['actions'] == [])
-        check('the request names the model and system prompt, omits unadvertised effort, and never the key', calls[0]['model'] == 'claude-haiku-5-5' and calls[0]['system'].startswith('Plain English rule') and
-              calls[0]['system'].endswith('\nYou are running on "claude-haiku-5-5" at "Automatic" effort.\n') and 'output_config' not in calls[0] and 'sk-ant' not in json.dumps(calls[0]))
+        check('the request names the model and system prompt, omits unadvertised effort, and never the key', calls[0]['model'] == 'claude-sonnet-5-5' and calls[0]['system'].startswith('Plain English rule') and
+              calls[0]['system'].endswith('\nYou are running on "claude-sonnet-5-5" at "Automatic" effort.\n') and 'output_config' not in calls[0] and 'sk-ant' not in json.dumps(calls[0]))
         check('the tool result went back as a tool_result block, whole', calls[1]['messages'][-1]['content'][0]['type'] == 'tool_result' and json.loads(calls[1]['messages'][-1]['content'][0]['content'])['agent'] == 'Rowan')
         out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=lambda b, end=None: ({'stop_reason': 'refusal', 'content': []}, ''))
         check('a refusal is said plainly', out['text'] == "I can't answer that one.")
@@ -1539,10 +1539,12 @@ def test_officer():
         out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=lambda b, end=None: ({'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'w' * 9000}]}, ''))
         check('an answer longer than a turn is cut and says so', len(out['text']) <= server.OFFICER_TURN_CHARS and out['text'].endswith('[cut short here]'))
         check('the API\'s own words are never repeated', server.API_SAID[401] == 'the API refused the key' and all('%' not in v for v in server.API_SAID.values()))
+        # Settle the scripted tool replies so this tests the round cap, not the
+        # conservative cumulative allowance for unknown 3,000-token attempts.
         n = [0]
         def endless(body, end=None):
             n[0] += 1
-            return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 't%d' % n[0], 'name': 'list_agents', 'input': {}}]}, ''
+            return {'model': body['model'], 'usage': {'input_tokens': 10, 'output_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation': {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 0}}, 'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 't%d' % n[0], 'name': 'list_agents', 'input': {}}]}, ''
         out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=endless)
         # list_agents hands over recorded material, so running out of rounds ends as an unchecked partial review.
         check('the tool loop is bounded', n[0] == server.OFFICER_ROUNDS and out.get('partial') is True and 'request limit' in out['text'])
@@ -1565,7 +1567,7 @@ def test_officer():
                 # The final read exposes an older, already snapshotted source for the first time.
                 # Three records are needed because the latest operation and its result share one ID.
                 limit = 3 if m[0] == server.OFFICER_ROUNDS else 1
-                return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'l%d' % m[0], 'name': 'agent_timeline', 'input': {'agent': 'codex', 'limit': limit}}]}, ''
+                return {'model': body['model'], 'usage': {'input_tokens': 10, 'output_tokens': 1, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'cache_creation': {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 0}}, 'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'l%d' % m[0], 'name': 'agent_timeline', 'input': {'agent': 'codex', 'limit': limit}}]}, ''
             return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': 'late'}]}, ''
         with patch.object(server, 'officer_tool', side_effect=capture_read):
             out = server.officer_ask([{'role': 'user', 'content': 'x'}], call=late)

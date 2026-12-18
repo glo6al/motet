@@ -242,7 +242,7 @@ class OfficerCapabilityTests(unittest.TestCase):
         turns = turns or [{'role': 'user', 'content': 'Summarise the recorded work across the retained room.'}]
         if ask:
             return server.officer_ask(turns, call=call, request_id=str(uuid.uuid4()), context={'scope': 'room'})
-        return server.officer_exchange(turns, call, context={'scope': 'room'}, model_snapshot=model_snapshot or (MODEL, False), budget=budget, broad=True)
+        return server.officer_exchange(turns, call, context={'scope': 'room'}, model_snapshot=model_snapshot or (MODEL, False), budget=budget, answer_tokens=3000)
 
     def answered(self):
         self.seed()
@@ -466,7 +466,7 @@ class OfficerCapabilityTests(unittest.TestCase):
              patch.object(server, 'AssertionRegistry', side_effect=registry), \
              patch.object(server, 'EvidenceAliases', side_effect=aliases):
             result = server.officer_exchange([{'role': 'user', 'content': 'Review the retained room.'}], admitted,
-                                             context={'scope': 'room'}, model_snapshot=(MODEL, False), budget=budget, broad=True)
+                                             context={'scope': 'room'}, model_snapshot=(MODEL, False), budget=budget, answer_tokens=3000)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(budget.receipt()['calls'], 1)
         self.assertTrue(result.get('partial'), result)

@@ -1424,8 +1424,8 @@ class OfficerEngineTests(unittest.TestCase):
                 if scope == 'all':
                     self.f.history.delete(all=True)
                 else:
-                    with self.f.history.lock, self.f.history.db:
-                        self.f.history.db.execute('DELETE FROM officer_window WHERE request_id=?', (first['request_id'],))
+                    with self.f.history.lock, self.f.history.window_db:
+                        self.f.history.window_db.execute('DELETE FROM officer_window WHERE request_id=?', (first['request_id'],))
                 with patch.object(engines, 'run_claude') as run:
                     self.assertIsNone(server.engine_allowance_tick())
                 run.assert_not_called()
@@ -1461,6 +1461,28 @@ class OfficerEngineTests(unittest.TestCase):
             self.f.history.db.execute('DELETE FROM officer_entries WHERE request_id=?', (other['request_id'],))
         with patch.object(engines, 'run_claude', return_value={'result': 'Held answer.'}) as run:
             self.assertIn('Held answer.', server.engine_allowance_tick()['text'])
+        run.assert_called_once()
+
+    def test_held_question_keeps_its_exact_conversation_after_three_days(self):
+        words = '- The fictional parser uses `sample()` at /fictional/parser.py.'
+        self.ask(lambda *a, **kw: {'result': words})
+        self.f.now += 1
+        self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 1100)))
+        self.f.now += 3 * 86400
+        self.now = 1101
+        with self.f.history.lock:
+            self.f.history._purge()
+        self.assertEqual(self.f.history.officer_conversation({'scope': 'room'})['entries'], [])
+        self.assertIsNotNone(server.engine_pending_question(self.manager))
+        def resume(*args, **kwargs):
+            self.assertIn(words, args[5])
+            self.assertTrue({t['name'] for t in args[7]}.isdisjoint(server.officer_actions.NAMES))
+            return {'result': 'The held fictional answer.'}
+        with patch.object(engines, 'run_claude', side_effect=resume) as run:
+            out = server.engine_allowance_tick()
+        self.assertIn('The held fictional answer.', out['text'])
+        self.assertNotIn('question_refused', out)
+        self.assertIsNone(self.manager.pending_question)
         run.assert_called_once()
 
     def test_background_reset_without_time_stays_held_until_try_again(self):
@@ -1583,7 +1605,7 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn(draft, json.dumps(entries))
         run.assert_called_once()
 
-    def test_automatic_http_delivery_revalidates_without_republishing_or_rewriting_produced_memory(self):
+    def test_automatic_memory_is_recorded_at_production_but_publication_waits_for_collection(self):
         first = self.ask(lambda *a, **kw: (_ for _ in ()).throw(engines.EngineFailure('allowance', 900)))
         draft = 'UNPUBLISHED_AUTOMATIC_RESUME_DRAFT'
 
@@ -1599,16 +1621,16 @@ class OfficerEngineTests(unittest.TestCase):
                 patch.object(self.f.history, 'officer_finish', wraps=self.f.history.officer_finish) as finish:
             produced = server.engine_allowance_tick()
             self.assertIn(draft, produced['text'])
-            self.assertNotIn('_history_publication', produced)
+            self.assertIn('_history_publication', produced)
             before_delivery = self.f.history.officer_conversation({'scope': 'room'})['entries']
             [recorded] = [entry for entry in before_delivery if entry['request_id'] == first['request_id']]
             self.assertEqual(recorded['answer'], produced['text'])
-            self.assertEqual(publish.call_count, 1)
-            self.assertEqual(finish.call_count, 1)
+            self.assertEqual(publish.call_count, 0, 'Producing conversation memory must not apply staged changes')
+            self.assertEqual(finish.call_count, 0, 'The archive still finishes at delivery')
             with patch.object(server, 'officer_publication', return_value=dict(status='invalid', warnings=[])):
                 code, response = self.read_engines()
-            self.assertEqual(publish.call_count, 1, 'GET must not repeat self or bug publication')
-            self.assertEqual(finish.call_count, 1, 'GET must not finish the exchange again')
+            self.assertEqual(publish.call_count, 1, 'GET is the original publication boundary')
+            self.assertEqual(finish.call_count, 1, 'GET records only the delivered result')
         self.assertEqual(code, 200)
         answer = response['answer']
         self.assertEqual(answer['request_id'], first['request_id'])
@@ -1617,7 +1639,7 @@ class OfficerEngineTests(unittest.TestCase):
         self.assertNotIn('messages', answer); self.assertNotIn('controls', answer)
         entries = self.f.history.officer_conversation({'scope': 'room'})['entries']
         [recorded] = [entry for entry in entries if entry['request_id'] == first['request_id']]
-        self.assertEqual(recorded['answer'], produced['text'])
+        self.assertEqual(recorded['answer'], answer['text'])
         self.assertEqual(recorded['actions'], [])
         self.assertNotIn('answer', self.read_engines()[1])
         run.assert_called_once()

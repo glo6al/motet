@@ -4362,8 +4362,7 @@ def officer_prior_receipts(request_id, saved=None):
     return value
 
 
-def officer_complete_publication(out, holder):
-    out = officer_publish_answer(out)
+def officer_attach_action_receipts(out, holder):
     if holder and holder.get('session') is not None:
         out = holder['session'].attach(out)
     if holder and holder.get('resumed') and not out.get('question_refused'):
@@ -4371,6 +4370,11 @@ def officer_complete_publication(out, holder):
         for field in ('messages', 'controls'):
             if prior.get(field):
                 out[field] = prior[field]
+    return out
+
+
+def officer_complete_publication(out, holder):
+    out = officer_attach_action_receipts(officer_publish_answer(out), holder)
     out = officer_finish_publication(out, holder)
     out.pop('_check_failure', None)
     return out
@@ -4594,7 +4598,15 @@ def engine_resume_question(manager, pending, generation, *, busy_held=False):
                        'prior_receipts': history.get('receipts', {})}
         out = officer_ask(pending['turns'], context=pending['context'], expected_engine_generation=generation,
                           _resume_history=history, _resume_claim=claim, _owner_actions=publication)
-        out = officer_complete_publication(out, publication)
+        if busy_held:
+            # Remember the answer now; publishing its staged effects still waits
+            # for the original delivery boundary. This holder grants no action.
+            held_history, token = publication.get('history'), publication.get('history_token')
+            if held_history is not None and held_history is HISTORY and token is not None:
+                held_history.officer_window_finish(token, history_private(out), publication.get('actual_model'))
+            out['_history_publication'] = publication
+        else:
+            out = officer_complete_publication(out, publication)
         out.update(request_id=pending['request_id'], context=pending['context'])
         if not out.get('engine_state'):
             manager.set_question(None, generation, claim, pending['request_id'])
@@ -5813,6 +5825,9 @@ def officer_ask(turns, call=anthropic_call, request_id=None, context=OFFICER_CON
                     # Keep the original private history token. Finish can update
                     # that row, but cannot recreate it after erasure or a policy change.
                     pending['history'] = {'request_id': request_id, 'token': token}
+                    if HISTORY is not None:
+                        action_session = (_owner_actions or {}).get('session')
+                        HISTORY.officer_hold(token, captured=action_session.conversation if action_session is not None else None)
         if _owner_actions is not None and _owner_actions.get('session') is not None:
             out = _owner_actions['session'].attach(out)
             if ENGINES is not None:
@@ -5997,7 +6012,7 @@ def _officer_ask_live(turns, call=anthropic_call, request_id=None, context=OFFIC
     if refused is not None:
         return refused
     answer_snapshot = routing.summary if routing.automatic else routing.qa
-    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
+    out = officer_exchange(turns, admitted('answer'), context=context, model_snapshot=answer_snapshot, budget=budget, answer_tokens=3000 if routing.automatic else 1200, history_request_id=history_request_id, resume_history=resume_history, _self_capture=self_capture, _owner_actions=_owner_actions)
     out.update(model=answer_snapshot[0], job='conversation' if routing.automatic else 'manual')
     if selection_generation is not None:
         out['selection_generation'] = selection_generation
@@ -6159,12 +6174,12 @@ def officer_tool_call(u, index, round_items, round_allowance, *, evidence, budge
 
 
 def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None,
-                     broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
+                     answer_tokens=1200, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
     if _self_capture is None:
         with (ENGINES.lock if ENGINES is not None else nullcontext()), OFFICER_LOCK:
             _self_capture = officer_answer_capture(history_request_id)
     out = _officer_exchange_live(turns, call, context=context, model_snapshot=model_snapshot, budget=budget,
-                                 broad=broad, history_request_id=history_request_id, engine=engine,
+                                 answer_tokens=answer_tokens, history_request_id=history_request_id, engine=engine,
                                  resume_history=resume_history, _self_capture=_self_capture, _owner_actions=_owner_actions)
     if (isinstance(out, dict) and out.get('receipt') and not out.get('_self_fallback')
             and out.get('verification') != 'filtered'):
@@ -6174,7 +6189,7 @@ def officer_exchange(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapsho
     return out
 
 
-def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, broad=False, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
+def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_snapshot=None, budget=None, answer_tokens=1200, history_request_id=None, engine=None, resume_history=None, _self_capture=None, _owner_actions=None):
     """The whole exchange for one question: the bounded recorded conversation, the tool loop (bounded
     in rounds and in time), and the answer with the log entries consulted and the room actions to perform on the page."""
     if budget is None:
@@ -6232,7 +6247,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
     resume_notice = officer_prompt.RESUME_NOTICE if resume_history is not None else ''
     system += resume_notice
     registry, aliases, pending_results, evidence_used = AssertionRegistry(), EvidenceAliases(), [], False
-    answer_cap = ANSWER_CHARS if broad else OFFICER_TURN_CHARS
+    answer_cap = ANSWER_CHARS if answer_tokens == 3000 else OFFICER_TURN_CHARS
     evidence._officer_proofs = {}
     pending_proofs = {}
     def remember(result):
@@ -6396,7 +6411,7 @@ def _officer_exchange_live(turns, call, context=OFFICER_CONTEXT_MISSING, model_s
         if end - time.monotonic() < 5:
             text = text or 'I ran out of time on that one. Ask again, more narrowly.'
             break
-        body = {**api_options, 'max_tokens': 3000 if broad else 1200, 'system': system, 'tools': tools,
+        body = {**api_options, 'max_tokens': answer_tokens, 'system': system, 'tools': tools,
                 'messages': msgs}
         if evidence_used:
             body['output_config'] = {**body.get('output_config', {}),
@@ -7124,15 +7139,8 @@ class H(BaseHTTPRequestHandler):
                     current = completed is not None and completed[0] == ENGINES.generation
                 if current:
                     original = dict(completed[1])
-                    result = dict(original)
-                    if result.get('receipt'):
-                        with ENGINES.lock, OFFICER_LOCK:
-                            publication = officer_publication(result['receipt'], result.get('text', ''))
-                        if publication.get('answer'):
-                            result.update(publication['answer'])
-                        else:
-                            result.pop('receipt', None)
-                            result['cites'] = []
+                    holder = original.pop('_history_publication', None)
+                    result = officer_publish_answer(original)
                     if not result.get('receipt'):
                         if result.get('question_refused'):
                             result = dict(error=result['error'], question_refused=True, actions=[], cites=[])
@@ -7144,6 +7152,8 @@ class H(BaseHTTPRequestHandler):
                     for field in ('messages', 'controls'):
                         if original.get(field):
                             result[field] = original[field]
+                    result = officer_attach_action_receipts(result, holder)
+                    result = officer_finish_publication(result, holder)
                     result.pop('_check_failure', None)
                     out['answer'] = result
                 return answer(200, out)

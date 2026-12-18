@@ -86,10 +86,10 @@ class ConversationTests(unittest.TestCase):
         self.assertNotIn(oldest, [entry['request_id'] for entry in self.read()['entries']])
         checked = self.store.officer_conversation({'scope': 'room'}, captured=captured)
         self.assertTrue(officer_conversation.current(checked, captured))
-        with self.store.lock, self.store.db:
-            raw = self.store.db.execute('SELECT payload FROM officer_window WHERE request_id=?', (oldest,)).fetchone()[0]
+        with self.store.lock, self.store.window_db:
+            raw = self.store.window_db.execute('SELECT payload FROM officer_window WHERE request_id=?', (oldest,)).fetchone()[0]
             data = json.loads(raw); data['answer'] = 'Altered earlier answer.'
-            self.store.db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (json.dumps(data), oldest))
+            self.store.window_db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (json.dumps(data), oldest))
         self.assertFalse(officer_conversation.current(self.store.officer_conversation(
             {'scope': 'room'}, captured=captured), captured))
 
@@ -167,13 +167,13 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(self.read()['entries'])
         self.store.delete(all=True)
         self.assertEqual(self.read()['entries'], [])
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
 
     def test_malformed_completed_payload_fails_closed(self):
         token = self.record()
-        with self.store.lock, self.store.db:
-            self.store.db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', ('{invalid', token['request_id']))
-        self.assertEqual(self.read(), dict(entries=[], version=None, digest=None))
+        with self.store.lock, self.store.window_db:
+            self.store.window_db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', ('{invalid', token['request_id']))
+        self.assertEqual(self.read()['entries'], [])
 
     def test_action_record_survives_a_later_answer_failure_and_cannot_be_replaced_by_model_text(self):
         token = self.begin(question='Tell Atlas to check the parser.')

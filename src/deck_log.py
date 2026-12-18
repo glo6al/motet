@@ -54,7 +54,7 @@ ATTRIBUTIONS = frozenset(('motet_delivery', 'agent_message', 'automatic', 'voice
                           'unverified_user/exec_prompt', 'unverified_user/question_reply'))
 # 5 added events.attribution. Motet 0.1.0 writes schema 4 with 21 positional event values, so it must never see a
 # version-4 label on a 22-column table: it would open, then fail every write. 0.1.0 refuses any version above 4.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 5
 EVENT_COLUMNS = ('id,record_key,slot,provider,chat_id,chat_name,project_id,project_name,source_ts,observed_ts,time_basis,'
                  'kind,role,text,operation,operation_id,phase,outcome,file_ref,redacted,certainty,attribution')
 SECRET = re.compile(r'(?i)(?:\b(?:api[_-]?key|password|passwd|secret|access[_-]?token|authorization)[\"\']?\s*[:=]|\bBearer\s+\S+|sk-(?:ant-)?[\w-]{12,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16}|-----BEGIN [^-]*PRIVATE KEY-----)')
@@ -185,6 +185,8 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
         self.fts = False
         self.closed = False
         self.db = None
+        self.window_db = None
+        self.window_path = os.path.join(self.root, 'officer-window.sqlite3')
         self.key = secrets.token_bytes(32)
         self.dropped = 0
         self.last_gap = ''
@@ -374,7 +376,6 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
         self._save_setting('erasure_generation', generation)
         self._save_setting('schema_version', SCHEMA_VERSION)
         self._officer_schema()
-        self._window_schema()
         for key in DEFAULTS:
             if key in existing:
                 self.settings[key] = existing[key]
@@ -548,6 +549,7 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
                 self._initialize()
                 if not self.available:
                     return self._status()
+            old_window_generation = self._window_policy_prepare()
             self.active = False
             self.epoch = secrets.token_hex(16)
             with self.wake:
@@ -573,7 +575,7 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
                     self._save_setting(key, val)
                 self.db.commit()
                 self.settings = value
-                self._window_purge()
+                self._window_policy_changed(old_window_generation)
                 self._notify_erasure()
                 if officer_cleanup:
                     self._officer_erase('excluded_scope')
@@ -846,8 +848,8 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
                 pass
 
     def _purge(self):
-        self._window_purge()
         """Remove what retention has expired. On an archive at its size limit, make room from the oldest end instead."""
+        self._window_maintenance()
         if self._making_room:
             return
         try:
@@ -1160,6 +1162,9 @@ class DeckLog(OfficerHistoryMixin, OfficerWindowMixin):
                     pass
                 self.db.close()
                 self.db = None
+            if self.window_db is not None:
+                self.window_db.close()
+                self.window_db = None
 
     def _readable(self):
         if not self.available or self.db is None:

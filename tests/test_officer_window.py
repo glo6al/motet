@@ -60,24 +60,22 @@ class WindowTests(unittest.TestCase):
         other = self.store.officer_begin(request_id, '[private value omitted]', self.scope,
             fingerprint_text='Different fictional private value.')
         self.assertEqual(other['status'], 'conflict')
-        payload = self.store.db.execute('SELECT payload FROM officer_window').fetchone()[0]
+        payload = self.store.window_db.execute('SELECT payload FROM officer_window').fetchone()[0]
         self.assertNotIn('First fictional private value.', payload)
         self.assertNotIn('Different fictional private value.', payload)
 
-    def test_older_schema_reader_refuses_word_for_word_window_without_writing(self):
-        import deck_log
+    def test_window_has_own_private_file_and_leaves_archive_at_release_schema_five(self):
         self.record(answer='- Keep `words` and /fictional/path exactly.')
-        path = Path(self.store.path)
+        self.assertEqual(self.store._stored_version(), 5)
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM sqlite_master WHERE name='officer_window'").fetchone())
+        self.assertNotEqual(self.store.path, self.store.window_path)
+        self.store._private(self.store.window_path)
+        self.assertEqual(self.store.window_db.execute('PRAGMA secure_delete').fetchone()[0], 1)
         self.store.close()
-        before = path.read_bytes()
-        with patch.object(deck_log, 'SCHEMA_VERSION', 5):
-            old = DeckLog(self.root, clock=lambda: self.now)
-            try:
-                self.assertFalse(old.available)
-                self.assertEqual(path.read_bytes(), before)
-            finally:
-                old.close()
         self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store._stored_version(), 5)
+        self.assertEqual(self.read()['entries'][0]['answer'], '- Keep `words` and /fictional/path exactly.')
 
     def test_exact_place_and_request_start_anchor(self):
         first = self.record()
@@ -98,8 +96,8 @@ class WindowTests(unittest.TestCase):
             ids.append(self.record(question='Question ' + str(index))['request_id'])
             self.now += 1
         self.assertEqual([row['request_id'] for row in self.read()['entries']], ids[-12:])
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 12)
-        self.assertIsNone(self.store.db.execute('SELECT 1 FROM officer_window WHERE request_id=?', (expired['request_id'],)).fetchone())
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 12)
+        self.assertIsNone(self.store.window_db.execute('SELECT 1 FROM officer_window WHERE request_id=?', (expired['request_id'],)).fetchone())
 
     def test_utf8_fields_and_snapshot_size_are_bounded(self):
         for index in range(12):
@@ -130,7 +128,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.read(desk)['entries'], [])
         self.assertEqual(self.begin(scope=desk)['status'], 'not_recorded')
         self.assertEqual(len(self.read()['entries']), 1)
-        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM officer_window WHERE place=?', (json.dumps(desk, sort_keys=True, separators=(',', ':')),)).fetchone()[0], 0)
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window WHERE place=?', (json.dumps(desk, sort_keys=True, separators=(',', ':')),)).fetchone()[0], 0)
 
     def test_excluded_known_project_and_unknown_project_desk_fail_closed(self):
         self.record()
@@ -179,9 +177,135 @@ class WindowTests(unittest.TestCase):
         self.record()
         with patch.object(self.store, '_verify', side_effect=OSError('Fictional unavailable private file')):
             self.assertEqual(self.read(), {'entries': [], 'version': None, 'digest': None})
-        self.store.db.execute("UPDATE officer_window SET payload='{}'")
-        self.store.db.commit()
-        self.assertEqual(self.read(), {'entries': [], 'version': None, 'digest': None})
+        self.store.window_db.execute("UPDATE officer_window SET payload='{}'")
+        self.store.window_db.commit()
+        self.assertEqual(self.read()['entries'], [])
+
+    def test_a_held_boundary_keeps_its_exact_snapshot_for_days_then_finishes(self):
+        prose = '- Atlas is idle.\n`sample()` is at /fictional/project/source.py.'
+        self.record(answer=prose)
+        self.now += 1
+        token = self.begin(question='Tell him that when the plan returns.')
+        captured = self.read(request_id=token['request_id'])
+        self.assertTrue(self.store.window_hold(token, captured))
+        self.assertTrue(self.store.window_finish(token, {'error': 'Plan allowance used.', 'engine_state': 'allowance'}))
+        self.now += 3 * 86400
+        self.assertEqual(self.read()['entries'], [])
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertEqual(self.read(request_id=token['request_id'])['entries'][0]['answer'], prose)
+        self.assertTrue(self.store.officer_resume_available({'window': token}))
+        self.assertTrue(self.store.window_finish(token, {'text': 'The resumed answer.'}))
+        [finished] = self.read()['entries']
+        self.assertEqual(finished['answer'], 'The resumed answer.')
+        raw = json.loads(self.store.window_db.execute('SELECT payload FROM officer_window WHERE request_id=?', (token['request_id'],)).fetchone()[0])
+        self.assertNotIn('held_snapshot', raw)
+        self.assertNotIn('held', raw)
+
+    def test_damaged_rows_are_skipped_without_disabling_archive_or_other_conversation(self):
+        self.store.configure(enabled=True)
+        self.record(answer='A sound answer.')
+        for payload in ('{invalid', '{}', json.dumps(dict(scope=self.scope, state='answered', question='Q', answer='A', actions=['bad']))):
+            token = self.record(question='Damaged question.')
+            with self.store.window_db:
+                self.store.window_db.execute('UPDATE officer_window SET payload=? WHERE request_id=?', (payload, token['request_id']))
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        self.assertEqual([row['answer'] for row in self.read()['entries']], ['A sound answer.'])
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store.reason, '')
+        self.assertEqual(self.store._stored_version(), 5)
+        self.assertNotEqual(self.store.search()['search_mode'], 'unavailable')
+
+    def test_unreadable_window_file_does_not_stop_archive_startup(self):
+        self.record()
+        path = Path(self.store.window_path)
+        self.store.close(); path.write_bytes(b'Not a SQLite conversation file.')
+        self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.read()['entries'], [])
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store.reason, '')
+
+    def test_deeply_nested_damaged_row_cannot_escape_reopen_or_configure(self):
+        self.record(answer='A sound answer.')
+        damaged = self.record(question='Damaged nested row.')
+        with self.store.window_db:
+            self.store.window_db.execute('UPDATE officer_window SET payload=? WHERE request_id=?',
+                ('[' * 2000 + '0' + ']' * 2000, damaged['request_id']))
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        self.store.configure(paused=True)
+        self.assertEqual([row['answer'] for row in self.read()['entries']], ['A sound answer.'])
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store.reason, '')
+
+    def test_erasure_metadata_fences_a_window_left_behind_by_an_interrupted_clear(self):
+        self.record(answer='Must not return after erasure.')
+        pending = self.begin(); self.assertTrue(self.store.window_hold(pending))
+        with patch.object(self.store, '_window_erase', return_value=None):
+            self.assertTrue(self.store.delete(all=True)['ok'])
+        self.assertTrue(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0])
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertEqual(self.read()['entries'], [])
+        self.assertFalse(self.store.officer_resume_available({'window': pending}))
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 0)
+
+    def test_known_exclusion_transition_after_restart_preserves_room_but_not_the_desk(self):
+        desk = dict(scope='station', agent='x:fictional-atlas')
+        self.record(answer='Room text stays exact.')
+        self.record(answer='Desk text must be removed.', scope=desk)
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.store.configure(excluded_chats=[desk['agent']])
+        self.assertEqual([row['answer'] for row in self.read()['entries']], ['Room text stays exact.'])
+        self.assertEqual(self.read(desk)['entries'], [])
+
+    def test_interrupted_policy_acknowledgement_cannot_relabel_old_window_on_restart(self):
+        self.record(answer='Old room text must not return after an unknown transition.')
+        # Interrupt before both the acknowledgment and its later housekeeping.
+        with patch.object(self.store, '_window_policy_changed', return_value=None), \
+                patch.object(self.store, '_window_maintenance', return_value=None):
+            self.store.configure(excluded_chats=['x:fictional-atlas'])
+        self.assertTrue(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0])
+        self.store.close(); self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertEqual(self.read()['entries'], [])
+
+    def test_full_pending_boundary_capacity_refuses_new_record_without_evicting_held(self):
+        tokens = []
+        for index in range(32):
+            token = self.begin(question='Held question ' + str(index))
+            self.assertTrue(self.store.window_hold(token))
+            tokens.append(token)
+        self.assertEqual(self.begin()['status'], 'not_recorded')
+        self.now += 3 * 86400
+        self.read()
+        self.assertEqual(self.store.window_db.execute('SELECT COUNT(*) FROM officer_window').fetchone()[0], 32)
+        self.assertTrue(all(self.store.officer_resume_available({'window': token}) for token in tokens))
+
+    def test_unavailable_snapshots_have_independent_empty_lists(self):
+        first = self.read(); first['entries'].append({'question': 'Not stored.'})
+        self.assertEqual(self.read()['entries'], [])
+
+    def test_normal_archive_maintenance_expires_idle_window_rows_but_keeps_held(self):
+        self.record(answer='An idle completed answer.')
+        held = self.begin(question='Held pending question.')
+        self.assertTrue(self.store.window_hold(held))
+        self.now += 86401
+        with self.store.lock:
+            self.store._purge()
+        rows = self.store.window_db.execute('SELECT request_id FROM officer_window').fetchall()
+        self.assertEqual([row[0] for row in rows], [held['request_id']])
+        self.assertTrue(self.store.available)
+        self.assertEqual(self.store.reason, '')
+
+    def test_restart_maintenance_expires_existing_window_without_any_conversation_read(self):
+        self.record(answer='An expired answer.')
+        held = self.begin(); self.assertTrue(self.store.window_hold(held))
+        self.store.close()
+        self.now += 86401
+        self.store = DeckLog(self.root, clock=lambda: self.now)
+        self.assertTrue(self.store.available)
+        rows = self.store.window_db.execute('SELECT request_id FROM officer_window').fetchall()
+        self.assertEqual([row[0] for row in rows], [held['request_id']])
 
 
 if __name__ == '__main__':

@@ -102,6 +102,12 @@ class OfficerHistoryMixin:
         self.window_finish(token.get('window', {}), result, actual_model)
         return self._archive_officer_finish(token, result, actual_model)
 
+    def officer_window_finish(self, token, result, actual_model=None):
+        return self.window_finish(token.get('window', {}), result, actual_model)
+
+    def officer_hold(self, token, captured=None):
+        return self.window_hold(token.get('window', {}), captured)
+
     def officer_outcome(self, row, kind='message'):
         self.window_outcome(row, kind)
         return self._archive_officer_outcome(row, kind)
@@ -201,9 +207,12 @@ class OfficerHistoryMixin:
         with self.lock:
             window = token.get('window', {})
             if window.get('status') == 'recorded':
-                return bool(self._window_available() and self._window_generation() == window['generation']
-                    and self.db.execute('SELECT 1 FROM officer_window WHERE request_id=? AND generation=?',
-                        (window['request_id'], window['generation'])).fetchone())
+                try:
+                    return bool(self._window_available() and self._window_generation() == window['generation']
+                        and self.window_db.execute('SELECT 1 FROM officer_window WHERE request_id=? AND generation=?',
+                            (window['request_id'], window['generation'])).fetchone())
+                except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+                    return False
             if not self.available or self.db is None or token['epoch'] != self.epoch:
                 return False
             return self.db.execute('SELECT 1 FROM officer_entries WHERE id=? AND generation=?',
