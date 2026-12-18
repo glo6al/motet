@@ -507,7 +507,27 @@ class MessagingStore:
     def _chain_warnings(self, rows):
         by_id = {row['request_id']: row for row in rows}
         for chain in self.relay_chains():
-            end = chain['decision'].get('chain_end', {})
+            plan = chain['decision']
+            root = by_id.get(chain['request_id'])
+            source, target = plan.get('agent'), plan['then_to']['agent']
+            native = lambda value: isinstance(value, str) and value[:2] in ('x:', 'c:', 'a:') and valid_uuid(value[2:])
+            if (native(source) and native(target) and root is not None
+                    and root.get('agent') == source and root.get('question') == plan.get('question')
+                    and root.get('author') == 'motet' and root.get('origin') != 'peer'
+                    and type(plan.get('loop', False)) is bool):
+                limit = 2 * plan['rounds'] - 1 if plan.get('loop') else 1
+                for step in range(1, limit + 1):
+                    child_id = str(uuid.uuid5(uuid.UUID(chain['request_id']),
+                        'motet-reply-pass-on' if step == 1 else 'motet-reply-pass-on:' + str(step)))
+                    child = by_id.get(child_id)
+                    if (child is None or child.get('agent') != (target if step % 2 else source)
+                            or child.get('author') != 'motet' or child.get('origin') == 'peer'
+                            or not isinstance(child.get('question'), str)):
+                        break
+                    # Display projection only: never written into a receipt or
+                    # used to admit, execute or continue a chain.
+                    child.update(parent_request_id=chain['request_id'], chain_step=step)
+            end = plan.get('chain_end', {})
             row = by_id.get(end.get('request_id')) if isinstance(end, dict) else None
             if row is not None and isinstance(end.get('text'), str):
                 previous = row.get('delivery_warning', '')

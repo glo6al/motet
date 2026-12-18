@@ -121,6 +121,44 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(len(self.attempts), 1, 'Any existing child stops the chain before another owner_action call')
         self.assertEqual(len(self.writes), 1)
 
+    def test_pass_on_parent_metadata_is_a_read_only_projection_of_the_exact_child(self):
+        self.save_chain(); self.answer(); self.tick()
+        unrelated = str(uuid.uuid4())
+        self.put(dict(self.writes[0], request_id=unrelated))
+        database = Path(self.store.db.execute('PRAGMA database_list').fetchone()[2])
+        before = database.read_bytes(), self.store.db.total_changes
+        shown = {row['request_id']: row for row in self.store.snapshot()['requests']}
+        self.assertEqual((shown[child_id(self.parent)]['parent_request_id'],
+                          shown[child_id(self.parent)]['chain_step']), (self.parent, 1))
+        self.assertNotIn('parent_request_id', shown[self.parent])
+        self.assertNotIn('parent_request_id', shown[unrelated])
+        self.assertNotIn('chain_step', shown[unrelated])
+        self.assertEqual((database.read_bytes(), self.store.db.total_changes), before)
+        self.assertTrue(all('parent_request_id' not in json.loads(raw) and 'chain_step' not in json.loads(raw)
+                            for raw, in self.store.db.execute('SELECT data FROM requests')))
+
+    def test_loop_parent_metadata_follows_frozen_targets_and_stops_at_the_round_limit(self):
+        self.loop_plan(); self.tick()
+        self.step_answer(1, 'The fictional review needs a correction.\nNO-GO'); self.tick()
+        self.step_answer(2, 'The fictional correction is ready.'); self.tick()
+        beyond = server.officer_chain_id(self.parent, 4)
+        self.put(dict(self.writes[-1], request_id=beyond, agent=self.source))
+        before = self.store.db.total_changes
+        shown = {row['request_id']: row for row in self.store.snapshot()['requests']}
+        for step in (1, 2, 3):
+            row = shown[server.officer_chain_id(self.parent, step)]
+            self.assertEqual((row['parent_request_id'], row['chain_step']), (self.parent, step))
+        self.assertNotIn('parent_request_id', shown[beyond])
+        self.assertEqual(self.store.db.total_changes, before)
+        changed = json.loads(self.store.db.execute('SELECT data FROM requests WHERE id=?',
+                            (server.officer_chain_id(self.parent, 2),)).fetchone()[0])
+        for mutation in (dict(agent=self.destination), dict(author='owner'), dict(origin='peer', launched=True)):
+            with self.subTest(mutation=mutation):
+                self.put(dict(changed, **mutation))
+                shown = {row['request_id']: row for row in self.store.snapshot()['requests']}
+                self.assertNotIn('parent_request_id', shown.get(server.officer_chain_id(self.parent, 2), {}))
+                self.assertNotIn('parent_request_id', shown[server.officer_chain_id(self.parent, 3)])
+
     def test_no_waiting_chain_does_not_read_status_or_invent_one_from_reply_fields(self):
         self.answer(then_to=dict(agent=self.destination))
         with patch.object(self.store, 'snapshot', side_effect=AssertionError('No chain means no status read')):
