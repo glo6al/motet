@@ -276,7 +276,7 @@ class Store:
         frames = []
         for frame in fault['frames']:
             if (set(frame) != {'file', 'function', 'line'} or not isinstance(frame['file'], str)
-                    or not re.fullmatch(r'src/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py', frame['file'])
+                    or not re.fullmatch(r'(?:src|duplum/src)/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py', frame['file'])
                     or '..' in frame['file'].split('/') or not isinstance(frame['function'], str)
                     or not re.fullmatch(r'[A-Za-z0-9_<>.-]{1,200}', frame['function'])
                     or type(frame['line']) is not int or frame['line'] < 1):

@@ -117,7 +117,8 @@ class LedgerTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / 'src'
         offline = {'attachments_native_mirror', 'attachments_native_handoff'}
         owner_modules = {'attachments_owner_transport', 'attachments_owner_directory', 'attachments_owner_runtime'}
-        for path in root.rglob('*.py'):
+        sources = list(root.rglob('*.py')) + list((root.parent / 'duplum' / 'src').rglob('*.py'))
+        for path in sources:
             tree = ast.parse(path.read_text(encoding='utf-8'))
             existing_owner_module = path.stem in owner_modules and path.parent == root
             forbidden = offline | {'codex_attachment_adapter'}

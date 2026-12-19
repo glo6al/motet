@@ -27,7 +27,7 @@ jobs:
       - name: Check isolated Duplum package and import fence
         if: ${{ !cancelled() }}
         run: >-
-          python -I -S -c "import pathlib, sys, unittest; sys.path.insert(0, str(pathlib.Path('duplum/src').resolve())); suite = unittest.defaultTestLoader.discover('duplum/tests'); result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful())"
+          python -I -S -c "import pathlib, sys, unittest; sys.path.insert(0, str(pathlib.Path('duplum/src').resolve())); suite = unittest.defaultTestLoader.discover('duplum/tests'); assert suite.countTestCases(), 'No Duplum tests discovered'; result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful())"
       - name: Check Motet compatibility imports for Duplum
         if: ${{ !cancelled() }}
         run: python tests/test_duplum_compat.py

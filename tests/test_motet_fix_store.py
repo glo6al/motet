@@ -326,6 +326,18 @@ class StoreTests(unittest.TestCase):
             self.store.record_fault(fault, version='0.1')
         self.assertEqual(self.store.list_reports(), [])
 
+    def test_duplum_frame_is_saved_and_escape_paths_are_refused(self):
+        fault = self.fault()
+        fault['frames'][0]['file'] = 'duplum/src/duplum/continued_chats.py'
+        report = self.store.record_fault(fault, version='0.1')
+        self.assertEqual(report['evidence']['occurrences'][0]['frames'], fault['frames'])
+        for path in ('duplum/private.py', 'duplum/src-neighbor/private.py',
+                     'duplum/src/../private.py', '/duplum/src/private.py'):
+            with self.subTest(path=path):
+                fault['frames'][0]['file'] = path
+                with self.assertRaises(faults.StoreError):
+                    self.store.record_fault(fault, version='0.1')
+
     def test_route_templates_never_echo_identifiers_or_query(self):
         self.assertEqual(faults.route_label('GET', '/api/new-chat/attempts/sentinel-private-id?key=secret'),
                          'GET /api/new-chat/attempts/<id>')

@@ -151,7 +151,7 @@ def _assets(repo):
                     out[name] = os.read(fd, LIMIT + 1)
                 finally:
                     os.close(fd)
-        with root.folder('src') as source:
+        with root.folder('duplum') as project, project.folder('src') as sources, sources.folder('duplum') as source:
             fd = source.open('private_storage.py', single_link=True)
             try:
                 out['private_storage.py'] = os.read(fd, LIMIT + 1)

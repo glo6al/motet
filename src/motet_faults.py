@@ -22,8 +22,9 @@ def build_fault(exc_type, traceback, label, *, source_root=None):
     """Return only allowlisted frame data, or None when it is not an F1 fault.
 
     ``source_root`` is the running checkout's src directory; an override permits
-    isolated fixtures. Exception instances, messages and frame values are never
-    inspected. Resolving each filename also excludes symlinks out of src.
+    isolated fixtures. Its sibling duplum/src tree is also project code.
+    Exception instances, messages and frame values are never inspected.
+    Resolving each filename excludes symlinks out of both source trees.
     """
     if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
         return None
@@ -33,6 +34,7 @@ def build_fault(exc_type, traceback, label, *, source_root=None):
     if not _CLASS_NAME.fullmatch(name):
         return None
     root = _SOURCE_ROOT if source_root is None else Path(source_root).resolve()
+    source_roots = ((root, 'src/'), (root.parent / 'duplum' / 'src', 'duplum/src/'))
     frames = []
     outside = False
     current = traceback
@@ -44,11 +46,19 @@ def build_fault(exc_type, traceback, label, *, source_root=None):
             filename = Path(code.co_filename)
             if not filename.is_absolute():
                 raise ValueError('Not an absolute source filename')
-            relative = filename.resolve().relative_to(root)
+            resolved = filename.resolve()
+            for source, prefix in source_roots:
+                try:
+                    relative = resolved.relative_to(source)
+                    break
+                except ValueError:
+                    pass
+            else:
+                raise ValueError('Not project source')
         except (OSError, RuntimeError, ValueError):
             outside = True
         else:
-            frames.append({'file': 'src/' + relative.as_posix(),
+            frames.append({'file': prefix + relative.as_posix(),
                            'function': code.co_name, 'line': current.tb_lineno})
         current = current.tb_next
     if not frames:

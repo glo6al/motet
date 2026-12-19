@@ -112,6 +112,40 @@ class FaultCaptureTests(unittest.TestCase):
         report = faults.build_fault(info[0], inner_only, 'GET other', source_root=self.root)
         self.assertFalse(report['outside_frames'])
 
+    def test_fault_inside_extracted_module_keeps_its_real_frame(self):
+        import continued_chats
+        try:
+            continued_chats.file_stamp(object())
+        except AttributeError:
+            info = sys.exc_info()
+        report = faults.build_fault(info[0], info[2], 'GET other')
+        self.assertEqual(report['frames'][-1]['file'], 'duplum/src/duplum/continued_chats.py')
+        self.assertEqual(report['frames'][-1]['function'], 'file_stamp')
+        self.assertNotIn(str(ROOT), json.dumps(report))
+
+    def test_duplum_frames_are_relative_and_neighbor_or_link_frames_are_excluded(self):
+        package = self.root.parent / 'duplum' / 'src' / 'duplum'
+        package.mkdir(parents=True)
+        def raised(filename):
+            try:
+                exec(compile('raise RuntimeError("fictional")', str(filename), 'exec'))
+            except RuntimeError:
+                return sys.exc_info()
+        info = raised(package / 'worker.py')
+        report = faults.build_fault(info[0], info[2], 'GET other', source_root=self.root)
+        self.assertEqual(report['frames'][-1]['file'], 'duplum/src/duplum/worker.py')
+        self.assertNotIn(str(self.root.parent), json.dumps(report))
+        info = raised(self.root.parent / 'duplum' / 'src-neighbor' / 'worker.py')
+        self.assertIsNone(faults.build_fault(info[0], info[2], 'GET other', source_root=self.root))
+        outside = self.root.parent / 'external.py'
+        outside.write_text('raise RuntimeError()', encoding='utf-8')
+        try:
+            (package / 'link.py').symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest('Symbolic links are unavailable')
+        info = raised(package / 'link.py')
+        self.assertIsNone(faults.build_fault(info[0], info[2], 'GET other', source_root=self.root))
+
     def test_symlink_outside_src_is_not_an_own_frame(self):
         outside = self.root.parent / 'external.py'
         outside.write_text('raise RuntimeError()\n', encoding='utf-8')

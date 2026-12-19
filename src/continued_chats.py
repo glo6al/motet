@@ -3,5 +3,12 @@ import sys as _sys
 import _duplum_path
 from duplum import continued_chats as _implementation
 
-# Keep callers and patches on the same module, including private helpers.
+def __getattr__(name):
+    # Python 3.9 can retain this object while waiting for the first import.
+    return getattr(_implementation, name)
+
+
+# A waiting importer may retain this forwarding object; later imports use the
+# canonical module. Forward writes too, so patches through either object work.
+_sys.modules[__name__].__class__ = _duplum_path.LegacyModule
 _sys.modules[__name__] = _implementation

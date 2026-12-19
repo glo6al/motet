@@ -546,7 +546,8 @@ class CodexEvidenceTests(unittest.TestCase):
 class UnmountedEvidenceTests(unittest.TestCase):
     def test_no_production_module_mounts_or_imports_candidate_mapper(self):
         source = Path(__file__).resolve().parents[1] / 'src'
-        for file in source.rglob('*.py'):
+        sources = list(source.rglob('*.py')) + list((source.parent / 'duplum' / 'src').rglob('*.py'))
+        for file in sources:
             if file == source / 'codex_attachment_evidence.py':
                 continue
             tree = ast.parse(file.read_text(encoding='utf-8'), filename=file.name)

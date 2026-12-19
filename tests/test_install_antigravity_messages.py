@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,27 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.remove(self.home), {'installed': False})
         self.assertIsNone(installer.configuration(self.home))
         self.assertEqual(native.read_bytes(), before)
+
+    def test_installed_helper_imports_from_only_its_own_folder(self):
+        installer.install(self.home, ROOT, 12345)
+        program = r"""
+from pathlib import Path
+import sys
+folder = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(folder))
+import helper
+assert Path(helper.storage.__file__).resolve() == folder / 'private_storage.py'
+assert 'duplum' not in sys.modules
+assert helper.configuration(sys.argv[2])['port'] == 12345
+"""
+        result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', program,
+                                 str(self.target), str(self.home)], cwd=self.home,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding='utf-8', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')
+        # Importing the installed copy creates no files that invalidate setup.
+        self.assertEqual(installer.install(self.home, ROOT, 12345), {'installed': True})
 
     def test_changed_asset_refuses_setup_and_remove_revokes_without_deleting_changes(self):
         installer.install(self.home, ROOT)

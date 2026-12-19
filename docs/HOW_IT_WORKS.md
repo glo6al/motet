@@ -26,7 +26,7 @@ Where the stage gets what it shows, and where each part lives in the repository.
     src/officer_usage.py     private usage ledger and cost estimates for Motet’s model calls
     src/motet_self.py        the owner's writer for Motet's self folder and its version history (scripts/motet_self.py)
     src/motet_self_history.py  read-only listing of that history
-    src/private_storage.py   private-file checks shared by macOS, Linux and Windows (owner and mode, or access list)
+    duplum/src/duplum/private_storage.py   private-file checks shared by macOS, Linux and Windows (owner and mode, or access list)
     motet/                   Motet voice, vocabulary, five lazy skill cards, and templates for Motet's self (see docs/MOTET.md)
     config/MODEL_POLICY.md   Haiku Q&A and Sonnet summary model mapping (read, never written)
     config/PRICING.json      dated standard API rates used for estimates (read, never written)

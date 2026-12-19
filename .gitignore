@@ -31,3 +31,11 @@ brand/studies/
 *.pem
 *.key
 *.log
+
+# in-place package builds and local Python environments
+/duplum/build/
+/duplum/dist/
+/duplum/*.egg-info/
+/duplum/src/*.egg-info/
+/duplum/.venv/
+/duplum/venv/

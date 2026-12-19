@@ -40,6 +40,8 @@ if __name__ == '__main__' and sys.argv[1:] == ['--version']:
     print('Motet ' + version[1])
     raise SystemExit(0)
 
+import _duplum_path
+
 import glob, gzip, hashlib, hmac, http.client, json, math, mimetypes, os, secrets, select, shutil, socket, sqlite3, ssl, subprocess, threading, time, urllib.parse
 import uuid
 from socketserver import TCPServer
