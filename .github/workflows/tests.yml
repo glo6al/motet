@@ -31,6 +31,12 @@ jobs:
       - name: Check Motet compatibility imports for Duplum
         if: ${{ !cancelled() }}
         run: python tests/test_duplum_compat.py
+      - name: Check bridge host dependency contract
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python tests/test_bridge_host.py
+          python tests/test_bridge_host_contract.py
       # Run every applicable check after a failure; failed checks keep the job red.
       - name: Report stock core test runtime
         if: ${{ !cancelled() }}
