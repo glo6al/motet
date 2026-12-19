@@ -28,7 +28,7 @@ class Reached(BaseException):
 def guard_points():
     points = set()
     for module in inventory.MODULES:
-        filename = inventory.ROOT / 'src' / (module + '.py')
+        filename = inventory.source_path(module)
         tree = ast.parse(filename.read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             # Authentication guards all return on failure; the next statement
@@ -65,8 +65,28 @@ class InventoryTests(unittest.TestCase):
         # No case may merely be a delegated prefix.
         for _, _, path in inventory.owner_cases(): self.assertFalse(path.endswith('/'), path)
 
+    def test_source_resolver_reads_implementation_without_importing_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'src' / 'peer_bridge.py'
+            implementation = root / 'duplum' / 'src' / 'duplum' / 'peer_bridge.py'
+            legacy.parent.mkdir()
+            legacy.write_text("def handle_http(): return '/old'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('peer_bridge', root), legacy)
+            implementation.parent.mkdir(parents=True)
+            implementation.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/actual'\n", encoding='utf-8')
+            legacy.write_text("# Compatibility alias: no routes here.\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('peer_bridge', root), implementation)
+            with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('peer_bridge',)):
+                result = inventory.source_inventory()
+            self.assertEqual(result['peer_bridge']['route_strings'], ['/actual'])
+            implementation.unlink()
+            legacy.unlink()
+            with self.assertRaises(FileNotFoundError):
+                inventory.source_path('peer_bridge', root).read_text(encoding='utf-8')
+
     def test_new_dispatch_shapes_fail_the_reviewed_inventory(self):
-        source=(inventory.ROOT/'src/server.py').read_text(encoding='utf-8')
+        source=inventory.source_path('server').read_text(encoding='utf-8')
         changed=source.replace('    def do_GET(self):',
                                "    def do_GET(self):\n        if self.path == '/fictional-new-route': return self.send(200,b'new')",1)
         self.assertNotEqual(inventory.source_inventory({'server':changed}),inventory.source_inventory())
@@ -76,7 +96,7 @@ class InventoryTests(unittest.TestCase):
         import peer_inbox
         self.assertEqual(set(peer_inbox.SCHEMAS), set(inventory.RPC['shared']) -
                          {'list_agents','send_message','get_reply','list_requests'})
-        tree = ast.parse((inventory.ROOT / 'src' / 'peer_bridge.py').read_text(encoding='utf-8'))
+        tree = ast.parse(inventory.source_path('peer_bridge').read_text(encoding='utf-8'))
         operations = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == 'method':
@@ -253,7 +273,7 @@ for _kind,_operations in inventory.RPC.items():
 
 class MethodTests(unittest.TestCase):
     def test_all_seven_methods_are_discovered_including_aliases(self):
-        tree=ast.parse((inventory.ROOT/'src/server.py').read_text(encoding='utf-8'))
+        tree=ast.parse(inventory.source_path('server').read_text(encoding='utf-8'))
         handler=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='H')
         found={n.name[3:] for n in handler.body if isinstance(n,ast.FunctionDef) and n.name.startswith('do_')}
         for node in handler.body:

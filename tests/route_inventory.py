@@ -22,6 +22,17 @@ DISPATCH = {'do_GET', 'do_POST', 'do_PUT', 'history_http', 'engines_http', 'offi
             'engine_tool_http', 'officer_self_http', 'attachments_http', 'dictation_http', 'handle_http', 'handle_shared_http', 'rpc'}
 
 
+def source_path(module, root=None):
+    """Locate implementation source without importing host or provider code.
+
+    Extracted modules live in the sibling package; src contains only their
+    compatibility aliases. Missing implementations fail on read, as before.
+    """
+    root = ROOT if root is None else Path(root)
+    extracted = root / 'duplum' / 'src' / 'duplum' / (module + '.py')
+    return extracted if extracted.is_file() else root / 'src' / (module + '.py')
+
+
 def stable_dump(node):
     # ast.dump changed how it prints empty fields between Python releases.
     # Compare the syntax itself, excluding empty optional fields.
@@ -44,7 +55,8 @@ def source_inventory(overrides=None):
     """
     result = {}
     for module in MODULES:
-        tree = ast.parse((overrides or {}).get(module, (ROOT / 'src' / (module + '.py')).read_text(encoding='utf-8')))
+        source = overrides[module] if overrides is not None and module in overrides else source_path(module).read_text(encoding='utf-8')
+        tree = ast.parse(source)
         functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and (n.name in DISPATCH or n.name.startswith('do_'))]
         forms = [stable_dump(n) for n in functions]
         declarations = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))]
@@ -70,7 +82,7 @@ def literal(node, names):
 
 def declarations(module):
     names = {}
-    for node in ast.parse((ROOT / 'src' / (module + '.py')).read_text(encoding='utf-8')).body:
+    for node in ast.parse(source_path(module).read_text(encoding='utf-8')).body:
         if isinstance(node, ast.Assign):
             try: value = literal(node.value, names)
             except (ValueError, KeyError, TypeError): continue
@@ -109,7 +121,7 @@ def owner_cases():
     add('server', 'GET', '/officer/self', '/officer/self/proposals')
     add('server', 'POST', '/officer/self/history', '/officer/self/proposal', '/officer/self/undo', '/officer/self/seen')
     for module in ('new_chat_http', 'managed_claude_http'):
-        tree = ast.parse((ROOT / 'src' / (module + '.py')).read_text(encoding='utf-8'))
+        tree = ast.parse(source_path(module).read_text(encoding='utf-8'))
         for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'handle_http']:
             # GET and POST branch regions are distinct. Everything after the GET block and framing guard is POST.
             get_block = next(n for n in ast.walk(function) if isinstance(n, ast.If)
@@ -185,7 +197,7 @@ def check_coverage():
                 raise ValueError('Unclassified route in '+module+': '+route)
     # Inline regexes and table alternatives must all have complete samples.
     for module in ('new_chat_http','managed_claude_http'):
-        tree=ast.parse((ROOT/'src'/(module+'.py')).read_text(encoding='utf-8'))
+        tree=ast.parse(source_path(module).read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and node.func.attr=='fullmatch':
                 if isinstance(node.args[0],ast.Constant) and str(node.args[0].value).startswith('/'):
