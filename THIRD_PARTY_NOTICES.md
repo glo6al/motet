@@ -119,3 +119,13 @@ declares sounddevice as a dependency and its installed notices apply. Upstream's
 describes operation without an account or API key. This integration uses that
 local recognition path and requires no paid recognition service (checked
 2026-11-19).
+
+## Music notation signs
+
+The stave pictures under `docs/media/` (`stave-light.svg`, `stave-dark.svg`)
+contain music notation signs (treble clef, sharp, time-signature digits) that
+are outlines from the Bravura font, Copyright (c) 2015 Steinberg Media
+Technologies GmbH, with Reserved Font Name "Bravura", used under the [SIL Open
+Font License, Version 1.1](https://openfontlicense.org). The outlines were taken
+from Bravura 1.482. The font itself is not distributed. A copy of the licence
+is in `docs/media/BRAVURA-OFL.txt`.
