@@ -11,8 +11,8 @@ PACKAGE = Path(__file__).resolve().parents[1] / 'src' / 'duplum'
 _HOST_NAME = (r'(?:controls|expired_controls|request_fulfillments|asks|'
               r'claude_mod_\w*|owner_attachment_\w*|motet_\w*)')
 _HOST_TABLE = re.compile(
-    r'(?:\b(?:from|join|update|into|table(?:\s+if\s+(?:not\s+)?exists)?)\s+'
-    r'|[.,]\s*)["`\[]?' + _HOST_NAME + r'\b', re.I)
+    r'(?:\b(?:from|join|on|update(?:\s+or\s+\w+)?|into|table(?:\s+if\s+(?:not\s+)?exists)?)\s+'
+    r'|[.,(]\s*)["`\[]?' + _HOST_NAME + r'\b', re.I)
 _HOST_TABLE_NAME = re.compile(r'\s*' + _HOST_NAME + r'\s*', re.I)
 
 
@@ -39,6 +39,7 @@ def check_host_contract(source, *, forbid_host_sql=True):
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     failures = []
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)
+    constructor_references = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and _store(node.value):
             if node.attr not in allowed:
@@ -82,6 +83,7 @@ def check_host_contract(source, *, forbid_host_sql=True):
                 permitted = (constructor and isinstance(target, ast.Attribute) and
                              _store(target) and isinstance(value, ast.Name) and value.id == 'store')
                 if permitted:
+                    constructor_references.add(id(value))
                     return
                 if any(_store(part) for part in ast.walk(target)):
                     failures.append((node.lineno, 'store reference write'))
@@ -92,6 +94,12 @@ def check_host_contract(source, *, forbid_host_sql=True):
                         failures.append((node.lineno, 'store or service alias'))
             for target in targets:
                 check_binding(target, node.value)
+        if _store(node) and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            member = isinstance(parent, ast.Attribute) and parent.value is node
+            positional = isinstance(parent, ast.Call) and node in parent.args
+            if not (member or positional or id(node) in constructor_references):
+                failures.append((node.lineno, 'store escapes named reference'))
         if isinstance(node, (ast.Delete, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Delete) else [node.target]
             if any(_store(part) for target in targets for part in ast.walk(target)):
@@ -145,6 +153,11 @@ class HostContractTests(unittest.TestCase):
             'tuple alias': 'other, row = store, row',
             'tuple self alias': 'other, row = self.store, row',
             'store rebinding': 'store = another_store',
+            'store return': 'def host(self):\n    return self.store',
+            'store keyword': 'helper(host=self.store)',
+            'store lambda': 'getter = lambda: store',
+            'store container': '[store]',
+            'store loop': 'for host in (store,):\n    host.mods.maintain()',
             'store deletion': 'del self.store',
             'store augmented assignment': 'store += another_store',
             'self store rebinding': 'self.store = another_store',
@@ -171,6 +184,11 @@ class HostContractTests(unittest.TestCase):
             'SQL qualified': 'db.execute("SELECT data FROM main.controls")',
             'SQL comma join': 'db.execute("SELECT p.id FROM peer_requests p, controls c")',
             'SQL table literal': 'table = "controls"',
+            'SQL index on': 'db.execute("CREATE INDEX i ON controls(id)")',
+            'SQL trigger on': 'db.execute("CREATE TRIGGER t AFTER INSERT ON controls BEGIN SELECT 1; END")',
+            'SQL update ignore': 'db.execute("UPDATE OR IGNORE controls SET data=?")',
+            'SQL update replace': 'db.execute("UPDATE OR REPLACE controls SET data=?")',
+            'SQL pragma': 'db.execute("PRAGMA table_info(controls)")',
         }
         for name, sample in samples.items():
             with self.subTest(name=name):
@@ -190,6 +208,7 @@ class Bridge:
 def read(store):
     db = store.db
     hasattr(store.mods, "get")
+    helper(store)
     return getattr(store, "_peer_progress_clock", None)
 '''
         self.assertEqual(check_host_contract(source), [])
