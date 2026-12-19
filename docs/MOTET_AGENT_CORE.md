@@ -30,7 +30,7 @@ no next step (target: none); and failed wake-and-deliver attempts.
 
 Motet already watches every session's log (`watch()` in `src/server.py`), answers inside one question with tools
 (`officer_ask`), turns an explicit owner request into "ask this agent" or "tell this agent" (`officer_dispatch`), and
-delivers messages to Codex and Claude through the bridge (`src/peer_bridge.py`), which refuses a new request to a
+delivers messages to Codex and Claude through the bridge (`duplum/src/duplum/peer_bridge.py`), which refuses a new request to a
 recipient whose last one is uncertain (`capacity_error`). It lacks a memory of what it is trying to get done, a reason
 to wake up, rules for acting between questions, and a way for agents to reach it.
 

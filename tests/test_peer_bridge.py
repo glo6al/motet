@@ -778,20 +778,20 @@ class SimulatedWindowsStorage(unittest.TestCase):
     def test_refusals_in_fixed_words(self):
         os.makedirs(self.state, mode=0o700)
         os.chmod(self.state, 0o755)
-        with self.simulated_windows(), self.assertRaises(p.claude_channel.ChannelError) as raised:
+        with self.simulated_windows(), self.assertRaises(p.channel_checks.ChannelError) as raised:
             p.open_database(self.state)
         self.assertEqual(str(raised.exception), p.STATE_FOLDER_REFUSED)
         os.chmod(self.state, 0o700)
         lock = os.path.join(self.state, 'officer-messages.lock')
         open(lock, 'w').close()
         os.chmod(lock, 0o644)
-        with self.simulated_windows(), self.assertRaises(p.claude_channel.ChannelError) as raised:
+        with self.simulated_windows(), self.assertRaises(p.channel_checks.ChannelError) as raised:
             p.update_service_policy(self.state, {'history_days': 14})
         self.assertEqual(str(raised.exception), p.STATE_FILE_REFUSED)
         os.chmod(lock, 0o600)
         database = os.path.join(self.state, 'officer-messages.sqlite3')
         os.symlink(os.path.join(self.state, 'elsewhere'), database + '-journal')
-        with self.simulated_windows(), self.assertRaises(p.claude_channel.ChannelError) as raised:
+        with self.simulated_windows(), self.assertRaises(p.channel_checks.ChannelError) as raised:
             p.open_database(self.state)
         self.assertEqual(str(raised.exception), p.STATE_FILE_REFUSED)
         self.assertFalse(os.path.lexists(os.path.join(self.state, 'elsewhere')))
@@ -882,7 +882,7 @@ class WindowsStorage(unittest.TestCase):
         import private_storage
         os.close(private_storage.open_lock_file(lock))
         _icacls(lock, '/grant', self.EVERYONE_READ)
-        with self.assertRaises(p.claude_channel.ChannelError) as raised:
+        with self.assertRaises(p.channel_checks.ChannelError) as raised:
             p.update_service_policy(self.state, {'history_days': 'all'})
         self.assertEqual(str(raised.exception), p.STATE_FILE_REFUSED)
 
@@ -891,7 +891,7 @@ class WindowsStorage(unittest.TestCase):
         target = os.path.join(self.base, 'real-state')
         private_storage.make_private_folder(target)
         _junction(self.state, target)
-        with self.assertRaises(p.claude_channel.ChannelError) as raised:
+        with self.assertRaises(p.channel_checks.ChannelError) as raised:
             p.open_database(self.state)
         self.assertEqual(str(raised.exception), p.STATE_FOLDER_REFUSED)
         self.assertEqual(os.listdir(target), [])
@@ -903,7 +903,7 @@ class WindowsStorage(unittest.TestCase):
             os.symlink(os.path.join(self.base, 'elsewhere.lock'), lock)
         except (OSError, NotImplementedError):
             self.skipTest('this Windows account may not create symbolic links')
-        with self.assertRaises((OSError, p.claude_channel.ChannelError)):
+        with self.assertRaises((OSError, p.channel_checks.ChannelError)):
             p.update_service_policy(self.state, {'history_days': 'all'})
         self.assertFalse(os.path.lexists(os.path.join(self.base, 'elsewhere.lock')))
 
