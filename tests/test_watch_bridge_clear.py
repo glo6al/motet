@@ -258,7 +258,7 @@ class ClearTests(unittest.TestCase):
             self.assertNotIn('--transport-id', command)
         self.assertEqual(commands[1][-1], '--apply')
         # The older per-chat endpoints hold only the internal transport ID, so their errors name none.
-        legacy = (Path(__file__).resolve().parents[1] / 'src' / 'peer_lifecycle.py').read_text(encoding='utf-8')
+        legacy = (Path(__file__).resolve().parents[1] / 'duplum' / 'src' / 'duplum' / 'peer_lifecycle.py').read_text(encoding='utf-8')
         self.assertNotIn("' + tid + ')", legacy)
         self.assertIn('name no ID in their errors', text)
 
