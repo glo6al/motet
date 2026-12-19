@@ -15,10 +15,8 @@ class BridgeHostContractTests(unittest.TestCase):
         for name in ('peer_bridge', 'peer_inbox'):
             moved = ROOT / 'duplum' / 'src' / 'duplum' / (name + '.py')
             path = moved if moved.is_file() else ROOT / 'src' / (name + '.py')
-            # Wave 1 leaves the two existing SQL reads in place. Wave 2 removes
-            # them and turns this SQL prohibition on.
             failures.extend((name, line, reason) for line, reason in check_host_contract(
-                path.read_text(encoding='utf-8'), forbid_host_sql=False))
+                path.read_text(encoding='utf-8'), forbid_host_sql=True))
         self.assertEqual(failures, [])
 
 

@@ -471,11 +471,10 @@ class PeerBridge:
                         pending.append((source, dest))
             if any(dest == sender['id'] for _, dest in pending):
                 raise PeerError(409, 'Answer the pending inbound peer request before sending another.')
-            import peer_admin  # Here only: peer_admin imports this module.
             capacity = peer_lifecycle.capacity_error(db, row['agent'], now, TTL, describe_recipient=lambda tid, state: (
                 peer_lifecycle.capacity_message(db, tid, state, now,
-                                                releasable=state != 'uncertain' or peer_admin.release_eligible(self.store, tid),
-                                                held_accepted_at=peer_admin.held_acceptance(self.store, tid))))
+                                                releasable=state != 'uncertain' or self.store.release_eligible(tid),
+                                                held_accepted_at=self.store.held_acceptance(tid))))
             if capacity:
                 raise PeerError(429, capacity)
             if (sum(source == sender['id'] and created > now - 3600 for source, _, created, _, _ in rows) >= 10
@@ -532,7 +531,7 @@ class PeerBridge:
             target = tuple(peer.get('complete_segment') or codex_transcript.segment_key(peer))
             return (codex_transcript.segment_key(owner) == target
                     and codex_transcript.segment(owner).get('cursor', 0) >= peer.get('complete_offset', float('inf')))
-        controls = [json.loads(raw) for (raw,) in self.store.db.execute('SELECT data FROM controls')]
+        controls = self.store.owner_controls()
         for row in rows:
             if peer_lifecycle.project_terminal(self.store.db, row.get('request_id'), row):
                 continue
@@ -1182,8 +1181,7 @@ class SharedBridge:
             import claude_mod
             import chat_directory
             with self.store.lock:
-                active = self.store.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent_id,)).fetchone()
-                entry = self.store.mods.get(active[0]) if active else None
+                entry = self.store.mods.active_entry(agent_id)
                 cause = self.store.mods.readiness_cause(agent_id, entry, peer=True)
             if cause:
                 if cause != 'lease_absent':
@@ -1295,9 +1293,8 @@ class SharedBridge:
                                 detail = found.removesuffix('.')
         except (PeerError, ValueError, TypeError, sqlite3.Error, RecursionError):
             pass  # Optional progress cannot change a capacity denial.
-        import peer_admin  # Here only: peer_admin imports this module.
-        held_at = peer_admin.held_acceptance(self.store, transport_id) if state in ('submitted', 'uncertain') else None
-        releasable = state != 'uncertain' or (held_at is None and peer_admin.release_eligible(self.store, transport_id))
+        held_at = self.store.held_acceptance(transport_id) if state in ('submitted', 'uncertain') else None
+        releasable = state != 'uncertain' or (held_at is None and self.store.release_eligible(transport_id))
         return peer_lifecycle.capacity_message(self.store.db, transport_id, state, now,
                                                public_id=public, detail=detail, releasable=releasable, held_accepted_at=held_at)
 

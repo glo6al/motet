@@ -1,4 +1,5 @@
 """The bridge reads only the agreed live host members."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -9,6 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
+import peer_admin
+import peer_bridge
 from duplum.host import HOST_MEMBERS, HOST_CALLS
 
 
@@ -64,6 +67,85 @@ class BridgeHostTests(unittest.TestCase):
                 self.assertIs(getattr(host, name), value)
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
+
+    def test_complete_contract_has_exactly_nineteen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 19)
+        self.assertEqual(HOST_CALLS, {'owner_controls', 'held_acceptance', 'release_eligible'})
+
+    def test_controls_keep_reserved_rows_and_decoding_without_a_commit(self):
+        rows = [('ordinary', {'action': 'steer', 'text': 'fictional first'}),
+                ('protected', {'action': 'steer', 'text': 'fictional second'})]
+        with self.store.lock, self.store.db:
+            self.store.db.executemany('INSERT INTO controls VALUES (?,?)',
+                                     [(key, json.dumps(value)) for key, value in rows])
+        observations = []
+        self.store.db.set_trace_callback(lambda sql: observations.append(
+            (sql, self.store.lock._is_owned(), self.store.db.in_transaction)))
+        try:
+            with self.store.lock:
+                self.store.db.execute('BEGIN IMMEDIATE')
+                with patch.object(self.store, '_unreserved', return_value="id != 'protected'"):
+                    self.assertEqual(self.store._controls(), [rows[0][1]])
+                before = self.store.db.total_changes
+                self.assertEqual(self.host.owner_controls(), [value for _, value in rows])
+                self.assertEqual(self.store.db.total_changes, before)
+                self.assertTrue(self.store.db.in_transaction)
+                self.store.db.rollback()
+        finally:
+            self.store.db.set_trace_callback(None)
+        exact = [item for item in observations if item[0] == 'SELECT data FROM controls']
+        self.assertEqual(exact, [('SELECT data FROM controls', True, True)])
+        with self.store.lock, self.store.db:
+            self.store.db.execute('INSERT INTO controls VALUES (?,?)', ('damaged', '{'))
+        with self.store.lock, self.assertRaises(json.JSONDecodeError):
+            self.host.owner_controls()
+
+    def test_active_entry_keeps_the_same_statement_and_never_maintains(self):
+        agent = 'c:11111111-1111-4111-8111-111111111111'
+        calls = []
+        self.store.db.set_trace_callback(lambda sql: calls.append((sql, self.store.lock._is_owned())))
+        try:
+            with self.store.lock, self.store.db, patch.object(self.store.mods, 'maintain', side_effect=AssertionError('unexpected maintenance')):
+                self.assertIsNone(self.host.mods.active_entry(agent))
+                self.store.db.execute('INSERT INTO claude_mod_enrollments (id,token_hash,agent,project,generation,last_seen,active) VALUES (?,?,?,?,?,?,?)',
+                                      ('entry', 'fictional-token-hash', agent, 'fictional-project', None, 0, 1))
+                expected = self.store.mods.get('entry')
+                self.assertEqual(self.host.mods.active_entry(agent), expected)
+                self.store.db.execute('UPDATE claude_mod_enrollments SET active=0 WHERE id=?', ('entry',))
+                self.assertIsNone(self.host.mods.active_entry(agent))
+        finally:
+            self.store.db.set_trace_callback(None)
+        reads = [(sql, held) for sql, held in calls if sql.startswith('SELECT id FROM claude_mod_enrollments WHERE agent=')]
+        self.assertEqual(len(reads), 3)
+        self.assertTrue(all(held for _, held in reads))
+
+    def test_admin_callbacks_keep_the_original_store_lock_transaction_and_live_patch(self):
+        for name, expected in [('held_acceptance', 42), ('release_eligible', True)]:
+            def callback(store, request_id):
+                self.assertIs(store, self.store)
+                self.assertEqual(request_id, 'fictional-id')
+                self.assertTrue(store.lock._is_owned())
+                self.assertTrue(store.db.in_transaction)
+                return expected
+            with self.subTest(name=name), peer_bridge.transaction(self.store.db, self.store.lock):
+                with patch.object(peer_admin, name, side_effect=callback) as called:
+                    self.assertEqual(getattr(self.host, name)('fictional-id'), expected)
+                    called.assert_called_once_with(self.store, 'fictional-id')
+                with patch.object(peer_admin, name, return_value='replacement'):
+                    self.assertEqual(getattr(self.host, name)('fictional-id'), 'replacement')
+
+    def test_capacity_calls_keep_the_same_short_circuit_order(self):
+        calls = []
+        with peer_bridge.transaction(self.store.db, self.store.lock):
+            with patch.object(peer_admin, 'held_acceptance', side_effect=lambda *args: calls.append('held') or 42), \
+                    patch.object(peer_admin, 'release_eligible', side_effect=lambda *args: calls.append('release') or True):
+                self.store.shared._recipient_capacity('fictional-id', 'c:11111111-1111-4111-8111-111111111111', 'uncertain')
+                self.assertEqual(calls, ['held'])
+            calls.clear()
+            with patch.object(peer_admin, 'held_acceptance', side_effect=lambda *args: calls.append('held')), \
+                    patch.object(peer_admin, 'release_eligible', side_effect=lambda *args: calls.append('release') or True):
+                self.store.shared._recipient_capacity('fictional-id', 'c:11111111-1111-4111-8111-111111111111', 'uncertain')
+                self.assertEqual(calls, ['held', 'release'])
 
 
 if __name__ == '__main__':
