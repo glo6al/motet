@@ -10,10 +10,9 @@ import threading
 import uuid
 
 import private_storage
+import _duplum_path
+from duplum.channel_checks import ChannelError, PEER_IDENTITY_REASON, START_HINT, _private
 
-PEER_IDENTITY_REASON = 'Claude peer receiving is unavailable: native conversation identity can change while its channel remains connected.'
-START_HINT = ('Start a new owner-connected Claude session with python3 scripts/watch_claude.py; already-open sessions cannot attach. '
-              'After /clear, /resume or a fork, owner messages go to the conversation currently open in that process; close and relaunch to restore targeting.')
 MAX_RESPONSE = 100000
 # The old Claude channel (scripts/watch_claude.py and integrations/claude/channel.mjs) stays on macOS and Linux. Its
 # discovery file is written by Node, which cannot give a Windows file a private access list (only this user and
@@ -24,8 +23,6 @@ CHANNEL_UNAVAILABLE = ('Claude channel sessions started with scripts/watch_claud
                        'Motet would not trust them. On this system, message Claude chats through the Motet plugin instead.')
 
 
-class ChannelError(Exception):
-    pass
 
 
 def is_uuid(value):
@@ -40,10 +37,6 @@ def channel_available():
     return not private_storage.WIN and private_storage.folder_walk_available()
 
 
-def _private(st, directory=False):
-    kind = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-    if not kind or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise ChannelError('Claude channel discovery must be private and owned by you. ' + START_HINT)
 
 
 def discover(root, session_id):

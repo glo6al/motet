@@ -21,7 +21,7 @@ _GUARDED_STDLIB = {
     '_tokenize', '_types', '_typing', '_wmi', '_zstd', 'annotationlib',
     'compression', 'idlelib', 'tomllib', 'select', 'unicodedata', 'pyexpat',
 }
-_IGNORED = {'build', 'dist', '.venv', 'venv', 'env', '__pycache__'}
+_TOP_LEVEL_IGNORED = {'build', 'dist', '.venv', 'venv', 'env'}
 
 
 def standard_library_names():
@@ -54,9 +54,11 @@ def standard_library_names():
 
 def python_sources(project):
     for directory, folders, files in os.walk(project):
+        at_root = Path(directory) == project
         folders[:] = [name for name in folders
-                      if name not in _IGNORED and not name.endswith('.egg-info')
-                      and not (Path(directory) / name / 'pyvenv.cfg').is_file()]
+                      if name != '__pycache__' and not name.endswith('.egg-info')
+                      and not (at_root and (name in _TOP_LEVEL_IGNORED or
+                               (Path(directory) / name / 'pyvenv.cfg').is_file()))]
         for name in files:
             if name.endswith('.py'):
                 yield Path(directory) / name
@@ -198,13 +200,33 @@ def hidden():
     def test_generated_and_environment_folders_are_not_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ('build', 'dist', '.venv', 'venv', 'sample.egg-info', 'custom-environment'):
+            for name in ('build', 'dist', 'env', '.venv', 'venv', 'sample.egg-info', 'custom-environment'):
                 child = root / name; child.mkdir()
                 (child / 'not_project.py').write_text('import foreign', encoding='utf-8')
                 if name == 'custom-environment':
                     (child / 'pyvenv.cfg').write_text('', encoding='utf-8')
             (root / 'real.py').write_text('', encoding='utf-8')
             self.assertEqual(list(python_sources(root)), [root / 'real.py'])
+
+    def test_nested_generated_names_remain_project_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / 'src' / 'duplum'
+            package.mkdir(parents=True)
+            expected = set()
+            for name in ('build', 'dist', 'env', 'venv', '.venv', 'custom-environment'):
+                child = package / name; child.mkdir()
+                source = child / 'worker.py'
+                source.write_text('import server', encoding='utf-8')
+                # A marker inside project source cannot hide a source folder.
+                (child / 'pyvenv.cfg').write_text('', encoding='utf-8')
+                expected.add(source)
+            found = set(python_sources(root))
+            self.assertEqual(found, expected)
+            for source in found:
+                self.assertEqual(forbidden_imports(source.read_text(encoding='utf-8'),
+                                                  standard_library_names() | {'duplum'}),
+                                 [(1, 'server')])
 
     def test_runtime_has_no_motet_source_on_import_path(self):
         host_source = PROJECT.parent / 'src'

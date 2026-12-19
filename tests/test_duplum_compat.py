@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 class CompatibilityTests(unittest.TestCase):
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
-                     'continuation_storage', 'private_storage'):
+                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity'):
             with self.subTest(module=name):
                 old = importlib.import_module(name)
                 package = importlib.import_module('duplum.' + name)
@@ -25,6 +25,20 @@ class CompatibilityTests(unittest.TestCase):
                 with patch.object(old, '_compat_probe', 'fictional', create=True):
                     self.assertEqual(package._compat_probe, 'fictional')
                 self.assertFalse(hasattr(package, '_compat_probe'))
+
+    def test_channel_primitives_reexport_the_same_objects_and_old_patch_still_applies(self):
+        import claude_channel
+        import peer_bridge
+        import peer_inbox
+        from duplum import channel_checks
+        for name in ('ChannelError', 'PEER_IDENTITY_REASON', 'START_HINT', '_private'):
+            self.assertIs(getattr(claude_channel, name), getattr(channel_checks, name))
+        self.assertIs(peer_bridge.claude_channel, claude_channel)
+        self.assertIs(peer_inbox.claude_channel, claude_channel)
+        with patch('claude_channel._private', return_value='fictional') as check:
+            self.assertEqual(peer_bridge.claude_channel._private(None), 'fictional')
+            self.assertEqual(peer_inbox.claude_channel._private(None), 'fictional')
+            self.assertEqual(check.call_count, 2)
 
     def test_transcript_private_storage_is_the_legacy_patch_target(self):
         import codex_transcript
@@ -76,7 +90,8 @@ class CompatibilityTests(unittest.TestCase):
                                 ('peer_lifecycle', 'schema'),
                                 ('codex_transcript', 'filename_id'),
                                 ('continued_chats', '_classify'),
-                                ('continuation_storage', 'supports_stamp_reuse')]:
+                                ('continuation_storage', 'supports_stamp_reuse'),
+                                ('peer_progress', 'record'), ('antigravity', 'metadata')]:
             with self.subTest(module=name):
                 result = subprocess.run([sys.executable, '-I', str(probe), str(root / 'src'), name, attribute],
                                         capture_output=True, text=True, timeout=30)
