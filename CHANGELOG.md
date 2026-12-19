@@ -1,11 +1,30 @@
 # Changelog
 
-## 0.6.4 — Unreleased
+## 0.6.4 — 2026-12-18
 
-- **One conversation, with tools.** Motet can understand "tell him" or "send that" from the conversation. The answering model also has messaging, steer and stop tools. Only your current message can start an action; the server allows at most one messaging or control action per message and shows its receipt, including the recipient and exact text. A held question resumes without these action tools.
-- **A short private conversation record.** Motet keeps your words, its replies and its action receipts in a small owner-only file beside the archive. Exact private values from the running stage are removed; ordinary bullets, code and paths stay as written. This works with archive recording off or paused. The last twelve completed exchanges in each place are kept for at most twenty-four hours, then removed. Deleting saved memory in **Memory** clears the conversation too. Excluded chat and project desks are not kept; a stage conversation mentioning an excluded chat can remain until its window ends. Held questions keep their own conversation boundary until they resume or you remove them. The archive's format is unchanged, so 0.6.3 can still open saved archive history.
-- **Automatic uses the stronger model throughout.** Under API, Auto uses the configured Summary model for every conversation, with a larger answer allowance. This can cost more than the earlier quick-model choice. An explicit model choice still overrides Auto. There is no separate API intent check before a plan answers.
-- **Accepted limit.** Quoted agent or tool text can mislead the model into using its one action during your message. The server limits and checks the action, but cannot guarantee that the model understood your intent correctly.
+- **Motet holds the conversation.** Until now Motet carried only part of a conversation forward. A separate first step decided whether your words were a message for an agent, looking at little more than that one sentence, and many of Motet's own earlier replies were dropped before the next question, so a follow-up could be answered as if it were the first message. Now one model holds the conversation in each place (the whole stage, or one agent's desk): what you said, what Motet replied, and what Motet did.
+  - You can refer back: "send that to Ada", "tell him it can wait", "let Ada know what Bram is up to", "stop him". The agent's name no longer has to be in the message you just typed. When Motet cannot tell who or what you mean, it asks.
+  - Sending, steering and stopping are now tools of that same model, next to the tools it reads the stage with. It writes the message from the conversation. Pass-ons and review loops keep their limits, and you can ask it to send an unsent message again in your own words.
+  - The conversation survives a restart of Motet, a page reload, a second window and midnight.
+  - A question such as "are there any agents you can't reach right now?" now goes to the model that can look at the stage.
+- **You see what Motet did.** Under your message the page shows who it went to, the delivery status and the exact text that was sent, taken from Motet's own record of the send, and then Motet's reply. A steer and each step of a pass-on are shown the same way.
+- **What keeps it in bounds.**
+  - Only a message you have just typed can start an action, and each message allows at most one send, steer or stop. A pass-on or a review loop counts as one, within its existing limits.
+  - A question that was held and answered later, for example when a plan's allowance returns, cannot send, steer or stop anything when it resumes. Motet reports anything it had already sent before the question was held, and you can ask again for the rest.
+  - Motet still checks every action itself: that the chat exists and can be reached, and that nothing is sent twice. A request the page sends again, after a reload for example, is not carried out a second time. Typing the same words again is a new message.
+  - If an action goes out and the model then fails, the page still shows what was sent.
+- **What Motet keeps of the conversation.** Your words, Motet's replies and what it sent, word for word, in a small private file beside the archive. Exact private values of the running stage are removed; bullets, code and paths stay as written. It keeps up to twelve finished exchanges in each place, for at most twenty-four hours, and then removes them; a very long message, reply or sent text is cut to a size limit, and what the model is given of the conversation has a size limit too. It works with archive recording off or paused. Deleting saved memory in **Memory** clears it too. Nothing is kept for the desk of a chat or project you have excluded. A held question keeps its own conversation until it resumes or you remove it. The archive itself is unchanged, so 0.6.3 can still open it.
+- **Automatic uses its stronger model throughout.** Under **API**, Auto now uses the Summary model for ordinary conversations, with a 3,000-token answer allowance per call, because the same model decides what to do. This can cost more per message than before. A model you choose yourself is used as before.
+- **Removed.** The separate first step and its fixed replies ("Which earlier draft or summary should I send?", and the set reply to "it's awake"), and the rule that an agent had to be named in the message you had just typed.
+- **Known limits.**
+  - Motet uses its judgment about who and what you mean, and a sent message cannot be unsent. Name the agent when it matters.
+  - Text quoted from agents or tools could mislead the model into using its one action during your message. Motet limits and checks the action, but cannot guarantee the model understood you.
+  - When the answering model is unavailable, the Motet box cannot send. The send box on an agent's desk works without a model.
+  - After a restart of Motet, and sometimes after reloading the page, the Motet box may no longer show the status line and sent text for earlier sends. Motet still knows them.
+  - A whole-stage conversation that mentions a chat can stay in the conversation record until its window ends after you exclude that chat.
+  - Conversations are separate for the whole stage and for each desk, and Motet forgets what is older than the window.
+  - A plain send can take longer than before, because the full model now handles it. A question no longer waits for the separate first step.
+  - These changes have not been checked on a real Windows or Linux PC.
 
 ## 0.6.3 — 2026-12-17
 
