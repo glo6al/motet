@@ -6,9 +6,9 @@ HOST_MEMBERS = frozenset({
     '_attachment_reserved', '_peer_progress_clock', '_metadata', 'mods',
     'peers', 'antigravity',
 })
-HOST_CALLS = frozenset()
+HOST_CALLS = frozenset({'owner_controls', 'held_acceptance', 'release_eligible'})
 SERVICE_MEMBERS = {
-    'mods': frozenset({'get', 'readiness_cause', 'peer_capability', 'peer_ready', 'peer_row', 'rows'}),
+    'mods': frozenset({'active_entry', 'get', 'readiness_cause', 'peer_capability', 'peer_ready', 'peer_row', 'rows'}),
     'peers': frozenset({'_preflight'}),
     'antigravity': frozenset({'target'}),
 }

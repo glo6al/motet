@@ -62,17 +62,45 @@ def check_host_contract(source, *, forbid_host_sql=True):
                     if (node.func.id in ('setattr', 'delattr') or
                             not isinstance(name, ast.Constant) or name.value not in names):
                         failures.append((node.lineno, 'unlisted or writable dynamic member'))
-        # Keep only the existing constructor binding; neither the host object nor
-        # one of its adapters may acquire another name that escapes this check.
+        # Permit the constructor's existing binding, including the tuple form.
+        # Every other assignment must preserve the host reference and its name.
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            value = node.value
-            if _store(value) or _service(value):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                constructor_binding = (_store(value) and isinstance(value, ast.Name) and
-                                       len(targets) == 1 and _store(targets[0]) and
-                                       isinstance(targets[0], ast.Attribute))
-                if not constructor_binding:
+            owner = parents.get(node)
+            while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = parents.get(owner)
+            constructor = owner is not None and owner.name == '__init__'
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            def check_binding(target, value):
+                if (isinstance(target, (ast.Tuple, ast.List)) and
+                        isinstance(value, (ast.Tuple, ast.List)) and
+                        len(target.elts) == len(value.elts)):
+                    for left, right in zip(target.elts, value.elts):
+                        check_binding(left, right)
+                    return
+                permitted = (constructor and isinstance(target, ast.Attribute) and
+                             _store(target) and isinstance(value, ast.Name) and value.id == 'store')
+                if permitted:
+                    return
+                if any(_store(part) for part in ast.walk(target)):
+                    failures.append((node.lineno, 'store reference write'))
+                if _store(value) or _service(value):
                     failures.append((node.lineno, 'store or service alias'))
+                elif isinstance(value, (ast.Tuple, ast.List)):
+                    if any(_store(part) or _service(part) for part in value.elts):
+                        failures.append((node.lineno, 'store or service alias'))
+            for target in targets:
+                check_binding(target, node.value)
+        if isinstance(node, (ast.Delete, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Delete) else [node.target]
+            if any(_store(part) for target in targets for part in ast.walk(target)):
+                failures.append((node.lineno, 'store reference write'))
+        # A dynamically selected service method must also be called directly,
+        # rather than saved or traversed through an unchecked name.
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+                node.func.id == 'getattr' and node.args and _service(node.args[0])):
+            parent = parents.get(node)
+            if not isinstance(parent, ast.Call) or parent.func is not node:
+                failures.append((node.lineno, 'dynamic service member escapes named call'))
         if _service(node):
             parent = parents.get(node)
             # Allowed adapter uses are direct member access or getattr/hasattr;
@@ -106,6 +134,15 @@ class HostContractTests(unittest.TestCase):
             'nested dynamic service': 'getattr(getattr(store, "mods"), name)',
             'dynamic write': 'setattr(store, "available", True)',
             'alias': 'other = store',
+            'tuple alias': 'other, row = store, row',
+            'tuple self alias': 'other, row = self.store, row',
+            'store rebinding': 'store = another_store',
+            'store deletion': 'del self.store',
+            'store augmented assignment': 'store += another_store',
+            'self store rebinding': 'self.store = another_store',
+            'tuple rebinding': 'self.store, self.directory = another_store, directory',
+            'dynamic method alias': 'other = getattr(self.store.mods, "get")',
+            'dynamic method traversal': 'getattr(self.store.mods, "get").__globals__',
             'service alias': 'other = self.store.mods',
             'service escape': 'other(self.store.mods)',
             'service method alias': 'other = self.store.mods.get',
@@ -122,9 +159,11 @@ class HostContractTests(unittest.TestCase):
 class Bridge:
     def __init__(self, store):
         self.store = store
+        self.store, self.directory = store, None
     def read(self):
         with self.store.lock:
             self.store.db.execute("SELECT data FROM transports")
+            getattr(self.store.mods, "get")("entry")
             return self.store.mods.get("entry")
 def read(store):
     db = store.db

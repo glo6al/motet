@@ -866,6 +866,10 @@ class ClaudeMod:
         """Transaction-owned facts only: no lock, filesystem, maintenance or commit."""
         return bool(entry and not self.readiness_cause(entry['agent'], entry, item, peer=True))
 
+    def active_entry(self, agent):
+        row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
+        return self.get(row[0]) if row else None
+
     def peer_capability(self, agent, item):
         with self.store.lock, self.db:
             self.maintain()

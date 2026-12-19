@@ -293,6 +293,15 @@ class BridgeHost:
     def __setattr__(self, name, value):
         raise AttributeError(name)
 
+    def owner_controls(self):
+        return [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]
+
+    def held_acceptance(self, request_id):
+        return peer_admin.held_acceptance(self.__store, request_id)
+
+    def release_eligible(self, request_id):
+        return peer_admin.release_eligible(self.__store, request_id)
+
 
 class MessagingStore:
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
