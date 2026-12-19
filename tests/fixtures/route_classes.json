@@ -78,7 +78,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "e17de71990d60f0759d1fdcd071a450e231006832de96662c0aae4a9d1f2f817"
+      "dispatch": "34c2de809811ad658770bfd608f00cab0e14fa228e378890870f2913fac0698c"
     },
     "attachments_http": {
       "route_strings": [
@@ -110,7 +110,7 @@
         "/storage",
         "/storage/files"
       ],
-      "dispatch": "eac40ab0df1316e206f13f0f30e1d65390a254f238506fb84e5ba2582ebeefe5"
+      "dispatch": "66fbd740b37e90bf6994533f489f1f6f9a7f603e7f05b14741171067155fcb02"
     },
     "new_chat_http": {
       "route_strings": [
@@ -127,7 +127,7 @@
         "/api/new-chat/intents",
         "/api/new-chat/requests/([0-9a-f-]{36})"
       ],
-      "dispatch": "2b49447f064ce7b7edaf6fdc266cf73e8a8f90db38630d0d96a288a1aac64b49"
+      "dispatch": "c7ad391cf162bb9c4ff89e37909f5bf655aa9c09ef8e4a59a115049e6bedbf46"
     },
     "managed_claude_http": {
       "route_strings": [
@@ -136,7 +136,7 @@
         "/api/managed-claude/runs/([0-9a-f-]{36})/permissions/([0-9a-f-]{36})",
         "/api/managed-claude/runs/([0-9a-f-]{36})/stop"
       ],
-      "dispatch": "846b1998b786b5fdada75280b47fa6b6b0498b35096c4bcfc665e0c0c89687de"
+      "dispatch": "e024e4048524494c5b37d7504d802f62b46787485e0ad716df791ebf6545f20e"
     },
     "peer_admin": {
       "route_strings": [
@@ -147,27 +147,27 @@
         "/bridge-admin/v1/retire",
         "/bridge-admin/v1/waiting"
       ],
-      "dispatch": "6547f857ff44092a26b78980c1cae1489b297bb42a645d6e074f3f43e88cd2d2"
+      "dispatch": "0b18d8d1146d7df9c6fecd14530cb73bd9506ed4ed322d6cd2a2c800bca941fd"
     },
     "native_observation": {
       "route_strings": [
         "/native/v1/agents/",
         "/native/v1/read"
       ],
-      "dispatch": "6d00d73d84e0f5884163b878a8241a8ae8fdfa6c30a647a112f2f42d58d3ae93"
+      "dispatch": "1fd636e49c55741cf5be28798ba0a84b0ff919613b168e2de4b05b64eaefc612"
     },
     "dictation_proxy": {
       "route_strings": [
         "/api/dictation/",
         "/api/dictation/audio"
       ],
-      "dispatch": "913cbc07ca1e1ea8a4fc4f90590cc4854078e098c4b346ba62ea2d6a627679c7"
+      "dispatch": "d1f8bcf695eb2d9959c81b30966a78f24f2527d693ee93de72734b0580a716f1"
     },
     "claude_mod": {
       "route_strings": [
         "/claude-mod/"
       ],
-      "dispatch": "0939cff1f8a28979640cce62287d2668b7b7296d2d37ac23f0e5339f8d7bb28b"
+      "dispatch": "1ec2063c612c615949db971549d8a7bf91aa087d1aa8cda8fc940e199162d219"
     },
     "peer_bridge": {
       "route_strings": [
@@ -177,7 +177,7 @@
         "/peer/challenge",
         "/peer/rpc"
       ],
-      "dispatch": "76fd519c0486ee26db690f0fc3854097668347de1e117906d29270a0e66ff066"
+      "dispatch": "25408f5902b4963da55d545221b1e66db146ac73595ede4f49cfaa39f2d8f6e2"
     },
     "peer_reply_delivery": {
       "route_strings": [
@@ -185,11 +185,11 @@
         "/peer-reply/v1/challenge",
         "/peer-reply/v1/receipt"
       ],
-      "dispatch": "3a4675312c864338e4a9965ec730f7bb884fb169c6fe3c08290d2b0fff6495a4"
+      "dispatch": "0fdb1f14e40adde993f57813d2c812ed6521c685d81b6d22c9064ba32ab0e5da"
     },
     "peer_inbox": {
       "route_strings": [],
-      "dispatch": "693bba74564b6bba0388f39ec0ff425051ee1469ff749d353248265bbe6e3737"
+      "dispatch": "b816982eaee358e39f76e04dfac53b9346e268b253ba6534d2ae06ce49f918cf"
     },
     "motet_fix_http": {
       "route_strings": [
@@ -197,14 +197,14 @@
         "/officer/fixes/action",
         "/officer/fixes/folder"
       ],
-      "dispatch": "53a181a5eb2a2eec96758cb19959d804756474a6dcd6b7c370c3a55cbcc5be5c"
+      "dispatch": "aa1fd845b904df10cce80dfa03ca2cb6216e1663c6b7d6fdc11425841204814f"
     },
     "antigravity_messages": {
       "route_strings": [
         "/antigravity-messages/poll",
         "/antigravity-messages/report"
       ],
-      "dispatch": "491f4df5f25b2c09e95e6522bc7f4b68d4ff81fa37d0fce61b4b3ca447507108"
+      "dispatch": "21db2992de1533ff2dd61507cbaabfe9abc7a5252064b593c434285fcc6f7de0"
     }
   },
   "owner": [

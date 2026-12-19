@@ -1,7 +1,7 @@
 """Reviewed executable HTTP/RPC surfaces, with fail-closed source discovery.
 
 Literal/regex samples are complete matches, never prefix authorization. The
-reviewed AST fingerprints cover dispatch bodies as well as inline expressions:
+reviewed source fingerprints cover dispatch bodies as well as inline expressions:
 new dispatch syntax cannot silently disappear from the inventory.
 """
 import ast
@@ -33,17 +33,18 @@ def source_path(module, root=None):
     return extracted if extracted.is_file() else root / 'src' / (module + '.py')
 
 
-def stable_dump(node):
-    # ast.dump changed how it prints empty fields between Python releases.
-    # Compare the syntax itself, excluding empty optional fields.
-    def encode(value):
-        if isinstance(value, ast.AST):
-            return [type(value).__name__, [[name, encode(item)] for name,item in ast.iter_fields(value)
-                    if name != 'type_params' and item is not None and item != []]]
-        if isinstance(value, list): return [encode(item) for item in value]
-        if isinstance(value, bytes): return ['bytes', value.hex()]
-        return value
-    return json.dumps(encode(node), sort_keys=True, default=repr)
+def source_form(source, node):
+    """Fingerprint source, not interpreter-specific AST fields.
+
+    Function source segments start at ``def``, so retain decorators explicitly.
+    AST nodes select the same reviewed regions; their source locations supply
+    text only, and new metadata fields never enter the fingerprint.
+    """
+    parts = [*getattr(node, 'decorator_list', ()), node]
+    segments = [ast.get_source_segment(source, part) for part in parts]
+    if any(segment is None for segment in segments):
+        raise ValueError('Reviewed source segment is unavailable.')
+    return segments
 
 
 def source_inventory(overrides=None):
@@ -58,15 +59,18 @@ def source_inventory(overrides=None):
         source = overrides[module] if overrides is not None and module in overrides else source_path(module).read_text(encoding='utf-8')
         tree = ast.parse(source)
         functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and (n.name in DISPATCH or n.name.startswith('do_'))]
-        forms = [stable_dump(n) for n in functions]
         declarations = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))]
         aliases = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                    and any(isinstance(t, ast.Name) and t.id.startswith('do_') for t in n.targets)]
+        functions.sort(key=lambda node: (node.lineno, node.col_offset))
+        aliases.sort(key=lambda node: (node.lineno, node.col_offset))
+        forms = [[source_form(source, node) for node in nodes]
+                 for nodes in (functions, declarations, aliases)]
         routes = sorted({n.value for f in functions for n in ast.walk(f)
                          if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith('/')})
         result[module] = {'route_strings': routes,
-                          'dispatch': hashlib.sha256('\n'.join(forms + [stable_dump(n)
-                                                        for n in declarations + aliases]).encode()).hexdigest()}
+                          'dispatch': hashlib.sha256(json.dumps(forms, ensure_ascii=True,
+                                                               separators=(',', ':')).encode('utf-8')).hexdigest()}
     return result
 
 

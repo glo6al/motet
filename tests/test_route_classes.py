@@ -3,7 +3,7 @@
 Page probes trace the first production line AFTER the real authentication
 return guard, stopping there before any native/store effect. Delegated handlers
 are never replaced before authentication. Route samples use full regex matches;
-AST dispatch snapshots make an unknown/new dispatch form a failing review gate.
+Source dispatch snapshots make an unknown/new dispatch form a failing review gate.
 """
 import ast
 import http.client
@@ -91,6 +91,31 @@ class InventoryTests(unittest.TestCase):
                                "    def do_GET(self):\n        if self.path == '/fictional-new-route': return self.send(200,b'new')",1)
         self.assertNotEqual(inventory.source_inventory({'server':changed}),inventory.source_inventory())
         self.assertIn('/fictional-new-route',inventory.source_inventory({'server':changed})['server']['route_strings'])
+
+    def test_fingerprints_ignore_interpreter_ast_metadata_fields(self):
+        expected = inventory.source_inventory()
+        fields = ast.iter_fields
+        def with_extra_fields(node):
+            yield from fields(node)
+            yield 'fictional_metadata', 'interpreter-only metadata'
+        with patch.object(inventory.ast, 'iter_fields', side_effect=with_extra_fields):
+            self.assertEqual(inventory.source_inventory(), expected)
+
+    def test_missing_source_segment_refuses_a_fingerprint(self):
+        source = 'VALUE = 1'
+        node = ast.parse(source).body[0]
+        with patch.object(inventory.ast, 'get_source_segment', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'source segment is unavailable'):
+                inventory.source_form(source, node)
+
+    def test_source_fingerprints_keep_decorators_bodies_and_declarations(self):
+        source = "@authorize\ndef do_GET(handler):\n    return handler.send(200, b'ok')\nLIMIT = 1\n"
+        expected = inventory.source_inventory({'server': source})['server']
+        for old, new in (('authorize', 'another_guard'), ('200', '201'), ('LIMIT = 1', 'LIMIT = 2')):
+            with self.subTest(change=old):
+                changed = inventory.source_inventory({'server': source.replace(old, new)})['server']
+                self.assertEqual(changed['route_strings'], expected['route_strings'])
+                self.assertNotEqual(changed['dispatch'], expected['dispatch'])
 
     def test_every_rpc_dispatch_operation_is_explicit(self):
         import peer_inbox
