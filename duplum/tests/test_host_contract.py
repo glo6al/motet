@@ -8,10 +8,12 @@ from duplum.host import HOST_CALLS, HOST_MEMBERS, SERVICE_MEMBERS
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'src' / 'duplum'
+_HOST_NAME = (r'(?:controls|expired_controls|request_fulfillments|asks|'
+              r'claude_mod_\w*|owner_attachment_\w*|motet_\w*)')
 _HOST_TABLE = re.compile(
-    r'\b(?:from|join|update|into|table(?:\s+if\s+(?:not\s+)?exists)?)\s+'
-    r'["`\[]?(controls|expired_controls|request_fulfillments|asks|'
-    r'claude_mod_\w*|owner_attachment_\w*|motet_\w*)\b', re.I)
+    r'(?:\b(?:from|join|update|into|table(?:\s+if\s+(?:not\s+)?exists)?)\s+'
+    r'|[.,]\s*)["`\[]?' + _HOST_NAME + r'\b', re.I)
+_HOST_TABLE_NAME = re.compile(r'\s*' + _HOST_NAME + r'\s*', re.I)
 
 
 def _store(node):
@@ -103,13 +105,19 @@ def check_host_contract(source, *, forbid_host_sql=True):
                 failures.append((node.lineno, 'dynamic service member escapes named call'))
         if _service(node):
             parent = parents.get(node)
-            # Allowed adapter uses are direct member access or getattr/hasattr;
-            # passing the entire adapter elsewhere hides its later reads.
-            if isinstance(parent, ast.Call) and node in parent.args:
-                if not isinstance(parent.func, ast.Name) or parent.func.id not in ('getattr', 'hasattr'):
-                    failures.append((node.lineno, 'service escapes named calls'))
+            # A whole service may only lead straight to a named call or be the
+            # first argument of getattr/hasattr. All other uses let it escape.
+            direct_member = (isinstance(parent, ast.Attribute) and parent.value is node
+                             and isinstance(parents.get(parent), ast.Call)
+                             and parents[parent].func is parent)
+            lookup = (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+                      and parent.func.id in ('getattr', 'hasattr')
+                      and bool(parent.args) and parent.args[0] is node)
+            if not (direct_member or lookup):
+                failures.append((node.lineno, 'service escapes named calls'))
         if (forbid_host_sql and isinstance(node, ast.Constant) and
-                isinstance(node.value, str) and _HOST_TABLE.search(node.value)):
+                isinstance(node.value, str) and
+                (_HOST_TABLE.search(node.value) or _HOST_TABLE_NAME.fullmatch(node.value))):
             failures.append((node.lineno, 'host-owned SQL table'))
     return failures
 
@@ -145,10 +153,24 @@ class HostContractTests(unittest.TestCase):
             'dynamic method traversal': 'getattr(self.store.mods, "get").__globals__',
             'service alias': 'other = self.store.mods',
             'service escape': 'other(self.store.mods)',
+            'service keyword': 'helper(mods=store.mods)',
+            'service return': 'def mods(self):\n    return self.store.mods',
+            'service tuple': '(store.mods,)',
+            'service list': '[store.mods][0].maintain()',
+            'service loop': 'for m in (store.mods,):\n    m.maintain()',
+            'service lambda': 'getter = lambda: store.mods',
+            'service context': 'with store.mods as m:\n    m.maintain()',
+            'service comparison': 'store.mods is None',
             'service method alias': 'other = self.store.mods.get',
             'service traversal': 'self.store.mods.get.__globals__',
             'controls SQL': 'db.execute("SELECT data FROM controls")',
             'enrollment SQL': 'db.execute("SELECT id FROM claude_mod_enrollments WHERE active=1")',
+            'SQL addition': 'db.execute("SELECT data FROM " + "controls")',
+            'SQL format': 'db.execute("SELECT data FROM {}".format("controls"))',
+            'SQL interpolation': 'table = "controls"\ndb.execute(f"SELECT data FROM {table}")',
+            'SQL qualified': 'db.execute("SELECT data FROM main.controls")',
+            'SQL comma join': 'db.execute("SELECT p.id FROM peer_requests p, controls c")',
+            'SQL table literal': 'table = "controls"',
         }
         for name, sample in samples.items():
             with self.subTest(name=name):
@@ -167,6 +189,7 @@ class Bridge:
             return self.store.mods.get("entry")
 def read(store):
     db = store.db
+    hasattr(store.mods, "get")
     return getattr(store, "_peer_progress_clock", None)
 '''
         self.assertEqual(check_host_contract(source), [])

@@ -279,7 +279,7 @@ def close_owner_lock(fd):
 
 
 class BridgeHost:
-    """Read the agreed host members live, without exposing other store names."""
+    """Read the agreed host members live; a dependency boundary, not isolation."""
     __slots__ = ('__store',)
 
     def __init__(self, store):

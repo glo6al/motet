@@ -7,14 +7,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'duplum' / 'src'))
 sys.path.insert(0, str(ROOT / 'duplum' / 'tests'))
 from test_host_contract import check_host_contract
+from route_inventory import source_path
 
 
 class BridgeHostContractTests(unittest.TestCase):
     def test_bridge_reads_only_declared_host_members(self):
         failures = []
         for name in ('peer_bridge', 'peer_inbox'):
-            moved = ROOT / 'duplum' / 'src' / 'duplum' / (name + '.py')
-            path = moved if moved.is_file() else ROOT / 'src' / (name + '.py')
+            path = source_path(name, ROOT)
             failures.extend((name, line, reason) for line, reason in check_host_contract(
                 path.read_text(encoding='utf-8'), forbid_host_sql=True))
         self.assertEqual(failures, [])
