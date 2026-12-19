@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 class CompatibilityTests(unittest.TestCase):
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
-                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity'):
+                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory'):
             with self.subTest(module=name):
                 old = importlib.import_module(name)
                 package = importlib.import_module('duplum.' + name)
@@ -39,6 +39,12 @@ class CompatibilityTests(unittest.TestCase):
             self.assertEqual(peer_bridge.claude_channel._private(None), 'fictional')
             self.assertEqual(peer_inbox.claude_channel._private(None), 'fictional')
             self.assertEqual(check.call_count, 2)
+
+    def test_readiness_pair_reexports_identical_functions(self):
+        import claude_mod
+        from duplum import readiness
+        self.assertIs(claude_mod.readiness_reason, readiness.readiness_reason)
+        self.assertIs(claude_mod.readiness_refusal, readiness.readiness_refusal)
 
     def test_transcript_private_storage_is_the_legacy_patch_target(self):
         import codex_transcript
@@ -91,7 +97,8 @@ class CompatibilityTests(unittest.TestCase):
                                 ('codex_transcript', 'filename_id'),
                                 ('continued_chats', '_classify'),
                                 ('continuation_storage', 'supports_stamp_reuse'),
-                                ('peer_progress', 'record'), ('antigravity', 'metadata')]:
+                                ('peer_progress', 'record'), ('antigravity', 'metadata'),
+                                ('chat_directory', 'ChatDirectory')]:
             with self.subTest(module=name):
                 result = subprocess.run([sys.executable, '-I', str(probe), str(root / 'src'), name, attribute],
                                         capture_output=True, text=True, timeout=30)
