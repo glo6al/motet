@@ -325,9 +325,13 @@ class PublicTests(PageFixture, unittest.TestCase):
                 if path=='/pair': launch.assert_called_once()
 
     def test_preview_pass_only_reads_its_preview(self):
+        # Windows preview URLs require a drive path before H.preview is called.
+        path = 'C:/fictional.html' if server.WIN else 'fictional.html'
         with patch.object(server,'PKEY','fictional-preview'), patch.object(server.H,'preview',lambda h,p:h.send(200,b'preview')):
-            self.assertEqual(self.request('GET','/fs/fictional-preview/fictional.html')[0],200)
-            self.assertEqual(self.request('GET','/fs/wrong/fictional.html')[0],404)
+            self.assertEqual(self.request('GET','/fs/fictional-preview/'+path)[0],200)
+            self.assertEqual(self.request('GET','/fs/wrong/'+path)[0],404)
+            if server.WIN:
+                self.assertEqual(self.request('GET','/fs/fictional-preview/fictional.html')[0],404)
             self.assertIn(self.request('POST','/decide',['fictional-preview'])[0],(401,403))
 
     def test_run_pass_only_reaches_that_runs_tools(self):
