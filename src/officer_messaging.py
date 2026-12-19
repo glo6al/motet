@@ -3,6 +3,9 @@
 Queue acceptance is not delivery. Only the exact outgoing user envelope followed
 by a matching completed turn can produce an answer. Uncertain sends are never retried.
 """
+import _duplum_path
+from duplum.host import HOST_MEMBERS
+
 import copy
 import errno
 import hashlib
@@ -275,9 +278,26 @@ def close_owner_lock(fd):
     private_storage.close_lock(fd)
 
 
+class BridgeHost:
+    """Read the agreed host members live, without exposing other store names."""
+    __slots__ = ('__store',)
+
+    def __init__(self, store):
+        object.__setattr__(self, '_BridgeHost__store', store)
+
+    def __getattr__(self, name):
+        if name not in HOST_MEMBERS:
+            raise AttributeError(name)
+        return getattr(self.__store, name)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(name)
+
+
 class MessagingStore:
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
+        self.bridge_host = BridgeHost(self)
         self.state_dir = os.path.abspath(state_dir)
         self.sessions_dir, self.cli = os.path.realpath(sessions_dir), cli
         self.channel_root = channel_root or os.path.join(state_dir, "claude-channels")
@@ -362,8 +382,8 @@ class MessagingStore:
                     self._save(row)
             self._reconcile_fulfillments()
             self.db.commit()
-            self.peers = peer_bridge.PeerBridge(self)
-            self.shared = peer_bridge.SharedBridge(self)
+            self.peers = peer_bridge.PeerBridge(self.bridge_host)
+            self.shared = peer_bridge.SharedBridge(self.bridge_host)
             import antigravity_messages
             self.antigravity = antigravity_messages.Messages(self, os.path.dirname(self.state_dir))
             import peer_reply_delivery
@@ -707,9 +727,9 @@ class MessagingStore:
                                         (identity, payload, identity, payload))
                 proof.record(write)
             if row.get('origin') == 'peer' and row.get('bridge_version') == 2:
-                peer_progress.ensure(self, row)
+                peer_progress.ensure(self.bridge_host, row)
                 for kind in observations:
-                    peer_progress.observe(self, row, kind)
+                    peer_progress.observe(self.bridge_host, row, kind)
 
     def probe(self):
         if sys.platform != 'darwin':
