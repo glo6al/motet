@@ -6179,9 +6179,10 @@ function workspaceQuietRelaySnapshot(rows){
   for(const r of rows)if(r?.state==='answered'&&typeof r.request_id==='string'&&!WQR.live.has(r.request_id)&&!WQR.live.has(r.parent_request_id)){WQR.seen.add(r.request_id);WQR.answered.add(r.request_id)}WQR.snapshot=true;
 }
 function workspaceQuietRelayReceipt(link,record){
+  if(link.kind!=='control')return;
   const host=link.user.el.querySelector('.workspace-watch-question');
   if(!link.sent){link.sent=document.createElement('div');link.sent.className='workspace-control-instruction workspace-relay-sent';host.append(link.sent)}
-  const text=link.kind==='control'?record.instruction:record.question;
+  const text=record.instruction;
   if(link.sent.textContent!==text)link.sent.textContent=text;
 }
 function workspaceQuietRelayRecord(record,{restored=false}={}){

@@ -4487,14 +4487,25 @@ async function quietRelayChecks(mutate=x=>x){
 async function quietReceiptChecks(mutate=x=>x){
   const visible=h=>h.walk(h.c.ofLog).filter(el=>{for(let p=el;p;p=p.parentNode)if(p.hidden)return false;return true});
   const hasText=(h,text)=>visible(h).some(el=>el.textContent===text||el.innerHTML.includes(safeEsc(text)));
+  const noSent=(h,link,text)=>{
+    assert.equal(link.sent,null,'messages create no sent-text node');
+    assert.equal(link.user.el.querySelector('.workspace-relay-sent'),null);
+    assert(!hasText(h,text),'the Motet conversation omits the delivered words');
+  };
   for(const desk of [false,true])for(const kind of ['message','control']){
     const h=quietRelayHarness(mutate),c=h.c,sent=' Exact Ω\n<script>keep these words</script>\n  final spaces  ',reply='LIVE_MOTET_REPLY: the server receipt is shown.';
     c.workspaceOfficerDeskActive=()=>desk;
     c.post=async(path,body)=>{h.calls.push({path,body});const row={request_id:body.request_id,agent:QUIET_A,name:'Atlas',created:1800000000,state:kind==='message'?'queued':'acknowledged'};return {ok:true,json:async()=>({request_id:body.request_id,text:reply,actions:[],cites:[],...(kind==='message'?{messages:[{...row,question:sent}]}:{controls:[{...row,action:'steer',instruction:sent}]})})}};
     c.ofIn.value='Tell him what we found.';await h.ofSendOrdinary();
-    const link=[...h.WQR.links.values()][0];assert(link,'the exact owner action has a live receipt link');const sentNode=link.sent,sentWrites=sentNode.textWrites;
-    assert.equal(sentNode.textContent,sent,'the receipt keeps every sent character, including whitespace');assert(sentNode.classList.contains('workspace-relay-sent'));assert(sentNode.classList.contains('workspace-control-instruction'));
-    assert(hasText(h,sent),'exact server '+kind+' text is visible immediately on '+(desk?'Motet desk':'stage'));
+    const link=[...h.WQR.links.values()][0];assert(link,'the exact owner action has a live receipt link');const sentNode=link.sent,sentWrites=sentNode?.textWrites;
+    if(kind==='message'){
+      noSent(h,link,sent);
+      assert.match(link.status.innerHTML,/Asked .*Atlas.* · waiting/);
+    }else{
+      assert.equal(sentNode?.textContent,sent,'the control keeps every instruction character, including whitespace');assert(sentNode.classList.contains('workspace-relay-sent'));assert(sentNode.classList.contains('workspace-control-instruction'));
+      assert(hasText(h,sent),'the exact control instruction remains visible');
+      assert.match(link.status.innerHTML,/Atlas.* · Steer accepted · not confirmed that it was acted on/);
+    }
     assert(hasText(h,reply),'Motet reply is visible live after '+kind+' on '+(desk?'Motet desk':'stage'));
     assert(!visible(h).some(el=>/<script>|<img/.test(el.innerHTML)),'sent text is plain data, never executable markup');
     assert.equal(h.calls.filter(call=>call.path==='/ask').length,1,'rendering a receipt does not send again');
@@ -4503,25 +4514,53 @@ async function quietReceiptChecks(mutate=x=>x){
     if(kind==='message'){
       const parent=h.OFM.records.get(requestId),child={request_id:'33333333-3333-4333-8333-333333333333',parent_request_id:requestId,chain_step:1,agent:QUIET_B,name:'Brook',question:' CHILD Ω\n<script>pass this on literally</script> ',created:1800000001,state:'queued'};
       h.ofMessageMerge([child]);c.cuPaint();
-      assert(hasText(h,child.question),'each server-bound pass-on has its own exact visible sent text');
-      assert(visible(h).some(el=>el.textContent.includes('Brook')||el.innerHTML.includes('Brook')),'the child receipt names its own server recipient');
+      const firstChild=h.WQR.links.get(child.request_id);
+      assert(firstChild,'each pass-on has its own status link');
+      noSent(h,firstChild,child.question);
+      assert.match(firstChild.status.innerHTML,/Asked .*Brook.* · waiting/);
       const later={...child,request_id:'66666666-6666-4666-8666-666666666666',chain_step:2,question:'A second pass-on literal.',state:'answered',reply:'Later child answer.'};
-      h.ofMessageMerge([later,{...parent,state:'answered',reply:'An agent answer.'},{...child,state:'answered',reply:'A child answer.'}]);c.cuPaint();
-      assert(hasText(h,sent)&&hasText(h,child.question),'answered receipt updates retain both original sent texts');
-      assert(hasText(h,later.question),'a later pass-on has its own exact sent text');
-      const projected=h.workspaceQuietRelayRows([...c.CU.nodes.values()]),firstChild=h.WQR.links.get(child.request_id),lastChild=h.WQR.links.get(later.request_id);
-      assert(projected.indexOf(link.assistant)<projected.indexOf(link.answer)&&projected.indexOf(link.answer)<projected.indexOf(firstChild.answer)&&projected.indexOf(firstChild.answer)<projected.indexOf(lastChild.answer),'reverse reply arrival keeps parent and each child after the visible Motet reply, in server step order');
+      const passes=[{...child,state:'answered',reply:'A child answer.'},later,...[3,4,5].map(step=>({...later,request_id:'77777777-7777-4777-8777-00000000000'+step,chain_step:step,question:'Pass-on words '+step,reply:'Pass-on answer '+step}))];
+      const answered={...parent,state:'answered',reply:'An agent answer.'};
+      h.ofMessageMerge([...passes.slice().reverse(),answered]);c.cuPaint();
+      const records=[answered,...passes],projected=h.workspaceQuietRelayRows([...c.CU.nodes.values()]);
+      let previous=projected.indexOf(link.assistant);
+      for(const row of records){
+        const receipt=h.WQR.links.get(row.request_id);assert(receipt);
+        noSent(h,receipt,row.question);
+        assert.match(receipt.status.innerHTML,/^Asked /);
+        assert.doesNotMatch(receipt.status.innerHTML,/waiting|not confirmed/);
+        assert(hasText(h,row.reply),'each reply is visible');
+        const index=projected.indexOf(receipt.answer);assert(index>previous,'reverse reply arrival keeps every answer in server step order');previous=index;
+      }
       const foreign={...child,request_id:'44444444-4444-4444-8444-444444444444',parent_request_id:'55555555-5555-4555-8555-555555555555',question:'UNBOUND_CHILD_MUST_NOT_JOIN_THIS_ROOM'};
-      h.ofMessageMerge([foreign]);c.cuPaint();assert(!hasText(h,foreign.question),'an unknown parent cannot attach a child by its name or agent');
+      h.ofMessageMerge([foreign]);c.cuPaint();assert(!h.WQR.links.has(foreign.request_id),'an unknown parent cannot attach a child by its name or agent');
       assert(!visible(h).some(el=>/<script>|<img/.test(el.innerHTML)),'pass-on text remains escaped on status updates');
       assert.equal(h.calls.filter(call=>call.path==='/ask').length,1,'pass-on receipt paint cannot start an owner action');
-      c.OFUI.scope='station';c.focus=QUIET_B;c.cuPaint();assert(!hasText(h,sent)&&!hasText(h,child.question),'child receipts keep their initiating room scope rather than following the recipient desk');
+      c.OFUI.scope='station';c.focus=QUIET_B;c.cuPaint();assert(!hasText(h,answered.reply)&&!hasText(h,passes[0].reply),'child receipts keep their initiating room scope rather than following the recipient desk');
       c.OFUI.scope='room';c.focus=null;c.cuPaint();
+      // The cache still restores the existing model turn and agent cards, without
+      // guessing links from earlier sends. A fresh backend snapshot agrees.
+      const reload=quietRelayHarness(mutate,h.storage);reload.c.connected=false;reload.ofLoad();reload.ofMessageLoad();
+      const snapshot=quietRelayHarness(mutate);snapshot.ofMessageMerge(records);
+      for(const restore of [reload,snapshot]){
+        assert.equal(restore.WQR.links.size,0);
+        for(const row of records){
+          assert(!hasText(restore,row.question));assert(!hasText(restore,row.reply));
+          assert.equal(restore.OFM.records.get(row.request_id).question,row.question);
+        }
+        assert.equal(restore.c.ofLog.querySelector('.workspace-relay-sent'),null);
+        restore.c.OFUI.recipient='agent';restore.c.OFUI.docked=true;restore.c.focus=QUIET_A;restore.cuPaint();
+        const card=restore.OFM.records.get(requestId).el;assert(!card.hidden);
+        assert(card.innerHTML.includes(safeEsc(sent)));assert(card.innerHTML.includes(answered.reply));assert(card.innerHTML.includes('Answered'));
+      }
+      reload.c.OFUI.recipient='watch';reload.c.focus=null;reload.cuPaint();
+      assert(hasText(reload,reply),'restored Motet answer is unchanged');
+      noSent(h,link,sent);
     }else{
       const control=h.OFM.controls.get(requestId);h.ofControlMerge([{...control,state:'failed',error:'A literal <reason>.'}]);c.cuPaint();
       assert(hasText(h,sent),'a control status update keeps the exact submitted instruction');
+      assert.equal(link.sent,sentNode,'polling retains the exact control instruction node');assert.equal(sentNode.textWrites,sentWrites,'polling never rewrites the retained instruction');
     }
-    assert.equal(link.sent,sentNode,'polling retains the exact sent-text DOM node');assert.equal(sentNode.textWrites,sentWrites,'polling never rewrites the retained sent-text node');
   }
   {
     const h=quietRelayHarness(mutate),c=h.c,sent=' Sent before the model failed.\n<script>literal receipt text</script> ',error='The model answer could not be completed.';
@@ -4529,13 +4568,13 @@ async function quietReceiptChecks(mutate=x=>x){
     c.post=async(path,body)=>{h.calls.push({path,body});return {ok:true,json:async()=>({request_id:body.request_id,error,messages:[{request_id:body.request_id,agent:QUIET_A,name:'Atlas',question:sent,created:1800000000,state:'queued'}]})}};
     c.ofIn.value='Tell him the earlier result.';await h.ofSendOrdinary();
     const link=[...h.WQR.links.values()][0];assert(link,'an authoritative receipt still links when the answering model fails');
-    assert(hasText(h,sent),'sent text is visible immediately beside an answer error');assert(hasText(h,error),'the original model error remains visible and unchanged');
-    assert.equal(link.sent.textContent,sent);assert.equal(link.assistant.el.hidden,false);assert(link.assistant.el.innerHTML.includes(error));
+    noSent(h,link,sent);assert(hasText(h,error),'the original model error remains visible and unchanged');
+    assert.equal(link.assistant.el.hidden,false);assert(link.assistant.el.innerHTML.includes(error));
     assert.equal(c.OF.turns.length,1,'the receipt does not invent a successful assistant/model turn');assert.equal(h.OFM.records.size,1);
     assert.equal(h.calls.filter(call=>call.path==='/ask').length,1,'rendering the error receipt never repeats the action');
     const row=h.OFM.records.values().next().value,errorMarkup=link.assistant.el.innerHTML;
     h.ofMessageMerge([{...row,state:'awaiting_reply'}]);c.cuPaint();
-    assert.equal(link.assistant.el.innerHTML,errorMarkup,'delivery updates preserve the original failure text');assert(hasText(h,sent));
+    assert.equal(link.assistant.el.innerHTML,errorMarkup,'delivery updates preserve the original failure text');noSent(h,link,sent);
     assert(!visible(h).some(el=>/<script>|<img/.test(el.innerHTML)),'an error receipt still treats sent words as data');
   }
 }
@@ -4631,6 +4670,8 @@ let quietProofDeadline;(async()=>{
   ["JSON.stringify(user.context)!==JSON.stringify(scope)","false",quietIdentityChecks],
   ["if(row.kind==='quiet-relay')continue;","if(false)continue;",quietRelayChecks],
   ["function cuLaneVisible(row,recipient,target,scope){","function cuLaneVisible(row,recipient,target,scope){if(row.quietRelay)return false;",quietReceiptChecks],
+  ["if(link.kind!=='control')return;","",quietReceiptChecks],
+  ["if(link.kind!=='control')return;","if(link.kind==='control')return;",quietReceiptChecks],
   ["if(link.sent.textContent!==text)link.sent.textContent=text;","if(link.sent.textContent!==text)link.sent.innerHTML=text;",quietReceiptChecks],
   ["if(link.sent.textContent!==text)link.sent.textContent=text;","link.sent.textContent=text;",quietReceiptChecks],
   ["const parent=WQR.links.get(record.parent_request_id);","const parent=[...WQR.links.values()][0];",quietReceiptChecks],
