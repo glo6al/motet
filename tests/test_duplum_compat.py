@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 class CompatibilityTests(unittest.TestCase):
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
-                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox'):
+                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox', 'peer_recovery'):
             with self.subTest(module=name):
                 old = importlib.import_module(name)
                 package = importlib.import_module('duplum.' + name)
@@ -29,7 +29,7 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertFalse(hasattr(package, '_compat_probe'))
 
     def test_moved_functions_read_globals_from_the_canonical_module(self):
-        for name in ('peer_bridge', 'peer_inbox'):
+        for name in ('peer_bridge', 'peer_inbox', 'peer_recovery'):
             old = importlib.import_module(name)
             canonical = importlib.import_module('duplum.' + name)
             self.assertIs(old, canonical)
@@ -144,17 +144,73 @@ class CompatibilityTests(unittest.TestCase):
                 with self.assertRaises(original):
                     claude_mod.reply_text(answer, request)
 
-    def test_old_receipt_error_replacement_splits_recovery_raise_and_catch(self):
+    def test_old_receipt_error_replacement_does_not_change_canonical_recovery_catch(self):
         import claude_mod
         import peer_recovery
-        from duplum import claude_receipts as receipts
         request = '11111111-2222-4333-8444-555555555555'
         self.assertFalse(peer_recovery.claude_answer('Missing marker', request))
         class Replacement(Exception):
             pass
         with patch.object(claude_mod, 'ReceiptError', Replacement):
-            with self.assertRaises(receipts.ReceiptError):
-                peer_recovery.claude_answer('Missing marker', request)
+            self.assertFalse(peer_recovery.claude_answer('Missing marker', request))
+
+    def test_old_recovery_patch_targets_reach_real_recover(self):
+        import peer_recovery
+        for replace in (lambda name, **kw: patch('peer_recovery.' + name, **kw),
+                        lambda name, **kw: patch.object(peer_recovery, name, **kw)):
+            with replace('recovery_available', return_value=False) as available, \
+                 patch.object(peer_recovery, 'private_directory', side_effect=AssertionError('unexpected state access')) as private, \
+                 patch.object(peer_recovery.sqlite3, 'connect', side_effect=AssertionError('unexpected database open')) as connect:
+                with self.assertRaises(peer_recovery.RecoveryError) as raised:
+                    peer_recovery.recover('fictional-state')
+                self.assertEqual(str(raised.exception), peer_recovery.UNAVAILABLE)
+                available.assert_called_once_with()
+                private.assert_not_called()
+                connect.assert_not_called()
+            with replace('private_directory', side_effect=peer_recovery.RecoveryError('fictional boundary')) as private, \
+                 patch.object(peer_recovery, 'recovery_available', return_value=True), \
+                 patch.object(peer_recovery.sqlite3, 'connect', side_effect=AssertionError('unexpected database open')) as connect:
+                with self.assertRaises(peer_recovery.RecoveryError) as raised:
+                    peer_recovery.recover('fictional-state')
+                self.assertEqual(str(raised.exception), 'fictional boundary')
+                private.assert_called_once_with(os.path.abspath('fictional-state'))
+                connect.assert_not_called()
+
+    def test_recovery_reply_text_patch_uses_canonical_function_not_host_alias(self):
+        import claude_mod
+        import peer_recovery
+        from duplum import claude_receipts
+        request = '11111111-2222-4333-8444-555555555555'
+        with patch.object(claude_mod, 'reply_text', return_value='Fictional answer.') as old:
+            self.assertFalse(peer_recovery.claude_answer('Missing marker', request))
+            old.assert_not_called()
+        with patch.object(claude_receipts, 'reply_text', return_value='Fictional answer.') as canonical:
+            self.assertTrue(peer_recovery.claude_answer('Missing marker', request))
+            canonical.assert_called_once_with('Missing marker', request)
+
+    def test_recovery_v3_turn_patch_uses_canonical_function_not_host_alias(self):
+        import claude_mod
+        import peer_recovery
+        import test_peer_recovery as fixtures
+        from duplum import claude_receipts
+        if not peer_recovery.recovery_available():
+            self.skipTest('POSIX recovery proof fixture')
+        fixture = fixtures.RecoveryTests('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.addCleanup(fixture.tearDown)
+        row = fixture.ledger('claude')
+        row['turn'] = 'fictional-opaque-turn'
+        store, receipt = fixture.lifecycle_receipt(row)
+        receipt['turn_id'] = row['turn']
+        fixture.store_path.write_text(json.dumps(store), encoding='utf-8')
+        self.assertEqual(fixture.run_recovery(row)['requests'][0]['status'], 'eligible')
+        with patch.object(claude_mod, 'turn_id', return_value=False) as old:
+            self.assertEqual(fixture.run_recovery(row)['requests'][0]['status'], 'eligible')
+            old.assert_not_called()
+        with patch.object(claude_receipts, 'turn_id', return_value=False) as canonical:
+            self.assertEqual(fixture.run_recovery(row)['requests'][0]['status'], 'excluded')
+            canonical.assert_called_with(row['turn'])
 
     def bound_claude_receipt_fixture(self):
         import test_claude_mod as fixtures
@@ -273,7 +329,8 @@ class CompatibilityTests(unittest.TestCase):
                                 ('continuation_storage', 'supports_stamp_reuse'),
                                 ('peer_progress', 'record'), ('antigravity', 'metadata'),
                                 ('chat_directory', 'ChatDirectory'),
-                                ('peer_bridge', 'PeerBridge'), ('peer_inbox', 'PeerInbox')]:
+                                ('peer_bridge', 'PeerBridge'), ('peer_inbox', 'PeerInbox'),
+                                ('peer_recovery', 'recover')]:
             with self.subTest(module=name):
                 result = subprocess.run([sys.executable, '-I', str(probe), str(root / 'src'), name, attribute],
                                         capture_output=True, text=True, timeout=30)

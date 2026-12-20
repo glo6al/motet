@@ -15,6 +15,27 @@ _HOST_TABLE = re.compile(
     r'|[.,(]\s*)["`\[]?' + _HOST_NAME + r'\b', re.I)
 _HOST_TABLE_NAME = re.compile(r'\s*' + _HOST_NAME + r'\s*', re.I)
 
+# Transitional offline-recovery dependency, on recovery's own locked or read-only connection.
+_RECOVERY_SQL = 'SELECT agent,project,token_hash,grant_id FROM claude_mod_enrollments WHERE id=?'
+_RECOVERY_CALL = ast.parse(
+    "db.execute(" + repr(_RECOVERY_SQL) + ", (shard['enrollment_id'],)).fetchone()", mode='eval').body
+
+
+def _recovery_enrollment_pin(tree, parents):
+    """Permit one exact call in the top-level claude_proof function, never a file-wide SQL exemption."""
+    literals = [node for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and node.value == _RECOVERY_SQL]
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and ast.dump(node, include_attributes=False) == ast.dump(_RECOVERY_CALL, include_attributes=False)]
+    proofs = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'claude_proof']
+    if len(literals) == len(calls) == 1:
+        owner = parents.get(calls[0])
+        while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            owner = parents.get(owner)
+        if len(proofs) == 1 and owner is proofs[0]:
+            return {id(literals[0])}, []
+    return set(), [(0, 'recovery enrollment read must be the single pinned claude_proof call')]
+
 
 def _store(node):
     return (isinstance(node, ast.Name) and node.id == 'store' or
@@ -33,11 +54,15 @@ def _service(node):
     return None
 
 
-def check_host_contract(source, *, forbid_host_sql=True):
+def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
     """Return line/reason pairs. This catches accidental dependencies, not evasion."""
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     failures = []
+    permitted_sql = set()
+    if forbid_host_sql and module_path == 'peer_recovery.py':
+        permitted_sql, pin_failures = _recovery_enrollment_pin(tree, parents)
+        failures.extend(pin_failures)
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)
     constructor_references = set()
     for node in ast.walk(tree):
@@ -124,7 +149,7 @@ def check_host_contract(source, *, forbid_host_sql=True):
             if not (direct_member or lookup):
                 failures.append((node.lineno, 'service escapes named calls'))
         if (forbid_host_sql and isinstance(node, ast.Constant) and
-                isinstance(node.value, str) and
+                isinstance(node.value, str) and id(node) not in permitted_sql and
                 (_HOST_TABLE.search(node.value) or _HOST_TABLE_NAME.fullmatch(node.value))):
             failures.append((node.lineno, 'host-owned SQL table'))
     return failures
@@ -135,8 +160,47 @@ class HostContractTests(unittest.TestCase):
         failures = []
         for path in sorted(PACKAGE.rglob('*.py')):
             failures.extend((str(path.relative_to(PACKAGE)), line, reason)
-                            for line, reason in check_host_contract(path.read_text(encoding='utf-8')))
+                            for line, reason in check_host_contract(path.read_text(encoding='utf-8'),
+                                module_path=path.relative_to(PACKAGE).as_posix()))
         self.assertEqual(failures, [])
+
+    def test_recovery_exemption_is_only_for_the_named_module(self):
+        source = (PACKAGE / 'peer_recovery.py').read_text(encoding='utf-8')
+        self.assertEqual(check_host_contract(source, module_path='peer_recovery.py'), [])
+        for module in (None, 'other.py', 'nested/peer_recovery.py'):
+            with self.subTest(module=module):
+                self.assertIn('host-owned SQL table', [reason for _, reason in check_host_contract(source, module_path=module)])
+
+    def recovery_source_and_statement(self):
+        source = (PACKAGE / 'peer_recovery.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        statement = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                         and ast.dump(node.value, include_attributes=False) == ast.dump(_RECOVERY_CALL, include_attributes=False))
+        return source, ast.get_source_segment(source, statement)
+
+    def test_recovery_exemption_rejects_a_moved_or_rebound_call(self):
+        source, statement = self.recovery_source_and_statement()
+        moved = source.replace(statement, 'enrollment = None') + '\ndef other(db, shard):\n    ' + statement + '\n'
+        rebound = source.replace(statement, statement.replace("shard['enrollment_id']", "shard['grant_id']"))
+        removed = source.replace(statement, 'enrollment = None')
+        shadowed = source + '\ndef claude_proof(db):\n    return None\n'
+        for changed in (moved, rebound, removed, shadowed):
+            with self.subTest(source=changed[-80:]):
+                failures = check_host_contract(changed, module_path='peer_recovery.py')
+                self.assertTrue(any('single pinned' in reason for _, reason in failures))
+
+    def test_recovery_exemption_rejects_a_second_read_and_other_host_sql(self):
+        source, statement = self.recovery_source_and_statement()
+        indent = source[:source.index(statement)].rsplit('\n', 1)[-1]
+        self.assertTrue(indent.isspace())
+        same_scope = source.replace(statement, statement + '\n' + indent + statement)
+        self.assertIn('host-owned SQL table', [reason for _, reason in
+            check_host_contract(same_scope, module_path='peer_recovery.py')])
+        for extra in (statement, "owner = db.execute('SELECT data FROM controls').fetchone()"):
+            changed = source + '\ndef other(db, shard):\n    ' + extra + '\n'
+            with self.subTest(extra=extra):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(changed, module_path='peer_recovery.py')])
 
     def test_each_forbidden_dependency_is_detected(self):
         samples = {
