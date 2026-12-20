@@ -40,22 +40,26 @@ class PolicyTests(unittest.TestCase):
                 p.validate_pricing(profile,replace(p.document_pricing(),**change))
 
     def test_renewed_window_and_evidence(self):
-        """The 2026-11-24 renewal: a new month-long window, a new evidence id, the same prices. The old window is not
-        accepted, nor is the end of the new one, nor a policy or registered budget from the old qualification."""
+        """The 2026-12-20 renewal: a new thirty-day window and evidence id, with unchanged prices.
+        Old policy ids are refused, while exact registered predecessor budgets carry forward."""
         import datetime
         def epoch(day): return int(datetime.datetime(*day, tzinfo=datetime.timezone.utc).timestamp())
-        self.assertEqual((p.VALID_FROM, p.VALID_UNTIL), (epoch((2026, 11, 24)), epoch((2026, 12, 24))))
-        self.assertEqual((p.EVIDENCE_ID, p.PRICING_REVISION), ('haiku-pdf-png-2026-11-24', 'haiku-tiered-2026-11-24'))
+        self.assertEqual((p.VALID_FROM, p.VALID_UNTIL), (epoch((2026, 12, 20)), epoch((2027, 1, 19))))
+        self.assertEqual((p.EVIDENCE_ID, p.PRICING_REVISION), ('haiku-pdf-png-2026-12-20', 'haiku-tiered-2026-12-20'))
         self.assertEqual((p.HIGH, p.LOW, p.LOW_THRESHOLD, p.MAX_INPUT, p.PER_CALL_USD),
                          ((500, 2500, 50, 625, 1000), (100, 500, 10, 125, 200), 100_000, 1_000_000, '1.11'))
         old_from, old_until = epoch((2026, 11, 15)), epoch((2026, 11, 22))
-        for stamp in (old_from, old_until - 1, old_until, p.VALID_UNTIL, p.VALID_UNTIL + 1):
+        for stamp in (old_from, old_until - 1, old_until, epoch((2026, 11, 24)),
+                      p.VALID_FROM - 1, p.VALID_UNTIL, p.VALID_UNTIL + 1):
             with self.subTest(stamp=stamp), self.assertRaises(AttachmentError):
                 p.current(lambda: stamp)
         p.current(lambda: p.VALID_FROM)
         p.current(lambda: p.VALID_UNTIL - 1)
-        with self.assertRaises(AttachmentError):
-            p.HostAllowance('haiku-pdf-png-2026-11-15', 'fictional-scope', 'v1', '2.22').validate(lambda: p.VALID_FROM + 1)
+        for evidence in ('haiku-pdf-png-2026-11-15', 'haiku-pdf-png-2026-11-24'):
+            with self.subTest(evidence=evidence), self.assertRaises(AttachmentError) as raised:
+                p.HostAllowance(evidence, 'fictional-scope', 'v1', '2.22').validate(lambda: p.VALID_FROM + 1)
+            self.assertEqual(raised.exception.code, 'document_policy_unavailable')
+            self.assertEqual(str(raised.exception), 'Motet file reading is unavailable on this host.')
         self.assertEqual(p.HostAllowance(p.EVIDENCE_ID, 'fictional-scope', 'v1', '2.22').validate(lambda: p.VALID_FROM + 1).usd_limit,
                          '2.22')
 
@@ -92,7 +96,9 @@ class PolicyTests(unittest.TestCase):
                 path.write_text(value if type(value) is str else json.dumps(value));path.chmod(0o600)
             def load():return p.load_allowance(parent,enabled=True,clock=lambda:p.VALID_FROM+1)
             write(data);self.assertEqual(load().usd_limit,'2.22')
-            for invalid in (dict(data,rate=1),dict(data,evidenceId='invented'),dict(data,usdLimit='0.01'),
+            for invalid in (dict(data,rate=1),dict(data,evidenceId='invented'),
+                            dict(data,evidenceId='haiku-pdf-png-2026-11-15'),
+                            dict(data,evidenceId='haiku-pdf-png-2026-11-24'),dict(data,usdLimit='0.01'),
                             dict(data,usdLimit='NaN'),dict(data,version=True),dict(data,validUntil=9999999999),
                             '{"version":1,"version":1}'):
                 write(invalid)
@@ -315,6 +321,9 @@ class QualifiedLedgerTests(unittest.TestCase):
     OLD = dict(EVIDENCE_ID='haiku-pdf-png-2026-11-15', VALID_FROM=1794700800, VALID_UNTIL=1795305600,
                PRICING_REVISION='haiku-tiered-2026-11-15')
 
+    NOVEMBER_24 = dict(EVIDENCE_ID='haiku-pdf-png-2026-11-24', VALID_FROM=1795478400, VALID_UNTIL=1798070400,
+                       PRICING_REVISION='haiku-tiered-2026-11-24')
+
     def register_old(self, scope=None, **old):
         """Register a budget as the 2026-11-15 build did: its constants, its window, its clock."""
         with mock.patch.multiple(p, **dict(self.OLD, **old)):
@@ -337,11 +346,16 @@ class QualifiedLedgerTests(unittest.TestCase):
         return self.l.record_result(self.f.selection, facts)
 
     def test_a_budget_from_the_earlier_qualification_carries_forward_with_its_charges(self):
-        """(a) The 2026-11-15 budget keeps working under the renewal: the same row, its settled charge and its held
-        reservation still count, and new questions draw on the same remaining amount."""
+        self.carry_forward_with_charges_and_held_reservation(self.OLD)
+
+    def test_a_budget_from_november_24_carries_forward_with_charges_and_held_reservation(self):
+        self.carry_forward_with_charges_and_held_reservation(self.NOVEMBER_24)
+
+    def carry_forward_with_charges_and_held_reservation(self, predecessor):
+        """The stored row, settled charge and held reservation stay unchanged across renewal."""
         scope = ledger.DocumentBudgetScope('fictional-qualified', 'v1', '3.33')
         d = self.f.draft(); self.f.upload(d); self.f.admit(d)
-        with mock.patch.multiple(p, **self.OLD):
+        with mock.patch.multiple(p, **predecessor):
             self.store.clock = lambda: p.VALID_FROM + 1
             old_profile = p.input_profile()
             self.l.register_scope(scope, old_profile, p.document_pricing())
@@ -404,12 +418,24 @@ class QualifiedLedgerTests(unittest.TestCase):
     def test_a_listed_qualification_registered_at_other_prices_is_still_refused(self):
         self.refused_after(HIGH=(500, 2500, 50, 625, 999))
 
+    def test_november_24_budget_registered_at_other_prices_is_still_refused(self):
+        self.refused_after(**dict(self.NOVEMBER_24, HIGH=(500, 2500, 50, 625, 999)))
+
     def test_a_listed_predecessor_whose_terms_differ_from_today_drops_out(self):
-        self.assertEqual([pricing.qualification_id for _, pricing in p.predecessor_terms()], ['haiku-pdf-png-2026-11-15'])
+        self.assertEqual([pricing.qualification_id for _, pricing in p.predecessor_terms()],
+                         ['haiku-pdf-png-2026-11-15', 'haiku-pdf-png-2026-11-24'])
         for change in (dict(LOW=(100, 500, 10, 125, 199)), dict(LOW_THRESHOLD=200_000), dict(HIGH=(500, 2500, 50, 625, 999)),
-                       dict(PER_CALL_USD='1.12'), dict(MAX_INPUT=900_000), dict(EVIDENCE_ID='haiku-pdf-png-2026-11-15')):
+                       dict(PER_CALL_USD='1.12'), dict(MAX_INPUT=900_000)):
             with self.subTest(change=change), mock.patch.multiple(p, **change):
                 self.assertEqual(p.predecessor_terms(), ())
+
+    def test_predecessor_identity_excludes_only_the_matching_qualification(self):
+        ids = ('haiku-pdf-png-2026-11-15', 'haiku-pdf-png-2026-11-24')
+        for index, evidence in enumerate(ids):
+            pricing = evidence.replace('haiku-pdf-png', 'haiku-tiered')
+            for change in (dict(EVIDENCE_ID=evidence), dict(PRICING_REVISION=pricing)):
+                with self.subTest(change=change), mock.patch.multiple(p, **change):
+                    self.assertEqual([price.qualification_id for _, price in p.predecessor_terms()], [ids[1-index]])
 
     def test_carrying_forward_again_after_a_restart_is_idempotent(self):
         """(d) Each start of the renewed build registers again; every time the same stored row carries forward."""

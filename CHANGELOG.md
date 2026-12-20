@@ -1,5 +1,9 @@
 # Changelog
 
+### Unreleased
+
+- **Motet file reading** is renewed from 2026-12-20 to 2027-01-19 (exclusive). To upgrade, change only the policy file's `evidenceId` to `haiku-pdf-png-2026-12-20`, keep `usdLimit`, `scopeId` and `scopeRevision` exactly as they are, and restart Motet. Existing budgets and charges carry forward unchanged.
+
 ## 0.6.4 — 2026-12-18
 
 - **Motet holds the conversation.** Until now Motet carried only part of a conversation forward. A separate first step decided whether your words were a message for an agent, looking at little more than that one sentence, and many of Motet's own earlier replies were dropped before the next question, so a follow-up could be answered as if it were the first message. Now one model holds the conversation in each place (the whole stage, or one agent's desk): what you said, what Motet replied, and what Motet did.

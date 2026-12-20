@@ -14,14 +14,14 @@ from attachments_files import identity, private
 from attachments_types import OPAQUE, fail
 import officer_documents as documents
 
-# Renewed 2026-11-24 after the sources below were checked again that day: prices, tiers, routing, context window and
-# PDF limit are unchanged, so only the evidence date and its window move. The 2026-11-15 qualification ended at
-# 2026-11-22T00:00:00Z.
-EVIDENCE_ID = 'haiku-pdf-png-2026-11-24'
-VALID_FROM = 1795478400  # 2026-11-24T00:00:00Z
-VALID_UNTIL = 1798070400  # 2026-12-24T00:00:00Z, exclusive
+# Renewed 2026-12-20 from the source checks recorded in the renewal brief: prices, tiers, routing and context
+# window are unchanged, so only the evidence date and its window move. The provider's PDF page limit is unchanged;
+# this path has byte and file-count limits, not a separate PDF page-count check.
+EVIDENCE_ID = 'haiku-pdf-png-2026-12-20'
+VALID_FROM = 1797724800  # 2026-12-20T00:00:00Z
+VALID_UNTIL = 1800316800  # 2027-01-19T00:00:00Z, exclusive
 PROFILE_REVISION = 'haiku-direct-pdf-png-2026-11'
-PRICING_REVISION = 'haiku-tiered-2026-11-24'
+PRICING_REVISION = 'haiku-tiered-2026-12-20'
 BILLING_REVISION = 'minimal-standard-default-global-or-us-v1'
 MAX_INPUT = 1_000_000
 LOW_THRESHOLD = 100_000
@@ -39,6 +39,10 @@ LOW = (100, 500, 10, 125, 200)
 # the stored budget: its scope, limit and every recorded charge stay as they are (see officer_document_ledger).
 PREDECESSORS = (
     dict(evidence_id='haiku-pdf-png-2026-11-15', pricing_revision='haiku-tiered-2026-11-15',
+         profile_revision='haiku-direct-pdf-png-2026-11', billing_revision='minimal-standard-default-global-or-us-v1',
+         high=(500, 2500, 50, 625, 1000), low=(100, 500, 10, 125, 200), low_threshold=100_000,
+         max_input=1_000_000, per_call_usd='1.11'),
+    dict(evidence_id='haiku-pdf-png-2026-11-24', pricing_revision='haiku-tiered-2026-11-24',
          profile_revision='haiku-direct-pdf-png-2026-11', billing_revision='minimal-standard-default-global-or-us-v1',
          high=(500, 2500, 50, 625, 1000), low=(100, 500, 10, 125, 200), low_threshold=100_000,
          max_input=1_000_000, per_call_usd='1.11'),
