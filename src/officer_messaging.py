@@ -396,7 +396,7 @@ class MessagingStore:
             import antigravity_messages
             self.antigravity = antigravity_messages.Messages(self, os.path.dirname(self.state_dir))
             import peer_reply_delivery
-            self.reply_delivery = peer_reply_delivery.ReplyDelivery(self)
+            self.reply_delivery = peer_reply_delivery.ReplyDelivery(self.bridge_host)
         except BaseException:
             if self.db is not None:
                 self.db.close()

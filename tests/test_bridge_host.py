@@ -41,6 +41,7 @@ class BridgeHostTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             self.host.peers
         self.assertIs(self.store.shared.inbox.store, self.host)
+        self.assertIs(self.store.reply_delivery.store, self.host)
 
     def test_assignment_is_refused_even_for_an_allowed_name(self):
         for name in ('available', 'db', 'unlisted'):

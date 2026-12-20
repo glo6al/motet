@@ -167,7 +167,7 @@ class HostContractTests(unittest.TestCase):
     def test_recovery_exemption_is_only_for_the_named_module(self):
         source = (PACKAGE / 'peer_recovery.py').read_text(encoding='utf-8')
         self.assertEqual(check_host_contract(source, module_path='peer_recovery.py'), [])
-        for module in (None, 'other.py', 'nested/peer_recovery.py'):
+        for module in (None, 'other.py', 'nested/peer_recovery.py', *(p.relative_to(PACKAGE).as_posix() for p in sorted(PACKAGE.rglob('*.py')) if p != PACKAGE / 'peer_recovery.py')):
             with self.subTest(module=module):
                 self.assertIn('host-owned SQL table', [reason for _, reason in check_host_contract(source, module_path=module)])
 

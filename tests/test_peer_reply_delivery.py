@@ -46,6 +46,24 @@ class PortableContracts(unittest.TestCase):
         self.assertNotEqual(bridge.receipt_fingerprint(**data), expected)
 
 
+    def test_prepare_is_retired_without_reading_the_host_or_arguments(self):
+        class UnreadableDelivery(replies.ReplyDelivery):
+            def __getattribute__(self, name):
+                raise AssertionError('retired preparation read an instance attribute')
+        manager = UnreadableDelivery.__new__(UnreadableDelivery)
+        with self.assertRaises(bridge.PeerError) as raised:
+            replies.ReplyDelivery.prepare(manager, object(), expected=object())
+        self.assertEqual((raised.exception.status, str(raised.exception)), (410, replies.RETIRED))
+
+    def test_ready_is_retired_without_reading_the_host_or_row(self):
+        class UnreadableDelivery(replies.ReplyDelivery):
+            def __getattribute__(self, name):
+                raise AssertionError('retired readiness read an instance attribute')
+        manager = UnreadableDelivery.__new__(UnreadableDelivery)
+        with self.assertRaises(bridge.PeerError) as raised:
+            replies.ReplyDelivery.ready(manager, object())
+        self.assertEqual((raised.exception.status, str(raised.exception)), (410, replies.RETIRED))
+
     def test_strict_duplicate_and_metadata_fields(self):
         manager = replies.ReplyDelivery.__new__(replies.ReplyDelivery)
         data = dict(version=1, provider='codex', native_id=uid(), source_scope='native_parent', tool_use_id='fictional-call',

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 class CompatibilityTests(unittest.TestCase):
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
-                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox', 'peer_recovery'):
+                     'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox', 'peer_recovery', 'peer_reply_delivery'):
             with self.subTest(module=name):
                 old = importlib.import_module(name)
                 package = importlib.import_module('duplum.' + name)
@@ -29,7 +29,7 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertFalse(hasattr(package, '_compat_probe'))
 
     def test_moved_functions_read_globals_from_the_canonical_module(self):
-        for name in ('peer_bridge', 'peer_inbox', 'peer_recovery'):
+        for name in ('peer_bridge', 'peer_inbox', 'peer_recovery', 'peer_reply_delivery'):
             old = importlib.import_module(name)
             canonical = importlib.import_module('duplum.' + name)
             self.assertIs(old, canonical)
@@ -108,6 +108,24 @@ class CompatibilityTests(unittest.TestCase):
                     canonical.validate('send_inbox_message', args)
                 self.assertEqual(str(raised.exception), 'Invalid inbox identity.')
                 check.assert_called_once_with('f' * 64)
+
+    def test_reply_delivery_keeps_its_bridge_export_as_the_same_module(self):
+        import peer_bridge
+        import peer_reply_delivery
+        from duplum import peer_bridge as canonical_bridge, peer_reply_delivery as canonical_delivery
+        self.assertIs(peer_reply_delivery.p, peer_bridge)
+        self.assertIs(canonical_delivery.p, canonical_bridge)
+        self.assertIs(peer_reply_delivery.p, canonical_delivery.p)
+
+    def test_old_reply_delivery_retirement_patches_reach_real_setup(self):
+        import peer_reply_delivery
+        import peer_bridge
+        manager = peer_reply_delivery.ReplyDelivery.__new__(peer_reply_delivery.ReplyDelivery)
+        for replace in (lambda: patch('peer_reply_delivery.RETIRED', 'Fictional retirement.'),
+                        lambda: patch.object(peer_reply_delivery, 'RETIRED', 'Fictional retirement.')):
+            with replace(), self.assertRaises(peer_bridge.PeerError) as raised:
+                manager.setup({}, 12345)
+            self.assertEqual((raised.exception.status, str(raised.exception)), (410, 'Fictional retirement.'))
 
     def test_receipt_group_reexports_identical_objects(self):
         import claude_mod
@@ -330,7 +348,7 @@ class CompatibilityTests(unittest.TestCase):
                                 ('peer_progress', 'record'), ('antigravity', 'metadata'),
                                 ('chat_directory', 'ChatDirectory'),
                                 ('peer_bridge', 'PeerBridge'), ('peer_inbox', 'PeerInbox'),
-                                ('peer_recovery', 'recover')]:
+                                ('peer_recovery', 'recover'), ('peer_reply_delivery', 'ReplyDelivery')]:
             with self.subTest(module=name):
                 result = subprocess.run([sys.executable, '-I', str(probe), str(root / 'src'), name, attribute],
                                         capture_output=True, text=True, timeout=30)
