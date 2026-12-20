@@ -96,7 +96,7 @@ The bridge is optional. Set it up once in each app; a Claude Code chat also need
 
 </details>
 
-### Stop watching. They’ll ask.
+### Stop babysitting your agents.
 
 - **Hear the cue.** With the optional hooks installed, when a Claude Code agent stops to ask permission, it is marked, counted and put in the bell, with the exact command it wants to run. A question an agent asks is shown too, and one worked out from its last words is labelled as probable. Codex's own permission prompts are not visible to Motet.
 - **Catch the wrong note.** A command that looks like a deploy, a push, a delete or a send is flagged as it happens. You choose the words it listens for.
