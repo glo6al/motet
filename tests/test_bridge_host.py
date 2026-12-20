@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -99,10 +100,27 @@ class BridgeHostTests(unittest.TestCase):
         self.store.worker_failed = False
         shared = peer_bridge.SharedBridge(self.host)
         self.assertIsNone(shared.peers)
+        before = list(self.store.db.iterdump())
+        changes = self.store.db.total_changes
+        self.assertFalse(self.store.db.in_transaction)
         with self.assertRaises(peer_bridge.PeerError) as raised:
             shared._preflight(self.codex_target())
         self.assertEqual(raised.exception.status, 503)
         self.assertEqual(str(raised.exception), 'The selected chat transport is unavailable.')
+        self.assertEqual(self.store.db.total_changes, changes)
+        self.assertEqual(list(self.store.db.iterdump()), before)
+        self.assertFalse(self.store.db.in_transaction)
+        acquired = []
+        def try_lock():
+            available = self.store.lock.acquire(blocking=False)
+            acquired.append(available)
+            if available:
+                self.store.lock.release()
+        worker = threading.Thread(target=try_lock, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(acquired, [True])
 
     def test_list_only_bridge_without_a_sibling_still_uses_the_directory(self):
         credential = peer_bridge.initialize_service(self.store.db, {'providers': ['codex', 'claude'], 'history_days': 'all'})

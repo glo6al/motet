@@ -109,6 +109,111 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertEqual(str(raised.exception), 'Invalid inbox identity.')
                 check.assert_called_once_with('f' * 64)
 
+    def test_receipt_group_reexports_identical_objects(self):
+        import claude_mod
+        from duplum import claude_receipts
+        for name in ('ModError', 'ReceiptError', 'EmptyReplyError', 'turn_id', 'reply_text'):
+            with self.subTest(name=name):
+                self.assertIs(getattr(claude_mod, name), getattr(claude_receipts, name))
+
+    def test_canonical_receipt_errors_reach_real_recovery(self):
+        import peer_recovery
+        from duplum import claude_receipts as receipts
+        request = '11111111-2222-4333-8444-555555555555'
+        for name, answer in [('ReceiptError', 'Missing marker'), ('EmptyReplyError', 'WATCH_REPLY ' + request)]:
+            seen = []
+            original = getattr(receipts, name)
+            class Observed(original):
+                def __init__(self, status, message):
+                    seen.append((status, message))
+                    super().__init__(status, message)
+            with self.subTest(error=name), patch.object(receipts, name, Observed):
+                self.assertFalse(peer_recovery.claude_answer(answer, request))
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(seen[0][0], 409)
+
+    def test_old_receipt_raise_patch_routes_remain_cut(self):
+        import claude_mod
+        from duplum import claude_receipts as receipts
+        request = '11111111-2222-4333-8444-555555555555'
+        class Replacement(Exception):
+            pass
+        for name, answer in [('ReceiptError', 'Missing marker'), ('EmptyReplyError', 'WATCH_REPLY ' + request)]:
+            original = getattr(receipts, name)
+            with self.subTest(error=name), patch.object(claude_mod, name, Replacement):
+                with self.assertRaises(original):
+                    claude_mod.reply_text(answer, request)
+
+    def test_old_receipt_error_replacement_splits_recovery_raise_and_catch(self):
+        import claude_mod
+        import peer_recovery
+        from duplum import claude_receipts as receipts
+        request = '11111111-2222-4333-8444-555555555555'
+        self.assertFalse(peer_recovery.claude_answer('Missing marker', request))
+        class Replacement(Exception):
+            pass
+        with patch.object(claude_mod, 'ReceiptError', Replacement):
+            with self.assertRaises(receipts.ReceiptError):
+                peer_recovery.claude_answer('Missing marker', request)
+
+    def bound_claude_receipt_fixture(self):
+        import test_claude_mod as fixtures
+        fixture = fixtures.ClaudeModTests('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.addCleanup(fixture.tearDown)
+        fixture.enroll()
+        fixture.request()
+        status, poll = fixture.poll()
+        self.assertEqual(status, 200, poll)
+        claim = poll['claim']
+        turn = fixtures.uid()
+        self.assertEqual(fixture.event(claim, 'started', turn_id=turn)[0], 200)
+        with fixture.store.lock:
+            entry = fixture.store.mods.active_entry(fixture.aid)
+        data = dict(generation=fixture.generation, native_id=fixture.sid, request_id=claim['request_id'],
+                    attempt_id=claim['attempt_id'], kind='answered', turn_id=turn)
+        return fixture, entry, data
+
+    def test_canonical_receipt_errors_reach_real_adapter_event(self):
+        import peer_bridge
+        from duplum import claude_receipts as receipts
+        fixture, entry, data = self.bound_claude_receipt_fixture()
+        seen = []
+        original = receipts.ReceiptError
+        class ObservedReceipt(original):
+            def __init__(self, status, message):
+                seen.append('receipt')
+                super().__init__(status, message)
+        with patch.object(receipts, 'ReceiptError', ObservedReceipt):
+            with self.assertRaises(ObservedReceipt), peer_bridge.transaction(fixture.store.db, fixture.store.lock):
+                fixture.store.mods.event(entry, dict(data, answer='Missing marker'))
+        self.assertEqual(seen, ['receipt'])
+        original_empty = receipts.EmptyReplyError
+        class ObservedEmpty(original_empty):
+            def __init__(self, status, message):
+                seen.append('empty')
+                super().__init__(status, message)
+        with patch.object(receipts, 'EmptyReplyError', ObservedEmpty), peer_bridge.transaction(fixture.store.db, fixture.store.lock):
+            result = fixture.store.mods.event(entry, dict(data, answer='WATCH_REPLY ' + data['request_id']))
+        self.assertEqual(seen, ['receipt', 'empty'])
+        self.assertEqual(result['state'], 'unknown')
+
+    def test_old_receipt_error_replacement_splits_adapter_raise_and_catch(self):
+        import claude_mod
+        import peer_bridge
+        from duplum import claude_receipts as receipts
+        fixture, entry, data = self.bound_claude_receipt_fixture()
+        answer = dict(data, answer='WATCH_REPLY ' + data['request_id'])
+        class Replacement(Exception):
+            pass
+        with patch.object(claude_mod, 'ReceiptError', Replacement):
+            with self.assertRaises(receipts.EmptyReplyError), peer_bridge.transaction(fixture.store.db, fixture.store.lock):
+                fixture.store.mods.event(entry, answer)
+        with peer_bridge.transaction(fixture.store.db, fixture.store.lock):
+            result = fixture.store.mods.event(entry, answer)
+        self.assertEqual(result['state'], 'unknown')
+
     def test_readiness_pair_reexports_identical_functions(self):
         import claude_mod
         from duplum import readiness
