@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 — 2026-12-20
 
-- **Motet file reading** is renewed from 2026-12-20 to 2027-01-19 (exclusive). To upgrade, change only the policy file's `evidenceId` to `haiku-pdf-png-2026-12-20`, keep `usdLimit`, `scopeId` and `scopeRevision` exactly as they are, and restart Motet. Existing budgets and charges carry forward unchanged.
+- **Motet file reading is renewed** from 2026-12-20 to 2027-01-19 (exclusive). Version 0.6.4 stops reading files at 2026-12-24 00:00 UTC, when its own window ends.
+  - To upgrade, change only the policy file's `evidenceId` to `haiku-pdf-png-2026-12-20`, keep `usdLimit`, `scopeId` and `scopeRevision` exactly as they are, and restart Motet. Existing budgets and charges carry forward unchanged.
+  - Until that line is changed, this version does not read files. Everything else in Motet works as before.
+  - The renewal re-read the published prices and limits for the one model file reading uses. No price changed.
+- **Older file questions can be looked up and settled after a second renewal.** A question prepared in one window, on a budget first set up in the window before that, could not be looked up once a second renewal was installed, and one that had already been sent could not be settled, so the amount reserved for it stayed held. Both now work when the budget's terms are unchanged. A question that was prepared but not sent under an earlier window must still be prepared again. A question from a window this version does not list, or on a budget whose prices differ, is still refused.
+- **The Motet box no longer shows the text it sent to an agent.** Under your message you still see who it went to, the delivery status and any delivery note, and then the reply. The text itself is in the agent's own conversation, which opens when you click the agent's name in that status line, and in the desk's Actions list. Stop and steer status lines remain, and a steer still shows its instruction, as before.
+- **A new README**, rewritten around what Motet does, what it can and cannot do with each app, and how to start. Its notation pictures use outlines from the Bravura font under the SIL Open Font License; the credit is in `THIRD_PARTY_NOTICES.md`.
+- **Duplum.** The code that carries messages between agents is moving, step by step, into its own project in this repository, in the `duplum/` folder. Duplum imports nothing from Motet. What it needs from Motet it gets through a declared list of members and calls, which tests check. Messaging behaves as it did. Earlier module paths under `src/` keep working. Duplum cannot be used without Motet yet. Motet now needs the `duplum/` folder beside `src/`; a clone, a pull or the ZIP download brings it.
+- **Known limits.**
+  - The sent text still appears in the desk's Actions list and in the attachments view, and is kept in recorded history.
+  - These changes have not been checked on a real Windows or Linux PC.
 
 ## 0.6.4 — 2026-12-18
 
