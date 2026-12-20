@@ -392,7 +392,7 @@ class MessagingStore:
             self._reconcile_fulfillments()
             self.db.commit()
             self.peers = peer_bridge.PeerBridge(self.bridge_host)
-            self.shared = peer_bridge.SharedBridge(self.bridge_host)
+            self.shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers)
             import antigravity_messages
             self.antigravity = antigravity_messages.Messages(self, os.path.dirname(self.state_dir))
             import peer_reply_delivery

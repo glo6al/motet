@@ -790,9 +790,10 @@ def shared_envelope(transport_id, declared_sender, text, runtime, transport=None
 
 
 class SharedBridge:
-    def __init__(self, store, directory=None):
+    def __init__(self, store, directory=None, *, peers=None):
         from duplum.peer_inbox import PeerInbox
         self.store, self.directory = store, directory
+        self.peers = peers  # Codex callers must supply the sibling bridge; list-only callers need not.
         self.inbox = PeerInbox(store)
         self.directory_factory = None
         self.directory_thread = None
@@ -1137,7 +1138,9 @@ class SharedBridge:
                         mod_capacity_generation=entry['generation'], mod_peer_envelope_limit=entry['peer_envelope_limit'])
         endpoint = {'runtime': target['provider'], 'session': target['native_id'],
                     'project': target['project'], 'identity': target['identity']}
-        return self.store.peers._preflight(endpoint)
+        if self.peers is None:
+            raise PeerError(503, 'The selected chat transport is unavailable.')
+        return self.peers._preflight(endpoint)
 
     def _hash(self, agent_id, identity_revision, text, declared_sender):
         row = self.store.db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()

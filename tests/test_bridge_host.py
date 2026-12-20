@@ -6,13 +6,13 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
 import peer_admin
 import peer_bridge
-from duplum.host import HOST_MEMBERS, HOST_CALLS
+from duplum.host import HOST_MEMBERS, HOST_CALLS, SERVICE_MEMBERS
 
 
 class BridgeHostTests(unittest.TestCase):
@@ -36,6 +36,9 @@ class BridgeHostTests(unittest.TestCase):
         self.assertIs(self.host.lock, self.store.lock)
         self.assertIs(self.store.peers.store, self.host)
         self.assertIs(self.store.shared.store, self.host)
+        self.assertIs(self.store.shared.peers, self.store.peers)
+        with self.assertRaises(AttributeError):
+            self.host.peers
         self.assertIs(self.store.shared.inbox.store, self.host)
 
     def test_assignment_is_refused_even_for_an_allowed_name(self):
@@ -68,9 +71,48 @@ class BridgeHostTests(unittest.TestCase):
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
 
-    def test_complete_contract_has_exactly_nineteen_names(self):
-        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 19)
+    def test_complete_contract_has_exactly_eighteen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 18)
+        self.assertNotIn('peers', HOST_MEMBERS)
+        self.assertNotIn('peers', SERVICE_MEMBERS)
         self.assertEqual(HOST_CALLS, {'owner_controls', 'held_acceptance', 'release_eligible'})
+
+    def codex_target(self):
+        return dict(provider='codex', native_id='11111111-1111-4111-8111-111111111111',
+                    project='fictional-project', identity={'fictional': True})
+
+    def test_supplied_sibling_is_called_by_real_codex_preflight(self):
+        self.store.available = self.store.codex_available = True
+        self.store.worker_failed = False
+        sibling = self.store.peers
+        shared = peer_bridge.SharedBridge(self.host, peers=sibling)
+        target = self.codex_target()
+        result = {'runtime': 'codex', 'fictional': 'transport'}
+        with patch.object(sibling, '_preflight', return_value=result) as preflight:
+            self.assertIs(shared._preflight(target), result)
+        self.assertIs(shared.peers, sibling)
+        preflight.assert_called_once_with(dict(runtime='codex', session=target['native_id'],
+                                               project=target['project'], identity=target['identity']))
+
+    def test_missing_sibling_codex_preflight_has_the_defined_refusal(self):
+        self.store.available = self.store.codex_available = True
+        self.store.worker_failed = False
+        shared = peer_bridge.SharedBridge(self.host)
+        self.assertIsNone(shared.peers)
+        with self.assertRaises(peer_bridge.PeerError) as raised:
+            shared._preflight(self.codex_target())
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(str(raised.exception), 'The selected chat transport is unavailable.')
+
+    def test_list_only_bridge_without_a_sibling_still_uses_the_directory(self):
+        credential = peer_bridge.initialize_service(self.store.db, {'providers': ['codex', 'claude'], 'history_days': 'all'})
+        directory = Mock(spec=['list_agents'])
+        listing = {'agents': [], 'next_cursor': None}
+        directory.list_agents.return_value = listing
+        shared = peer_bridge.SharedBridge(self.host, directory)
+        self.assertIsNone(shared.peers)
+        self.assertIs(shared.rpc(credential['credential_id'], {'method': 'list_agents', 'params': {}}), listing)
+        directory.list_agents.assert_called_once_with()
 
     def test_controls_keep_reserved_rows_and_decoding_without_a_commit(self):
         rows = [('ordinary', {'action': 'steer', 'text': 'fictional first'}),
