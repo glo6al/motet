@@ -1,6 +1,6 @@
 # Changelog
 
-### Unreleased
+## Unreleased
 
 - **Motet file reading** is renewed from 2026-12-20 to 2027-01-19 (exclusive). To upgrade, change only the policy file's `evidenceId` to `haiku-pdf-png-2026-12-20`, keep `usdLimit`, `scopeId` and `scopeRevision` exactly as they are, and restart Motet. Existing budgets and charges carry forward unchanged.
 

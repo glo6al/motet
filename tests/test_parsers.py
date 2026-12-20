@@ -38,9 +38,11 @@ def test_release_version():
           result.returncode == 0 and result.stdout == 'Motet ' + version + '\n' and not result.stderr)
     changelog = (root / 'CHANGELOG.md').read_text(encoding='utf-8')
     headings = [line for line in changelog.splitlines() if line.startswith('## ')]
-    # One entry may wait above the release, for the next version only; it gets its date when the page moves to it.
+    # One entry may wait above the release, with its version assigned later or already set to the next version.
     upcoming = re.fullmatch(r'## (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*) — Unreleased', headings[0]) if headings else None
-    if upcoming:
+    if headings and headings[0] == '## Unreleased':
+        headings = headings[1:]
+    elif upcoming:
         check('an unreleased changelog entry is for a later version than the page',
               tuple(map(int, upcoming.groups())) > tuple(map(int, version.split('.'))))
         headings = headings[1:]

@@ -387,6 +387,88 @@ class QualifiedLedgerTests(unittest.TestCase):
         self.assertEqual((config['limit'], halted), (3_330_000_000, False))
         self.assertEqual(self.l.claim(self.f.selection, extra['id'])[0]['state'], 'claimed')
 
+    def november_24_request_on_first_budget(self, state):
+        self.register_old()
+        budget = self.stored()
+        d = self.f.draft(); self.f.upload(d); self.f.admit(d)
+        facts = None
+        with mock.patch.multiple(p, **self.NOVEMBER_24):
+            self.store.clock = lambda: p.VALID_FROM + 1
+            profile = p.input_profile()
+            self.l.register_scope(self.scope, profile, p.document_pricing())
+            self.assertEqual(self.stored(), budget, 'first carry must not rewrite the budget')
+            request = self.l.prepare(self.f.selection, profile, self.scope.id, self.f.key(), 'Read the fictional file.')
+            if state == 'completed':
+                self.answer(request, profile)
+            elif state == 'consumed':
+                view, permit, prepared = self.l.claim(self.f.selection, request['id'])
+                self.assertTrue(self.l.consume(permit, self.f.selection, request['id'],
+                                               prepared.body_digest, view['profileDigest']))
+                raw = wire(response('Fictional answer.', citations=False))
+                candidate = documents.validate_response(profile, prepared, raw)
+                facts = ledger.ResultFacts(request['id'], view['claimNonce'], prepared.body_digest,
+                    view['profileDigest'], 'accepted', hashlib.sha256(raw).hexdigest(), candidate.message_id,
+                    documents.MODEL, p.BILLING_REVISION, candidate.usage_facts)
+            before = self.l.status(self.f.selection, request['id'])
+            self.assertEqual(before['chargedUnits'], {'prepared': 0, 'consumed': 1_110_000_000,
+                                                     'completed': 100 * 100 + 80 * 500}[state])
+            self.assertEqual(before['settled'], state == 'completed')
+        self.store.clock = lambda: p.VALID_FROM + 1
+        receipts = [tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')]
+        self.l.register_scope(self.scope, self.profile, self.price)
+        self.assertEqual(self.stored(), budget, 'second carry must not rewrite the budget')
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')],
+                         receipts, 'carry must not change recorded charges or reservations')
+        return request, facts, budget, receipts
+
+    def test_first_budget_november_24_prepared_request_status_survives_renewal(self):
+        request, _, budget, receipts = self.november_24_request_on_first_budget('prepared')
+        view = self.l.status(self.f.selection, request['id'])
+        self.assertEqual((view['state'], view['chargedUnits'], view['settled']), ('prepared', 0, False))
+        self.assertEqual(self.stored(), budget)
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')], receipts)
+
+    def test_first_budget_november_24_consumed_request_settles_after_renewal(self):
+        request, facts, budget, receipts = self.november_24_request_on_first_budget('consumed')
+        held = self.l.status(self.f.selection, request['id'])
+        self.assertEqual((held['state'], held['chargedUnits'], held['settled']), ('claimed', 1_110_000_000, False))
+        self.assertEqual(self.stored(), budget)
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')], receipts)
+        result = self.l.record_result(self.f.selection, facts)
+        self.assertEqual((result['settled'], result['chargedUnits']), (True, 100 * 100 + 80 * 500))
+        self.assertEqual(self.stored(), budget)
+        settled = [tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')]
+        self.assertNotEqual(settled, receipts, 'the held reservation must actually settle')
+        self.assertEqual(self.l.status(self.f.selection, request['id'])['chargedUnits'], result['chargedUnits'])
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')], settled)
+        self.assertEqual(self.stored(), budget)
+
+    def test_first_budget_november_24_completed_request_status_survives_renewal(self):
+        request, _, budget, receipts = self.november_24_request_on_first_budget('completed')
+        view = self.l.status(self.f.selection, request['id'])
+        self.assertEqual((view['settled'], view['chargedUnits']), (True, 100 * 100 + 80 * 500))
+        self.assertEqual(self.stored(), budget)
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')], receipts)
+
+    def test_unknown_request_qualification_is_refused_after_chain_carry_forward(self):
+        _, _, budget, receipts = self.november_24_request_on_first_budget('prepared')
+        unknown = p._profile_for('haiku-pdf-png-2026-11-08', 'haiku-tiered-2026-11-08')
+        with self.assertRaises(AttachmentError) as raised:
+            self.l._scope(self.scope.id, unknown)
+        self.assertEqual(raised.exception.code, 'document_budget_conflict')
+        self.assertEqual(self.stored(), budget)
+        self.assertEqual([tuple(row) for row in self.store.db.execute('SELECT id,receipt FROM officer_document_requests')], receipts)
+
+    def test_listed_request_profile_does_not_excuse_a_budget_with_different_prices(self):
+        self.register_old(HIGH=(500, 2500, 50, 625, 999))
+        budget = self.stored()
+        with mock.patch.multiple(p, **self.NOVEMBER_24):
+            profile = p.input_profile()
+        with self.assertRaises(AttachmentError) as raised:
+            self.l._scope(self.scope.id, profile)
+        self.assertEqual(raised.exception.code, 'document_budget_conflict')
+        self.assertEqual(self.stored(), budget)
+
     def test_a_carried_budget_with_another_scope_or_limit_is_still_refused(self):
         """(b) Only the same budget carries forward: another scope id (rotation), revision or limit is refused."""
         self.register_old()

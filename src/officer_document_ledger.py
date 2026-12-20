@@ -284,6 +284,15 @@ class OfficerDocumentLedger:
                 and (stored['scope'], stored['limit'], stored['ceiling'])
                 == (configuration['scope'], configuration['limit'], configuration['ceiling']))
 
+    def _carried_profiles(self, config):
+        """Exact request profiles sharing this budget's unchanged qualified terms."""
+        carried = self._carried(config)
+        if carried is None:
+            return ()
+        from officer_document_policy import predecessor_terms
+        return (carried[0],) + tuple(json.loads(canonical(asdict(profile)))
+                                    for profile, _ in predecessor_terms())
+
     def _scope(self, scope_id, profile=None, *, authority=False):
         row = self.store.db.execute('SELECT * FROM officer_document_scopes WHERE id=?',(scope_id,)).fetchone()
         if row is None: reject('document_budget_missing')
@@ -295,7 +304,7 @@ class OfficerDocumentLedger:
             reject('document_record_invalid')
         if profile is not None:
             wanted = json.loads(canonical(asdict(profile)))
-            if config['profile'] != wanted and (self._carried(config) or (None,))[0] != wanted:
+            if config['profile'] != wanted and wanted not in self._carried_profiles(config):
                 reject('document_budget_conflict')
         if authority and config['pricing'].get('qualification_id') is not None:
             from officer_document_policy import current
