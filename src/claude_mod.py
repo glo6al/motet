@@ -21,6 +21,7 @@ import time
 import uuid
 from attachments_owner_guards import OwnerGuardError
 from duplum.readiness import readiness_reason, readiness_refusal
+from duplum.claude_receipts import EmptyReplyError, ModError, ReceiptError, reply_text, turn_id
 
 LEASE, PAIR_TTL, TTL, RETENTION = 12, 300, 900, 86400
 RESERVATION_TTL = 86400           # how long a reservation's answer can be asked for again
@@ -34,22 +35,6 @@ MAX_ENROLLMENTS = 256
 
 
 
-class ModError(Exception):
-    def __init__(self, status, message, code='invalid_request'):
-        self.status = status
-        self.code = code
-        super().__init__(message)
-
-
-class ReceiptError(ModError):
-    def __init__(self, status, message):
-        super().__init__(status, message, 'receipt_rejected')
-
-
-class EmptyReplyError(ReceiptError):
-    pass
-
-
 def ident(value):
     try:
         return isinstance(value, str) and str(uuid.UUID(value)) == value
@@ -59,25 +44,6 @@ def ident(value):
 
 def digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
-
-
-def turn_id(value):
-    return (isinstance(value, str) and 1 <= len(value) <= 128
-            and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
-
-
-def reply_text(answer, request_id):
-    if (not isinstance(answer, str) or len(answer) > 16000 or '\x00' in answer
-            or any(0xD800 <= ord(c) <= 0xDFFF for c in answer)):
-        raise ReceiptError(400, 'Invalid Claude reply.')
-    lines = answer.splitlines()
-    marker = 'WATCH_REPLY ' + request_id
-    if [line for line in lines if 'WATCH_REPLY' in line] != [marker]:
-        raise ReceiptError(409, 'Claude reply has missing or ambiguous correlation markers.')
-    reply = '\n'.join(line for line in lines if line != marker).strip()
-    if not reply:
-        raise EmptyReplyError(409, 'Claude reply has no answer body.')
-    return reply
 
 
 def schema(data, required):
