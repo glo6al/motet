@@ -66,6 +66,7 @@ def child(arguments):
         raise AssertionError('The retry did not reach its requested process-stop boundary')
 
 
+@unittest.skipIf(os.name == 'nt', 'The fictional Codex queue fixture uses POSIX native identity')
 class RetryProcessStopTests(unittest.TestCase):
     def exercise(self, installed, point, *, new_boot=False):
         f = routing.FollowupRetryTests(methodName='runTest')
