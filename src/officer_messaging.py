@@ -5,6 +5,7 @@ by a matching completed turn can produce an answer. Uncertain sends are never re
 """
 import _duplum_path
 from duplum.host import HOST_MEMBERS
+from duplum import owner_admission
 
 import copy
 import errno
@@ -1186,37 +1187,43 @@ class MessagingStore:
             row = (dict(request_id=request_id, agent=agent, name=name, question=question, state='failed',
                         reply='', error=failure['reason'], created=now, launched=False, author=author)
                    if failure is not None else None)
-            if guard is None:
-                self._check_owner_slots(len(rows), len(active), sum(r['created'] > now - 60 for r in rows))
+            if guard is not None:
                 row = row or self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
-                self._save(row, **({'admission': admission} if admission is not None else {}))
             else:
-                row = row or self._queue_row(agent, agents, request_id, question, name, now, active, author, transport, directory_revision)
-                try:
-                    with ExitStack() as held:
-                        with guard.admission(int(now * 1000)) as (counts, proof):
+                row = row or {'request_id': request_id}
+            try:
+                with ExitStack() as held:
+                    with self.reservation.owner_slots(now) as (counts, proof):
+                        if guard is not None:
                             self._reject_attachment_reservation(request_id)
-                            if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
-                                raise MessagingError(409, 'That identifier is reserved for a different operation.')
-                            self._check_owner_slots(*counts)
-                            if admission is not None:
-                                held.enter_context(admission())
-                            self._save(row, commit=False, ordinary_proof=proof)
-                except OwnerCapacityUnavailable:
-                    raise MessageNotSubmitted(503, f'Motet could not check the message queue for {name}, so nothing was sent.') from None
-                except OwnerGuardError:
-                    raise MessagingError(503, 'Owner attachment capacity is unavailable.') from None
-                self._history_outcome(row)
+                        before_write = []
+                        if guard is None and failure is None:
+                            before_write.append(lambda: row.update(self._queue_row(
+                                agent, agents, request_id, question, name, now, active, author, transport, directory_revision)))
+                        if admission is not None:
+                            before_write.append(lambda: held.enter_context(admission()))
+                        owner_admission.admit(self.db, row, counts, check_slots=self._check_owner_slots,
+                                              write=lambda value: self._save(value, commit=False, ordinary_proof=proof),
+                                              before_write=before_write, guarded=guard is not None)
+            except owner_admission.OwnerAdmissionError as error:
+                raise MessagingError(error.status, str(error)) from None
+            except OwnerCapacityUnavailable:
+                if guard is None:
+                    raise
+                raise MessageNotSubmitted(503, f'Motet could not check the message queue for {name}, so nothing was sent.') from None
+            except OwnerGuardError:
+                if guard is None:
+                    raise
+                raise MessagingError(503, 'Owner attachment capacity is unavailable.') from None
+            self._history_outcome(row)
             return self._public_request(row)
 
     @staticmethod
     def _check_owner_slots(history, pending, recent):
-        if pending >= MAX_PENDING:
-            raise MessagingError(429, 'Too many unresolved message deliveries are being tracked. Older messages may still run; no new message was sent.')
-        if history >= MAX_RECORDS:
-            raise MessagingError(429, 'Message history is at its storage limit. No new message was sent.')
-        if recent >= 10:
-            raise MessagingError(429, 'Too many messages were submitted in the last minute. No new message was sent.')
+        try:
+            owner_admission.check_slots(history, pending, recent, max_pending=MAX_PENDING, max_records=MAX_RECORDS)
+        except owner_admission.OwnerAdmissionError as error:
+            raise MessagingError(error.status, str(error)) from None
 
     def _queue_row(self, agent, agents, request_id, question, name, now, active, author, transport=None, directory_revision=None):
         # ``author`` is stored with the row: who wrote the words (owner or motet). Version 3 says so in the envelope.
