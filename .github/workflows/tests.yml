@@ -36,11 +36,6 @@ jobs:
         shell: bash
         run: |
           python tests/test_bridge_host.py
-          python tests/test_bridge_reservation.py
-          python tests/test_owner_admission_fence.py
-          python tests/test_owner_admission_routes.py
-          python tests/test_owner_retry_process_stop.py
-          python tests/test_peer_attachment_turn_order.py
           python tests/test_bridge_host_contract.py
           python tests/test_route_classes.py
       # Run every applicable check after a failure; failed checks keep the job red.
@@ -516,6 +511,16 @@ jobs:
       - name: Report attachment test runtime
         if: ${{ !cancelled() }}
         run: python -c "import sqlite3, sys; print('Attachment tests use Python', sys.version.split()[0], 'SQLite', sqlite3.sqlite_version)"
+      - name: Check bridge owner reservations and admission
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tests/test_bridge_reservation.py
+          python tests/test_owner_admission_fence.py
+          python tests/test_owner_admission_routes.py
+          python tests/test_owner_retry_process_stop.py
+          python tests/test_peer_attachment_turn_order.py
       - run: python tests/test_officer_documents.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_document_ledger.py
