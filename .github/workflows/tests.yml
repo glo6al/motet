@@ -39,6 +39,8 @@ jobs:
           python tests/test_bridge_reservation.py
           python tests/test_owner_admission_fence.py
           python tests/test_owner_admission_routes.py
+          python tests/test_owner_retry_process_stop.py
+          python tests/test_peer_attachment_turn_order.py
           python tests/test_bridge_host_contract.py
           python tests/test_route_classes.py
       # Run every applicable check after a failure; failed checks keep the job red.

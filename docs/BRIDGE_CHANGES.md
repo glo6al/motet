@@ -12,6 +12,27 @@ Kinds: `root cause` removes the cause. `mitigation` makes the symptom easier to 
 
 See also `docs/bridge/RECOVERY.md` and `docs/PEER_BRIDGE.md`.
 
+## Planned retry protocol for separate stores (2e)
+
+This protocol is not built yet. It belongs to the storage step, when Motet and
+the bridge no longer share one transaction.
+
+Before retrying, Motet will mark the source message in its own store as
+"retrying, by ID N". It will then call owner admission for N and mark the source
+"retried" only after confirming the bridge's record. Admission must be
+idempotent by ID: the same ID, recipient and message return the saved request;
+reusing the ID with a different recipient or message text is refused.
+
+At start-up, before accepting another admission, Motet will settle every
+"retrying" source from the bridge. A confirmed request N means the source is
+retried. Proven absence while the bridge still retains requests for that period
+can return the source to unsent. A store that cannot be read is not proof of
+absence: the outcome stays unsettled until it can be checked.
+
+The check must also distinguish a request that never existed from one pruned
+after retention. Absence after retention never permits a resend. An uncertain
+outcome must not create a second message or consume an unused retry.
+
 ## Open causes
 
 - **Codex log format.** Codex owns the format. Records over 32 MiB and malformed records still withhold the reply, by design. Malformed native metadata can leave discovery incomplete. `docs/PEER_BRIDGE.md` ("Directory scope and availability") gives the workarounds: narrow `--history` or exclude the provider with `--providers`. A malformed Codex title index needs repair or regeneration through native Codex tooling; narrowing history does not repair it.
