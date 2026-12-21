@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.6 — 2026-12-21
+
+- **Duplum: three more steps.** The code that carries messages between agents continues to move into its own project in the `duplum/` folder. Ordinary sends keep the same refusal wording, limits and order of checks. Earlier module imports under `src/` still work. Duplum still cannot be used without Motet.
+  - **Your steering instructions stay in Motet.** To keep an agent's reply apart from a turn you steered, the bridge needs to know which turn that was. It used to be handed the whole steering record, instruction text included. Motet now removes the instruction text before handing the records over, and the bridge reads only the chat and the turn of each steering action.
+  - **Your ordinary messages are admitted by an owner-only entry in Duplum,** `duplum.owner_admission.admit`, which Motet calls inside its own reservation. This covers a message you send from an agent's send box and one Motet sends for you. They keep their own record, as before, and do not appear in the list of requests that agents can read. Messages with files and chats that Motet runs itself keep their separate paths.
+  - **One declared service for collision checks.** The bridge asks Motet whether a request is reserved through one service, `reservation`, instead of two internal members.
+  - **Moved into Duplum:** the check of Claude reply receipts, the offline recovery tool, and what remains of the retired automatic reply notices.
+  - The declared list of what Duplum needs from Motet went from 19 names to 17.
+- **For anyone calling these modules from Python.**
+  - `SharedBridge` is given its sibling bridge when it is built (keyword `peers=`). Built without one, a Codex send is refused with "The selected chat transport is unavailable." `BridgeHost` no longer exposes `peers`.
+  - `ModError`, `ReceiptError` and `EmptyReplyError` now report that they live in `duplum.claude_receipts`. `peer_recovery.claude_mod` is gone: import `claude_mod` directly if you need it, and replace recovery's receipt checks in `duplum.claude_receipts`.
+  - `ReplyDelivery.prepare` and `ready` now always raise `PeerError` with status 410 and the message "Automatic reply notices have been removed. Retrieve saved replies with get_reply."
+  - `BridgeHost.owner_controls` is replaced by `steered_turns`.
+  - If you supply your own admission context to a send, and the write or commit fails on the path without the attachment guard, the rollback now happens before that context exits. On the guarded path it always did.
+- **Known limits.**
+  - "Try again" does not carry across a restart of Motet. After a restart the retry reports "That message is no longer available to retry. Nothing was sent."; Motet may phrase this differently. Your saved conversation normally keeps the text, and you can send it again.
+  - While Motet is still finding chats after a restart, it may refuse a send by name. If it could not identify the recipient, "try again" has no saved message to send: ask again once the chats are found. A chat Motet has already identified exactly can still be reached during that time.
+  - The handshake that will keep "try again" safe when the bridge has its own storage is described in `docs/BRIDGE_CHANGES.md` and is not built yet.
+  - These changes have not been checked on a real Windows or Linux PC.
+
 ## 0.6.5 — 2026-12-20
 
 - **Motet file reading is renewed** from 2026-12-20 to 2027-01-19 (exclusive). Version 0.6.4 stops reading files at 2026-12-24 00:00 UTC, when its own window ends.
