@@ -56,7 +56,7 @@ class BridgeHostTests(unittest.TestCase):
             self.assertIs(getattr(self.host, name), False)
             setattr(self.store, name, True)
             self.assertIs(getattr(self.host, name), True)
-        for name in ('codex_app_running', '_peer_progress_clock', '_peer_payload'):
+        for name in ('codex_app_running', '_peer_progress_clock'):
             callback = lambda *args: 'fictional'
             with self.subTest(name=name), patch.object(self.store, name, callback, create=True):
                 self.assertIs(getattr(self.host, name), callback)
@@ -75,11 +75,14 @@ class BridgeHostTests(unittest.TestCase):
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
 
-    def test_complete_contract_has_exactly_eighteen_names(self):
-        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 18)
+    def test_complete_contract_has_exactly_seventeen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 17)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
         self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
+        self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
+        for name in ('_attachment_reserved', '_peer_payload'):
+            self.assertFalse(hasattr(self.host, name))
 
     def codex_target(self):
         return dict(provider='codex', native_id='11111111-1111-4111-8111-111111111111',

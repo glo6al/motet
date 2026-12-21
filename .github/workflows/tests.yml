@@ -36,6 +36,7 @@ jobs:
         shell: bash
         run: |
           python tests/test_bridge_host.py
+          python tests/test_bridge_reservation.py
           python tests/test_bridge_host_contract.py
           python tests/test_route_classes.py
       # Run every applicable check after a failure; failed checks keep the job red.

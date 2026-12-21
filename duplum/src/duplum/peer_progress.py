@@ -353,7 +353,7 @@ def _store_observation(store, row, observation=None):
         db = store.db
         outer = db.in_transaction
         try:
-            if store._attachment_reserved(row['request_id']):
+            if store.reservation.reserved(row['request_id']):
                 return False
         except Exception:
             if outer and not db.in_transaction:

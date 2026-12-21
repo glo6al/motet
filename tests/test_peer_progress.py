@@ -136,8 +136,8 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(lifecycle.capacity_error(self.db, row['agent'], CREATED + offset, 900), before)
                 self.assertEqual(self.evidence(row), dict(original, evidence=dict(original['evidence'], progress=after)))
         broker = bridge.SharedBridge.__new__(bridge.SharedBridge)
-        broker.store = SimpleNamespace(db=self.db, _peer_payload=lambda tid: ('clear', self.db.execute(
-            'SELECT data FROM requests WHERE id=?', (tid,)).fetchone()))
+        broker.store = SimpleNamespace(db=self.db, reservation=SimpleNamespace(payload=lambda tid: ('clear', self.db.execute(
+            'SELECT data FROM requests WHERE id=?', (tid,)).fetchone())))
         with patch.object(bridge.time, 'time', return_value=CREATED + 24 * 3600 + 1):
             projection = broker.result(client_id)
         self.assertEqual((projection['state'], projection['text_preview'], projection['reply']), ('expired', '', ''))

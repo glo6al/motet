@@ -77,7 +77,7 @@ class LifecycleTests(unittest.TestCase):
         retired = life.retire(self.db, self.tid, life.RETIRE_REASON, expected_agent='x:'+native)
         self.assertEqual(retired['execution'], 'retired')
         bridge = peer_bridge.PeerBridge.__new__(peer_bridge.PeerBridge)
-        bridge.store = SimpleNamespace(db=self.db, _peer_payload=lambda transport_id: ('clear', None))
+        bridge.store = SimpleNamespace(db=self.db, reservation=SimpleNamespace(payload=lambda transport_id: ('clear', None)))
         result = bridge.result(sender, client_id)
         self.assertEqual(result['state'], 'unknown'); self.assertEqual(result['reply'], '')
         self.assertIn('retired by the owner', result['error'])

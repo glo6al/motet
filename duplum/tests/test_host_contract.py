@@ -205,6 +205,8 @@ class HostContractTests(unittest.TestCase):
     def test_each_forbidden_dependency_is_detected(self):
         samples = {
             'removed controls call': 'store.owner_controls()',
+            'removed reserved call': 'store._attachment_reserved("fictional")',
+            'removed payload call': 'store._peer_payload("fictional")',
             'member': 'store.owner_key',
             'service': 'self.store.mods.maintain()',
             'write': 'store.available = True',

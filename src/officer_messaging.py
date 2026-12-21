@@ -291,6 +291,47 @@ class _SteeredTurns:
                 yield control.get('agent'), control.get('expected_turn_id')
 
 
+class _Reservation:
+    """The live owner namespace checks and owner-capacity reservation."""
+    __slots__ = ('__store',)
+
+    def __init__(self, store):
+        self.__store = store
+
+    def reserved(self, request_id):
+        return self.__store._attachment_reserved(request_id)
+
+    def payload(self, request_id):
+        return self.__store._peer_payload(request_id)
+
+    @contextmanager
+    def owner_slots(self, now_ms):
+        """Reserve the guarded combined counts and writer, or today's plain guarantee.
+
+        The plain caller has already pruned its rows. Its count and write use
+        the store lock and lifetime lock: one process, store and connection,
+        without starting a writer before the count or promising atomic capacity
+        against another connection. The reservation owns commit and rollback.
+        """
+        store = self.__store
+        with store.lock:
+            guard = store._attachment_guard
+            if guard is not None:
+                with guard.admission(now_ms) as reservation:
+                    yield reservation
+                return
+            rows = [row for row in store._rows() if row.get('origin') != 'peer']
+            now = now_ms / 1000
+            counts = (len(rows), sum(row['state'] in ACTIVE for row in rows),
+                      sum(row['created'] > now - 60 for row in rows))
+            try:
+                yield counts, None
+                store.db.commit()
+            except BaseException:
+                store.db.rollback()
+                raise
+
+
 class BridgeHost:
     """Read the agreed host members live; a dependency boundary, not isolation."""
     __slots__ = ('__store',)
@@ -319,6 +360,10 @@ class BridgeHost:
 
 
 class MessagingStore:
+    @property
+    def reservation(self):
+        return _Reservation(self)
+
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
         self.bridge_host = BridgeHost(self)

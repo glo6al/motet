@@ -392,7 +392,7 @@ class PeerBridge:
         item = self.store.db.execute('SELECT target,transport_id,created FROM peer_requests WHERE sender=? AND client_id=?', (sender_id, client_id)).fetchone()
         if not item:
             raise PeerError(404, 'Peer request not found.')
-        payload_state, raw = self.store._peer_payload(item[1])
+        payload_state, raw = self.store.reservation.payload(item[1])
         try:
             if payload_state != 'clear':
                 raise ValueError()
@@ -1282,7 +1282,7 @@ class SharedBridge:
         try:
             item = self.store.db.execute('''SELECT client_id,target_snapshot,created FROM shared_bridge_requests
                                              WHERE transport_id=? AND target=?''', (transport_id, target)).fetchone()
-            classification, raw = self.store._peer_payload(transport_id)
+            classification, raw = self.store.reservation.payload(transport_id)
             if item and valid_request_id(item[0]) and classification == 'clear':
                 admission = peer_lifecycle.exact_admission(self.store.db, transport_id)
                 if admission and admission[0] == target and admission[1] == item[2] and admission[3] == 2:
@@ -1307,7 +1307,7 @@ class SharedBridge:
             raise PeerError(404, 'Shared request not found.')
         now = time.time()
         expired = now - item[3] > RETENTION
-        payload_state, raw = self.store._peer_payload(item[2])
+        payload_state, raw = self.store.reservation.payload(item[2])
         # Target selection is immutable ledger metadata, independent of the
         # transport payload. A bad payload must not invalidate a whole inbox page.
         progress_row = None
