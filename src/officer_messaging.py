@@ -308,7 +308,8 @@ class BridgeHost:
 
     def steered_turns(self):
         controls = [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]
-        return _SteeredTurns(controls)
+        return _SteeredTurns([{key: control.get(key) for key in ('action', 'agent', 'expected_turn_id')}
+                              if isinstance(control, dict) else control for control in controls])
 
     def held_acceptance(self, request_id):
         return peer_admin.held_acceptance(self.__store, request_id)

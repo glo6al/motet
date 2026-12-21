@@ -1,5 +1,7 @@
 """The bridge reads only the agreed live host members."""
+import copy
 import json
+import pickle
 import os
 from pathlib import Path
 import sys
@@ -250,6 +252,59 @@ class BridgeHostTests(unittest.TestCase):
             self.assertEqual(list(projection), pairs)
         self.assertNotIn(instruction, json.dumps(pairs))
         self.assertTrue(all(isinstance(pair, tuple) and len(pair) == 2 for pair in pairs))
+
+    def test_projection_has_no_instruction_text_through_slots_copy_pickle_or_repr(self):
+        instructions = ('Fictional private steering instruction.', 'Fictional private stop instruction.')
+        self.put_controls(dict(action='steer', agent='fictional-agent', expected_turn_id='bound-turn',
+                               text=instructions[0], extra={'nested': instructions[0]}),
+                          dict(action='stop', agent='fictional-agent', expected_turn_id='other-turn',
+                               text=instructions[1], question=instructions[1]))
+        with self.store.lock:
+            projection = self.host.steered_turns()
+        serialized = pickle.dumps(projection)
+        representations = [('projection', projection), ('copy', copy.copy(projection)),
+                           ('pickle round trip', pickle.loads(serialized))]
+
+        def graph(value, seen):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            if isinstance(value, (str, bytes, int, float, bool)) or value is None:
+                yield value
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    yield from graph(key, seen)
+                    yield from graph(item, seen)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                for item in value:
+                    yield from graph(item, seen)
+            else:
+                if hasattr(value, '__dict__'):
+                    yield from graph(vars(value), seen)
+                for cls in type(value).__mro__:
+                    slots = vars(cls).get('__slots__', ())
+                    for slot in (slots,) if isinstance(slots, str) else slots:
+                        if slot.startswith('__') and not slot.endswith('__'):
+                            slot = '_' + cls.__name__.lstrip('_') + slot
+                        if hasattr(value, slot):
+                            yield from graph(getattr(value, slot), seen)
+
+        for label, value in representations:
+            with self.subTest(route=label):
+                reachable = repr(list(graph(value, set())))
+                for instruction in instructions:
+                    self.assertNotIn(instruction, reachable)
+                    self.assertNotIn(instruction, repr(value))
+                self.assertEqual(list(value), [('fictional-agent', 'bound-turn')])
+        for instruction in instructions:
+            self.assertNotIn(instruction.encode('utf-8'), serialized)
+
+    def test_steer_for_another_chat_on_the_same_turn_does_not_withhold(self):
+        self.put_controls(dict(action='steer', agent='fictional-other-chat', expected_turn_id='bound-turn'))
+        peer = self.peer_candidate()
+        with self.store.lock:
+            self.store.peers.reconcile([peer])
+        self.assertEqual((peer['state'], peer['reply']), ('answered', 'Fictional answer.'))
 
     def test_projection_reiterates_for_multiple_peer_candidates(self):
         self.put_controls(dict(action='steer', agent='fictional-first', expected_turn_id='bound-turn'),
