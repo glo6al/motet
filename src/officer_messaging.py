@@ -305,7 +305,7 @@ class _Reservation:
         return self.__store._peer_payload(request_id)
 
     @contextmanager
-    def owner_slots(self, now_ms):
+    def owner_slots(self, now):
         """Reserve the guarded combined counts and writer, or today's plain guarantee.
 
         The plain caller has already pruned its rows. Its count and write use
@@ -317,11 +317,10 @@ class _Reservation:
         with store.lock:
             guard = store._attachment_guard
             if guard is not None:
-                with guard.admission(now_ms) as reservation:
+                with guard.admission(int(now * 1000)) as reservation:
                     yield reservation
                 return
             rows = [row for row in store._rows() if row.get('origin') != 'peer']
-            now = now_ms / 1000
             counts = (len(rows), sum(row['state'] in ACTIVE for row in rows),
                       sum(row['created'] > now - 60 for row in rows))
             try:

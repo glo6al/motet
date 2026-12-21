@@ -1,6 +1,6 @@
 """The declared reservation keeps the existing owner writer and namespace checks."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -80,7 +80,7 @@ class ReservationTests(unittest.TestCase):
         self.assertEqual(self.host.reservation.payload(identity), ('uncertain', None))
 
     def test_plain_slots_keep_existing_counts_lock_and_commit_without_an_early_writer(self):
-        now_ms = 123456000
+        now = 123456.0
         rows = [self.row(created=123455, state='sending'), self.row(created=123300, state='answered'),
                 self.row(created=123455, origin='peer')]
         changes, locks = [], []
@@ -88,7 +88,7 @@ class ReservationTests(unittest.TestCase):
         self.store.db.set_trace_callback(changes.append)
         try:
             with patch.object(self.store, '_rows', return_value=rows):
-                with self.host.reservation.owner_slots(now_ms) as (counts, proof):
+                with self.host.reservation.owner_slots(now) as (counts, proof):
                     self.assertEqual(counts, (2, 1, 1))
                     self.assertIsNone(proof)
                     self.assertFalse(self.store.db.in_transaction)
@@ -115,7 +115,7 @@ class ReservationTests(unittest.TestCase):
     def test_plain_slots_roll_back_a_failed_write(self):
         identity = uid()
         with self.assertRaisesRegex(RuntimeError, 'Fictional failure'):
-            with self.host.reservation.owner_slots(int(time.time() * 1000)):
+            with self.host.reservation.owner_slots(time.time()):
                 self.store.db.execute('INSERT INTO expired_controls VALUES (?)', (identity,))
                 raise RuntimeError('Fictional failure')
         self.assertFalse(self.store.db.in_transaction)
@@ -123,7 +123,7 @@ class ReservationTests(unittest.TestCase):
 
     def test_plain_slots_do_not_add_a_writer_and_lifetime_lock_refuses_a_second_store(self):
         identity = uid()
-        with self.host.reservation.owner_slots(int(time.time() * 1000)):
+        with self.host.reservation.owner_slots(time.time()):
             # The plain count has not started a transaction on this connection.
             with closing(sqlite3.connect(str(Path(self.store.state_dir) / 'officer-messages.sqlite3'))) as other:
                 with other:
@@ -131,6 +131,28 @@ class ReservationTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 messaging.MessagingStore(self.store.state_dir, self.store.sessions_dir)
         self.assertEqual(self.store.db.execute('SELECT id FROM expired_controls WHERE id=?', (identity,)).fetchone(), (identity,))
+
+    def test_plain_recent_boundary_preserves_float_seconds_without_millisecond_rounding(self):
+        now = 123456.7899
+        rows = [self.row(state='answered', created=now - 60 - .0001),
+                self.row(state='answered', created=now - 60 + .0001)]
+        with patch.object(self.store, '_rows', return_value=rows):
+            with self.host.reservation.owner_slots(now) as (counts, proof):
+                self.assertEqual(counts, (2, 0, 1))
+                self.assertIsNone(proof)
+
+    def test_guarded_reservation_converts_float_seconds_only_at_the_guard(self):
+        calls, token = [], object()
+        class Guard:
+            @contextmanager
+            def admission(self, now_ms):
+                calls.append(now_ms)
+                yield (2, 0, 1), token
+        with patch.object(self.store, '_attachment_guard', Guard()):
+            with self.host.reservation.owner_slots(123456.7899) as (counts, proof):
+                self.assertEqual(counts, (2, 0, 1))
+                self.assertIs(proof, token)
+        self.assertEqual(calls, [123456789])
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX private owner fixture')
@@ -147,7 +169,7 @@ class GuardedReservationTests(unittest.TestCase):
         self.workers[0].checkpoint()
         row = self.ordinary_row(state='sending')
         path = str(self.db_path)
-        with self.store.reservation.owner_slots(int(time.time() * 1000)) as (counts, proof):
+        with self.store.reservation.owner_slots(time.time()) as (counts, proof):
             self.assertEqual(counts, (0, 0, 0))
             self.assertTrue(self.store.lock._is_owned())
             self.assertTrue(self.store.db.in_transaction)
@@ -168,7 +190,7 @@ class ConcurrentReservationTests(unittest.TestCase):
     installed = guarded_fixture.MessagingGuardTests.installed
     row = guarded_fixture.MessagingGuardTests.row
 
-    def test_ordinary_service_and_attachment_admission_share_the_last_guarded_slot(self):
+    def exercise_last_slot_overlap(self, first):
         guarded_fixture.one_thread(self)
         ledger = self.installed()
         for _ in range(messaging.MAX_PENDING - 1):
@@ -176,33 +198,103 @@ class ConcurrentReservationTests(unittest.TestCase):
             guarded_fixture.insert(self.store.db, 'requests', (identity, json.dumps(self.row(identity, state='unknown'))))
         self.store.db.commit()
         ledger.rebuild_directory()
-        barrier = threading.Barrier(2)
-        now_ms = int(time.time() * 1000)
+        now = time.time()
         ordinary = self.row(uid(), state='sending', age=0)
         attachment = guarded_fixture.admission(self.agent)
+        held, attempted = threading.Event(), threading.Event()
+        original_lock = self.store.lock
+        contender = []
+        class ObservedLock:
+            def acquire(self, *args, **kwargs):
+                if contender and threading.get_ident() == contender[0]:
+                    # Signal an actual attempt to acquire the writer's shared
+                    # lock, rather than merely scheduling the second task.
+                    attempted.set()
+                return original_lock.acquire(*args, **kwargs)
+            def release(self):
+                return original_lock.release()
+            def _is_owned(self):
+                return original_lock._is_owned()
+            def __enter__(self):
+                self.acquire()
+                return self
+            def __exit__(self, *error):
+                self.release()
+        observed = ObservedLock()
+        self.store.lock = ledger.lock = self.store._attachment_guard.lock = observed
+        writer_numbers, ordinary_counts = {}, []
+        def trace_writer(sql):
+            if sql.upper().startswith('BEGIN'):
+                thread = threading.get_ident()
+                writer_numbers[thread] = writer_numbers.get(thread, 0) + 1
+        self.store.db.set_trace_callback(trace_writer)
+        original_counts = ledger._counts
+        def paused_counts(*args, **kwargs):
+            counts = original_counts(*args, **kwargs)
+            if threading.current_thread().name.endswith('ordinary'):
+                ordinary_counts.append(writer_numbers[threading.get_ident()])
+            if first == 'attachment' and threading.current_thread().name.endswith('attachment'):
+                self.assertTrue(observed._is_owned())
+                self.assertTrue(self.store.db.in_transaction)
+                held.set()
+                self.assertTrue(attempted.wait(5), 'The ordinary caller must attempt the held lock')
+            return counts
         def ordinary_call():
-            barrier.wait(timeout=3)
+            threading.current_thread().name = 'fictional-ordinary'
+            if first == 'attachment':
+                self.assertTrue(held.wait(5))
+                contender.append(threading.get_ident())
             try:
-                with self.store.bridge_host.reservation.owner_slots(now_ms) as (counts, proof):
+                with self.store.bridge_host.reservation.owner_slots(now) as (counts, proof):
+                    # These remain true even when the other admission won the
+                    # last slot and this caller will refuse its capacity check.
+                    self.assertTrue(observed._is_owned(), 'Counting and writing keep the same shared lock')
+                    self.assertTrue(self.store.db.in_transaction, 'Counting and writing keep the same writer')
+                    self.assertEqual(ordinary_counts, [writer_numbers[threading.get_ident()]],
+                                     'The count belongs to this writer, not an earlier committed writer')
+                    if first == 'ordinary':
+                        held.set()
+                        self.assertTrue(attempted.wait(5), 'The attachment caller must attempt the held lock')
                     self.store._check_owner_slots(*counts)
                     self.store._save(ordinary, commit=False, ordinary_proof=proof)
+                    self.assertEqual(ordinary_counts, [writer_numbers[threading.get_ident()]])
                 return True
             except (messaging.MessagingError, guarded_fixture.guards.OwnerGuardError):
                 return False
+            finally:
+                held.set()
         def attachment_call():
-            barrier.wait(timeout=3)
+            threading.current_thread().name = 'fictional-attachment'
+            if first == 'ordinary':
+                self.assertTrue(held.wait(5))
+                contender.append(threading.get_ident())
             try:
-                ledger.admit(attachment, now_ms=now_ms)
+                ledger.admit(attachment, now_ms=int(now * 1000))
                 return True
             except guarded_fixture.owner.LedgerError:
                 return False
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first, second = pool.submit(ordinary_call), pool.submit(attachment_call)
-            self.assertEqual(sum((first.result(timeout=5), second.result(timeout=5))), 1)
+            finally:
+                held.set()
+        try:
+            with patch.object(ledger, '_counts', side_effect=paused_counts):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    ordinary_result = pool.submit(ordinary_call)
+                    attachment_result = pool.submit(attachment_call)
+                    results = ordinary_result.result(timeout=10), attachment_result.result(timeout=10)
+        finally:
+            self.store.db.set_trace_callback(None)
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(results, (True, False) if first == 'ordinary' else (False, True))
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM requests').fetchone(), (messaging.MAX_PENDING,))
         ledger.rebuild_directory()
-        with self.store.reservation.owner_slots(now_ms) as (counts, _):
+        with self.store.reservation.owner_slots(now) as (counts, _):
             self.assertEqual(counts[1], messaging.MAX_PENDING)
+
+    def test_ordinary_service_and_attachment_admission_share_the_last_guarded_slot(self):
+        self.exercise_last_slot_overlap('ordinary')
+
+    def test_attachment_holds_the_last_slot_while_the_ordinary_reservation_starts(self):
+        self.exercise_last_slot_overlap('attachment')
 
 
 if __name__ == '__main__':
