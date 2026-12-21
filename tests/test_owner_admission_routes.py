@@ -216,7 +216,7 @@ class OwnerAdmissionRouteTests(unittest.TestCase):
             self.assertEqual(result, expected)
             info = os.stat(f.path)
             envelope = expected_envelope(f.rid, f.question)
-            self.assertEqual(f.store._rows()[0], dict(expected, launched=False, runtime='codex', path=f.path,
+            self.assertEqual(f.store._rows()[0], dict(expected, launched=False, runtime='codex', path=os.path.realpath(f.path),
                 inode=info.st_ino, device=info.st_dev, cursor=info.st_size, current_turn='', bound_turn='', final='', envelope=envelope))
             launch = f.tick()
             self.assertEqual(launch.call_args.args[0], [f.store.cli, 'queue', '--thread', f.ident, '--message', envelope])

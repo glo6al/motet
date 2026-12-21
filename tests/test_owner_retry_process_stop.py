@@ -1,8 +1,8 @@
-"""Queue crash durability under one unchanged fictional owner context.
+"""Queue crash durability with the store reopened in the same Motet run.
 
-The retry route deliberately refuses a different Motet boot identity. These
-process deaths test SQLite publication, retaining that identity and erasure
-generation; they do not change the separate restart admission rule.
+The process-stop cases retain the fictional run identity and erasure generation.
+They test SQLite publication and same-run retry, not retry after Motet restarts.
+The separate new-boot case records the refusal after a change of run identity.
 """
 import json
 import os
@@ -128,19 +128,19 @@ class RetryProcessStopTests(unittest.TestCase):
             f.tearDown()
             f.doCleanups()
 
-    def test_plain_process_stop_before_row_write_leaves_retry_unused(self):
+    def test_plain_same_run_process_stop_before_row_write_leaves_retry_unused(self):
         self.exercise(False, 'before_write')
 
-    def test_plain_process_stop_after_row_write_rolls_back_retry_and_row(self):
+    def test_plain_same_run_process_stop_after_row_write_rolls_back_retry_and_row(self):
         self.exercise(False, 'after_write')
 
     def test_plain_process_stop_after_commit_preserves_one_consumed_retry(self):
         self.exercise(False, 'after_commit')
 
-    def test_guarded_process_stop_before_row_write_leaves_retry_unused(self):
+    def test_guarded_same_run_process_stop_before_row_write_leaves_retry_unused(self):
         self.exercise(True, 'before_write')
 
-    def test_guarded_process_stop_after_row_write_rolls_back_retry_and_row(self):
+    def test_guarded_same_run_process_stop_after_row_write_rolls_back_retry_and_row(self):
         self.exercise(True, 'after_write')
 
     def test_guarded_process_stop_after_commit_preserves_one_consumed_retry(self):
