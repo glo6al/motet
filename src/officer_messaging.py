@@ -278,6 +278,19 @@ def close_owner_lock(fd):
     private_storage.close_lock(fd)
 
 
+class _SteeredTurns:
+    """Re-iterable turn evidence; inspect each decoded control only when reached."""
+    __slots__ = ('__controls',)
+
+    def __init__(self, controls):
+        self.__controls = controls
+
+    def __iter__(self):
+        for control in self.__controls:
+            if control.get('action') == 'steer':
+                yield control.get('agent'), control.get('expected_turn_id')
+
+
 class BridgeHost:
     """Read the agreed host members live; a dependency boundary, not isolation."""
     __slots__ = ('__store',)
@@ -293,8 +306,9 @@ class BridgeHost:
     def __setattr__(self, name, value):
         raise AttributeError(name)
 
-    def owner_controls(self):
-        return [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]
+    def steered_turns(self):
+        controls = [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]
+        return _SteeredTurns(controls)
 
     def held_acceptance(self, request_id):
         return peer_admin.held_acceptance(self.__store, request_id)

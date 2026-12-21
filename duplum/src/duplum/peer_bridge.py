@@ -531,15 +531,15 @@ class PeerBridge:
             target = tuple(peer.get('complete_segment') or codex_transcript.segment_key(peer))
             return (codex_transcript.segment_key(owner) == target
                     and codex_transcript.segment(owner).get('cursor', 0) >= peer.get('complete_offset', float('inf')))
-        controls = self.store.owner_controls()
+        steered_turns = self.store.steered_turns()
         for row in rows:
             if peer_lifecycle.project_terminal(self.store.db, row.get('request_id'), row):
                 continue
             if row.get('origin') != 'peer' or row.get('runtime') != 'codex' or row.get('state') != 'quarantined':
                 continue
             owners = [o for o in rows if o.get('origin') != 'peer' and o.get('agent') == row['agent']]
-            steered = any(c.get('action') == 'steer' and c.get('agent') == row['agent']
-                          and c.get('expected_turn_id') == row.get('bound_turn') for c in controls)
+            steered = any(agent == row['agent'] and turn == row.get('bound_turn')
+                          for agent, turn in steered_turns)
             if (row.get('peer_mixed_input') or steered
                     or any(o.get('bound_turn') and o.get('bound_turn') == row.get('bound_turn') for o in owners)):
                 row.update(state='unknown', reply='', candidate_reply='', tracking_stopped=True, settled=True,

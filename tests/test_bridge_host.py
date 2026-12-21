@@ -77,7 +77,7 @@ class BridgeHostTests(unittest.TestCase):
         self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 18)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
-        self.assertEqual(HOST_CALLS, {'owner_controls', 'held_acceptance', 'release_eligible'})
+        self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
 
     def codex_target(self):
         return dict(provider='codex', native_id='11111111-1111-4111-8111-111111111111',
@@ -134,8 +134,8 @@ class BridgeHostTests(unittest.TestCase):
         directory.list_agents.assert_called_once_with()
 
     def test_controls_keep_reserved_rows_and_decoding_without_a_commit(self):
-        rows = [('ordinary', {'action': 'steer', 'text': 'fictional first'}),
-                ('protected', {'action': 'steer', 'text': 'fictional second'})]
+        rows = [('ordinary', {'action': 'steer', 'agent': 'fictional-first', 'expected_turn_id': 'first-turn', 'text': 'fictional first'}),
+                ('protected', {'action': 'steer', 'agent': 'fictional-second', 'expected_turn_id': 'second-turn', 'text': 'fictional second'})]
         with self.store.lock, self.store.db:
             self.store.db.executemany('INSERT INTO controls VALUES (?,?)',
                                      [(key, json.dumps(value)) for key, value in rows])
@@ -148,7 +148,7 @@ class BridgeHostTests(unittest.TestCase):
                 with patch.object(self.store, '_unreserved', return_value="id != 'protected'"):
                     self.assertEqual(self.store._controls(), [rows[0][1]])
                 before = self.store.db.total_changes
-                self.assertEqual(self.host.owner_controls(), [value for _, value in rows])
+                self.assertEqual(list(self.host.steered_turns()), [('fictional-first', 'first-turn'), ('fictional-second', 'second-turn')])
                 self.assertEqual(self.store.db.total_changes, before)
                 self.assertTrue(self.store.db.in_transaction)
                 self.store.db.rollback()
@@ -159,7 +159,106 @@ class BridgeHostTests(unittest.TestCase):
         with self.store.lock, self.store.db:
             self.store.db.execute('INSERT INTO controls VALUES (?,?)', ('damaged', '{'))
         with self.store.lock, self.assertRaises(json.JSONDecodeError):
-            self.host.owner_controls()
+            self.host.steered_turns()
+
+    def put_controls(self, *values):
+        with self.store.lock, self.store.db:
+            self.store.db.execute('DELETE FROM controls')
+            self.store.db.executemany('INSERT INTO controls VALUES (?,?)',
+                                     [(str(index), json.dumps(value)) for index, value in enumerate(values)])
+
+    def peer_candidate(self, agent='fictional-agent', turn='bound-turn'):
+        return dict(origin='peer', runtime='codex', agent=agent, state='quarantined', bound_turn=turn,
+                    complete_offset=100, candidate_reply='Fictional answer.', created=0, quarantined_at=0)
+
+    def test_malformed_json_is_decoded_eagerly_even_without_a_candidate(self):
+        with self.store.lock, self.store.db:
+            self.store.db.execute('INSERT INTO controls VALUES (?,?)', ('malformed', '{'))
+        with self.store.lock:
+            with self.assertRaises(json.JSONDecodeError):
+                self.host.steered_turns()
+            with self.assertRaises(json.JSONDecodeError):
+                self.store.peers.reconcile([])
+
+    def test_non_object_json_is_not_inspected_without_an_eligible_candidate(self):
+        for control in (None, [], 3, 'Fictional scalar', True):
+            with self.subTest(control=control):
+                self.put_controls(control)
+                with self.store.lock:
+                    self.host.steered_turns()
+                    self.store.peers.reconcile([])
+                    self.store.peers.reconcile([dict(origin='owner', runtime='codex', state='quarantined')])
+
+    def test_matching_steer_before_a_damaged_record_short_circuits(self):
+        self.put_controls(dict(action='steer', agent='fictional-agent', expected_turn_id='bound-turn'), None)
+        peer = self.peer_candidate()
+        with self.store.lock:
+            self.store.peers.reconcile([peer])
+        self.assertEqual((peer['state'], peer['reply']), ('unknown', ''))
+        self.assertIn('included other input', peer['error'])
+
+    def test_damaged_record_before_matching_steer_raises_at_the_candidate(self):
+        self.put_controls(None, dict(action='steer', agent='fictional-agent', expected_turn_id='bound-turn'))
+        with self.store.lock:
+            self.host.steered_turns()
+            peer = self.peer_candidate()
+            with self.assertRaises(AttributeError):
+                self.store.peers.reconcile([peer])
+        self.assertEqual(peer['state'], 'quarantined')
+        self.assertEqual(peer['candidate_reply'], 'Fictional answer.')
+
+    def test_missing_and_false_turn_ids_keep_the_existing_equality(self):
+        for label, control, turn, remove_bound, expected in (
+                ('both missing', dict(action='steer', agent='fictional-agent'), None, True, 'unknown'),
+                ('both null', dict(action='steer', agent='fictional-agent', expected_turn_id=None), None, False, 'unknown'),
+                ('both empty', dict(action='steer', agent='fictional-agent', expected_turn_id=''), '', False, 'unknown'),
+                ('both false', dict(action='steer', agent='fictional-agent', expected_turn_id=False), False, False, 'unknown'),
+                ('missing differs from empty', dict(action='steer', agent='fictional-agent'), '', False, 'answered')):
+            with self.subTest(case=label):
+                self.put_controls(control)
+                peer = self.peer_candidate(turn=turn)
+                if remove_bound:
+                    peer.pop('bound_turn')
+                with self.store.lock:
+                    self.store.peers.reconcile([peer])
+                self.assertEqual(peer['state'], expected)
+                self.assertEqual(peer['reply'], 'Fictional answer.' if expected == 'answered' else '')
+
+    def test_steer_on_the_bound_turn_withholds_the_real_candidate(self):
+        self.put_controls(dict(action='steer', agent='fictional-agent', expected_turn_id='bound-turn'))
+        peer = self.peer_candidate()
+        with self.store.lock:
+            self.store.peers.reconcile([peer])
+        self.assertEqual((peer['state'], peer['reply']), ('unknown', ''))
+        self.assertIn('included other input', peer['error'])
+
+    def test_steer_on_another_turn_does_not_withhold_the_real_candidate(self):
+        self.put_controls(dict(action='steer', agent='fictional-agent', expected_turn_id='other-turn'))
+        peer = self.peer_candidate()
+        with self.store.lock:
+            self.store.peers.reconcile([peer])
+        self.assertEqual((peer['state'], peer['reply']), ('answered', 'Fictional answer.'))
+
+    def test_the_projection_yields_only_pairs_without_instruction_text(self):
+        instruction = 'Fictional private steering instruction.'
+        self.put_controls(dict(action='steer', agent='fictional-agent', expected_turn_id='bound-turn', text=instruction),
+                          dict(action='stop', agent='fictional-agent', expected_turn_id='other-turn', text='Fictional stop text.'))
+        with self.store.lock:
+            projection = self.host.steered_turns()
+            pairs = list(projection)
+            self.assertEqual(pairs, [('fictional-agent', 'bound-turn')])
+            self.assertEqual(list(projection), pairs)
+        self.assertNotIn(instruction, json.dumps(pairs))
+        self.assertTrue(all(isinstance(pair, tuple) and len(pair) == 2 for pair in pairs))
+
+    def test_projection_reiterates_for_multiple_peer_candidates(self):
+        self.put_controls(dict(action='steer', agent='fictional-first', expected_turn_id='bound-turn'),
+                          dict(action='steer', agent='fictional-second', expected_turn_id='bound-turn'))
+        second = self.peer_candidate(agent='fictional-second')
+        first = self.peer_candidate(agent='fictional-first')
+        with self.store.lock:
+            self.store.peers.reconcile([second, first])
+        self.assertEqual([(peer['state'], peer['reply']) for peer in (second, first)], [('unknown', ''), ('unknown', '')])
 
     def test_active_entry_keeps_the_same_statement_and_never_maintains(self):
         agent = 'c:11111111-1111-4111-8111-111111111111'
