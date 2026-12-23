@@ -789,6 +789,19 @@ def shared_envelope(transport_id, declared_sender, text, runtime, transport=None
             'Do not call send_message as part of answering this request. Do not forward it or start unrelated work. ' + reply)
 
 
+ANTIGRAVITY_WIRE = 1
+CONNECTOR_OUTDATED = 'This Motet connector is out of date. Restart this chat app so it loads the current connector.'
+
+
+def _adapter_result(result, revision, *, listing=False):
+    items = result.get('agents', []) if listing else result.get('requests', [result])
+    targets = items if listing else [item.get('target', {}) for item in items if isinstance(item, dict)]
+    if revision < ANTIGRAVITY_WIRE and any(isinstance(target, dict) and (
+            target.get('provider') == 'antigravity' or str(target.get('agent_id', '')).startswith('a:')) for target in targets):
+        raise PeerError(409, CONNECTOR_OUTDATED)
+    return result
+
+
 class SharedBridge:
     def __init__(self, store, directory=None, *, peers=None):
         from duplum.peer_inbox import PeerInbox
@@ -861,7 +874,7 @@ class SharedBridge:
                 raise PeerError(403, 'Shared Motet nonce already used.') from None
         return credential, nonce
 
-    def rpc(self, credential_id, request, *, nonce=None, inbox_target=None):
+    def rpc(self, credential_id, request, *, nonce=None, inbox_target=None, adapter_revision=0):
         if not isinstance(request, dict) or set(request) != {'method', 'params'} or not isinstance(request['params'], dict):
             raise PeerError(400, 'Invalid shared Motet request.')
         with self.store.lock:
@@ -877,20 +890,21 @@ class SharedBridge:
             if self.directory is None:
                 raise PeerError(503, 'The chat directory is unavailable.')
             try:
-                return self.directory.list_agents(**args)
+                result = self.directory.list_agents(**args)
             except Exception as error:
                 raise PeerError(getattr(error, 'status', 400), 'Invalid or unavailable chat directory selection.') from None
+            return _adapter_result(result, adapter_revision, listing=True)
         if method == 'send_message' and {'agent_id', 'identity_revision', 'text', 'request_id'} <= set(args) <= {
                 'agent_id', 'identity_revision', 'text', 'request_id', 'declared_sender'}:
             return self.send(credential, **args)
         if method == 'get_reply' and set(args) == {'request_id'} and valid_request_id(args['request_id']):
             with self.store.lock:
                 service_credential(self.store.db, credential_id)
-                return self.result(args['request_id'])
+                return _adapter_result(self.result(args['request_id']), adapter_revision)
         if method == 'list_requests' and set(args) <= {'cursor'}:
             with self.store.lock:
                 service_credential(self.store.db, credential_id)
-                return self.list_requests(**args)
+                return _adapter_result(self.list_requests(**args), adapter_revision)
         raise PeerError(400, 'Unknown shared Motet method or invalid parameters.')
 
     def ensure_directory(self):
@@ -1515,7 +1529,9 @@ def handle_shared_http(handler, bridge):
             inbox_target = scoped[1:]
         request = strict_json(raw)
         send_attempt = isinstance(request, dict) and request.get('method') == 'send_message'
-        result = bridge.rpc(credential['id'], request, nonce=nonce, inbox_target=inbox_target)
+        adapter = headers.get_all('X-Watch-Adapter') or []
+        revision = int(adapter[0]) if len(adapter) == 1 and re.fullmatch(r'[0-9]{1,3}', adapter[0]) else 0
+        result = bridge.rpc(credential['id'], request, nonce=nonce, inbox_target=inbox_target, adapter_revision=revision)
         status, response = 200, {'result': result}
     except PeerError as error:
         status, response = error.status, {'error': str(error)}

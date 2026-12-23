@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.7 — Unreleased
+
+- An older connector now explains that it is out of date when a lookup includes an Antigravity chat. Restart the chat app after upgrading; an Antigravity plugin tied to an older release folder also needs reinstalling.
+- Shortened Antigravity tool output no longer stops reply capture. A shortened answer still requires recovery.
+- The Antigravity installer can use an optional launcher that follows the current release.
+- After installation, the result explains that Antigravity asks you to allow each bridge tool.
+
 ## 0.6.6 — 2026-12-21
 
 - **Duplum: three more steps.** The code that carries messages between agents continues to move into its own project in the `duplum/` folder. Ordinary sends keep the same refusal wording, limits and order of checks. Earlier module imports under `src/` still work. Duplum still cannot be used without Motet.

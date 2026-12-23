@@ -165,6 +165,25 @@ class CliTests(unittest.TestCase):
             'command': str(executable),
             'args': [str(adapter), '--credential', path], 'cwd': str(adapter.parent)}}})
 
+    def test_antigravity_launcher_ignores_node_and_checkout_and_passes_inbox_path(self):
+        credential = json.loads(self.runcli('init', '--providers', 'codex,claude'))['credential_file']
+        launcher = Path(self.root) / 'fixture launcher'
+        launcher.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        launcher.chmod(0o700)
+        inbox = Path(self.state) / 'inbox.json'
+        inbox.write_text(json.dumps(dict(version=1, inbox_id=str(uuid.uuid4()),
+            label='Antigravity inbox', receiver_key='e' * 64)), encoding='utf-8')
+        inbox.chmod(0o600)
+        with patch.object(w.shutil, 'which', side_effect=AssertionError('No Node lookup for a launcher')):
+            args = ('config', credential, '--client', 'antigravity', '--launcher', str(launcher),
+                    '--inbox-credential', str(inbox))
+            expected = {'mcpServers': {'motet-bridge': {'command': str(launcher),
+                'args': ['--credential', credential, '--inbox-credential', str(inbox)], 'cwd': str(launcher.parent)}}}
+            self.assertEqual(json.loads(self.runcli(*args)), expected)
+            self.assertEqual(json.loads(self.runcli(*args, '--node', '/nonexistent/unused-node')), expected)
+        with self.assertRaises(ValueError):
+            self.runcli('config', credential, '--client', 'claude', '--launcher', str(launcher))
+
     def test_shared_all_history_filters_and_no_legacy_enrollment(self):
         self.runcli('init', '--providers', 'codex', '--history', 'all', '--allow-project', self.root)
         policy = json.loads(self.runcli('status'))['policy']

@@ -262,18 +262,20 @@ def main(argv=None):
     parser.add_argument('--credential', type=Path)
     parser.add_argument('--inbox-credential', type=Path)
     parser.add_argument('--node', type=Path)
+    parser.add_argument('--launcher', type=Path)
     args = parser.parse_args(argv)
-    if args.action == 'install' and (args.credential is None or args.node is None):
-        parser.error('install requires --credential and --node')
-    if args.action != 'install' and any((args.credential, args.inbox_credential, args.node, args.repo)):
-        parser.error('--credential, --node and --repo apply to install only')
+    if args.action == 'install' and (args.credential is None or args.node is None and args.launcher is None):
+        parser.error('install requires --credential and either --node or --launcher')
+    if args.action != 'install' and any((args.credential, args.inbox_credential, args.node, args.repo, args.launcher)):
+        parser.error('--credential, --node, --launcher and --repo apply to install only')
     if not SUPPORTED:
         print(json.dumps({'state': 'unsupported', 'message': 'This installer requires macOS or Linux.'}))
         return 1
     try:
         files = None
         if args.action == 'install':
-            settings = antigravity_config(args.credential, args.node, args.repo or ROOT, args.inbox_credential)
+            settings = antigravity_config(args.credential, args.node, args.repo or ROOT, args.inbox_credential,
+                                         launcher=args.launcher)
             files = {'plugin.json': (TEMPLATE / 'plugin.json').read_bytes(),
                      'rules/AGENTS.md': (TEMPLATE / 'rules/AGENTS.md').read_bytes(),
                      'mcp_config.json': encoded(settings)}
@@ -284,7 +286,10 @@ def main(argv=None):
     except (OSError, ValueError, claude_channel.ChannelError):
         print(json.dumps({'state': 'unavailable', 'message': 'Check the local plugin paths, Node executable and private Motet credential.'}))
         return 1
-    print(json.dumps({'state': result}))
+    output = {'state': result}
+    if args.action == 'install':
+        output['message'] = 'Antigravity asks you once to allow each bridge tool. Answer it in Antigravity.'
+    print(json.dumps(output))
     return 0
 
 

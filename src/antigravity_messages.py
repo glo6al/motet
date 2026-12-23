@@ -275,7 +275,7 @@ class Messages:
                     continue
                 if kind == 'USER_INPUT':
                     self._withhold(row, 'Other input was mixed with this delivery.'); return
-                if (step.get('source') == 'MODEL' and isinstance(step.get('truncated_fields'), list)
+                if (kind == 'PLANNER_RESPONSE' and step.get('source') == 'MODEL' and isinstance(step.get('truncated_fields'), list)
                         and 'content' in step['truncated_fields']):
                     self._withhold(row, 'The Antigravity answer was truncated.'); return
                 if kind == 'PLANNER_RESPONSE' and step.get('source') == 'MODEL' and step.get('status') == 'DONE' and isinstance(content, str):

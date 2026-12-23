@@ -18,6 +18,22 @@ Use a protected Motet checkout and Node and dependencies from trusted installati
 
 In Antigravity, open **Customizations → Installed** and find `motet-bridge`. It is enabled by default unless Antigravity has a saved preference for it. Check **MCP Servers** in a chat for the plugin's `list_agents`, `send_message`, `get_reply`, and `list_requests` tools. Running `list_agents` confirms Motet connectivity without sending a peer message.
 
+Antigravity asks you once to allow each bridge tool. Answer it in Antigravity.
+
+## Use a release launcher
+
+For releases installed in separate folders, pass `--launcher "/path/to/trusted/motet-launcher"` instead of `--node`. The launcher must be an absolute, regular, non-symlink executable with trusted ownership and no group or other write permission, including its directory components. The entry runs that command from its own folder, passing only `--credential` and, when supplied, `--inbox-credential` arguments. `--node` and `--repo` are not used for this entry. Disable and remove an existing plugin before installing its replacement; a different registration is never overwritten.
+
+The launcher is responsible for verifying the release it selects: Node, `peer.mjs`, its imports and dependencies must remain trusted. This five-line example assumes your installation provides the verification command; neither it nor a launcher is shipped here. Resolve the release to its real folder because `peer.mjs` starts only when its argument path is its own real path. Pass every credential argument through unchanged.
+
+```sh
+#!/bin/sh
+set -eu
+release=$(CDPATH= cd -P "/path/to/current-release" && pwd)
+/path/to/trusted/verify-motet-release "$release"
+exec /path/to/trusted/node "$release/integrations/claude/peer.mjs" "$@"
+```
+
 `python3 scripts/install_antigravity_bridge.py status` reports registration on disk. Disable the plugin in Antigravity before running `python3 scripts/install_antigravity_bridge.py remove`. Removal checks the exact installed file hashes and preserves modified or foreign files. After removal, rerun `install` to change the credential path, Node executable, or checkout. The shared credential and Antigravity's other settings are managed separately.
 
 Installation and removal change the registered plugin directory atomically. After a forced interruption, retry the same command. An interruption can leave an inert private `.motet-bridge-*` staging directory that Antigravity does not load.

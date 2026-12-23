@@ -65,6 +65,7 @@ def parser():
     config = sub.add_parser('config')
     config.add_argument('credential_file')
     config.add_argument('--node')
+    config.add_argument('--launcher')
     config.add_argument('--client', choices=('codex', 'claude', 'antigravity'), default='codex')
     config.add_argument('--inbox-credential', help='Private receiver capability for the Antigravity plugin only')
     sub._choices_actions[:] = [action for action in sub._choices_actions if action.dest not in ('enroll', 'receive', 'prune')]
@@ -260,10 +261,25 @@ def trusted_antigravity_path(path, *, directory=False, symlinks=False):
     return path
 
 
-def antigravity_config(path, node=None, repo=None, inbox_credential=None):
+def antigravity_config(path, node=None, repo=None, inbox_credential=None, launcher=None):
     path = os.path.abspath(os.path.expanduser(path))
     if read_credential(path, exact_mode=True)['version'] != 2:
         raise ValueError('Use a private shared Motet credential.')
+    if launcher is not None:
+        launcher = Path(launcher).expanduser()
+        if not launcher.is_absolute():
+            raise AntigravityPathError('Use an absolute Antigravity launcher path.')
+        executable = trusted_antigravity_path(launcher)
+        if not os.access(executable, os.X_OK):
+            raise AntigravityPathError(f'Antigravity launcher is not executable: {executable}.')
+        arguments = ['--credential', path]
+        if inbox_credential is not None:
+            from peer_inbox import read_config_file
+            inbox_path = os.path.abspath(os.path.expanduser(inbox_credential))
+            read_config_file(inbox_path)
+            arguments.extend(['--inbox-credential', inbox_path])
+        return {'mcpServers': {'motet-bridge': {'command': str(executable),
+                'args': arguments, 'cwd': str(executable.parent)}}}
     node = node or shutil.which('node')
     if not node:
         raise ValueError('Node.js is required.')
@@ -345,8 +361,11 @@ def main(argv=None):
             raise BridgeUnavailable(ANTIGRAVITY_UNAVAILABLE)
         if args.inbox_credential and args.client != 'antigravity':
             raise ValueError('Inbox receiving is configured only for the Antigravity plugin.')
+        if args.launcher and args.client != 'antigravity':
+            raise ValueError('A launcher is configured only for the Antigravity plugin.')
         if args.client == 'antigravity':
-            print(json.dumps(antigravity_config(args.credential_file, args.node, inbox_credential=args.inbox_credential), indent=2))
+            print(json.dumps(antigravity_config(args.credential_file, args.node,
+                inbox_credential=args.inbox_credential, launcher=args.launcher), indent=2))
             return
         settings = config(args.credential_file, args.node)['mcpServers']['watch-peer']
         if args.client == 'claude':

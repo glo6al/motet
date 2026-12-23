@@ -216,6 +216,64 @@ sys.exit(installer.main(sys.argv[2:]))
         self.assertEqual(self.install(node=new_node), (1, 'unavailable'))
         self.assertEqual((self.plugin / 'mcp_config.json').read_bytes(), original)
 
+    def test_launcher_without_node_passes_only_credentials_and_uses_its_folder(self):
+        launcher = self.home / 'launcher with spaces'
+        launcher.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        launcher.chmod(0o700)
+        inbox = self.state / 'inbox.json'
+        inbox.write_text(json.dumps(dict(version=1, inbox_id=str(uuid.uuid4()),
+                                        label='Antigravity inbox', receiver_key='e' * 64)), encoding='utf-8')
+        inbox.chmod(0o600)
+        # No checkout files or Node executable are required here: verifying the
+        # selected release is the launcher's responsibility, not this branch.
+        self.adapter.unlink()
+        self.node.unlink()
+        args = ('--credential', self.credential, '--launcher', launcher, '--inbox-credential', inbox)
+        self.assertEqual(self.run_cli('install', *args), (0, 'registered'))
+        expected = {'mcpServers': {'motet-bridge': {
+            'command': str(launcher), 'args': ['--credential', str(self.credential), '--inbox-credential', str(inbox)],
+            'cwd': str(launcher.parent)}}}
+        self.assertEqual((self.plugin / 'mcp_config.json').read_bytes(), installer.encoded(expected))
+        self.assertEqual(self.last_result['message'], 'Antigravity asks you once to allow each bridge tool. Answer it in Antigravity.')
+        self.assertEqual(self.run_cli('install', *args), (0, 'registered'))
+        self.assertIn('message', self.last_result)
+        self.assertEqual(self.run_cli('status'), (0, 'registered'))
+        self.assertEqual(self.last_result, {'state': 'registered'})
+        self.assertEqual(self.run_cli('remove'), (0, 'absent'))
+        self.assertEqual(self.last_result, {'state': 'absent'})
+
+    def test_launcher_transition_requires_removal_and_legacy_config_bytes_are_unchanged(self):
+        expected = {'mcpServers': {'motet-bridge': {'command': str(self.node),
+            'args': [str(self.adapter), '--credential', str(self.credential)], 'cwd': str(self.adapter.parent)}}}
+        self.assertEqual(self.install(), (0, 'registered'))
+        original = (self.plugin / 'mcp_config.json').read_bytes()
+        self.assertEqual(original, (json.dumps(expected, indent=2) + '\n').encode('utf-8'))
+        launcher = self.home / 'launcher'
+        launcher.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        launcher.chmod(0o700)
+        args = ('--credential', self.credential, '--launcher', launcher)
+        self.assertEqual(self.run_cli('install', *args), (1, 'unavailable'))
+        self.assertIn('Remove it before installing', self.last_result['message'])
+        self.assertEqual((self.plugin / 'mcp_config.json').read_bytes(), original)
+        self.assertEqual(self.run_cli('remove'), (0, 'absent'))
+        self.assertEqual(self.run_cli('install', *args), (0, 'registered'))
+
+    def test_launcher_refuses_missing_link_nonexecutable_relative_and_unsafe_paths(self):
+        launcher = self.home / 'launcher'
+        args = ('--credential', self.credential, '--launcher', launcher)
+        self.assertEqual(self.run_cli('install', *args), (1, 'unavailable'))
+        launcher.symlink_to(self.node)
+        self.assertEqual(self.run_cli('install', *args), (1, 'unavailable'))
+        launcher.unlink()
+        launcher.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        launcher.chmod(0o600)
+        self.assertEqual(self.run_cli('install', *args), (1, 'unavailable'))
+        launcher.chmod(0o720)
+        self.assertEqual(self.run_cli('install', *args), (1, 'unavailable'))
+        self.assertEqual(self.run_cli('install', '--credential', self.credential, '--launcher', 'relative-launcher'),
+                         (1, 'unavailable'))
+        self.assertFalse(self.plugin.parent.exists())
+
     def test_unsafe_credentials_and_non_executable_node_leave_home_unchanged(self):
         link = self.credential.with_suffix('.link')
         link.symlink_to(self.credential)

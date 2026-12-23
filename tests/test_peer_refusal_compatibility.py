@@ -5,15 +5,44 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 import unittest
 from unittest.mock import patch
 
 import test_peer_progress_projection as fixtures
 import test_peer_progress as ledger_fixtures
+import test_shared_bridge as shared_fixtures
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')
 class RefusalCompatibilityTests(unittest.TestCase):
+    def test_old_connector_prints_real_signed_antigravity_update_refusal(self):
+        root = Path(__file__).resolve().parents[1]
+        node = shutil.which('node')
+        if not node or not (root / 'integrations/claude/node_modules/@modelcontextprotocol/sdk').is_dir():
+            self.skipTest('Optional offline MCP SDK is not installed.')
+        fixture = shared_fixtures.SharedTests(methodName='runTest')
+        fixture.setUp()
+        try:
+            fixture.directory.targets[fixture.a['agent_id']].update(provider='antigravity', agent_id='a:' + fixture.a['native_id'])
+            with patch.object(shared_fixtures.server, 'MESSAGING', fixture.store):
+                listener = shared_fixtures.server.Server(('127.0.0.1', 0), shared_fixtures.server.H)
+                thread = threading.Thread(target=listener.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    credential = dict(version=2, credential_id=fixture.auth['id'], secret=fixture.auth['secret'], port=listener.server_port)
+                    result = subprocess.run([node, str(root / 'integrations/claude/refusal-compat.mjs')],
+                        input=json.dumps({'connector_update': credential}), text=True, encoding='utf-8',
+                        capture_output=True, timeout=30)
+                finally:
+                    listener.shutdown(); listener.server_close(); thread.join()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            sentence = 'Peer request rejected (409): This Motet connector is out of date. Restart this chat app so it loads the current connector.'
+            self.assertEqual(result.stdout.strip(), sentence)
+        finally:
+            fixture.tearDown()
+            fixture.doCleanups()
+
     @contextmanager
     def store(self):
         fixture = fixtures.ProjectionTests()

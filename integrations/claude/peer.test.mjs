@@ -49,11 +49,13 @@ async function fixture(){
   const raw=await readRequestText(req);seen.push({path:req.url,raw,headers:req.headers,socket:req.socket});
   if(mode==='hang')return;
   if(req.url==='/bridge/v2/challenge'){
+   assert.equal(req.headers['x-watch-adapter'],undefined);
    const p=JSON.parse(raw);assert.deepEqual(Object.keys(p),['credential_id','nonce']);assert.equal(p.credential_id,credential.credential_id);assert.match(p.nonce,/^[a-f0-9]{64}$/);
    const body=JSON.stringify({run_id:run,proof:mode==='squatter'?'b'.repeat(64):hmac(credential.secret,['watch-bridge-server-v2',String(credential.port),credential.credential_id,p.nonce,run])});
    res.writeHead(200,{'Content-Length':Buffer.byteLength(body),...(mode==='close'?{Connection:'close'}:{})});res.end(body);return;
   }
   assert.equal(req.url,'/bridge/v2/rpc');const p=JSON.parse(raw),n=req.headers['x-watch-nonce'];
+  assert.equal(req.headers['x-watch-adapter'],'1'); // The older fixture server ignores this unsigned hint.
   assert.equal(req.headers['x-watch-bridge'],credential.credential_id);assert.equal(req.headers['x-watch-run'],run);assert.equal(req.headers['x-watch-signature'],hmac(credential.secret,['watch-bridge-request-v2',String(credential.port),'POST','/bridge/v2/rpc',req.headers['x-watch-time'],n,run,hash(raw)]));
   if(mode==='hang-rpc')return;
   if(mode==='loss'){

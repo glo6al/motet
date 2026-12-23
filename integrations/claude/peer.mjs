@@ -13,6 +13,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import {inboxMethod,receiverMethods,receiverArguments,inboxRevision,readInboxCredential,validInboxArgs,safeInboxResult,publicTools,receiverTools} from './inbox.mjs';
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX=/^[0-9a-f]{64}$/;
+const ADAPTER_WIRE=1;
 const AGENT=/^[xca]:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const V4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const isUuid=value=>typeof value==='string'&&UUID.test(value);
@@ -128,7 +129,7 @@ export class PeerClient{
       const wireParams=receiverMethods.has(method)?receiverArguments(this.inboxCredential,d,proof.run_id,nonce,method,params):params;
       const body=JSON.stringify({method,params:wireParams});if(Buffer.byteLength(body)>MAX_RPC_BYTES)throw fail();
       const at=String(Math.floor(Date.now()/1000));
-      const response=await request('/bridge/v2/rpc',body,{'X-Watch-Bridge':d.credential_id,'X-Watch-Time':at,'X-Watch-Nonce':nonce,'X-Watch-Run':proof.run_id,'X-Watch-Signature':mac(key,['watch-bridge-request-v2',String(d.port),'POST','/bridge/v2/rpc',at,nonce,proof.run_id,digest(body)])},true);
+      const response=await request('/bridge/v2/rpc',body,{'X-Watch-Adapter':String(ADAPTER_WIRE),'X-Watch-Bridge':d.credential_id,'X-Watch-Time':at,'X-Watch-Nonce':nonce,'X-Watch-Run':proof.run_id,'X-Watch-Signature':mac(key,['watch-bridge-request-v2',String(d.port),'POST','/bridge/v2/rpc',at,nonce,proof.run_id,digest(body)])},true);
       if(!equal(response.headers['x-watch-signature'],mac(key,['watch-bridge-response-v2',String(d.port),proof.run_id,nonce,String(response.status),digest(response.body)])))throw fail();
       if(receiver&&!equal(response.headers['x-watch-inbox-signature'],mac(Buffer.from(inbox.receiver_key,'hex'),['watch-inbox-response-v1',String(d.port),d.credential_id,proof.run_id,nonce,inbox.inbox_id,inboxRevision(inbox),String(response.status),digest(response.body)])))throw fail();
       const value=JSON.parse(response.body.toString('utf8'));

@@ -7,7 +7,23 @@ import path from 'node:path';
 import {randomUUID,createHash,createHmac} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-const reasons=JSON.parse(await new Promise(resolve=>{let data='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>data+=x);process.stdin.on('end',()=>resolve(data));}));
+const input=JSON.parse(await new Promise(resolve=>{let data='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>data+=x);process.stdin.on('end',()=>resolve(data));}));
+if(input.connector_update){
+ const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'motet-old-connector-'));
+ await fs.chmod(root,0o700);
+ const folder=path.join(root,'credentials');await fs.mkdir(folder,{mode:0o700});
+ const file=path.join(folder,'service.json');
+ await fs.writeFile(file,JSON.stringify(input.connector_update),{mode:0o600});
+ const client=new Client({name:'fictional compatibility check',version:'1'});let connected=false;
+ try{
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[new URL('./fixtures/peer-200.fixture.mjs',import.meta.url).pathname,'--credential',file],stderr:'pipe'}));connected=true;
+  const result=await client.callTool({name:'list_agents',arguments:{}});
+  const expected='Peer request rejected (409): This Motet connector is out of date. Restart this chat app so it loads the current connector.';
+  assert.equal(result.isError,true);assert.equal(result.content[0].text,expected);
+  console.log(result.content[0].text);
+ }finally{if(connected)await client.close();await fs.rm(root,{recursive:true,force:true});}
+}else{
+const reasons=input;
 assert(reasons.length>=6);
 for(const reason of reasons){assert.equal(typeof reason,'string');assert(Array.from(reason).length<=200);}
 const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'motet-compat-'));await fs.chmod(root,0o700);
@@ -48,3 +64,4 @@ try{
  assert.match(tooLong.content[1].text,/Acceptance is not confirmed/);assert.equal(sends,before+1);
  console.log('Legacy adapter confirmed '+reasons.length+' compact refusals without retries.');
 }finally{if(connected)await client.close();for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));await fs.rm(root,{recursive:true,force:true});}
+}

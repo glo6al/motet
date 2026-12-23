@@ -52,6 +52,65 @@ class FixtureDirectory:
 
 @unittest.skipIf(os.name == 'nt', 'POSIX private state')
 class SharedTests(unittest.TestCase):
+    def test_adapter_revision_only_refuses_antigravity_lookup_results(self):
+        message = 'This Motet connector is out of date. Restart this chat app so it loads the current connector.'
+        for provider, prefix in (('codex', 'x:'), ('claude', 'c:'), ('antigravity', 'a:')):
+            target = dict(provider=provider, agent_id=prefix + uid())
+            for method, result in (('list_agents', {'agents': [target], 'next_cursor': None}),
+                                   ('get_reply', {'target': target}),
+                                   ('list_requests', {'requests': [{'target': target}], 'next_cursor': None})):
+                params = {'request_id': uid()} if method == 'get_reply' else {}
+                function = self.directory if method == 'list_agents' else self.bridge
+                name = {'list_agents': 'list_agents', 'get_reply': 'result', 'list_requests': 'list_requests'}[method]
+                with self.subTest(provider=provider, method=method), patch.object(function, name, return_value=result):
+                    if provider == 'antigravity':
+                        with self.assertRaises(p.PeerError) as error:
+                            self.bridge.rpc(self.auth['id'], {'method': method, 'params': params})
+                        self.assertEqual((error.exception.status, str(error.exception)), (409, message))
+                    else:
+                        self.assertIs(self.bridge.rpc(self.auth['id'], {'method': method, 'params': params}), result)
+                    for revision in (1, 2):
+                        self.assertIs(self.bridge.rpc(self.auth['id'], {'method': method, 'params': params}, adapter_revision=revision), result)
+
+    def test_adapter_header_is_optional_short_ascii_digits_and_unsigned(self):
+        self.directory.targets[self.a['agent_id']].update(provider='antigravity', agent_id='a:' + self.a['native_id'])
+        with patch.object(server, 'MESSAGING', self.store):
+            httpd = server.Server(('127.0.0.1', 0), server.H)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            port = httpd.server_port
+            try:
+                for values in ([], ['1'], ['2'], ['001'], ['0'], ['bad'], ['-1'], ['1000'], ['1', '1']):
+                    with self.subTest(values=values):
+                        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                        nonce = os.urandom(32).hex()
+                        conn.request('POST', '/bridge/v2/challenge', json.dumps({'credential_id': self.auth['id'], 'nonce': nonce}))
+                        response = conn.getresponse()
+                        proof = json.loads(response.read())
+                        self.assertEqual(response.status, 200)
+                        raw = b'{"method":"list_agents","params":{}}'
+                        stamp = str(int(time.time()))
+                        headers = {'X-Watch-Bridge': self.auth['id'], 'X-Watch-Time': stamp,
+                                   'X-Watch-Nonce': nonce, 'X-Watch-Run': proof['run_id']}
+                        headers['X-Watch-Signature'] = p.mac(self.auth['secret'], 'watch-bridge-request-v2', port,
+                            'POST', '/bridge/v2/rpc', stamp, nonce, proof['run_id'], p.digest(raw))
+                        conn.putrequest('POST', '/bridge/v2/rpc')
+                        for key, value in headers.items(): conn.putheader(key, value)
+                        for value in values: conn.putheader('X-Watch-Adapter', value)
+                        conn.putheader('Content-Length', str(len(raw)))
+                        conn.endheaders(raw)
+                        response = conn.getresponse()
+                        body = response.read()
+                        expected = 200 if values in (['1'], ['2'], ['001']) else 409
+                        self.assertEqual(response.status, expected)
+                        self.assertEqual(response.getheader('X-Watch-Signature'), p.mac(self.auth['secret'],
+                            'watch-bridge-response-v2', port, proof['run_id'], nonce, expected, p.digest(body)))
+                        if expected == 409:
+                            self.assertEqual(json.loads(body)['error'], p.CONNECTOR_OUTDATED)
+                        conn.close()
+            finally:
+                httpd.shutdown(); httpd.server_close(); thread.join()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = os.path.realpath(self.temp.name)

@@ -368,6 +368,31 @@ class AntigravityMessagesTests(unittest.TestCase):
         row = self.row(request_id)
         self.assertEqual((row['state'], row['reply']), ('answered', 'Complete fictional answer.'))
 
+    def test_truncated_model_tool_step_waits_for_the_later_complete_answer(self):
+        request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
+        self.append(2, 'GENERIC', 'Shortened fictional tool output.', 'MODEL', truncated_fields=['content'])
+        self.service.tick()
+        self.assertEqual((self.row(request_id)['state'], self.row(request_id)['reply']), ('awaiting_reply', ''))
+        self.assertFalse(self.row(request_id).get('tracking_stopped', False))
+        self.append(3, 'PLANNER_RESPONSE', 'WATCH_REPLY ' + request_id + '\nComplete fictional answer.')
+        self.service.tick()
+        self.assertEqual((self.row(request_id)['state'], self.row(request_id)['reply']),
+                         ('answered', 'Complete fictional answer.'))
+
+    def test_truncated_unfinished_planner_step_withholds_an_earlier_complete_answer(self):
+        request_id = self.queue(); claim = self.claim(request_id); self.bound(claim)
+        self.answer(request_id)
+        with self.f.path.open('a', encoding='utf-8') as output:
+            output.write(json.dumps(dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL',
+                status='WORKING', content='Shortened fictional answer.', truncated_fields=['content'])) + '\n')
+        self.age_log()
+        self.service.tick()
+        row = self.row(request_id)
+        self.assertEqual((row['state'], row['reply'], row['capture_disposition']), ('unknown', '', 'withheld'))
+        self.assertTrue(row['tracking_stopped'])
+        self.assertIn('requires recovery', row['error'])
+        self.assertIn('truncated', row['error'])
+
     def test_delayed_delivery_keeps_checking_and_captures_an_answer_after_901_seconds(self):
         for evidence in ('accepted', 'bound', 'unknown'):
             with self.subTest(evidence=evidence):
