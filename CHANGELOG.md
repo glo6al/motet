@@ -1,11 +1,17 @@
 # Changelog
 
-## 0.6.7 — Unreleased
+## 0.6.7 — 2026-12-24
 
-- An older connector now explains that it is out of date when a lookup includes an Antigravity chat. Restart the chat app after upgrading; an Antigravity plugin tied to an older release folder also needs reinstalling.
-- Shortened Antigravity tool output no longer stops reply capture. A shortened answer still requires recovery.
-- The Antigravity installer can use an optional launcher that follows the current release.
-- After installation, the result explains that Antigravity asks you to allow each bridge tool.
+- **An out-of-date connector now says so.** The connector is the small program each chat app runs to reach Motet's bridge. A chat app keeps the connector it started with, so after an upgrade an open app can still be running an older one. An older connector now gets a plain reason when `get_reply` is for a request to an Antigravity chat, or when any entry on a `list_agents` or `list_requests` page is an Antigravity chat. Motet withholds the whole result, the Codex and Claude entries on that page included, and the chat shows "Peer request rejected (409): This Motet connector is out of date. Restart this chat app so it loads the current connector." Lookups with no Antigravity chat in the result are answered as before.
+- **After upgrading, load the current connector in each open chat app.** The 0.6.7 connector marks each bridge tool request so Motet can recognise it. The 0.6.6 connector and earlier ones do not, so they can get the sentence above on those lookups until the app loads the 0.6.7 connector. That includes 0.6.6 connectors, which could read Antigravity chats before. If a Codex or Claude bridge configuration points at an old release folder, update it first; then restart the app. An Antigravity plugin that was installed against one release folder keeps that folder's connector: disable it in Antigravity, remove it, and install it again.
+- **Shortened Antigravity tool output no longer stops reply capture.** Antigravity records some steps that are not the model's answer (reading a long file, for example) under the model's name. When it marked the content of such a step as shortened, Motet treated it as a cut-short answer and stopped following the reply. Only a shortened model response counts now. That still requires recovery, even when the response was unfinished and followed a complete answer. Replies already withheld before the upgrade still require recovery.
+- **The Antigravity installer can register a launcher** (macOS and Linux). Install with `--credential` and `--launcher` and your launcher selects the Motet release, instead of the plugin being tied to one release folder; `--node` and `--repo` are not used. The plugin runs the launcher from its own folder, and the launcher must pass through the credential arguments it receives. Use an absolute path with no symlinks to a regular executable, with the file and the folders above it owned by you or root and protected against other users' writes. No launcher is shipped. Your launcher must check Node, the selected release and its dependencies, and run the connector by its real path. An existing different registration is never overwritten: remove it first. `watch_peer.py config <credential> --client antigravity --launcher <path>` prints the same configuration without installing.
+- After installation, the result says that Antigravity asks you once to allow each bridge tool.
+- **Known limits.**
+  - Connectors from before Antigravity chats were supported still reject a send to an Antigravity chat with their own general error. Only the lookups above get the new sentence. The 0.6.6 connector can still send to a known Antigravity chat when the usual delivery checks pass.
+  - The mark is a hint about the connector's age, not a security check.
+  - The older-connector case was checked with a saved copy of an older connector, not with a chat app running one.
+  - These changes have not been checked on a real Windows or Linux PC.
 
 ## 0.6.6 — 2026-12-21
 
