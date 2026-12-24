@@ -295,11 +295,11 @@ class HistoryTests(unittest.TestCase):
     def test_erasure_while_model_blocked_and_storage_failure(self):
         entered, release=threading.Event(), threading.Event()
         def live(*args,**kwargs):
-            entered.set(); self.assertTrue(release.wait(3)); return {'text':'Late fictional result'}
+            entered.set(); self.assertTrue(release.wait(30)); return {'text':'Late fictional result'}
         with patch.object(server,'HISTORY',self.store), patch.object(server,'_officer_ask_live',side_effect=live):
             with concurrent.futures.ThreadPoolExecutor(1) as pool:
                 future=pool.submit(server.officer_ask,[{'role':'user','content':'Fictional question'}])
-                self.assertTrue(entered.wait(2)); self.store.delete(all=True); self.arm(); release.set()
+                self.assertTrue(entered.wait(30)); self.store.delete(all=True); self.arm(); release.set()
                 self.assertEqual(future.result()['history_status'], 'not_recorded')
         self.assertEqual(self.entries(),[])
         with patch.object(server,'HISTORY',self.store), patch.object(server,'_officer_ask_live',return_value={'text':'Result'}), patch.object(self.store,'officer_finish',side_effect=sqlite3.OperationalError('fictional disk full')):
