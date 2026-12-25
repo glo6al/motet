@@ -144,6 +144,8 @@ jobs:
           python tests/test_officer_multi_actions.py
           python tests/test_officer_multi_history.py
           python tests/test_officer_multi_resume.py
+          python tests/test_officer_multi_ids.py
+          python tests/test_officer_multi_transports.py
       - run: python tests/test_motet_gaps.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5

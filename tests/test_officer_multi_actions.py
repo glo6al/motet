@@ -2,6 +2,7 @@
 import copy
 from contextlib import contextmanager
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import threading
@@ -77,6 +78,7 @@ class MultiActionTests(unittest.TestCase):
         invalid = [dict(question=''), dict(question='x' * 2001), dict(also=[]), dict(also=[dict(agent='Missing', question='Text')]),
                    dict(also=[dict(agent='Ambiguous', question='Text')]),
                    dict(also=[dict(agent='Atlas', question='Text')]),
+                   dict(also=[dict(agent=self.names['Atlas'], question='Text')]),
                    dict(also=[dict(agent='Brook', question='')]),
                    dict(also=[dict(agent='Brook', question='Text', extra='bad')]),
                    dict(also=[dict(agent='Brook', question='Text')] * 5), dict(loop=False), dict(then_to='')]
@@ -117,7 +119,66 @@ class MultiActionTests(unittest.TestCase):
             result = self.session().call('relay_question', self.request())
             self.assertEqual(len(self.calls), 1)
             self.assertEqual(len(result['not_sent']), 3)
-            self.assertTrue(all(row['error'] == str(failure) for row in result['not_sent']))
+            self.assertTrue(all(row['error'] == str(failure) for row in result['not_sent'][1:]))
+            self.assertEqual(result['not_sent'][0]['state'], 'unknown' if isinstance(failure, OSError) else 'rejected')
+
+    def test_managed_status_failure_after_write_is_unknown_on_first_answer_and_replay(self):
+        self.runtime.HISTORY = SimpleNamespace(lock=threading.RLock(),
+            officer_outcome=lambda row, kind: self.outcomes.append(row),
+            officer_conversation=lambda *args, **kwargs: dict(entries=[], version=None, digest=None))
+        original_queue, original_snapshot = self.queue, self.store.snapshot
+        def queue(action, agent, *args, **kwargs):
+            result = original_queue(action, agent, *args, **kwargs)
+            if agent == self.names['Brook']:
+                raise MessagingError(503, 'Managed Claude state is unavailable; recovery is required.')
+            return result
+        def snapshot():
+            result = original_snapshot()
+            result['requests'] = [row for row in result['requests'] if row['agent'] != self.names['Brook']]
+            result['managed_error'] = 'Managed Claude state is unavailable; recovery is required.'
+            return result
+        self.store.owner_action = queue
+        with patch.object(self.store, 'snapshot', side_effect=snapshot):
+            session = self.session(); result = session.call('relay_question', self.request())
+            self.assertEqual([row['agent'] for row in result['messages']], [self.names['Atlas']])
+            self.assertEqual([(row['agent'], row['state']) for row in result['not_sent']],
+                [(self.names['Brook'], 'unknown'), (self.names['Cedar'], 'rejected')])
+            self.assertEqual(len(self.calls), 2)
+            plan = message_plan(session.request_id, session.decision)
+            self.assertIsNotNone(self.store.db.execute('SELECT 1 FROM requests WHERE id=?', (plan[1]['request_id'],)).fetchone())
+            self.calls.clear()
+            replay = self.session(session.request_id).call('relay_question', self.request())
+        self.assertEqual(self.calls, [])
+        self.assertFalse(any(row['agent'] == self.names['Brook'] for row in self.outcomes))
+        self.assertEqual([(row['agent'], row['state']) for row in replay['not_sent']],
+            [(self.names['Brook'], 'unknown'), (self.names['Cedar'], 'rejected')])
+
+    def test_untyped_sending_errors_report_current_unknown_and_remaining_not_sent(self):
+        for error in (OSError('Fictional I/O error.'), sqlite3.OperationalError('Fictional SQL error.'),
+                      ValueError('Fictional guard error.'), KeyError('fictional-field'), TypeError('Fictional type error.')):
+            with self.subTest(error=type(error).__name__):
+                self.calls.clear()
+                def queue(*args, **kwargs):
+                    self.calls.append(args)
+                    raise error
+                self.store.owner_action = queue
+                result = self.session().call('relay_question', self.request())
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual([row['state'] for row in result['not_sent']], ['unknown', 'rejected', 'rejected'])
+                self.assertEqual(result['not_sent'][0]['error'], 'Question status could not be confirmed. Check its status before asking again; nothing was automatically resent.')
+
+    def test_stale_conversation_does_not_record_group_rejections(self):
+        generation = [0]
+        history = SimpleNamespace(lock=threading.RLock(), officer_outcome=lambda row, kind: self.outcomes.append(row),
+            officer_conversation=lambda *args, **kwargs: dict(entries=[], version={'store': 'fictional-window', 'erasure': generation[0]}, digest=None))
+        self.runtime.HISTORY = history
+        def stale(*args, **kwargs):
+            generation[0] += 1
+            raise MessageNotSubmitted(409, self.runtime.OFFICER_CONTEXT_CHANGED)
+        self.store.owner_action = stale
+        result = self.session().call('relay_question', self.request())
+        self.assertEqual(len(result['not_sent']), 3)
+        self.assertEqual(self.outcomes, [])
 
     def test_saved_partial_plan_is_never_submitted_again_even_if_only_child_exists(self):
         session = self.session(); decision = session._decision('relay_question', self.request())

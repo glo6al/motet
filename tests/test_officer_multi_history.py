@@ -76,6 +76,20 @@ class MultiHistoryTests(unittest.TestCase):
             self.assertEqual(len([row for row in actions if row['kind'] == 'message']), 3)
             self.assertEqual(len([row for row in actions if row['kind'] == 'screen_suggestion']), 2)
 
+    def test_single_message_observed_before_finish_keeps_legacy_suggestion_behavior(self):
+        self.store._history_outcome(self.rows[0])
+        self.assertTrue(self.history.officer_finish(self.token, dict(text='Fictional response.', messages=self.rows[:1],
+            actions=[dict(name='Fictional suggestion.')])))
+        for actions in self.actions():
+            self.assertEqual([(row['kind'], row['request_id']) for row in actions], [('message', self.parent)])
+
+    def test_single_message_status_update_drops_suggestions_as_before(self):
+        self.assertTrue(self.history.officer_finish(self.token, dict(text='Fictional response.', messages=self.rows[:1],
+            actions=[dict(name='First fictional suggestion.'), dict(name='Second fictional suggestion.')])))
+        self.store._history_outcome(dict(self.rows[0], state='answered'))
+        for actions in self.actions():
+            self.assertEqual([(row['kind'], row['outcome']) for row in actions], [('message', 'answered')])
+
     def test_observer_verifies_child_binding_before_forwarding_full_text(self):
         observed = []
         self.store.history_observer = lambda row, kind: observed.append(row)

@@ -390,6 +390,34 @@ class OneConversationHTTPTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIn('error', json.loads(results[0]['content']))
 
+    def test_resumed_group_has_no_action_tools_and_reports_an_additional_receipt(self):
+        from officer_action_ids import message_plan
+        request_id = str(uuid.uuid4())
+        question = 'Tell Atlas and Bram to inspect the fictional parser.'
+        token = self.f.history.officer_begin(request_id, question, {'scope': 'room'})
+        self.f.history.officer_hold(token)
+        decision = dict(kind='relay', agent=self.atlas, name='Atlas', question='Inspect the fictional parser.',
+            ordinary_send=False, also=[dict(agent=self.bram, name='Bram', question='Review the fictional parser.')])
+        self.store.claim_ask(request_id, question)
+        self.store.decide_ask(request_id, decision)
+        child = message_plan(request_id, decision)[1]
+        self.store.owner_action('queue', self.bram, child['question'], child['request_id'],
+                                dict(server.AGENTS), author='motet')
+        def attempt(body):
+            names = {tool['name'] for tool in body['tools']}
+            self.assertTrue(names.isdisjoint({'relay_question', 'steer_agent', 'interrupt_agent', 'retry_unsent'}))
+            self.assertIn(child['request_id'], str(body['system']))
+            return fixtures.message([fixtures.tool('relay_question', dict(agent='Atlas', question='Must not send.',
+                also=[dict(agent='Bram', question='Must not send either.')]), 'held-group')])
+        self.script = [attempt, self.answer('No additional message was sent. Please ask again.')]
+        with patch.object(self.store, 'owner_action', side_effect=AssertionError('A held question cannot submit')) as send:
+            server.officer_exchange([dict(role='user', content=question)], self.model,
+                context={'scope': 'room'}, model_snapshot=(fixtures.MODEL, False), history_request_id=request_id,
+                resume_history=dict(request_id=request_id, token=token))
+            send.assert_not_called()
+        self.assertEqual([row['request_id'] for row in self.store._rows()], [child['request_id']])
+        self.assertEqual(len(self.calls), 2)
+
     def test_subscription_engine_reads_the_server_conversation_and_uses_the_shared_action_handler(self):
         earlier = 'Add a fixture check for the fictional parser to the backlog.'
         self.script = [self.answer(earlier)]

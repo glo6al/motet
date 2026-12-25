@@ -1,5 +1,6 @@
 """Exact message bindings for one saved owner decision; no import-time I/O."""
 import json
+import sqlite3
 import uuid
 
 
@@ -23,6 +24,11 @@ def message_plan(parent, decision):
 def parent_for_row(db, row):
     if not isinstance(row, dict) or row.get('origin') == 'peer' or row.get('author') not in (None, 'unknown', 'motet'):
         return None
+    try:
+        if db.execute('SELECT 1 FROM asks WHERE id=?', (row.get('request_id'),)).fetchone():
+            return row['request_id']
+    except sqlite3.Error:
+        return None  # An optional parent lookup must not drop a plain outcome.
     for parent, raw in db.execute('SELECT id,decision FROM asks WHERE decision IS NOT NULL'):
         try:
             decision = json.loads(raw)

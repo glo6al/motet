@@ -35,6 +35,9 @@ def _merge_actions(previous, updates, *, preserve_outcomes=False):
     def keyed(item):
         return (item.get('kind') in ('message', 'control') and isinstance(item.get('request_id'), str)
                 and bool(item['request_id']))
+    identities = {(item['kind'], item['request_id']) for item in previous + updates if keyed(item)}
+    if len(identities) <= 1:
+        return (previous or updates) if preserve_outcomes else updates
     anonymous = [item for item in previous if not keyed(item)] or [item for item in updates if not keyed(item)]
     previous = [item for item in previous if keyed(item)]
     updates = [item for item in updates if keyed(item)]

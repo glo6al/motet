@@ -132,7 +132,13 @@ class Session:
                        and (kind == 'control' or row.get('question') == item['question']) for item in bindings):
                 continue
             try:
-                self.history.officer_outcome(self.runtime.history_private(row), kind)
+                if row.get('state') == 'rejected' and self.decision and self.decision.get('also'):
+                    with self.history.lock:
+                        current = officer_conversation.read_snapshot(self.history, self.scope, self.request_id, captured=self.conversation)
+                        if self.runtime.HISTORY is self.history and officer_conversation.current(current, self.conversation):
+                            self.history.officer_outcome(self.runtime.history_private(row), kind)
+                else:
+                    self.history.officer_outcome(self.runtime.history_private(row), kind)
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 pass  # The ledger receipt remains authoritative if history is unavailable.
         if out.get('delivery') == 'not_submitted' and self.decision and self.decision.get('kind') == 'relay':
@@ -261,6 +267,7 @@ class Session:
             unavailable = retained.get('unavailable_request_ids', [])
             reason = 'This request was already processed. No additional message was sent.'
         for item in plan:
+            uncertain = False
             if any(row['request_id'] == item['request_id'] for row in messages):
                 continue
             if reason is None:
@@ -270,8 +277,10 @@ class Session:
                         **({'directory_revision': item['directory_revision']} if item.get('directory_revision') is not None else {}))
                     messages.append(dict(result, **{key: item[key] for key in ('parent_request_id', 'chain_step') if key in item}))
                     continue
-                except (MessagingError, OSError, sqlite3.Error) as error:
+                except (MessagingError, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
                     text = str(error)
+                    uncertain = not isinstance(error, MessageNotSubmitted) and (
+                        not isinstance(error, MessagingError) or error.status >= 500)
                     # The owner-wide limits and shared failures cannot be
                     # proved to belong to just this recipient.
                     shared = (not isinstance(error, MessagingError) or
@@ -283,7 +292,7 @@ class Session:
                             'Message history is at its storage limit. No new message was sent.',
                             'Too many messages were submitted in the last minute. No new message was sent.',
                             'Owner attachment capacity is unavailable.', 'Owner attachment protection is unavailable.'))
-                    if shared:
+                    if shared or uncertain:
                         reason = text
                     current = receipts(r, self.request_id, decision).get('messages', [])
                     confirmed = next((row for row in current if row['request_id'] == item['request_id']), None)
@@ -293,7 +302,7 @@ class Session:
                     row_reason = text
             else:
                 row_reason = reason
-            unknown = item['request_id'] in unavailable
+            unknown = uncertain or item['request_id'] in unavailable
             missing.append(dict(item, state='unknown' if unknown else 'rejected', author='motet',
                 error='Question status could not be confirmed. Check its status before asking again; nothing was automatically resent.' if unknown else row_reason))
         return dict(text='The messages and their delivery statuses are shown here.', messages=messages,
