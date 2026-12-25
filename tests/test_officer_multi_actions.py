@@ -132,9 +132,14 @@ class MultiActionTests(unittest.TestCase):
         self.assertEqual(len(result['not_sent']), 2)
 
     def test_second_action_and_exact_retry_are_not_available_for_the_group(self):
+        import server
         session = self.session(); session.call('relay_question', self.request())
         self.assertIn('Only one', session.call('relay_question', self.request())['error'])
-        self.assertFalse(self.session().call('retry_unsent', {}).get('messages'))
+        self.runtime.officer_last_unsent = server.officer_last_unsent
+        with patch.object(server, 'MESSAGING', self.store):
+            retry = self.session().call('retry_unsent', {})
+        self.assertFalse(retry.get('messages'))
+        self.assertEqual(retry['text'], 'That message is no longer available to retry. Nothing was sent.')
         self.assertEqual(len(self.calls), 3)
 
     def test_receipts_reject_wrong_child_text_and_report_managed_unavailability_by_id(self):
