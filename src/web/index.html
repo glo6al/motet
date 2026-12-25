@@ -2014,7 +2014,6 @@ html.workspace #officer #ofLog .workspace-watch-question .workspace-relay-sent{a
 html.workspace #officer #ofLog .workspace-relay-receipt{display:flex;flex-direction:column;gap:4px;margin-top:12px}
 html.workspace #officer #ofLog .workspace-relay-receipt small.workspace-relay-status{font:12.5px/1.4 system-ui;color:#66635d}
 html.workspace #officer #ofLog .workspace-relay-receipt small.workspace-relay-status[data-warning=true]{color:rgb(184,67,10)}
-html.workspace #officer #ofLog .workspace-relay-receipt .workspace-relay-sent{white-space:pre-wrap;overflow-wrap:anywhere}
 html.workspace #officer #ofLog .workspace-relay-answer{border:0;background:none;padding:0;box-shadow:none}
 html.workspace #officer .workspace-relay-unseen{position:relative}
 html.workspace #officer .workspace-relay-unseen::after{content:'';position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:#1c1b19}
@@ -6210,7 +6209,6 @@ function workspaceQuietRelayRecord(record,{restored=false}={}){
   const markup=control?person+' · '+esc(ofControlStatus(record)):esc(before)+person+esc(after)+(record.delivery_warning?' · '+esc(record.delivery_warning):'')+(!answered&&unknown?' <button type="button" class="message-check">Check status</button>':'');
   if(link.status.innerHTML!==markup)link.status.innerHTML=markup;link.status.dataset.warning=String(control?record.unavailable||record.restoredPending||record.state==='unknown'||record.state==='failed':!answered&&failed);
   workspaceQuietRelayReceipt(link,record);
-  if(link.multiple){if(!link.sent){link.sent=document.createElement('div');link.sent.className='workspace-control-instruction workspace-relay-sent';link.receipt.append(link.sent)}if(link.sent.textContent!==record.question)link.sent.textContent=record.question;}
   link.status.querySelector('.workspace-relay-agent').onclick=()=>{if(workspaceQuietRelayCurrent(link)&&typeof A!=='undefined'&&A[link.agent]){setFocus(link.agent);if(typeof cuSelectRecipient==='function'&&OFUI.recipient!=='agent')cuSelectRecipient('agent');if(typeof deskReveal==='function')deskReveal('conversation')}};
   const check=link.status.querySelector('.message-check');if(check)check.onclick=()=>{if(workspaceQuietRelayCurrent(link))return ofMessagePoll()};
   if(answered){if(!link.answer){const el=document.createElement('div');el.className='of workspace-relay-answer';link.answer={el,kind:'quiet-relay',context:link.scope,ts:link.user.ts};CU.nodes.set(link.answerId,link.answer)}const body='<div class="workspace-watch-answer"><small>'+esc(name)+'</small><div class="workspace-watch-body">'+ofParas(link.reply)+'</div></div>';if(link.answer.el.innerHTML!==body)link.answer.el.innerHTML=body;}

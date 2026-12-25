@@ -4646,9 +4646,9 @@ async function quietStatusChecks(mutate=x=>x){
   h.ofMessageMerge([{...record,state:'answered',reply:''}]);assert.equal(link.answer,null,'empty retained reply never creates an empty answer');assert.doesNotMatch(link.status.innerHTML,/waiting/);const check=link.status.querySelector('.message-check');assert.equal(check,null);h.ofMessageMerge([{...record,state:'unknown'}]);const before=h.calls.filter(c=>c.path==='/ask').length;h.c.fetch=async()=>({ok:true,json:async()=>({requests:[{...record,state:'awaiting_reply'}],controls:[],available:true})});await link.status.querySelector('.message-check').onclick();assert.equal(h.calls.filter(c=>c.path==='/ask').length,before,'Check status never repeats ask');assert.match(link.status.innerHTML,/ · waiting/);
   link.status.querySelector('.workspace-relay-agent').onclick();assert.deepEqual(h.reports,[{focus:QUIET_A}]);h.ofMessageMerge([{...record,state:'answered',reply:'Retained answer',delivery_warning:'Still exact'}]);assert.doesNotMatch(link.status.innerHTML,/waiting|not confirmed|no answer|Could not reach/);assert.match(link.status.innerHTML,/Asked /);assert.equal(link.status.dataset.warning,'false');
 }
-async function quietSeveralChecks(){
+async function quietSeveralChecks(mutate=x=>x){
   for(const [refusedIndex,refusalState] of [[-1,'rejected'],[0,'rejected'],[1,'rejected'],[1,'unknown']]){
-    const h=quietRelayHarness(),c=h.c,third='a:cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const h=quietRelayHarness(mutate),c=h.c,third='a:cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     c.A[third]={id:third,name:'Cleo',story:[],q:[]};let delivered;
     c.post=async(path,body)=>{
       h.calls.push({path,body});const rows=[QUIET_A,QUIET_B,third].map((agent,index)=>({request_id:index?['22222222-2222-4222-8222-222222222222','33333333-3333-4333-8333-333333333333'][index-1]:body.request_id,agent,name:['Atlas','Brook','Cleo'][index],question:'Exact sent '+index+' Ω\n<script>literal</script>',state:'queued',created:1800000000,...(index?{parent_request_id:body.request_id,chain_step:index}:{})}));
@@ -4660,19 +4660,21 @@ async function quietSeveralChecks(){
     assert(links.every(link=>link.assistant===assistant),'all receipts belong to the one actual Motet answer');
     assert.equal(c.OF.turns.filter(row=>row.role==='assistant').length,1);assert(assistant.el.innerHTML.includes('One ordinary Motet answer.'));
     for(const [index,link] of links.entries()){
-      assert.equal(link.sent.textContent,delivered[index].question,'receipt text comes from its own server row, with literal markup');
+      assert.equal(link.receipt.querySelector('.workspace-relay-sent'),null,'several-chat receipts show no sent text');
       assert.equal(link.receipt.parentNode,assistant.el,'all receipts are under the same answer');
       assert(link.status.innerHTML.includes(delivered[index].name));
       assert(link.status.innerHTML.includes(index===refusedIndex?(refusalState==='unknown'?' · not confirmed':'Could not reach '):' · waiting'));
+      if(index===refusedIndex&&refusalState==='rejected')assert(link.status.innerHTML.includes('That chat cannot take this message.'));
     }
     const before=links.map(link=>link.status.innerHTML);
     h.ofMessageMerge([{...delivered[2],state:'answered',reply:'Only Cleo has answered.'}]);c.cuPaint();
     assert.equal(links[0].status.innerHTML,before[0]);assert.equal(links[1].status.innerHTML,before[1]);
     assert(!links[2].status.innerHTML.includes('waiting'));assert(links[2].answer.el.innerHTML.includes('Only Cleo has answered.'));
+    assert(links.every(link=>!link.receipt.querySelector('.workspace-relay-sent')),'status updates keep sent text hidden');
     assert.equal(h.calls.filter(call=>call.path==='/ask').length,1,'status rendering never queues another action');
-    c.KEY='another-fictional-owner';h.workspaceQuietRelayOwnerChanged();assert.equal(h.WQR.links.size,0);assert(links.every(link=>!link.receipt.parentNode),'owner retirement removes every sent-text receipt');
+    c.KEY='another-fictional-owner';h.workspaceQuietRelayOwnerChanged();assert.equal(h.WQR.links.size,0);assert(links.every(link=>!link.receipt.parentNode),'owner retirement removes every receipt');
   }
-  console.log('ok several recipients: one answer, three literal receipts, independent status, first/second refusal, unknown receipt and owner fence');
+  console.log('ok several recipients: one answer, three status-only receipts, independent status, first/second refusal, unknown receipt and owner fence');
 }
 function quietStyleChecks(source=html){
   const rules=[...source.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m=>({selector:m[1].trim(),body:m[2]})).filter(r=>r.selector.startsWith('html.workspace #officer #ofLog ')&&r.selector.includes('workspace-relay-status'));
@@ -4700,6 +4702,7 @@ let quietProofDeadline;(async()=>{
   ["function cuLaneVisible(row,recipient,target,scope){","function cuLaneVisible(row,recipient,target,scope){if(row.quietRelay)return false;",quietReceiptChecks],
   ["if(link.kind!=='control')return;","",quietReceiptChecks],
   ["if(link.kind!=='control')return;","if(link.kind==='control')return;",quietReceiptChecks],
+  ["workspaceQuietRelayReceipt(link,record);","workspaceQuietRelayReceipt(link,record);if(link.multiple){const sent=document.createElement('div');sent.className='workspace-relay-sent';sent.textContent=record.question;link.receipt.append(sent)}",quietSeveralChecks],
   ["if(link.sent.textContent!==text)link.sent.textContent=text;","if(link.sent.textContent!==text)link.sent.innerHTML=text;",quietReceiptChecks],
   ["if(link.sent.textContent!==text)link.sent.textContent=text;","link.sent.textContent=text;",quietReceiptChecks],
   ["const parent=WQR.links.get(record.parent_request_id);","const parent=[...WQR.links.values()][0];",quietReceiptChecks],
