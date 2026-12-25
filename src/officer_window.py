@@ -11,7 +11,7 @@ import secrets
 import re
 import sqlite3
 import uuid
-from officer_history import STATES, stamp
+from officer_history import STATES, stamp, _action_parent, _merge_actions
 
 def empty():
     return dict(entries=[], version=None, digest=None)
@@ -401,8 +401,7 @@ class OfficerWindowMixin:
                         state='failed' if result.get('error') else 'answered',
                         selected_model=bounded(result['model'], 120) if isinstance(result.get('model'), str) else None,
                         actual_model=bounded(actual_model, 120) if isinstance(actual_model, str) else None)
-                    if not data['actions']:
-                        data['actions'] = self._window_actions(result)
+                    data['actions'] = _merge_actions(data['actions'], self._window_actions(result), preserve_outcomes=True)
                     self.window_db.execute('UPDATE officer_window SET updated=?,payload=? WHERE request_id=?',
                                     (self.clock(), json.dumps(data), token['request_id']))
                     self._window_purge()
@@ -420,7 +419,7 @@ class OfficerWindowMixin:
                 with self.window_db:
                     self._window_purge()
                     found = self.window_db.execute('SELECT * FROM officer_window WHERE request_id=? AND generation=?',
-                        (row.get('request_id'), self._window_generation())).fetchone()
+                        (_action_parent(row), self._window_generation())).fetchone()
                     if found is None:
                         return
                     data = json.loads(found['payload'])
@@ -435,7 +434,9 @@ class OfficerWindowMixin:
                                 action[key] = old[key]
                     previous = [{key: value for key, value in item.items() if key != 'observation_status'}
                                 for item in data['actions']]
-                    if actions == previous:
+                    actions = _merge_actions(data['actions'], actions)
+                    if [{key: value for key, value in item.items() if key != 'observation_status'}
+                            for item in actions] == previous:
                         return
                     data['actions'] = actions
                     self.window_db.execute('UPDATE officer_window SET updated=?,payload=? WHERE request_id=?',

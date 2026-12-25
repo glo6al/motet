@@ -724,7 +724,15 @@ class MessagingStore:
         observer = getattr(self, 'history_observer', None)
         if callable(observer):
             try:
-                observer({key: row[key] for key in ('request_id', 'origin', 'state', 'agent', 'action', 'created', 'completed_at') if key in row}, kind)
+                observed = {key: row[key] for key in ('request_id', 'origin', 'state', 'agent', 'action', 'created', 'completed_at') if key in row}
+                if kind == 'message' and row.get('origin') != 'peer':
+                    from officer_action_ids import parent_for_row
+                    parent = parent_for_row(self.db, row)
+                    if parent is not None and parent != row.get('request_id'):
+                        observed.update(parent_request_id=parent,
+                            chain_step=next(n for n in range(1, 5) if str(uuid.uuid5(uuid.UUID(parent), 'motet-also:' + str(n))) == row['request_id']))
+                        observed.update({key: row[key] for key in ('question', 'name', 'author') if key in row})
+                observer(observed, kind)
             except Exception:
                 pass  # History failure never changes delivery or triggers a retry.
 
@@ -1593,7 +1601,7 @@ class MessagingStore:
                 decision = json.loads(source[2])
             except (TypeError, ValueError):
                 continue
-            if (not isinstance(decision, dict) or decision.get('kind') != 'relay'
+            if (not isinstance(decision, dict) or decision.get('kind') != 'relay' or decision.get('also')
                     or decision.get('agent') != agent or decision.get('question') != row.get('question')
                     or not self._pure_pause(source[0], row, owner=True) or not self._pure_pause(row.get('question'), row)):
                 continue
@@ -1623,6 +1631,20 @@ class MessagingStore:
                     if not isinstance(other, dict) or other.get('kind') not in ('relay', 'control', 'none', 'clarify'):
                         blocked = True; break
                     if other['kind'] in ('relay', 'control'):
+                        if other.get('also'):
+                            # Several-recipient decisions cannot prove a quiet
+                            # authority interval for any of their named chats.
+                            if not isinstance(other['also'], list) or any(not isinstance(item, dict) for item in other['also']):
+                                blocked = True; break
+                            try:
+                                for item in other['also']:
+                                    validate_question(item.get('question'))
+                            except MessagingError:
+                                blocked = True; break
+                            recipients = [other.get('agent')] + [item.get('agent') for item in other['also']]
+                            if (not recipients or agent in recipients or any(not isinstance(target, str)
+                                    or target[:2] not in ('x:', 'c:', 'a:') or not valid_uuid(target[2:]) for target in recipients)):
+                                blocked = True; break
                         target = other.get('agent')
                         if (not isinstance(target, str) or target[:2] not in ('x:', 'c:', 'a:')
                                 or not valid_uuid(target[2:]) or target == agent):

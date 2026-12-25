@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import officer_conversation
+from officer_action_ids import message_plan
 
 from officer_messaging import MessagingError, MessageNotSubmitted, message_author, validate_question, validate_target
 
@@ -14,9 +15,12 @@ NAMES = frozenset(('relay_question', 'steer_agent', 'interrupt_agent', 'retry_un
 def receipts(runtime, request_id, decision=None, *, report_status=False):
     """Read exact server-bound results without claiming or executing an action."""
     store = runtime.MESSAGING
-    if store is None:
-        return {'receipt_status': 'unavailable'} if report_status else {}
+    plan = []
     try:
+        if store is None:
+            plan = message_plan(request_id, decision)
+            return dict(receipt_status='unavailable', **({'unavailable_request_ids': [item['request_id'] for item in plan]}
+                        if isinstance(decision, dict) and decision.get('also') else {})) if report_status else {}
         with store.lock:
             if decision is None:
                 saved = store.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
@@ -27,18 +31,26 @@ def receipts(runtime, request_id, decision=None, *, report_status=False):
             field = 'controls' if control else 'messages'
             snapshot = store.snapshot()
             rows = snapshot['controls' if control else 'requests']
-            retained = [row for row in rows if row.get('request_id') == request_id
-                and row.get('agent') == decision['agent'] and row.get('origin') != 'peer'
+            plan = [dict(decision, request_id=request_id)] if control else message_plan(request_id, decision)
+            retained = [dict(row, **{key: item[key] for key in ('parent_request_id', 'chain_step') if key in item})
+                for item in plan for row in rows if row.get('request_id') == item['request_id']
+                and row.get('agent') == item['agent'] and row.get('origin') != 'peer'
                 and message_author(row) in ('motet', 'unknown')
                 and (row.get('instruction') == decision['instruction'] and row.get('action') == decision['action']
-                     if control else row.get('question') == decision['question'])]
+                     if control else row.get('question') == item['question'])]
             result = {field: copy.deepcopy(retained)} if retained else {}
             if report_status:
-                failed = not control and str(decision['agent']).startswith('c:') and snapshot.get('managed_error')
+                failed = not control and snapshot.get('managed_error') and any(str(item['agent']).startswith('c:')
+                    and not any(row['request_id'] == item['request_id'] for row in retained) for item in plan)
                 result['receipt_status'] = 'available' if retained else 'unavailable' if failed else 'none'
+                if decision.get('also'):
+                    result['unavailable_request_ids'] = [item['request_id'] for item in plan
+                        if str(item['agent']).startswith('c:') and snapshot.get('managed_error')
+                        and not any(row['request_id'] == item['request_id'] for row in retained)]
             return result
     except (MessagingError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
-        return {'receipt_status': 'unavailable'} if report_status else {}
+        return dict(receipt_status='unavailable', **({'unavailable_request_ids': [item['request_id'] for item in plan]}
+                    if isinstance(decision, dict) and decision.get('also') else {})) if report_status else {}
 
 
 class Session:
@@ -50,6 +62,7 @@ class Session:
         self.authorized = authorized is True
         self.lock, self.used = threading.RLock(), False
         self.decision, self._result = None, None
+        self._replay = False
 
     @property
     def result(self):
@@ -80,6 +93,7 @@ class Session:
                 out = {'error': r.MESSAGING_WHY}
             else:
                 decision = store.claim_ask(self.request_id, self.user_text)
+                self._replay = decision is not None
                 if decision is None:
                     decision = self._decision(name, inp)
                     store.decide_ask(self.request_id, decision)
@@ -110,8 +124,12 @@ class Session:
             return
         records = [(row, kind) for field, kind in (('messages', 'message'), ('controls', 'control'))
                    for row in out.get(field, [])]
+        records.extend((row, 'message') for row in out.get('not_sent', []) if row.get('state') != 'unknown')
         for row, kind in records:
-            if row.get('request_id') != self.request_id:
+            bindings = ([dict(self.decision, request_id=self.request_id)] if self.decision and self.decision.get('kind') == 'control'
+                        else message_plan(self.request_id, self.decision))
+            if not any(all(row.get(key) == item.get(key) for key in ('request_id', 'agent'))
+                       and (kind == 'control' or row.get('question') == item['question']) for item in bindings):
                 continue
             try:
                 self.history.officer_outcome(self.runtime.history_private(row), kind)
@@ -135,13 +153,25 @@ class Session:
             return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
         fields = {'retry_unsent': (set(), set()), 'interrupt_agent': ({'agent'}, {'agent'}),
                   'steer_agent': ({'agent', 'instruction'}, {'agent', 'instruction'}),
-                  'relay_question': ({'agent', 'question', 'then_to', 'loop', 'rounds'}, {'agent', 'question'})}
+                  'relay_question': ({'agent', 'question', 'then_to', 'loop', 'rounds', 'also'}, {'agent', 'question'})}
         allowed, required = fields[name]
         if (set(inp) - allowed or not required <= set(inp)
                 or any(key in inp and not isinstance(inp[key], str) for key in ('agent', 'question', 'instruction', 'then_to'))
                 or 'loop' in inp and type(inp['loop']) is not bool
                 or 'rounds' in inp and (type(inp['rounds']) is not int or not 1 <= inp['rounds'] <= 3)):
             return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
+        if 'also' in inp:
+            if (name != 'relay_question' or type(inp['also']) is not list or not 1 <= len(inp['also']) <= 4
+                    or any(type(item) is not dict or set(item) != {'agent', 'question'}
+                           or any(type(item[key]) is not str for key in item) for item in inp['also'])):
+                return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
+            if 'then_to' in inp or 'loop' in inp:
+                return dict(kind='clarify', text='A pass-on or a review loop starts with one chat.')
+            try:
+                for item in [inp] + inp['also']:
+                    validate_question(item['question'])
+            except MessagingError:
+                return dict(kind='clarify', text='Motet could not interpret that request. Nothing was sent.')
         if name == 'retry_unsent':
             saved = r.officer_last_unsent(exclude=self.request_id)
             if inp or not saved:
@@ -159,7 +189,12 @@ class Session:
         if name == 'relay_question' or words is not None:
             validate_question(words)
             if revision is None:
-                validate_target(aid, dict(r.AGENTS))
+                try:
+                    validate_target(aid, dict(r.AGENTS))
+                except MessagingError:
+                    if 'also' in inp:
+                        return dict(kind='clarify', text='Please name the agents again. Nothing was sent.')
+                    raise
             decision = dict(kind='relay', agent=aid, question=words)
         else:
             action = 'steer' if name == 'steer_agent' else 'interrupt'
@@ -192,7 +227,77 @@ class Session:
             decision['ordinary_send'] = name == 'relay_question' and not decision.get('then_to') and not decision.get('loop')
             decision['name'] = str(r.AGENTS.get(aid, {}).get('name') or target)[:120]
             decision['context_fence'] = self.fence
+            if 'also' in inp:
+                decision['also'] = []
+                seen = {aid}
+                for item in inp['also']:
+                    next_id, revision, clarification = r.officer_message_target(item['agent'], cue=True)
+                    if clarification or not next_id or next_id in seen:
+                        return dict(kind='clarify', text=clarification or 'Please name distinct agents for this request. Nothing was sent.')
+                    if revision is None:
+                        try:
+                            validate_target(next_id, dict(r.AGENTS))
+                        except MessagingError:
+                            return dict(kind='clarify', text='Please name the agents again. Nothing was sent.')
+                    seen.add(next_id)
+                    following = dict(agent=next_id, name=str(r.AGENTS.get(next_id, {}).get('name') or item['agent'])[:120], question=item['question'])
+                    if revision is not None:
+                        following['directory_revision'] = revision
+                    decision['also'].append(following)
+                decision['ordinary_send'] = False
+                if len(json.dumps(decision)) > 16000:
+                    return dict(kind='clarify', text='That is too much text for one request. Send it in two.')
         return decision
+
+    def _execute_many(self, decision):
+        r, store = self.runtime, self.runtime.MESSAGING
+        plan = message_plan(self.request_id, decision)
+        messages, missing = [], []
+        reason = None
+        unavailable = []
+        if self._replay:
+            retained = receipts(r, self.request_id, decision, report_status=True)
+            messages = retained.get('messages', [])
+            unavailable = retained.get('unavailable_request_ids', [])
+            reason = 'This request was already processed. No additional message was sent.'
+        for item in plan:
+            if any(row['request_id'] == item['request_id'] for row in messages):
+                continue
+            if reason is None:
+                try:
+                    result = store.owner_action('queue', item['agent'], item['question'], item['request_id'],
+                        dict(r.AGENTS), author='motet', admission=self.admission,
+                        **({'directory_revision': item['directory_revision']} if item.get('directory_revision') is not None else {}))
+                    messages.append(dict(result, **{key: item[key] for key in ('parent_request_id', 'chain_step') if key in item}))
+                    continue
+                except (MessagingError, OSError, sqlite3.Error) as error:
+                    text = str(error)
+                    # The owner-wide limits and shared failures cannot be
+                    # proved to belong to just this recipient.
+                    shared = (not isinstance(error, MessagingError) or
+                        getattr(error, 'status', None) == 503 and not isinstance(error, MessageNotSubmitted)
+                        or text.startswith('Motet could not check the message queue for ') and text.endswith(', so nothing was sent.')
+                        or getattr(store, 'worker_failed', False) or getattr(store, 'available', True) is False
+                        or text in (getattr(r, 'OFFICER_CONTEXT_CHANGED', ''), getattr(r, 'MESSAGING_WHY', ''),
+                            'Too many unresolved message deliveries are being tracked. Older messages may still run; no new message was sent.',
+                            'Message history is at its storage limit. No new message was sent.',
+                            'Too many messages were submitted in the last minute. No new message was sent.',
+                            'Owner attachment capacity is unavailable.', 'Owner attachment protection is unavailable.'))
+                    if shared:
+                        reason = text
+                    current = receipts(r, self.request_id, decision).get('messages', [])
+                    confirmed = next((row for row in current if row['request_id'] == item['request_id']), None)
+                    if confirmed is not None:
+                        messages.append(confirmed)
+                        continue
+                    row_reason = text
+            else:
+                row_reason = reason
+            unknown = item['request_id'] in unavailable
+            missing.append(dict(item, state='unknown' if unknown else 'rejected', author='motet',
+                error='Question status could not be confirmed. Check its status before asking again; nothing was automatically resent.' if unknown else row_reason))
+        return dict(text='The messages and their delivery statuses are shown here.', messages=messages,
+                    not_sent=missing, actions=[], cites=[])
 
     def _execute(self, decision):
         r, store = self.runtime, self.runtime.MESSAGING
@@ -202,6 +307,8 @@ class Session:
             return dict(decision['refusal'])
         if decision.get('chain_end'):
             return dict(text=decision['chain_end']['text'], actions=[], cites=[])
+        if decision.get('also'):
+            return self._execute_many(decision)
         directory = dict(directory_revision=decision['directory_revision']) if decision.get('directory_revision') else {}
         extra = {}
         if decision.get('retry_from'):
@@ -240,7 +347,16 @@ class Session:
         if self.decision is not None and self.decision.get('kind') in ('relay', 'control'):
             try:
                 with self.runtime.MESSAGING.lock:
-                    retained = receipts(self.runtime, self.request_id, self.decision)
+                    retained = receipts(self.runtime, self.request_id, self.decision, report_status=bool(self.decision.get('also')))
+                    if self.decision.get('also'):
+                        unavailable = retained.get('unavailable_request_ids', [])
+                        rows = retained.get('messages', [])
+                        bindings = message_plan(self.request_id, self.decision)
+                        rows += [row for row in result.get('messages', []) if row.get('request_id') in unavailable
+                                 and any(all(row.get(key) == item[key] for key in ('request_id', 'agent', 'question')) for item in bindings)]
+                        retained['messages'] = rows
+                        result['not_sent'] = [row for row in result.get('not_sent', [])
+                                              if not any(known['request_id'] == row['request_id'] for known in rows)]
                     if retained:
                         result.update(retained)
                         result.pop('delivery', None)
@@ -248,7 +364,7 @@ class Session:
             except (MessagingError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 pass
         # Cached receipts are returned but never written over a newer observer status.
-        for field in ('messages', 'controls', 'delivery', 'agent'):
+        for field in ('messages', 'controls', 'delivery', 'agent', 'not_sent'):
             if field in result:
                 out[field] = copy.deepcopy(result[field])
         if result.get('error') and not out.get('error'):

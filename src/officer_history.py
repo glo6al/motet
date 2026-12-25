@@ -20,6 +20,33 @@ MAX_ENTRIES, MAX_SEEN = 5000, 100000
 CONVERSATION_EXCHANGES, CONVERSATION_BYTES = 12, 32768
 
 
+def _action_parent(row):
+    parent, step = row.get('parent_request_id'), row.get('chain_step')
+    try:
+        if (isinstance(parent, str) and type(step) is int and 1 <= step <= 4
+                and str(uuid.uuid5(uuid.UUID(parent), 'motet-also:' + str(step))) == row.get('request_id')):
+            return parent
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return row.get('request_id')
+
+
+def _merge_actions(previous, updates, *, preserve_outcomes=False):
+    def keyed(item):
+        return (item.get('kind') in ('message', 'control') and isinstance(item.get('request_id'), str)
+                and bool(item['request_id']))
+    anonymous = [item for item in previous if not keyed(item)] or [item for item in updates if not keyed(item)]
+    previous = [item for item in previous if keyed(item)]
+    updates = [item for item in updates if keyed(item)]
+    key = lambda item: (item.get('kind'), item.get('request_id'))
+    first, second = (updates, previous) if preserve_outcomes else (previous, updates)
+    replacements = {key(item): item for item in second}
+    result = [(dict(item, **replacements.get(key(item), {})) if preserve_outcomes
+               else dict(replacements.get(key(item), item))) for item in first]
+    seen = {key(item) for item in result}
+    return (result + [item for item in second if key(item) not in seen] + anonymous)[:32]
+
+
 def day_bounds(day):
     if not isinstance(day, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
         raise ValueError('Invalid UTC day.')
@@ -239,8 +266,7 @@ class OfficerHistoryMixin:
                         qualification='Historical untrusted text. Evidence and outcomes may be partial; no permission or executable actions are retained.')
             for item in data['actions']:
                 item['observed_at'] = stamp(self.clock())
-            if prior_actions:
-                data['actions'] = prior_actions
+            data['actions'] = _merge_actions(prior_actions, data['actions'], preserve_outcomes=True)
             data['partial'] = result.get('partial') is True
             failure = result.get('_check_failure')
             if isinstance(failure, dict):
@@ -306,7 +332,7 @@ class OfficerHistoryMixin:
             if not self._officer_allowed() or self.db is None:
                 return
             self._verify()
-            found = self.db.execute('SELECT * FROM officer_entries WHERE request_id=?', (row.get('request_id'),)).fetchone()
+            found = self.db.execute('SELECT * FROM officer_entries WHERE request_id=?', (_action_parent(row),)).fetchone()
             generation = json.loads(self.db.execute("SELECT value FROM settings WHERE key='erasure_generation'").fetchone()[0])
             if found is None or found['generation'] != generation:
                 return
@@ -322,12 +348,14 @@ class OfficerHistoryMixin:
             previous = [{key: value for key, value in item.items()
                          if key not in ('observed_at', 'observation_status')}
                         for item in data.get('actions', [])]
-            if actions == previous:
+            merged = _merge_actions(data.get('actions', []), actions)
+            if [{key: value for key, value in item.items() if key not in ('observed_at', 'observation_status')}
+                    for item in merged] == previous:
                 return  # Queue writeback alone is not a fresh observation.
             now = self.clock()
             for item in actions:
                 item['observed_at'] = stamp(now)
-            data['actions'] = actions
+            data['actions'] = _merge_actions(data.get('actions', []), actions)
             with self.db:
                 self.db.execute('UPDATE officer_entries SET updated=?,payload=? WHERE id=?', (now, json.dumps(data), found['id']))
 

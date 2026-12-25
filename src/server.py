@@ -51,7 +51,7 @@ from officer_policy import AUTOMATIC, RoutingSnapshot, load_policy
 from officer_instructions import BUILTIN_PLAIN_ENGLISH, BUILTIN_OFFICER_SYSTEM, load_instructions, load_skill, skill_menu
 import continued_chats
 from officer_messaging import (MessageNotSubmitted, MessagingError, MessagingStorageUnavailable, MessagingStore,
-                               directory_owner_unavailable, validate_question, validate_target, valid_uuid)
+                               directory_owner_unavailable, message_author, validate_question, validate_target, valid_uuid)
 from officer_capabilities import (ANSWER_CHARS, ANSWER_SCHEMA, EVIDENCE_SYSTEM, EVIDENCE_TOOLS, READ_NAMES, EvidenceAliases, parse_answer,
                                   live_view as officer_live_projection, sign_receipt, verify_receipt, authenticate_receipt, receipt_refs, record_fingerprint)
 from officer_evidence import EvidenceService
@@ -4356,6 +4356,38 @@ def officer_finish_publication(out, holder):
 
 def officer_prior_receipts(request_id, saved=None):
     value = officer_actions.receipts(sys.modules[__name__], request_id, report_status=True)
+    # A partial live group must not discard a cached receipt for an unavailable
+    # managed recipient, nor restore a receipt whose absence was verified.
+    multiple = False
+    try:
+        if MESSAGING is not None:
+            with MESSAGING.lock:
+                raw = MESSAGING.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
+                decision = json.loads(raw[0]) if raw and raw[0] else None
+            if isinstance(decision, dict) and decision.get('also'):
+                multiple = True
+                from officer_action_ids import message_plan
+                plan = {row['request_id']: row for row in message_plan(request_id, decision)}
+                unavailable = set(value.get('unavailable_request_ids', []))
+                if value.get('receipt_status') == 'unavailable':
+                    unavailable.update(plan)
+                rows = list(value.get('messages', []))
+                present = {row['request_id'] for row in rows}
+                for row in (saved or {}).get('messages', []):
+                    item = plan.get(row.get('request_id')) if isinstance(row, dict) else None
+                    if (item and item['request_id'] in unavailable and item['request_id'] not in present
+                            and row.get('agent') == item['agent'] and row.get('question') == item['question']
+                            and row.get('origin') != 'peer' and message_author(row) in ('motet', 'unknown')):
+                        rows.append(dict(row, **{key: item[key] for key in ('parent_request_id', 'chain_step') if key in item}))
+                        present.add(item['request_id'])
+                        value['receipt_status'] = 'previously_recorded'
+                if rows:
+                    order = {identity: number for number, identity in enumerate(plan)}
+                    value['messages'] = sorted(rows, key=lambda row: order[row['request_id']])
+                return value
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        if multiple:
+            return value
     if value.get('receipt_status') != 'available':
         for field in ('messages', 'controls'):
             if (saved or {}).get(field):

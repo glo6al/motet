@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.8 — Unreleased
+
+- One request can now message up to five chats, each with its own wording, using the same conversation engine. Each receipt shows its recipient, text and status under the answer.
+- If any name is unclear or repeated, nothing is sent. A pass-on or review loop still starts with one chat. A request that is too large must be split.
+- A refusal for one chat is reported while the others are tried; a shared failure stops the remaining sends. Existing queue and rate limits still apply. Several-recipient requests do not offer the exact "try again" retry.
+- If Motet is interrupted part-way through, recipients not yet reached are not sent later. Processing the saved request again only reports retained receipts and who was not reached.
+
 ## 0.6.7 — 2026-12-24
 
 - **An out-of-date connector now says so.** The connector is the small program each chat app runs to reach Motet's bridge. A chat app keeps the connector it started with, so after an upgrade an open app can still be running an older one. An older connector now gets a plain reason when `get_reply` is for a request to an Antigravity chat, or when any entry on a `list_agents` or `list_requests` page is an Antigravity chat. Motet withholds the whole result, the Codex and Claude entries on that page included, and the chat shows "Peer request rejected (409): This Motet connector is out of date. Restart this chat app so it loads the current connector." Lookups with no Antigravity chat in the result are answered as before.

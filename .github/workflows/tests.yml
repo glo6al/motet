@@ -136,6 +136,14 @@ jobs:
       - run: python tests/test_officer_actions.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      - name: Check messages to several recipients
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          python tests/test_officer_multi_actions.py
+          python tests/test_officer_multi_history.py
+          python tests/test_officer_multi_resume.py
       - run: python tests/test_motet_gaps.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
