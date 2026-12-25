@@ -1,11 +1,19 @@
 # Changelog
 
-## 0.6.8 — Unreleased
+## 0.6.8 — 2026-12-25
 
-- One request can now message up to five chats, each with its own wording, using the same conversation engine. Each receipt shows its recipient, text and status under the answer.
-- If any name is unclear or repeated, nothing is sent. A pass-on or review loop still starts with one chat. A request that is too large must be split.
-- A refusal for one chat is reported while the others are tried; a shared failure stops the remaining sends. Existing queue and rate limits still apply. Several-recipient requests do not offer the exact "try again" retry.
-- If Motet is interrupted part-way through, recipients not yet reached are not sent later. Processing the saved request again only reports retained receipts and who was not reached.
+- **One request can now go to several chats.** Ask Motet to tell up to five chats something, for example "tell Ada and Grace to work together on the import". Motet queues a separate message for each chat and can word it for each one. It works out who you mean from the conversation, so "tell them both to start" works when the conversation makes clear who "them" is. The conversation engine is unchanged: this is the same message action with room for more recipients.
+- **Motet queues the messages one at a time, not at the same moment.** Delivery happens separately, so the chats may receive them in a different order. In the workspace, each chat gets its own receipt under Motet's single answer, with its recipient and status.
+- **If Motet cannot identify every chat, or two names point to the same chat, nothing is sent to anyone.** Motet explains what needs clearing up. Each message can be up to 2,000 characters, and there is a size limit for the whole request; shorten the messages or split the request if it is too large.
+- **A refusal for one chat does not stop the others.** That chat's receipt gives the reason and the next chat is tried. A failure that is not about one chat stops the remaining sends, and those chats are reported as not sent.
+- **An unconfirmed message says so.** If Motet cannot confirm that a message was queued, its receipt says the status could not be confirmed, the remaining chats are skipped and reported as not sent, and nothing is resent automatically. If a delivery becomes uncertain later, other chats may already have been reached.
+- **Known limits.**
+  - A pass-on ("then pass the answer to ...") or a review loop still starts with one chat.
+  - To stop, pause or redirect work already in progress, ask about one chat at a time.
+  - There is no "try again" button for a several-chat request. Check the receipts and make a new request naming only the chats still marked as not sent.
+  - If Motet is interrupted part-way through, it does not pick up where it left off. Check the receipts it kept for each chat's last known status.
+  - The existing queue and rate limits still apply to each message.
+  - A real two-chat request was checked on a Mac with a Claude chat and an Antigravity chat. Refusals, unconfirmed messages and a partly processed request being reopened are covered by automated tests only. Not checked on a real Windows or Linux PC.
 
 ## 0.6.7 — 2026-12-24
 
