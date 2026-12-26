@@ -23,7 +23,7 @@ It is its own project, living in this repository beside [Motet](../README.md), n
 
 ## Not yet
 
-Running Duplum needs Motet. There is no standalone messaging service and no command-line interface in this release. Motet loads it straight from this folder, so there is nothing to install.
+Running Duplum needs Motet. There is no standalone messaging service in this release. The bridge setup, status and repair commands live in `src/duplum/cli/`; their existing script paths still work. Motet loads the package straight from this folder, so there is nothing to install.
 
 ## For builders
 

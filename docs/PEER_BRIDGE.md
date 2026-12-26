@@ -70,7 +70,7 @@ The older development channel stays blocked for peer delivery. Its process can s
 
 ## Tools and delivery
 
-The native messaging tools are `list_agents`, `send_message`, `get_reply`, and `list_requests`. The separate Antigravity inbox tools are described in the [plugin guide](../integrations/antigravity-bridge/README.md). There are no steering, interruption, settings, or arbitrary-command tools.
+The native messaging tools are `list_agents`, `send_message`, `get_reply`, and `list_requests`. The separate Antigravity inbox tools are described in the [plugin guide](../duplum/integrations/antigravity-bridge/README.md). There are no steering, interruption, settings, or arbitrary-command tools.
 
 The adapter generates a fresh request UUID for a new send and returns it, including in a recovery receipt when the outcome is uncertain. An explicitly supplied recovery ID must be a valid accepted version-4 UUID. An identical replay returns the original request with a duplicate indication; conflicting reuse is rejected. A retry never silently follows a renamed or replaced destination.
 

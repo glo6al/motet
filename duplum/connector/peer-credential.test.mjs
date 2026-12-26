@@ -14,7 +14,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {WINDOWS_PYTHON_REQUIRED} from './peer.mjs';
 
-const here=path.dirname(fileURLToPath(import.meta.url)),repo=path.resolve(here,'..','..'),adapter=path.join(here,'peer.mjs');
+const here=path.dirname(fileURLToPath(import.meta.url)),repo=path.resolve(here,'..','..'),adapter=process.env.WATCH_PEER_TEST_SCRIPT||path.join(here,'peer.mjs');
 const windows=process.platform==='win32';
 
 function findPython(){
@@ -29,10 +29,10 @@ function findPython(){
 
 // Motet's Python makes the folders and the file private from the start (a protected access list on Windows).
 function writeCredential(python,state,credential){
- const code=['import json, sys','sys.path[:0] = [sys.argv[1], sys.argv[2]]','import peer_bridge, watch_peer',
-  'peer_bridge.private_directory(sys.argv[3], True)',
-  'print(watch_peer.write_credential(sys.argv[3], json.loads(sys.argv[4]), 1))'].join('\n');
- return execFileSync(python,['-c',code,path.join(repo,'src'),path.join(repo,'scripts'),state,JSON.stringify(credential)],{encoding:'utf8',windowsHide:true}).trim();
+ const code=['import json, sys','sys.path.insert(0, sys.argv[1])','from duplum import peer_bridge','from duplum.cli import watch_peer',
+  'peer_bridge.private_directory(sys.argv[2], True)',
+  'print(watch_peer.write_credential(sys.argv[2], json.loads(sys.argv[3]), 1))'].join('\n');
+ return execFileSync(python,['-c',code,path.join(repo,'duplum','src'),state,JSON.stringify(credential)],{encoding:'utf8',windowsHide:true}).trim();
 }
 
 function start(args){

@@ -74,9 +74,9 @@ function python(){
 
 function writeCredential(interpreter,state){
  const credential={version:2,credential_id:randomUUID(),secret:'d'.repeat(64)};
- const code=['import json, sys','sys.path[:0] = [sys.argv[1], sys.argv[2]]','import peer_bridge, watch_peer',
-  'peer_bridge.private_directory(sys.argv[3], True)','print(watch_peer.write_credential(sys.argv[3], json.loads(sys.argv[4]), 1))'].join('\n');
- return execFileSync(interpreter,['-c',code,path.join(repo,'src'),path.join(repo,'scripts'),state,JSON.stringify(credential)],{encoding:'utf8',windowsHide:true}).trim();
+ const code=['import json, sys','sys.path.insert(0, sys.argv[1])','from duplum import peer_bridge','from duplum.cli import watch_peer',
+  'peer_bridge.private_directory(sys.argv[2], True)','print(watch_peer.write_credential(sys.argv[2], json.loads(sys.argv[3]), 1))'].join('\n');
+ return execFileSync(interpreter,['-c',code,path.join(repo,'duplum','src'),state,JSON.stringify(credential)],{encoding:'utf8',windowsHide:true}).trim();
 }
 
 test('the old entry point is a regular file and starts all four native tools',async()=>{

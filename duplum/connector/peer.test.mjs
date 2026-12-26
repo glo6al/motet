@@ -299,7 +299,7 @@ test('signed bounded server rejections are distinct from uncertain transport fai
 const simulateWindows='data:text/javascript,Object.defineProperty(process,"platform",{value:"win32"})';
 function python(){try{return execFileSync('python3',['-c','import sys;print(sys.executable)'],{encoding:'utf8'}).trim()}catch{return null}}
 function startAdapter(args){
- return new Promise(resolve=>{const p=spawn(process.execPath,['--import',simulateWindows,path.join(here,'peer.mjs'),...args],{cwd:here,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('exit',code=>resolve({code,stdout,stderr}))});
+ return new Promise(resolve=>{const p=spawn(process.execPath,['--import',simulateWindows,script,...args],{cwd:here,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';p.stdout.on('data',b=>stdout+=b);p.stderr.on('data',b=>stderr+=b);p.on('exit',code=>resolve({code,stdout,stderr}))});
 }
 test('adapter arguments are exact pairs, with the credential first',()=>{
  assert.deepEqual(parseArgs(['--credential','/a.json']),{credential:'/a.json',inbox:null,python:null});
@@ -322,7 +322,7 @@ test('Windows without a Python to check the credential refuses before the file i
 test('Windows reads the credential only through Motet\'s Python check',async t=>{
  const interpreter=python();if(!interpreter){t.skip('python3 is not available');return}
  const f=await fixture(),client=new Client({name:'simulated Windows host',version:'1'});let connected=false;try{
-  await client.connect(new StdioClientTransport({command:process.execPath,args:['--import',simulateWindows,path.join(here,'peer.mjs'),'--credential',f.file,'--python',interpreter],cwd:here,stderr:'pipe'}));connected=true;
+  await client.connect(new StdioClientTransport({command:process.execPath,args:['--import',simulateWindows,script,'--credential',f.file,'--python',interpreter],cwd:here,stderr:'pipe'}));connected=true;
   f.setMode('reject409');const result=await client.callTool({name:'list_requests',arguments:{}});
   assert.equal(result.content[0].text,'Peer request rejected (409): Answer your incoming peer request first.','the signed request used the checked credential');
  }finally{if(connected)await client.close()}

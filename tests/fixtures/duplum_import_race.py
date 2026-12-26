@@ -5,7 +5,8 @@ import sys
 import threading
 from unittest.mock import patch
 
-source, name, attribute = sys.argv[1:]
+source, name, attribute = sys.argv[1:4]
+canonical_name = sys.argv[4] if len(sys.argv) > 4 else 'duplum.' + name
 sys.path.insert(0, source)
 loading, second_waiting, release = threading.Event(), threading.Event(), threading.Event()
 original_enter = bootstrap._ModuleLockManager.__enter__
@@ -23,7 +24,7 @@ def unlock(module_name):
 
 class Finder:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'duplum.' + name:
+        if fullname == canonical_name:
             loading.set()
             if not release.wait(10):
                 raise AssertionError('Primary import was not released')
@@ -53,7 +54,7 @@ with patch.object(bootstrap._ModuleLockManager, '__enter__', enter), patch.objec
         if second.ident is not None: second.join(10)
 assert not first.is_alive() and not second.is_alive(), 'Import threads did not finish'
 assert not errors, repr(errors)
-canonical = importlib.import_module('duplum.' + name)
+canonical = importlib.import_module(canonical_name)
 assert importlib.import_module(name) is canonical
 for module in results.values():
     assert getattr(module, attribute) is getattr(canonical, attribute)

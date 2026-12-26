@@ -38,7 +38,7 @@ const OPERATION_FAILED='Peer operation could not be confirmed. No request was re
 // `watch_peer.py config` writes, the adapter refuses before touching the file.
 export const WINDOWS_PYTHON_REQUIRED='On Windows the Motet bridge adapter needs Python to check that its credential file is private to you, and none was given. Run python scripts\\watch_peer.py config again and use the configuration it prints.';
 export function platformRefusal(platform=process.platform,python=null){return platform==='win32'&&!python?WINDOWS_PYTHON_REQUIRED:null}
-const HELPER=path.join(path.dirname(fileURLToPath(import.meta.url)),'..','..','scripts','watch_peer_credential.py');
+const HELPER=path.join(path.dirname(fileURLToPath(import.meta.url)),'..','src','duplum','cli','watch_peer_credential.py');
 export function parseArgs(argv){
   const out={},names=new Set(['--credential','--inbox-credential','--python']);
   if(argv.length<2||argv.length%2||argv[0]!=='--credential')throw fail();

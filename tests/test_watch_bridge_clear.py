@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('watch_bridge_clear', Path(__file__).resolve().parents[1] / 'scripts/watch_bridge_clear.py')
 cli = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = cli
 spec.loader.exec_module(cli)
 TID = '11111111-1111-4111-8111-111111111111'
 PUBLIC = '6fa01ff3-20e4-47c5-91fd-6d77a48c70d7'

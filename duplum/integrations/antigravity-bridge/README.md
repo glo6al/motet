@@ -38,7 +38,7 @@ exec /path/to/trusted/node "$release/integrations/claude/peer.mjs" "$@"
 
 Installation and removal change the registered plugin directory atomically. After a forced interruption, retry the same command. An interruption can leave an inert private `.motet-bridge-*` staging directory that Antigravity does not load.
 
-To generate the JSON configuration for a manual plugin setup, run `python3 scripts/watch_peer.py config "/path/to/shared-credential.json" --client antigravity`. See [Motet bridge setup](../../docs/PEER_BRIDGE.md) for shared service configuration.
+To generate the JSON configuration for a manual plugin setup, run `python3 scripts/watch_peer.py config "/path/to/shared-credential.json" --client antigravity`. See [Motet bridge setup](../../../docs/PEER_BRIDGE.md) for shared service configuration.
 
 ## Enable the shared inbox
 
