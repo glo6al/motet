@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 
-from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, private_storage
+from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage
 from duplum.host import HOST_MEMBERS
 
 
@@ -236,14 +236,28 @@ class AloneStore:
             rows.append(row)
         return rows
 
-    def _write_request(self, row):
+    def _write_request(self, row, observations=(), *, hold_observed=False):
         """Persist an own peer row inside the caller's transaction; never send anything."""
+        previous = self.db.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone()
+        if previous:
+            try:
+                saved = json.loads(previous[0])
+            except (ValueError, TypeError):
+                saved = None
+            saved = saved if isinstance(saved, dict) else {}
+            accepted = saved.get('codex_accepted_at')
+            if (saved.get('agent') == row.get('agent') and saved.get('question') == row.get('question')
+                    and codex_delivery.timestamp(accepted) and accepted > 0):
+                row['codex_accepted_at'] = accepted
         terminal = peer_lifecycle.project_terminal(self.db, row['request_id'], dict(row))
         retained = self.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone() if terminal else True
-        peer_lifecycle.reconcile(self.db, row)
+        peer_lifecycle.reconcile(self.db, row, hold_observed=hold_observed)
         peer_lifecycle.project_terminal(self.db, row['request_id'], row)
         if not terminal or retained:
             self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (row['request_id'], json.dumps(row)))
+            peer_progress.ensure(self.host, row)
+            for observation in observations:
+                peer_progress.observe(self.host, row, observation)
 
     def close(self):
         self.stop.set()
