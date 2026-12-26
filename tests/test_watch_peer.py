@@ -165,6 +165,36 @@ class CliTests(unittest.TestCase):
             'command': str(executable),
             'args': [str(adapter), '--credential', path], 'cwd': str(adapter.parent)}}})
 
+    def test_direct_launch_checks_relocated_code_and_its_sdk(self):
+        credential = json.loads(self.runcli('init', '--providers', 'codex,claude'))['credential_file']
+        repo = Path(self.root) / 'release'
+        adapter = repo / 'integrations/claude/peer.mjs'
+        connector = repo / 'duplum/connector'
+        adapter.parent.mkdir(parents=True)
+        connector.mkdir(parents=True)
+        adapter.write_text('// entry fixture', encoding='utf-8')
+        for name in ('inbox.mjs', 'bridge-capabilities.json'):
+            (adapter.parent / name).write_text('{}', encoding='utf-8')
+        for name in ('peer.mjs', 'inbox.mjs', 'bridge-capabilities.json', 'package.json'):
+            (connector / name).write_text('{}', encoding='utf-8')
+        sdk = connector / 'node_modules/@modelcontextprotocol/sdk'
+        sdk.mkdir(parents=True)
+        manifest = sdk / 'package.json'
+        manifest.write_text('{}', encoding='utf-8')
+        executable = Path(self.root) / 'node'
+        executable.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        executable.chmod(0o700)
+        for folder in (repo, *repo.rglob('*')):
+            folder.chmod(0o755 if folder.is_dir() else 0o644)
+        good = w.antigravity_config(credential, str(executable), repo=repo)
+        self.assertEqual(good['mcpServers']['motet-bridge']['args'][0], str(adapter))
+        for unsafe in (connector / 'peer.mjs', connector / 'inbox.mjs', manifest):
+            with self.subTest(path=unsafe.relative_to(repo)):
+                unsafe.chmod(0o666)
+                with self.assertRaises(w.AntigravityPathError):
+                    w.antigravity_config(credential, str(executable), repo=repo)
+                unsafe.chmod(0o644)
+
     def test_antigravity_launcher_ignores_node_and_checkout_and_passes_inbox_path(self):
         credential = json.loads(self.runcli('init', '--providers', 'codex,claude'))['credential_file']
         launcher = Path(self.root) / 'fixture launcher'

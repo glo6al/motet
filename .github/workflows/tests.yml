@@ -466,12 +466,14 @@ jobs:
       # with a credential Python made private, and checks that one readable by everyone is refused.
       - run: npm --prefix integrations/claude ci --ignore-scripts --no-audit --no-fund
         if: ${{ !cancelled() }}
+      - run: npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund
+        if: ${{ !cancelled() }}
       - name: Check the bridge adapter reads its credential through Motet's Python check on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 5
         env:
           PYTHON: python
-        run: node --test integrations/claude/peer-credential.test.mjs
+        run: node --test duplum/connector/peer-credential.test.mjs duplum/connector/boundary.test.mjs
       # Off on Windows: these drive the bridge end to end with POSIX private state (owner and mode bits), the older
       # Claude channel (scripts/watch_claude.py; its files are written by Node, which cannot make a Windows file
       # private) or the Antigravity inbox (macOS and Linux only). On Windows the bridge's directory, credential files,
@@ -482,6 +484,8 @@ jobs:
       - run: python tests/test_peer_refusal_compatibility.py -v
         if: ${{ !cancelled() && runner.os != 'Windows' }}
       - run: npm --prefix integrations/claude test
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+      - run: npm --prefix duplum/connector test
         if: ${{ !cancelled() && runner.os != 'Windows' }}
       - run: python tests/test_inbox_stdio.py
         if: ${{ !cancelled() && runner.os != 'Windows' }}

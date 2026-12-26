@@ -290,7 +290,15 @@ def antigravity_config(path, node=None, repo=None, inbox_credential=None, launch
     inbox_adapter = adapter.parent / 'inbox.mjs'
     if os.path.lexists(inbox_adapter):
         trusted_antigravity_path(inbox_adapter)
-    for directory in adapter.parents:
+    connector = Path(repo or ROOT) / 'duplum/connector'
+    if os.path.lexists(connector):
+        trusted_antigravity_path(connector, directory=True)
+        for name in ('peer.mjs', 'inbox.mjs', 'bridge-capabilities.json', 'package.json'):
+            trusted_antigravity_path(connector / name)
+        library_entry = connector / 'peer.mjs'
+    else:
+        library_entry = adapter
+    for directory in library_entry.parents:
         for relative in ('node_modules', 'node_modules/@modelcontextprotocol', 'node_modules/@modelcontextprotocol/sdk'):
             candidate = directory / relative
             if os.path.lexists(candidate):

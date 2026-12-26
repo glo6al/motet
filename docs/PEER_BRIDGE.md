@@ -165,6 +165,7 @@ Install the optional runtime dependencies from the repository root:
 
 ```bash
 npm --prefix integrations/claude ci --ignore-scripts --no-audit --no-fund
+npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund
 ```
 
 Initialize shared service access. The explicit `all` option includes eligible older chats; use `--history 14` for the default recent-history policy instead:

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The bridge connector now lives in Duplum. Existing app entry points stay the same; release folders also need the connector libraries installed with `npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund`.
+
 ## 0.6.8 — 2026-12-25
 
 - **One request can now go to several chats.** Ask Motet to tell up to five chats something, for example "tell Ada and Grace to work together on the import". Motet queues a separate message for each chat and can word it for each one. It works out who you mean from the conversation, so "tell them both to start" works when the conversation makes clear who "them" is. The conversation engine is unchanged: this is the same message action with room for more recipients.

@@ -19,7 +19,7 @@ class RefusalCompatibilityTests(unittest.TestCase):
     def test_old_connector_prints_real_signed_antigravity_update_refusal(self):
         root = Path(__file__).resolve().parents[1]
         node = shutil.which('node')
-        if not node or not (root / 'integrations/claude/node_modules/@modelcontextprotocol/sdk').is_dir():
+        if not node or not (root / 'duplum/connector/node_modules/@modelcontextprotocol/sdk').is_dir():
             self.skipTest('Optional offline MCP SDK is not installed.')
         fixture = shared_fixtures.SharedTests(methodName='runTest')
         fixture.setUp()
@@ -31,7 +31,7 @@ class RefusalCompatibilityTests(unittest.TestCase):
                 thread.start()
                 try:
                     credential = dict(version=2, credential_id=fixture.auth['id'], secret=fixture.auth['secret'], port=listener.server_port)
-                    result = subprocess.run([node, str(root / 'integrations/claude/refusal-compat.mjs')],
+                    result = subprocess.run([node, str(root / 'duplum/connector/refusal-compat.mjs')],
                         input=json.dumps({'connector_update': credential}), text=True, encoding='utf-8',
                         capture_output=True, timeout=30)
                 finally:
@@ -55,7 +55,7 @@ class RefusalCompatibilityTests(unittest.TestCase):
     def test_every_compact_denial_is_understood_by_the_frozen_adapter(self):
         root = Path(__file__).resolve().parents[1]
         node = shutil.which('node')
-        if not node or not (root / 'integrations/claude/node_modules/@modelcontextprotocol/sdk').is_dir():
+        if not node or not (root / 'duplum/connector/node_modules/@modelcontextprotocol/sdk').is_dir():
             self.skipTest('Optional offline MCP SDK is not installed.')
         reasons = []
         for state, bound, observation, age in (
@@ -108,7 +108,7 @@ class RefusalCompatibilityTests(unittest.TestCase):
             reasons.append(fixtures.peer_lifecycle.capacity_error(ledger.db, 'x:' + ledger_fixtures.uid(), ledger_fixtures.CREATED + 1, 900))
         finally:
             ledger.doCleanups()
-        result = subprocess.run([node, str(root/'integrations/claude/refusal-compat.mjs')], input=json.dumps(reasons),
+        result = subprocess.run([node, str(root/'duplum/connector/refusal-compat.mjs')], input=json.dumps(reasons),
                                 text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('Legacy adapter confirmed', result.stdout)

@@ -506,7 +506,7 @@ class SharedTests(unittest.TestCase):
                 self.assertEqual({r['request_id'] for r in page['requests']}, {damaged['request_id'], healthy['request_id']})
                 self.assertEqual(next(r for r in page['requests'] if r['request_id'] == healthy['request_id'])['target'], healthy['target'])
                 node = shutil.which('node')
-                adapter = Path(__file__).resolve().parents[1] / 'integrations/claude/peer.mjs'
+                adapter = Path(__file__).resolve().parents[1] / 'duplum/connector/peer.mjs'
                 sdk = adapter.parent / 'node_modules/@modelcontextprotocol/sdk'
                 if node and sdk.is_dir():
                     # Exercise the actual adapter validator; a malformed target

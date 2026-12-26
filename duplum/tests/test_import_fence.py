@@ -56,7 +56,7 @@ def python_sources(project):
     for directory, folders, files in os.walk(project):
         at_root = Path(directory) == project
         folders[:] = [name for name in folders
-                      if name != '__pycache__' and not name.endswith('.egg-info')
+                      if name not in {'__pycache__', 'node_modules'} and not name.endswith('.egg-info')
                       and not (at_root and (name in _TOP_LEVEL_IGNORED or
                                (Path(directory) / name / 'pyvenv.cfg').is_file()))]
         for name in files:
@@ -200,8 +200,8 @@ def hidden():
     def test_generated_and_environment_folders_are_not_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ('build', 'dist', 'env', '.venv', 'venv', 'sample.egg-info', 'custom-environment'):
-                child = root / name; child.mkdir()
+            for name in ('build', 'dist', 'env', '.venv', 'venv', 'sample.egg-info', 'custom-environment', 'node_modules', 'connector/node_modules'):
+                child = root / name; child.mkdir(parents=True, exist_ok=True)
                 (child / 'not_project.py').write_text('import foreign', encoding='utf-8')
                 if name == 'custom-environment':
                     (child / 'pyvenv.cfg').write_text('', encoding='utf-8')
