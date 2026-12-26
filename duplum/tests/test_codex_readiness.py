@@ -140,7 +140,12 @@ class ReadinessTests(unittest.TestCase):
             with self.subTest(project=project, chat=chat):
                 with self.assertRaises(ValueError):
                     PinnedDirectory(str(self.native), str(self.claude), chat=chat,
-                                    project=project, codex=self.codex)
+                                    project=project, codex=self.codex, worker_failed=lambda: False)
+
+    def test_worker_failure_callback_must_be_supplied(self):
+        with self.assertRaises(TypeError):
+            PinnedDirectory(str(self.native), str(self.claude), chat='x:' + self.pinned,
+                            project=str(self.project), codex=self.codex)
 
     def test_incomplete_discovery_never_exposes_a_reachable_pin(self):
         directory = self.directory(max_bytes=1)

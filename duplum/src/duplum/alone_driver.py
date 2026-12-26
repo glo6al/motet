@@ -49,7 +49,7 @@ class Driver:
                 if row['state'] == 'sending' and not row['launched']:
                     # Its fresh preflight runs off the outer writer. Authorization itself commits both markers.
                     ledger.shared.authorize(row)
-                    if ledger.stop.is_set() or not self._current(row):
+                    if not self._current(row):
                         continue
                     row['state'], row['error'] = ledger.codex._queue_codex(
                         row, _outgoing(row), cli=self.cli, observations=observations)
@@ -89,6 +89,10 @@ class Driver:
                 ledger.db.rollback()
 
     def run(self):
+        with self.ledger.lock:
+            if self.ledger._driver_started:
+                raise RuntimeError('The Duplum driver has already started for this store.')
+            self.ledger._driver_started = True
         while not self.ledger.stop.is_set():
             try:
                 self.tick()

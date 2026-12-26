@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -273,6 +274,24 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.row()['state'], 'unknown')
         self.assertEqual(len(self.launches()), 1)
 
+    @unittest.skipIf(os.name == 'nt', 'The executable queue fixture is a POSIX script.')
+    def test_postlaunch_write_failure_in_the_same_process_never_launches_again(self):
+        self.fixture()
+        saved_write = self.store._write_request
+
+        def fail_postlaunch(row, *args, **kwargs):
+            if row.get('state') == 'queued':
+                raise sqlite3.OperationalError('Fictional final write conflict.')
+            return saved_write(row, *args, **kwargs)
+
+        with patch.object(self.store, '_write_request', side_effect=fail_postlaunch):
+            self.driver.tick()
+        self.assertEqual(self.row()['state'], 'sending')
+        self.assertTrue(self.row()['launched'])
+        self.driver.tick()
+        self.assertEqual(self.row()['state'], 'unknown')
+        self.assertEqual(len(self.launches()), 1)
+
     def test_current_row_gate_compares_the_exact_durable_row_and_rejects_missing_rows(self):
         selected = self.fixture()
         self.assertTrue(self.driver._current(selected))
@@ -367,8 +386,8 @@ class DriverTests(unittest.TestCase):
         authorize.assert_not_called()
         self.assertEqual(self.row(), initial)
 
-    @unittest.skipIf(os.name == 'nt', 'Codex dispatch is unsupported on Windows.')
-    def test_stop_after_authorization_prevents_the_queue_program_from_starting(self):
+    @unittest.skipIf(os.name == 'nt', 'The executable queue fixture is a POSIX script.')
+    def test_stop_during_authorization_finishes_exactly_one_authorized_launch(self):
         self.fixture()
         authorize = self.store.shared.authorize
 
@@ -377,11 +396,51 @@ class DriverTests(unittest.TestCase):
             self.store.stop.set()
             return result
 
-        with patch.object(self.store.shared, 'authorize', side_effect=authorize_then_stop), \
-                patch.object(self.store.codex, '_queue_codex') as queue:
+        with patch.object(self.store.shared, 'authorize', side_effect=authorize_then_stop):
             self.driver.tick()
-        queue.assert_not_called()
+            self.driver.tick()
+        self.assertEqual(len(self.launches()), 1)
+        self.assertEqual(self.row()['state'], 'queued')
         self.assertTrue(self.row()['launched'])
+
+    def test_only_one_driver_loop_can_start_for_each_store(self):
+        self.store, _, _ = self.service()
+        first, second = Driver(self.store), Driver(self.store)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def tick():
+            entered.set()
+            if not release.wait(30):
+                raise TimeoutError('Fictional driver was not released.')
+
+        def run():
+            try:
+                first.run()
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+
+        def finish():
+            self.store.stop.set()
+            release.set()
+            thread.join(30)
+
+        self.addCleanup(finish)
+        with patch.object(first, 'tick', side_effect=tick), \
+                patch.object(second, 'tick', side_effect=self.store.stop.set) as second_tick:
+            thread.start()
+            self.assertTrue(entered.wait(30))
+            with self.assertRaisesRegex(RuntimeError, 'already started'):
+                second.run()
+            second_tick.assert_not_called()
+            self.assertFalse(self.store.worker_failed)
+            finish()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        with self.assertRaisesRegex(RuntimeError, 'already started'):
+            first.run()
 
     def test_fatal_worker_failure_closes_transport_readiness(self):
         self.fixture()

@@ -163,6 +163,7 @@ class AloneStore:
         self.sessions_dir = os.path.realpath(os.fspath(sessions_dir))
         self.lock, self.stop = threading.RLock(), threading.Event()
         self.available, self.worker_failed = False, False
+        self._driver_started = False
         self._peer_progress_clock = None
         self.mods, self.antigravity = _Mods(), None
         self.reservation = _Reservation(self)

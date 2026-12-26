@@ -16,7 +16,7 @@ UNVERIFIED = 'Duplum could not verify the pinned Codex chat and project.'
 
 class PinnedDirectory(ChatDirectory):
     def __init__(self, codex_root, claude_root, *, chat, project, codex,
-                 worker_failed=lambda: False, now=time.time, policy=None, **scan_bounds):
+                 worker_failed, now=time.time, policy=None, **scan_bounds):
         project = os.fspath(project)
         if (not isinstance(chat, str) or not chat.startswith('x:') or not codex_delivery.valid_uuid(chat[2:])
                 or not isinstance(project, str) or not os.path.isabs(project)
