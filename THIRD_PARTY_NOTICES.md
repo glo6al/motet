@@ -129,3 +129,16 @@ Technologies GmbH, with Reserved Font Name "Bravura", used under the [SIL Open
 Font License, Version 1.1](https://openfontlicense.org). The outlines were taken
 from Bravura 1.482. The font itself is not distributed. A copy of the licence
 is in `docs/media/BRAVURA-OFL.txt`.
+
+The two-voices pictures under `docs/media/` (`two-voices-light.svg`,
+`two-voices-dark.svg`) contain Bravura outlines for the treble clefs, sharps and
+whole note.
+
+## Lettering in pictures
+
+The words in the two-voices pictures under `docs/media/`
+(`two-voices-light.svg`, `two-voices-dark.svg`) are outlines from the Inter
+typeface, Copyright 2016 The Inter Project Authors
+(https://github.com/rsms/inter), used under the [SIL Open Font License,
+Version 1.1](https://openfontlicense.org). The font itself is not distributed.
+A copy of the licence is in `docs/media/INTER-OFL.txt`.

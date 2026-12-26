@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="#take-the-podium">Try it</a> &middot; <a href="#what-it-does">What it does</a> &middot; <a href="#works-today">Works today</a> &middot; <a href="#not-yet">Not yet</a> &middot; <a href="#what-leaves-your-computer">What leaves your computer</a> &middot; <a href="#fair-questions">Fair questions</a> &middot; <a href="#guides">Guides</a> &middot; <a href="#license">License</a>
+  <a href="#take-the-podium">Try it</a> &middot; <a href="#what-it-does">What it does</a> &middot; <a href="#duplum">Duplum</a> &middot; <a href="#works-today">Works today</a> &middot; <a href="#not-yet">Not yet</a> &middot; <a href="#what-leaves-your-computer">What leaves your computer</a> &middot; <a href="#fair-questions">Fair questions</a> &middot; <a href="#guides">Guides</a> &middot; <a href="#license">License</a>
 </p>
 
 <p align="center">
@@ -30,6 +30,8 @@ You have several agents playing at once: Claude Code on one part, Codex on anoth
 Motet gives you the podium, and an assistant beside it who has been listening to every player.
 
 *A motet is a piece of music for several independent voices. That's what running agents is.*
+
+This repository holds two things. **Motet** is the stage you watch and talk to. **[Duplum](#duplum)** is the MCP bridge that carries messages between your agents.
 
 > [!NOTE]
 > Early, and in daily use by its author. It runs on macOS; on Windows much of it is checked only by automated tests so far. [Status](#status) has the detail.
@@ -50,14 +52,14 @@ python3 src/server.py
 No computer to hand? **Try the live demo in your browser: <https://usemotet.com/demo>.** Made-up agents, nothing to install.
 
 <details>
-<summary><b>Optional setups</b>: asking Motet, answering prompts, messaging, the bridge</summary>
+<summary><b>Optional setups</b>: asking Motet, answering prompts, messaging, Duplum</summary>
 
 | To do this | Set up this |
 |---|---|
 | Ask Motet questions or cue an agent | Set up a separate signed-in profile for your Claude or ChatGPT plan and start Motet with its folder named, or save your Anthropic API key. Then pick a model on Motet’s box. File questions use the API with your key and spending limit, even with a plan selected. See [Set up Motet’s engines](docs/MOTET.md#engines). |
 | See and answer Claude Code's permission prompts in Motet | With the server running, `python3 scripts/install_hooks.py`, then switch **Answer prompts here** on in a window. Read [What leaves your computer](#what-leaves-your-computer) first. |
 | Message a Claude Code chat, or send it files | The optional plugin for Claude Code. See [Messaging an existing Claude chat](docs/MESSAGING.md#messaging-an-existing-claude-chat). |
-| Let a Claude Code chat and a Codex chat talk to each other | The bridge. See [the bridge guide](docs/PEER_BRIDGE.md). |
+| Let a Claude Code chat and a Codex chat talk to each other | Duplum, the bridge. See [the bridge guide](docs/PEER_BRIDGE.md). |
 
 Prefer a terminal? With the server running, `python3 src/watch_tty.py` in another terminal shows the same ensemble as a board, with the agents waiting on you first. The longer version of all of this is in [Setting up and running Motet](docs/SETUP.md).
 
@@ -81,7 +83,7 @@ You’re done copying from one agent and pasting into the next. Tell Motet once:
 
 ### Claude and Codex, on speaking terms.
 
-Your Claude Code chats and your Codex chats live in separate apps. Motet gives them a way to talk. One agent asks another a question in plain words and the answer comes back to it, so the work carries on without you copying notes from window to window.
+Your Claude Code chats and your Codex chats live in separate apps. [Duplum](#duplum) gives them a way to talk. One agent asks another a question in plain words and the answer comes back to it, so the work carries on without you copying notes from window to window.
 
 - **Across companies.** It works between eligible Claude Code, Codex and Antigravity chats on your Mac today. On Linux a Claude Code chat can receive too (a Codex chat receives only on a Mac); on Windows a Claude Code chat can receive too, as on Linux, checked by automated tests but not yet on a real PC; the Antigravity plugin and inbox stay macOS and Linux only. An Antigravity chat can ask them too, through an optional plugin. Agents from the same company keep using that app's own tools.
 - **You stay in charge.** Agents are instructed to contact another only when you have asked for it. The bridge cannot check who is calling, so that is a rule they follow, not a lock. A message from another agent never gives it new permissions.
@@ -128,6 +130,24 @@ One question catches you up. What your agents did, in plain words, not a wall of
 - **It helps fix its own code, on a Mac.** In Settings > Motet, choose a Motet checkout with a `dev` branch on `origin` as the Code folder. Eligible server errors and checked bug reports can then appear as cards. **Fix it** starts a Claude chat, Codex reviews fixes that pass Motet's scans, and your **Merge** pushes an approved fix to `dev`.
 
 Motet acts only when you ask. It does not yet act by itself; that is the biggest thing it does not do yet. See [where it is going](#on-the-roadmap). A question you send this way is queued for the agent and does not interrupt it. Motet can message, steer or stop an agent while you have a Claude or ChatGPT plan selected. These work on your Claude or ChatGPT plan or on the API; no key is needed if a plan is set up.
+
+## Duplum
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/two-voices-dark.svg">
+    <img src="docs/media/two-voices-light.svg" width="740" alt="A short score for two voices, joined by a bracket at the left. The upper line is named Duplum: three notes, labelled Claude Code, Codex and Antigravity, joined under one beam. The lower line is named Motet: one long held note beneath them.">
+  </picture>
+</p>
+<p align="center"><sub><b>Two voices.</b> Motet conducts. Duplum carries.</sub></p>
+
+Duplum is the MCP bridge between your agents. When a Claude Code chat asks a Codex chat a question, Duplum carries the question across and files the answer against it. Motet is what you watch and talk to; Duplum is what carries the messages.
+
+It is its own project, living in this repository, not yet something you can run on its own. It has its own folder, [`duplum/`](duplum/), with its own source, tests, licence and notice. It imports only the Python standard library and its own modules. Running it needs Motet: there is no separate service and no command of its own.
+
+*In a medieval motet, the duplum is the second voice, written above the first.*
+
+What it carries, and between which apps, is under [Claude and Codex, on speaking terms.](#claude-and-codex-on-speaking-terms) Setting it up is in [the bridge guide](docs/PEER_BRIDGE.md).
 
 ## Bring the subscriptions you already have
 
@@ -311,7 +331,7 @@ The detail lives in guides, one subject each.
 | [What works with what](docs/PROVIDER_SUPPORT.md) | Each app's abilities today, files, New chat, and the conditions a chat has to meet |
 | [Motet, the assistant](docs/MOTET.md) | Its instructions, its evidence, what questions cost, and its optional memory |
 | [Messaging and controlling agents](docs/MESSAGING.md) | Sending to an agent, asking through Motet, steering Codex, the Claude plugin |
-| [The bridge](docs/PEER_BRIDGE.md) | Letting a Claude Code chat and a Codex chat talk to each other |
+| [Duplum, the bridge](docs/PEER_BRIDGE.md) | Letting a Claude Code chat and a Codex chat talk to each other |
 | [Trust boundary](docs/TRUST_BOUNDARY.md) | What Motet can reach, what leaves the computer, and what is left unproven |
 | [How Motet works](docs/HOW_IT_WORKS.md) | Where the stage gets what it shows, and the project layout |
 | [Motet agent core](docs/MOTET_AGENT_CORE.md) | The design for Motet's working day between your questions: not built yet |
