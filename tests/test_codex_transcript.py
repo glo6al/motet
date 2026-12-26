@@ -677,17 +677,17 @@ class TranscriptTests(unittest.TestCase):
         if terminal:
             self.append(self.old, 'event_msg', terminal)
 
-        consume, poll = self.store._consume, self.store._poll
-        def previous_consume(row, event):
+        consume, poll = self.store.codex._consume, self.store._poll
+        def previous_consume(row, event, **kwargs):
             if not terminal or event.get('payload') != terminal:
-                consume(row, event)
+                consume(row, event, **kwargs)
 
         def previous_worker(row):
-            with patch.object(self.store, '_consume', previous_consume):
+            with patch.object(self.store.codex, '_consume', previous_consume):
                 poll(row)
             row.pop('codex_peer_terminal_checked', None)
 
-        with patch.object(self.store, '_poll', previous_worker), patch.object(self.store, '_check_previous_codex_terminal', return_value=True):
+        with patch.object(self.store, '_poll', previous_worker), patch.object(self.store.codex, '_check_previous_codex_terminal', return_value=True):
             for _ in range(8):
                 self.store.tick()
                 self.row = next(row for row in self.store._rows() if row['request_id'] == self.rid)
@@ -1067,12 +1067,12 @@ class TranscriptTests(unittest.TestCase):
         self.successor()
         # First tick records a bounded prefix; the next can prove the chain.
         self.store.tick()
-        with patch.object(self.store, '_previous_codex_envelope', side_effect=BlockingIOError()):
+        with patch.object(self.store.codex, '_previous_codex_envelope', side_effect=BlockingIOError()):
             self.store.tick()
         saved = next(row for row in self.store._rows() if row['request_id'] == self.rid)
         self.assertNotIn('codex_tracking', saved)
         self.assert_previous_proof_waiting()
-        with patch.object(self.store, '_previous_codex_envelope', side_effect=ValueError()) as original:
+        with patch.object(self.store.codex, '_previous_codex_envelope', side_effect=ValueError()) as original:
             self.store.tick()
             original.assert_called_once()
         self.assert_previous_proof_held()
@@ -1108,7 +1108,7 @@ class TranscriptTests(unittest.TestCase):
     def test_previous_worker_successor_tracks_to_exact_end(self):
         self.retain_previous_worker_binding()
         self.successor()
-        with patch.object(self.store, '_check_previous_codex_terminal', return_value=True):
+        with patch.object(self.store.codex, '_check_previous_codex_terminal', return_value=True):
             self.store.tick()
             self.store.tick()
         self.row = next(row for row in self.store._rows() if row['request_id'] == self.rid)
@@ -1122,7 +1122,7 @@ class TranscriptTests(unittest.TestCase):
         with self.old.open('ab') as source:
             source.write(b'{"type":"compacted","payload":{"message":"' + b'x' * 2_000)
         with patch.object(m, 'MAX_LINE', 400), patch.object(m, 'MAX_READ', 800):
-            with patch.object(self.store, '_check_previous_codex_terminal', return_value=True):
+            with patch.object(self.store.codex, '_check_previous_codex_terminal', return_value=True):
                 self.store.tick()
             self.row = next(row for row in self.store._rows() if row['request_id'] == self.rid)
             self.assertTrue(self.row.get('codex_discard_record'))
@@ -1229,7 +1229,7 @@ class TranscriptTests(unittest.TestCase):
     def test_previous_worker_holds_when_prefix_has_duplicate_envelope(self):
         self.retain_previous_worker_binding()
         self.message(self.old, 'bound', self.row['envelope'])
-        with patch.object(self.store, '_check_previous_codex_terminal', return_value=True):
+        with patch.object(self.store.codex, '_check_previous_codex_terminal', return_value=True):
             self.store._poll(self.row)
         self.row.pop('codex_peer_terminal_checked')
         self.store._save(self.row)
@@ -1281,7 +1281,7 @@ class TranscriptTests(unittest.TestCase):
         self.store = m.MessagingStore(str(self.root / 'watch'), str(self.sessions))
         self.append(self.old, 'event_msg', dict(type='task_complete', turn_id='bound',
                     last_agent_message='WATCH_REPLY ' + self.rid + '\nFictional actual answer.'))
-        with patch.object(self.store, '_check_previous_codex_terminal') as recheck:
+        with patch.object(self.store.codex, '_check_previous_codex_terminal') as recheck:
             self.store.tick()
             recheck.assert_not_called()
         result = self.public_result(2)

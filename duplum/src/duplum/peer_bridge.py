@@ -265,8 +265,9 @@ def envelope(transport_id, sender, text, runtime):
 
 
 class PeerBridge:
-    def __init__(self, store):
+    def __init__(self, store, *, codex=None):
         self.store = store
+        self.codex = codex
         self.run_id = str(uuid.uuid4())
         self.challenge_times = []
         with transaction(store.db, store.lock):
@@ -434,7 +435,7 @@ class PeerBridge:
             target = self._endpoint(target_id)
         if target['project'] != sender['project'] or target_id == sender['id']:
             raise PeerError(403, 'Peer target is outside this endpoint project.')
-        codex_ready = self.store.available if self.store.codex_available is None else self.store.codex_available
+        codex_ready = self.store.available if self.codex is None or self.codex.available is None else self.codex.available
         if self.store.worker_failed or (target['runtime'] == 'codex' and not codex_ready):
             raise PeerError(503, 'Peer target transport is unavailable.')
         try:
@@ -803,9 +804,10 @@ def _adapter_result(result, revision, *, listing=False):
 
 
 class SharedBridge:
-    def __init__(self, store, directory=None, *, peers=None):
+    def __init__(self, store, directory=None, *, peers=None, codex=None):
         from duplum.peer_inbox import PeerInbox
         self.store, self.directory = store, directory
+        self.codex = codex
         self.peers = peers  # Codex callers must supply the sibling bridge; list-only callers need not.
         self.inbox = PeerInbox(store)
         self.directory_factory = None
@@ -1053,7 +1055,7 @@ class SharedBridge:
         neither, refuse unless the whole history was read and so holds no stop.
         """
         try:
-            running = getattr(self.store, 'codex_app_running', None)
+            running = getattr(self.codex, 'app_running', None)
             if status.get('complete') is not True or not callable(running):
                 return None
             try:
@@ -1133,7 +1135,7 @@ class SharedBridge:
             return None
 
     def _preflight(self, target):
-        ready = self.store.available if self.store.codex_available is None else self.store.codex_available
+        ready = self.store.available if self.codex is None or self.codex.available is None else self.codex.available
         if target['provider'] == 'codex' and (self.store.worker_failed or not ready):
             raise PeerError(503, 'The selected chat transport is unavailable.')
         if target['provider'] == 'antigravity':

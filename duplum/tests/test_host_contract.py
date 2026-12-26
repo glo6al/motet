@@ -243,6 +243,8 @@ class HostContractTests(unittest.TestCase):
             'service comparison': 'store.mods is None',
             'service method alias': 'other = self.store.mods.get',
             'service traversal': 'self.store.mods.get.__globals__',
+            'removed Codex readiness': 'store.codex_available',
+            'removed Codex desktop': 'getattr(store, \"codex_app_running\", None)',
             'controls SQL': 'db.execute("SELECT data FROM controls")',
             'enrollment SQL': 'db.execute("SELECT id FROM claude_mod_enrollments WHERE active=1")',
             'SQL addition': 'db.execute("SELECT data FROM " + "controls")',

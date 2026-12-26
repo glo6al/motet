@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Codex message delivery and reply tracking now live in Duplum. Existing messaging behaviour and app setup stay the same.
+
 - The bridge connector and its setup, status and repair commands now live in Duplum. Existing app entry points stay the same; release folders also need the connector libraries installed with `npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund`.
 
 ## 0.6.8 — 2026-12-25

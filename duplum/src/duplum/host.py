@@ -2,7 +2,7 @@
 
 HOST_MEMBERS = frozenset({
     'db', 'lock', 'state_dir', 'sessions_dir', 'stop', 'available',
-    'codex_available', 'worker_failed', 'codex_app_running', 'reservation',
+    'worker_failed', 'reservation',
     '_peer_progress_clock', '_metadata', 'mods',
     'antigravity',
 })

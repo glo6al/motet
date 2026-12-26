@@ -76,6 +76,7 @@ class CompatibilityTests(unittest.TestCase):
         bridge = peer_bridge.SharedBridge.__new__(peer_bridge.SharedBridge)
         bridge.store = SimpleNamespace(available=True, codex_available=True, worker_failed=False)
         bridge.directory = None
+        bridge.codex = None
         target = {'provider': 'claude', 'name': 'Atlas'}
         with patch.object(claude_mod, 'readiness_refusal', side_effect=AssertionError('old host patch route used')) as old, \
              patch.object(readiness, 'readiness_refusal', return_value='fictional refusal') as canonical:

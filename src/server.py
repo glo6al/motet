@@ -41,6 +41,7 @@ if __name__ == '__main__' and sys.argv[1:] == ['--version']:
     raise SystemExit(0)
 
 import _duplum_path
+from duplum import codex_delivery
 
 import glob, gzip, hashlib, hmac, http.client, json, math, mimetypes, os, secrets, select, shutil, socket, sqlite3, ssl, subprocess, threading, time, urllib.parse
 import uuid
@@ -8160,16 +8161,7 @@ def codex_outside_room_reason():
 
 
 def codex_desktop_running():
-    """Whether the Codex desktop app is running now (macOS process list; False when it can't be read)."""
-    if sys.platform != 'darwin':
-        return False
-    try:
-        # macOS excludes ancestors by default; WATCH may be launched by Codex.
-        proc = subprocess.run(['/usr/bin/pgrep', '-a', '-f', r'^/Applications/(ChatGPT|Codex)\.app/Contents/MacOS/'],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return codex_delivery.codex_desktop_running()
 
 
 def shared_directory_snapshot(store):
@@ -8789,7 +8781,7 @@ def start_messaging():
         store.history_observer = officer_history_outcome
         # A message queued for a quiet Codex chat (peer_admin.open_waiting): the room's quiet window, a direct check
         # that Codex is running, and the stage's own opener, used only on the owner's click.
-        store.room_quiet, store.codex_app_running, store.codex_open = ROOM_QUIET, codex_desktop_running, launch
+        store.room_quiet, store.codex.app_running, store.codex_open = ROOM_QUIET, codex_desktop_running, launch
         store.codex_wake_open = codex_wake_open
         configure_shared_directory(store, HOME)
         start_native_attachment_maintenance(store, ATTACHMENTS)

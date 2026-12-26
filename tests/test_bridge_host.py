@@ -45,6 +45,34 @@ class BridgeHostTests(unittest.TestCase):
         self.assertIs(self.store.shared.inbox.store, self.host)
         self.assertIs(self.store.reply_delivery.store, self.host)
 
+    def test_codex_capabilities_are_owned_and_forwarded_live(self):
+        self.assertIs(self.store.peers.codex, self.store.codex)
+        self.assertIs(self.store.shared.codex, self.store.codex)
+        for value in (None, False, True):
+            self.store.codex_available = value
+            self.assertIs(self.store.codex.available, value)
+            self.store.codex.available = value
+            self.assertIs(self.store.codex_available, value)
+        callback = lambda: True
+        self.store.codex_app_running = callback
+        self.assertIs(self.store.codex.app_running, callback)
+        self.assertIs(self.store.codex_app_running, callback)
+        self.assertFalse(hasattr(self.host, 'codex_available'))
+        self.assertFalse(hasattr(self.host, 'codex_app_running'))
+
+    def test_codex_forwarding_attributes_keep_patch_and_delete_semantics(self):
+        for name in ('codex_available', 'codex_app_running'):
+            with self.subTest(name=name):
+                original = getattr(self.store, name)
+                replacement = object()
+                with patch.object(self.store, name, replacement):
+                    self.assertIs(getattr(self.store, name), replacement)
+                self.assertIs(getattr(self.store, name), original)
+                delattr(self.store, name)
+                self.assertFalse(hasattr(self.store, name))
+                setattr(self.store, name, original)
+                self.assertIs(getattr(self.store, name), original)
+
     def test_assignment_is_refused_even_for_an_allowed_name(self):
         for name in ('available', 'db', 'unlisted'):
             with self.subTest(name=name), self.assertRaises(AttributeError):
@@ -56,7 +84,7 @@ class BridgeHostTests(unittest.TestCase):
             self.assertIs(getattr(self.host, name), False)
             setattr(self.store, name, True)
             self.assertIs(getattr(self.host, name), True)
-        for name in ('codex_app_running', '_peer_progress_clock'):
+        for name in ('_peer_progress_clock',):
             callback = lambda *args: 'fictional'
             with self.subTest(name=name), patch.object(self.store, name, callback, create=True):
                 self.assertIs(getattr(self.host, name), callback)
@@ -65,7 +93,7 @@ class BridgeHostTests(unittest.TestCase):
     def test_optional_absence_and_late_services_stay_live(self):
         raw = SimpleNamespace()
         host = messaging.BridgeHost(raw)
-        for name in ('codex_app_running', '_peer_progress_clock', 'state_dir', 'antigravity'):
+        for name in ('_peer_progress_clock', 'state_dir', 'antigravity'):
             with self.subTest(name=name):
                 self.assertFalse(hasattr(host, name))
                 self.assertIsNone(getattr(host, name, None))
@@ -75,13 +103,13 @@ class BridgeHostTests(unittest.TestCase):
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
 
-    def test_complete_contract_has_exactly_seventeen_names(self):
-        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 17)
+    def test_complete_contract_has_exactly_fifteen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 15)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
         self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
         self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
-        for name in ('_attachment_reserved', '_peer_payload'):
+        for name in ('_attachment_reserved', '_peer_payload', 'codex_available', 'codex_app_running'):
             self.assertFalse(hasattr(self.host, name))
 
     def codex_target(self):
@@ -92,7 +120,7 @@ class BridgeHostTests(unittest.TestCase):
         self.store.available = self.store.codex_available = True
         self.store.worker_failed = False
         sibling = self.store.peers
-        shared = peer_bridge.SharedBridge(self.host, peers=sibling)
+        shared = peer_bridge.SharedBridge(self.host, peers=sibling, codex=self.store.codex)
         target = self.codex_target()
         result = {'runtime': 'codex', 'fictional': 'transport'}
         with patch.object(sibling, '_preflight', return_value=result) as preflight:
@@ -104,7 +132,7 @@ class BridgeHostTests(unittest.TestCase):
     def test_missing_sibling_codex_preflight_has_the_defined_refusal(self):
         self.store.available = self.store.codex_available = True
         self.store.worker_failed = False
-        shared = peer_bridge.SharedBridge(self.host)
+        shared = peer_bridge.SharedBridge(self.host, codex=self.store.codex)
         self.assertIsNone(shared.peers)
         before = list(self.store.db.iterdump())
         changes = self.store.db.total_changes

@@ -410,6 +410,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_codex_transcript.py
         if: ${{ !cancelled() }}
+      - run: python tests/test_codex_delivery_routes.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_peer_bridge.py
         if: ${{ !cancelled() }}
       - run: python tests/test_shared_bridge.py
