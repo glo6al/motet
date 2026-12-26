@@ -13,6 +13,7 @@ import test_peer_inbox as fixtures
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which('node')
 SDK = ROOT / 'integrations/claude/node_modules/@modelcontextprotocol/sdk/package.json'
+CONNECTOR_SDK = ROOT / 'duplum/connector/node_modules/@modelcontextprotocol/sdk/package.json'
 
 
 class DropClaimHandler(fixtures.Handler):
@@ -30,7 +31,7 @@ class DropClaimHandler(fixtures.Handler):
         return super().send(status, raw, content_type, extra)
 
 
-@unittest.skipUnless(os.name == 'posix' and NODE and SDK.exists(), 'POSIX, Node and installed MCP SDK')
+@unittest.skipUnless(os.name == 'posix' and NODE and SDK.exists() and CONNECTOR_SDK.exists(), 'POSIX, Node and installed MCP SDK')
 class StdioTests(unittest.TestCase):
     def setUp(self):
         self.fixture = fixtures.InboxTests('test_round_trip_no_native_paths_or_token_leaks')

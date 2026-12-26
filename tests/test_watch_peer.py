@@ -336,13 +336,15 @@ class Refusal(unittest.TestCase):
 
     def test_the_command_line_prints_the_reason_alone(self):
         import runpy
-        err = io.StringIO()
-        with tempfile.TemporaryDirectory() as temp, patch.object(sys, 'argv', ['watch_peer.py', '--state-dir', temp, 'init', '--providers', 'claude']), \
-                patch('peer_bridge.bridge_available', return_value=False), contextlib.redirect_stderr(err), \
-                self.assertRaises(SystemExit) as code:
-            runpy.run_path(w.__file__, run_name='__main__')
-        self.assertEqual((code.exception.code, err.getvalue()), (1, w.p.BRIDGE_UNAVAILABLE + '\n'))
-        self.assertIn('not available on this system', err.getvalue())
+        for script in (w.__file__, str(Path(__file__).resolve().parents[1] / 'scripts/watch_peer.py')):
+            with self.subTest(script=script):
+                err = io.StringIO()
+                with tempfile.TemporaryDirectory() as temp, patch.object(sys, 'argv', ['watch_peer.py', '--state-dir', temp, 'init', '--providers', 'claude']), \
+                        patch('peer_bridge.bridge_available', return_value=False), contextlib.redirect_stderr(err), \
+                        self.assertRaises(SystemExit) as code:
+                    runpy.run_path(script, run_name='__main__')
+                self.assertEqual((code.exception.code, err.getvalue()), (1, w.p.BRIDGE_UNAVAILABLE + '\n'))
+                self.assertIn('not available on this system', err.getvalue())
 
 
 @unittest.skipIf(os.name == 'nt', 'simulates Windows on macOS and Linux; real Windows is tested below')

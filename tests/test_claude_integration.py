@@ -54,7 +54,7 @@ process.on('SIGTERM',async()=>{await client.close();process.exit(0)});
 '''
 
 
-@unittest.skipIf(os.name == 'nt' or not shutil.which('node') or not (ROOT / 'integrations/claude/node_modules/@modelcontextprotocol/sdk').exists(), 'Needs POSIX and optional channel npm dependencies')
+@unittest.skipIf(os.name == 'nt' or not shutil.which('node') or not (ROOT / 'integrations/claude/node_modules/@modelcontextprotocol/sdk').exists() or not (ROOT / 'duplum/connector/node_modules/@modelcontextprotocol/sdk').exists(), 'Needs POSIX and optional channel npm dependencies')
 class IntegrationTests(unittest.TestCase):
     def test_historical_peer_influence_remains_flagged_with_get_polling(self):
         with tempfile.TemporaryDirectory() as temp:

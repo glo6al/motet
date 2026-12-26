@@ -17,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTOR = ROOT / 'integrations/claude'
 SDK = CONNECTOR / 'node_modules/@modelcontextprotocol/sdk/dist/esm'
+CONNECTOR_SDK = ROOT / 'duplum/connector/node_modules/@modelcontextprotocol/sdk/dist/esm'
 sys.path.insert(0, str(ROOT / 'src'))
 import officer_messaging
 import peer_bridge
@@ -56,7 +57,7 @@ process.on('SIGTERM',async()=>{await c.close();process.exit(0)});
 '''
 
 
-@unittest.skipIf(os.name == 'nt' or not shutil.which('node') or not SDK.is_dir(),
+@unittest.skipIf(os.name == 'nt' or not shutil.which('node') or not SDK.is_dir() or not CONNECTOR_SDK.is_dir(),
                  'Needs POSIX, Node.js, and optional channel npm dependencies')
 class PeerIntegrationTests(unittest.TestCase):
     def test_shared_outbound_codex_and_blocked_claude_with_owner_channel(self):

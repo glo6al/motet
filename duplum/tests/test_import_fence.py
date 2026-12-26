@@ -56,7 +56,8 @@ def python_sources(project):
     for directory, folders, files in os.walk(project):
         at_root = Path(directory) == project
         folders[:] = [name for name in folders
-                      if name not in {'__pycache__', 'node_modules'} and not name.endswith('.egg-info')
+                      if name != '__pycache__'
+                      and not (Path(directory) == project / 'connector' and name == 'node_modules') and not name.endswith('.egg-info')
                       and not (at_root and (name in _TOP_LEVEL_IGNORED or
                                (Path(directory) / name / 'pyvenv.cfg').is_file()))]
         for name in files:
@@ -200,7 +201,7 @@ def hidden():
     def test_generated_and_environment_folders_are_not_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ('build', 'dist', 'env', '.venv', 'venv', 'sample.egg-info', 'custom-environment', 'node_modules', 'connector/node_modules'):
+            for name in ('build', 'dist', 'env', '.venv', 'venv', 'sample.egg-info', 'custom-environment', 'connector/node_modules'):
                 child = root / name; child.mkdir(parents=True, exist_ok=True)
                 (child / 'not_project.py').write_text('import foreign', encoding='utf-8')
                 if name == 'custom-environment':
@@ -227,6 +228,23 @@ def hidden():
                 self.assertEqual(forbidden_imports(source.read_text(encoding='utf-8'),
                                                   standard_library_names() | {'duplum'}),
                                  [(1, 'server')])
+
+    def test_other_node_modules_folders_are_still_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expected = set()
+            for name in ('node_modules', 'src/duplum/node_modules', 'other/node_modules',
+                         'connector/nested/node_modules', 'connector/node_modules'):
+                folder = root / name
+                folder.mkdir(parents=True)
+                source = folder / 'worker.py'
+                source.write_text('import server', encoding='utf-8')
+                if name != 'connector/node_modules':
+                    expected.add(source)
+            self.assertEqual(set(python_sources(root)), expected)
+            for source in expected:
+                self.assertEqual(forbidden_imports(source.read_text(encoding='utf-8'),
+                                                  standard_library_names() | {'duplum'}), [(1, 'server')])
 
     def test_runtime_has_no_motet_source_on_import_path(self):
         host_source = PROJECT.parent / 'src'

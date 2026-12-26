@@ -114,3 +114,20 @@ test('the old entry gives the install command when connector libraries are absen
   assert.equal(result.code,1);assert.equal(result.stdout,'');assert.equal(result.stderr,missingLibraries);
  }finally{await fs.rm(root,{recursive:true,force:true})}
 });
+
+
+test('other connector load failures keep the generic refusal',async()=>{
+ const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'connector-broken-'));
+ try{
+  const old=path.join(root,'integrations','claude'),connector=path.join(root,'duplum','connector');
+  await fs.mkdir(old,{recursive:true});await fs.mkdir(connector,{recursive:true});
+  await fs.copyFile(oldEntry,path.join(old,'peer.mjs'));
+  const target=path.join(connector,'peer.mjs');
+  for(const source of [null,'export async function start( {',"import './missing.mjs';"]){
+   if(source!==null)await fs.writeFile(target,source);
+   const result=await start(path.join(old,'peer.mjs'),[]);
+   assert.equal(result.code,1);assert.equal(result.stdout,'');
+   assert.equal(result.stderr,'Motet shared bridge adapter could not start.\n');
+  }
+ }finally{await fs.rm(root,{recursive:true,force:true})}
+});

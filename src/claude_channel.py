@@ -21,16 +21,6 @@ MAX_RESPONSE = 100000
 # and mode bits, which Windows does not have. Motet does not loosen the rule to read it.
 
 
-
-
-
-
-
-
-
-
-
-
 def identity(descriptor):
     return {k: descriptor[k] for k in ('version', 'session_id', 'instance_id', 'port') + (('peer_protocol', 'project') if descriptor['version'] == 2 else ())} | {
         'token_hash': hashlib.sha256(descriptor['token'].encode()).hexdigest()}

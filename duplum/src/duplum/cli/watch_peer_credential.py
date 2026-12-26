@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print one Motet bridge credential for the bridge adapter, after Motet's own privacy checks. Windows only in use.
 
-Node cannot read a Windows access list, so on Windows integrations/claude/peer.mjs runs this script (with ``-I``)
+Node cannot read a Windows access list, so on Windows duplum/connector/peer.mjs runs this script (with ``-I``)
 instead of opening its credential file itself. The file is read through watch_peer.read_credential, which on Windows
 uses private_storage's no-link walk: the folders above Motet's state folder are resolved once, then the state
 folder, the credential folder and the file are opened by handle, each relative to the folder above, never through a
@@ -10,7 +10,7 @@ single name) are checked on the opened handles. On macOS and Linux it checks own
 shared-service credential (version 2) is printed, as one line of JSON on standard output. A refusal prints one
 fixed line on standard error, never a path or the file's contents.
 
-Usage: python -I scripts/watch_peer_credential.py <absolute path to the credential file>
+Usage: python -I duplum/src/duplum/cli/watch_peer_credential.py <absolute path to the credential file>
 """
 import json
 import os
