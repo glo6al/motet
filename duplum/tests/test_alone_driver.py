@@ -1,5 +1,6 @@
 """The proof driver exercises real private storage and fictional native transcripts."""
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -445,11 +446,26 @@ class DriverTests(unittest.TestCase):
     def test_fatal_worker_failure_closes_transport_readiness(self):
         self.fixture()
         self.store.available = True
-        with patch.object(self.driver, 'tick', side_effect=ValueError('Fictional worker failure.')):
+        output = io.StringIO()
+        with redirect_stderr(output), patch.object(self.driver, 'tick', side_effect=ValueError('Fictional worker failure.')):
             self.driver.run()
         self.assertTrue(self.store.worker_failed)
         self.assertFalse(self.store.available)
+        self.assertEqual(output.getvalue(), 'Duplum delivery worker stopped; new sends are refused.\n')
         self.assertEqual(self.entries(self.directory)['x:' + self.pinned]['capability'], 'unavailable')
+
+    def test_worker_failure_refuses_a_new_send_but_keeps_duplicate_replay(self):
+        self.fixture()
+        entry = self.entries(self.directory)['x:' + self.pinned]
+        self.store.worker_failed = True
+        with self.assertRaisesRegex(peer_bridge.PeerError, 'The Duplum delivery worker stopped') as refused:
+            self.store.shared.send(self.credential, entry['agent_id'], entry['identity_revision'],
+                                   'Another fictional question.', str(uuid.uuid4()))
+        self.assertEqual(refused.exception.status, 503)
+        result = self.store.shared.send(self.credential, entry['agent_id'], entry['identity_revision'],
+                                        'Fictional question.', self.client)
+        self.assertTrue(result['duplicate'])
+        self.assertEqual(len(self.store._rows()), 1)
 
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@ import uuid
 
 from duplum import alone, peer_bridge, private_storage
 from duplum.chat_directory import DirectoryError
-from duplum.codex_readiness import PinnedDirectory
+from duplum.codex_readiness import PinnedDirectory, WORKER_STOPPED
 
 
 class ReadinessTests(unittest.TestCase):
@@ -146,6 +146,12 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             PinnedDirectory(str(self.native), str(self.claude), chat='x:' + self.pinned,
                             project=str(self.project), codex=self.codex)
+
+    def test_worker_failure_has_its_own_readiness_reason(self):
+        directory = self.directory()
+        self.complete(directory)
+        self.failed = True
+        self.assertEqual(self.entries(directory)['x:' + self.pinned]['reason'], WORKER_STOPPED)
 
     def test_incomplete_discovery_never_exposes_a_reachable_pin(self):
         directory = self.directory(max_bytes=1)

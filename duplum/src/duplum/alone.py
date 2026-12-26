@@ -10,6 +10,7 @@ import threading
 
 from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage
 from duplum.host import HOST_MEMBERS
+from duplum.codex_readiness import WORKER_STOPPED
 
 
 DATABASE = 'officer-messages.sqlite3'
@@ -23,6 +24,21 @@ TABLES = frozenset({'requests', 'peer_principals', 'peer_requests', 'peer_nonces
 
 class AloneError(OSError):
     """The proof's state is unavailable; no provider action was attempted."""
+
+
+class OriginError(AloneError):
+    """The origin marker is unavailable or does not bind this record file."""
+
+
+class RecordsError(AloneError):
+    """The record file contains tables outside this proof."""
+
+
+class _ProofBridge(peer_bridge.SharedBridge):
+    def _resolve(self, agent_id, revision, *, quiet=False, admission=False):
+        if self.store.worker_failed:
+            raise peer_bridge.PeerError(503, WORKER_STOPPED)
+        return super()._resolve(agent_id, revision, quiet=quiet, admission=admission)
 
 
 def _canonical(state_dir):
@@ -43,7 +59,10 @@ def _pairs(pairs):
 
 
 def _origin(folder):
-    fd = folder.open(ORIGIN_FILE, private=True, single_link=True)
+    try:
+        fd = folder.open(ORIGIN_FILE, private=True, single_link=True)
+    except OSError:
+        raise OriginError('Duplum state has no readable proof origin marker.') from None
     try:
         raw = os.read(fd, 513)
     finally:
@@ -56,7 +75,7 @@ def _origin(folder):
             raise ValueError()
         return value['origin']
     except (ValueError, TypeError, UnicodeError):
-        raise AloneError('Duplum state has no valid proof origin.') from None
+        raise OriginError('Duplum state has no valid proof origin.') from None
 
 
 def _connect(path):
@@ -184,7 +203,7 @@ class AloneStore:
                 header = os.read(fd, 100)
                 if (len(header) != 100 or header[:16] != b'SQLite format 3\0'
                         or int.from_bytes(header[68:72], 'big') != origin):
-                    raise AloneError('Duplum records do not match their proof origin.')
+                    raise OriginError('Duplum records do not match their proof origin.')
                 if not private_storage.sqlite_companions_private(path, self.folder):
                     raise AloneError('Duplum SQLite companion files are unavailable.')
                 identity = private_storage.file_identity(fd)[:2]
@@ -195,7 +214,7 @@ class AloneStore:
                 os.close(fd)
             tables = {name for name, in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if tables - TABLES:
-                raise AloneError('The records contain tables outside the Duplum proof.')
+                raise RecordsError('The records contain tables outside the Duplum proof.')
             if tables != TABLES or self.db.execute('PRAGMA application_id').fetchone()[0] != origin:
                 raise AloneError('Duplum proof tables or origin do not match.')
             rows = self._rows()
@@ -212,7 +231,7 @@ class AloneStore:
                         row.update(state='unknown', error='Motet restarted during sending. Delivery is unknown; it will not resend.')
                     self._write_request(row)
             self.peers = peer_bridge.PeerBridge(self.host, codex=self.codex)
-            self.shared = peer_bridge.SharedBridge(self.host, peers=self.peers, codex=self.codex)
+            self.shared = _ProofBridge(self.host, peers=self.peers, codex=self.codex)
         except BaseException:
             self.close()
             raise

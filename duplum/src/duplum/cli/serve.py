@@ -4,6 +4,7 @@ import errno
 import math
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import threading
@@ -21,6 +22,10 @@ from duplum.listener import Listener
 
 class StartRefused(OSError):
     pass
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 class _Parser(argparse.ArgumentParser):
@@ -65,8 +70,11 @@ def _host_lock(path, port):
         if not private_storage.try_lock(descriptor):
             raise StartRefused('Nothing was started: the stated host messaging lock is held.')
         try:
-            connection = socket.create_connection(('127.0.0.1', port), timeout=0.5)
+            connection = socket.create_connection(('127.0.0.1', port), timeout=4)
         except OSError as error:
+            if (isinstance(error, (TimeoutError, socket.timeout)) or error.errno == errno.ETIMEDOUT
+                    or getattr(error, 'winerror', None) == 10060):
+                raise StartRefused('Nothing was started: the stated host port timed out, so Duplum could not confirm that nothing is listening.') from None
             if error.errno not in (errno.ECONNREFUSED, getattr(errno, 'WSAECONNREFUSED', 10061)) and getattr(error, 'winerror', None) != 10061:
                 raise StartRefused('Nothing was started: the stated host port could not be checked.') from None
         else:
@@ -81,12 +89,13 @@ def _host_lock(path, port):
 def main(argv=None):
     ledger = server = worker = listener_thread = None
     host_fd = None
+    previous_terminate = None
     started = False
     try:
         args = parser().parse_args(argv)
         if not args.test_window or not args.host_state or args.host_port is None:
             raise StartRefused('Nothing was started: --test-window, --host-state and --host-port are required.')
-        if (args.port is None or not 0 <= args.port <= 65535 or not 1 <= args.host_port <= 65535
+        if (args.port is None or not 1 <= args.port <= 65535 or not 1 <= args.host_port <= 65535
                 or args.port == args.host_port):
             raise StartRefused('Nothing was started: choose a loopback port different from the stated host port.')
         if not math.isfinite(args.minutes) or not 0 < args.minutes <= 20:
@@ -96,15 +105,27 @@ def main(argv=None):
         state, host, project = map(_canonical, (args.state_dir, args.host_state, args.project))
         if not os.path.isdir(project) or _inside(state, host):
             raise StartRefused('Nothing was started: the proof folder must be outside the host folder and the pinned project must exist.')
+        previous_terminate = signal.signal(signal.SIGTERM, _interrupt)
         host_fd = _host_lock(host, args.host_port)
         sessions = str(Path.home() / '.codex' / 'sessions')
-        ledger = alone.AloneStore(state, sessions)
-        policy = ledger.shared.policy()
+        try:
+            ledger = alone.AloneStore(state, sessions)
+        except alone.OriginError:
+            raise StartRefused('Nothing was started: the proof origin marker is missing, invalid or does not match the records.') from None
+        except alone.RecordsError:
+            raise StartRefused('Nothing was started: the record file contains tables outside the Duplum proof.') from None
+        try:
+            policy = ledger.shared.policy()
+        except (ValueError, TypeError, peer_bridge.PeerError):
+            raise StartRefused('Nothing was started: the proof policy must allow only Codex and the pinned project.') from None
         empty = peer_bridge.private_directory(os.path.join(state, 'proof-empty-provider'), True)
         if os.listdir(empty):
             raise StartRefused('Nothing was started: the proof cannot read another provider folder.')
-        directory = PinnedDirectory(os.path.dirname(sessions), empty, chat=args.chat, project=project,
-                                    codex=ledger.codex, worker_failed=lambda: ledger.worker_failed, policy=policy)
+        try:
+            directory = PinnedDirectory(os.path.dirname(sessions), empty, chat=args.chat, project=project,
+                                        codex=ledger.codex, worker_failed=lambda: ledger.worker_failed, policy=policy)
+        except (ValueError, TypeError):
+            raise StartRefused('Nothing was started: the proof policy must allow only Codex and the pinned project.') from None
         driver = Driver(ledger)
         ledger.codex.available, _ = ledger.codex.probe(driver.cli)
         ledger.available = ledger.codex.available is True
@@ -137,21 +158,27 @@ def main(argv=None):
                   'Nothing was started: the proof storage or listener could not be checked.', file=sys.stderr)
         return 1
     finally:
-        if ledger is not None:
-            ledger.stop.set()
-        if server is not None:
-            server.stop_admission()
-            if listener_thread is not None and listener_thread.is_alive():
-                server.shutdown()
-            server.close_handlers()
-            server.server_close()
-        for thread in (worker, listener_thread, getattr(getattr(ledger, 'shared', None), 'directory_thread', None)):
-            if thread is not None and thread.ident is not None:
-                thread.join()
-        if ledger is not None:
-            ledger.close()
-        if host_fd is not None:
-            private_storage.close_lock(host_fd)
+        if previous_terminate is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if ledger is not None:
+                ledger.stop.set()
+            if server is not None:
+                server.stop_admission()
+                if listener_thread is not None and listener_thread.is_alive():
+                    server.shutdown()
+                server.close_handlers()
+                server.server_close()
+            for thread in (worker, listener_thread, getattr(getattr(ledger, 'shared', None), 'directory_thread', None)):
+                if thread is not None and thread.ident is not None:
+                    thread.join()
+            if ledger is not None:
+                ledger.close()
+            if host_fd is not None:
+                private_storage.close_lock(host_fd)
+        finally:
+            if previous_terminate is not None:
+                signal.signal(signal.SIGTERM, previous_terminate)
 
 
 if __name__ == '__main__':

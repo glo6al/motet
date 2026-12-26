@@ -10,6 +10,7 @@ FRESH_SECONDS = 2 * 60 * 60
 NOT_PINNED = 'This chat is not the pinned Codex chat for this Duplum proof.'
 INCOMPLETE = 'Duplum has not finished finding chats for this proof.'
 TRANSPORT_UNAVAILABLE = 'Codex desktop and verified queue transport are required.'
+WORKER_STOPPED = 'The Duplum delivery worker stopped. Nothing was sent.'
 STALE = 'The pinned Codex chat has not been written within the last two hours.'
 UNVERIFIED = 'Duplum could not verify the pinned Codex chat and project.'
 
@@ -36,12 +37,15 @@ class PinnedDirectory(ChatDirectory):
     def _snapshot(self):
         fallback = dict(capability='unavailable', reason=NOT_PINNED)
         facts = dict(capability='unavailable', reason=TRANSPORT_UNAVAILABLE)
+        if self._worker_failed():
+            facts['reason'] = WORKER_STOPPED
+            return {'__codex_transport__': fallback, self._pinned_chat: facts}
         if self.status().get('complete') is not True:
             facts['reason'] = INCOMPLETE
             return {'__codex_transport__': fallback, self._pinned_chat: facts}
         try:
             running = getattr(self._codex, 'app_running', None)
-            if self._worker_failed() or self._codex.available is not True or not callable(running) or not running():
+            if self._codex.available is not True or not callable(running) or not running():
                 return {'__codex_transport__': fallback, self._pinned_chat: facts}
             try:
                 _, source, info, _ = codex_transcript.resolve(

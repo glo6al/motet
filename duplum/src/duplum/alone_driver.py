@@ -2,6 +2,7 @@
 import json
 import math
 import sqlite3
+import sys
 
 from duplum import codex_transcript, peer_bridge, private_storage
 
@@ -102,5 +103,6 @@ class Driver:
             except Exception:
                 self.ledger.worker_failed = True
                 self.ledger.available = False
+                print('Duplum delivery worker stopped; new sends are refused.', file=sys.stderr, flush=True)
                 return
             self.ledger.stop.wait(self.interval)

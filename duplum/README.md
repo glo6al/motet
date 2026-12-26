@@ -37,7 +37,7 @@ python3 duplum/src/duplum/cli/watch_peer.py --state-dir "$PROOF_STATE" --port "$
 python3 duplum/src/duplum/cli/serve.py --test-window --state-dir "$PROOF_STATE" --port "$PROOF_PORT" --chat "$CHAT" --project "$PROJECT" --host-state "$HOST_STATE" --host-port "$HOST_PORT" --minutes 20
 ```
 
-`CHAT` is the exact `x:<uuid>` of the fresh test chat, and `PROJECT` is its exact canonical folder. Use the exported `duplum/connector/peer.mjs` for the temporary connection. The default window is twenty minutes and cannot be extended beyond twenty. At the deadline or interrupt, admission and new launches stop; handlers and the worker finish before the records and locks close. No installed connection is changed.
+`CHAT` is the exact `x:<uuid>` of the fresh test chat, and `PROJECT` is its exact canonical folder. Use the exported `duplum/connector/peer.mjs` for the temporary connection. The default window is twenty minutes and cannot be extended beyond twenty. At the deadline, interrupt or terminate signal, admission and new launches stop; handlers are closed and the worker finishes before the records and locks close. No installed connection is changed.
 
 Keep the proof folder until uncertain outcomes are understood; never repeat an uncertain send under a new ID. After the window, restart the host app and confirm its messaging line is on. Codex receiving needs a Mac; the automated Linux round trip uses a stand-in, and Windows proves private storage, discovery and refusal without launching Codex.
 

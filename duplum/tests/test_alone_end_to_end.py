@@ -1,5 +1,6 @@
 """Opt-in standalone proof through the real entry point, SDK and signed connector."""
 from contextlib import closing
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,9 @@ if os.name!='nt':
  codex_delivery.CodexDelivery.probe=lambda self,cli:(True,'')
  codex_delivery.codex_desktop_running=lambda:True
 alone_driver.DEFAULT_CLI=os.environ['DUPLUM_FIXTURE_QUEUE']
+if os.environ.get('DUPLUM_FIXTURE_FATAL_WORKER')=='1':
+ def fail_tick(self):raise ValueError('Fictional delivery worker failure.')
+ alone_driver.Driver.tick=fail_tick
 runpy.run_path(os.environ['DUPLUM_FIXTURE_SERVE'],run_name='__main__')
 '''
 RPC = r'''
@@ -353,6 +357,7 @@ class AloneEndToEndTests(unittest.TestCase):
                  ('missing-host-state', without('--host-state')),
                  ('missing-host-port', without('--host-port')),
                  ('missing-host-lock', replaced('--host-state', missing_host)),
+                 ('zero-listener-port', replaced('--port', '0')),
                  ('host-port-conflict', replaced('--port', self.host_port)),
                  ('window-over-limit', replaced('--minutes', '21')),
                  ('window-not-finite', replaced('--minutes', 'nan')),
@@ -373,6 +378,15 @@ class AloneEndToEndTests(unittest.TestCase):
                 self.assertNotIn('Duplum ready', result.stdout)
                 self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
                 self.assertTrue(result.stderr.startswith('Nothing was started:'), result.stderr)
+                expected = {
+                    'wrong-policy': 'Nothing was started: the proof policy must allow only Codex and the pinned project.',
+                    'wrong-project-policy': 'Nothing was started: the proof policy must allow only Codex and the pinned project.',
+                    'several-project-policy': 'Nothing was started: the proof policy must allow only Codex and the pinned project.',
+                    'foreign-origin': 'Nothing was started: the proof origin marker is missing, invalid or does not match the records.',
+                    'host-shaped-records': 'Nothing was started: the record file contains tables outside the Duplum proof.',
+                }.get(name)
+                if expected is not None:
+                    self.assertEqual(result.stderr.strip(), expected)
         self.assertEqual(host_database.read_bytes(), host_bytes)
         self.assertEqual(self.launches(), [])
         self.assertEqual(self.host_lock.read_bytes(), b'')
@@ -440,6 +454,41 @@ class AloneEndToEndTests(unittest.TestCase):
         child = self.start(minutes='.02')
         self.assertEqual(child.wait(timeout=15), 0)
         self.assert_locks_free()
+
+    @unittest.skipIf(os.name == 'nt', 'Windows TerminateProcess does not send POSIX SIGTERM.')
+    def test_sigterm_exits_cleanly_and_immediately_releases_both_locks(self):
+        child = self.start()
+        credential = json.loads(self.credential.read_text(encoding='utf-8'))
+        with closing(HTTPConnection('127.0.0.1', self.port, timeout=2)) as idle:
+            idle.request('POST', '/bridge/v2/challenge', json.dumps(dict(
+                credential_id=credential['credential_id'], nonce=uuid.uuid4().hex * 2)),
+                {'Content-Type': 'application/json'})
+            response = idle.getresponse()
+            self.assertEqual(response.status, 200)
+            response.read()
+            self.assertFalse(response.will_close)
+            child.terminate()
+            self.assertEqual(child.wait(timeout=5), 0)
+        self.assert_locks_free()
+        self.assertEqual(self.launches(), [])
+
+    @unittest.skipIf(os.name == 'nt', 'Windows refuses native Codex sends before the worker readiness check.')
+    def test_fatal_worker_is_reported_once_and_authenticated_sends_are_refused(self):
+        self.env['DUPLUM_FIXTURE_FATAL_WORKER'] = '1'
+        child = self.start()
+        message = 'Duplum delivery worker stopped; new sends are refused.'
+
+        def reported():
+            return message in ''.join(path.read_text(encoding='utf-8') for path in self.root.glob('server-*.log'))
+
+        self.wait_for(reported, child=child)
+        pin = self.listing(pin_ready=False)['x:' + self.pinned]
+        reason = self.rpc('send_message', self.request(pin), refused=True)
+        self.assertIn('The Duplum delivery worker stopped. Nothing was sent.', reason)
+        self.assertIsNone(child.poll())
+        logs = ''.join(path.read_text(encoding='utf-8') for path in self.root.glob('server-*.log'))
+        self.assertEqual(logs.count(message), 1)
+        self.assertEqual(self.launches(), [])
 
 
 if __name__ == '__main__':
