@@ -16,6 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_codex_primitives_keep_legacy_import_identity(self):
+        old = importlib.import_module('officer_messaging')
+        canonical = importlib.import_module('duplum.codex_delivery')
+        self.assertTrue(all(getattr(old, name) is getattr(canonical, name)
+                            for name in ('MessagingError', 'TTL', 'INVALID_TURN', 'valid_uuid')))
+
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
                      'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox', 'peer_recovery', 'peer_reply_delivery'):
