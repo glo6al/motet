@@ -23,7 +23,23 @@ It is its own project, living in this repository beside [Motet](../README.md), n
 
 ## Not yet
 
-Running Duplum needs Motet. There is no standalone messaging service in this release. The bridge setup, status and repair commands live in `src/duplum/cli/`; their existing script paths still work. Motet loads the package straight from this folder, so there is nothing to install.
+Daily use still needs Motet. A bounded test-window start can now serve one explicitly pinned Codex chat using separate private records and a loopback listener. The bridge setup, status and repair commands live in `src/duplum/cli/`; their existing script paths still work. Motet loads the package straight from this folder, so there is nothing to install.
+
+## Isolated proof window
+
+This is a test start, not a production hand-over. Prepare the connector libraries first, stop the host app yourself and confirm that it is down. Supply its actual state folder and installed port: the command holds the existing messaging lock and refuses if anything is listening on that port. It does not identify or stop the host process.
+
+Use canonical absolute paths. Initialize a new or empty private proof folder **before** running the offline setup command:
+
+```sh
+python3 -c 'import sys; sys.path.insert(0, "duplum/src"); from duplum.alone import initialize; initialize(sys.argv[1])' "$PROOF_STATE"
+python3 duplum/src/duplum/cli/watch_peer.py --state-dir "$PROOF_STATE" --port "$PROOF_PORT" init --providers codex --allow-project "$PROJECT"
+python3 duplum/src/duplum/cli/serve.py --test-window --state-dir "$PROOF_STATE" --port "$PROOF_PORT" --chat "$CHAT" --project "$PROJECT" --host-state "$HOST_STATE" --host-port "$HOST_PORT" --minutes 20
+```
+
+`CHAT` is the exact `x:<uuid>` of the fresh test chat, and `PROJECT` is its exact canonical folder. Use the exported `duplum/connector/peer.mjs` for the temporary connection. The default window is twenty minutes and cannot be extended beyond twenty. At the deadline or interrupt, admission and new launches stop; handlers and the worker finish before the records and locks close. No installed connection is changed.
+
+Keep the proof folder until uncertain outcomes are understood; never repeat an uncertain send under a new ID. After the window, restart the host app and confirm its messaging line is on. Codex receiving needs a Mac; the automated Linux round trip uses a stand-in, and Windows proves private storage, discovery and refusal without launching Codex.
 
 ## For builders
 

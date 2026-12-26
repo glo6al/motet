@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Duplum has a bounded test-window start for one explicitly selected Codex chat, with its own private records and loopback connection. Daily messaging still uses the host app; installed connections are unchanged.
+
 - Codex message delivery and reply tracking now live in Duplum. Existing messaging behaviour and app setup stay the same.
 
 - The bridge connector and its setup, status and repair commands now live in Duplum. Existing app entry points stay the same; release folders also need the connector libraries installed with `npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund`.

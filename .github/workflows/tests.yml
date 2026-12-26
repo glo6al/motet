@@ -473,6 +473,13 @@ jobs:
         if: ${{ !cancelled() }}
       - run: npm --prefix duplum/connector ci --ignore-scripts --no-audit --no-fund
         if: ${{ !cancelled() }}
+      - name: Check the isolated proof through the real connector
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          DUPLUM_PROOF_E2E: '1'
+        run: >-
+          python -I -S -c "import pathlib, sys, unittest; sys.path.insert(0, str(pathlib.Path('duplum/src').resolve())); suite = unittest.defaultTestLoader.discover('duplum/tests', pattern='test_alone_end_to_end.py'); assert suite.countTestCases(), 'No proof tests discovered'; result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(not result.wasSuccessful())"
       - name: Check the bridge adapter reads its credential through Motet's Python check on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 5
