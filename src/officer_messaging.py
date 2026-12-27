@@ -292,6 +292,14 @@ class _Reservation:
     def payload(self, request_id):
         return self.__store._peer_payload(request_id)
 
+    def reserve(self, request_id, category='attachment'):
+        from duplum.namespace import Namespace
+        return Namespace(self.__store.db, self.__store.lock).reserve(request_id, category)
+
+    def lookup(self, ids):
+        from duplum.namespace import Namespace
+        return Namespace(self.__store.db, self.__store.lock).lookup(ids)
+
     @contextmanager
     def owner_slots(self, now):
         """Reserve the guarded combined counts and writer, or today's plain guarantee.
@@ -529,6 +537,8 @@ class MessagingStore:
                 startup_now = peer_inbox.now_ms()
                 while peer_inbox.cleanup(self.db, startup_now) == peer_inbox.CLEANUP_ROWS:
                     pass
+                from attachments_bridge_namespace import bootstrap
+                bootstrap(self.db, self.lock, protected_payloads=self._attachment_guard is not None)
             self.db.execute('CREATE TABLE IF NOT EXISTS controls (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS expired_controls (id TEXT PRIMARY KEY)')
             self.db.execute('CREATE TABLE IF NOT EXISTS request_fulfillments (request_id TEXT PRIMARY KEY, control_request_id TEXT NOT NULL, confirmed_at REAL NOT NULL)')
@@ -765,7 +775,9 @@ class MessagingStore:
         return ('uncertain' if reservation == UNCERTAIN else 'conflict'), None
 
     def _attachment_reserved(self, request_id):
-        return self._attachment_reservation(request_id) != CLEAR
+        from duplum.namespace import Namespace
+        return (self._attachment_reservation(request_id) != CLEAR
+                or Namespace(self.db, self.lock).foreign_class(request_id) is not None)
 
     def _reject_attachment_reservation(self, request_id):
         try:
@@ -775,6 +787,9 @@ class MessagingStore:
         if reservation == UNCERTAIN:
             raise MessagingError(503, 'The stored owner request could not be safely classified. Owner messaging recovery is required.')
         if reservation != CLEAR:
+            raise MessagingError(409, 'That identifier is protected by owner attachment storage.')
+        from duplum.namespace import Namespace
+        if Namespace(self.db, self.lock).foreign_class(request_id) is not None:
             raise MessagingError(409, 'That identifier is protected by owner attachment storage.')
 
     def check_owner_request_namespace(self, request_id):
@@ -941,8 +956,7 @@ class MessagingStore:
                         return None
                     ident, raw, payload_state = stored
                     admission = None
-                    if (payload_state == CLEAR and ident is not None
-                            and ident in peer_lifecycle.metadata(self.db, ident)):
+                    if payload_state == CLEAR and peer_lifecycle.has_admission(self.db, ident):
                         admission = peer_lifecycle.exact_admission(self.db, ident)
                         if admission is None:
                             admission = ()  # Present but contradictory immutable admissions.

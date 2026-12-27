@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Attachment messages keep their identifiers reserved so other messages cannot reuse them.
+
 - Prepared bridge administration to run separately; messages and opening waiting chats work as before.
 
 - Startup logs now report stored messages that cannot yet be classified for the future bridge storage move. Message delivery is unchanged.

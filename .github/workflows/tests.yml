@@ -52,6 +52,10 @@ jobs:
         if: ${{ !cancelled() && matrix.python == '3.9' }}
         timeout-minutes: 5
         run: python tests/ci_python39.py --stock-core
+      - name: Check row classification on stock Python 3.9
+        if: ${{ !cancelled() && matrix.python == '3.9' }}
+        timeout-minutes: 5
+        run: python tests/ci_python39.py --stock-row-classification
       - name: Run parser and scanner checks
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -669,6 +673,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       - run: python tests/test_owner_api_database_errors.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_bridge_id_reservation.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       # Workspace copies and resource locks on their Windows branch: simulated on macOS and Linux, for real on Windows

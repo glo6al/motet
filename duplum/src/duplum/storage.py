@@ -32,7 +32,7 @@ HOST_START_REFUSED = 'Agent messaging is off: this build cannot use the prepared
 BRIDGE_TABLES = frozenset({
     'shared_bridge_service', 'shared_bridge_credentials', 'shared_bridge_requests', 'shared_bridge_nonces',
     'peer_principals', 'peer_requests', 'peer_nonces', 'peer_reply_admissions', 'peer_execution',
-    'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads', 'claude_mod_pairs',
+    'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads', 'claude_mod_pairs', 'foreign_ids',
     'claude_mod_enrollments', 'claude_mod_decisions', 'claude_mod_decision_counter',
     'claude_mod_reservations', 'claude_mod_setup_codes', 'claude_mod_grants',
     'peer_reply_hook_credentials', 'peer_reply_nonces', 'peer_reply_deliveries', 'antigravity_message_claims',

@@ -62,10 +62,17 @@ ATTACHMENT_POSITIVE = {
     'test_owner_retry_process_stop.RetryProcessStopTests.test_new_motet_boot_refuses_persisted_unsent_retry_after_precommit_process_stop',
 }
 
+ROW_CLASSIFICATION_SUITES = frozenset({
+    'test_row_classification_startup.ClassificationStartupTests',
+    'test_duplum_row_shapes.RowShapeTests',
+    'test_row_classifier_required_rules.RequiredRuleTests',
+})
 
-def stock_core_mixed_suites():
-    """Also exercise the ordinary cases in files that contain attachment cases."""
-    print(f'Stock core tests: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}', flush=True)
+
+def stock_core_mixed_suites(*, row_classification=False):
+    """Run one stock selection while validating the complete mixed-suite list."""
+    selection = 'row-classification' if row_classification else 'core'
+    print(f'Stock {selection} tests: Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}', flush=True)
     sys.path.insert(0, str(ROOT / 'tests'))
     suite = unittest.TestSuite()
     all_ids = set()
@@ -81,7 +88,8 @@ def stock_core_mixed_suites():
         for test in unittest.defaultTestLoader.loadTestsFromName(name):
             identity = test.id()
             all_ids.add(identity)
-            if identity not in ATTACHMENT_POSITIVE:
+            if ((name in ROW_CLASSIFICATION_SUITES) == row_classification
+                    and identity not in ATTACHMENT_POSITIVE):
                 suite.addTest(test)
     if not ATTACHMENT_POSITIVE <= all_ids:
         raise AssertionError('The stock mixed-suite selection is out of date.')
@@ -118,6 +126,9 @@ def download_verified(url, path, expected):
 def main():
     if sys.argv[1:] == ['--stock-core']:
         stock_core_mixed_suites()
+        return
+    if sys.argv[1:] == ['--stock-row-classification']:
+        stock_core_mixed_suites(row_classification=True)
         return
     if sys.argv[1:]:
         raise SystemExit('Unknown CI runtime option.')

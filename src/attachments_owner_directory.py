@@ -123,6 +123,24 @@ class OwnerAttachmentDirectory:
             self.invalidate()
             fail('attachment_index_unavailable')
 
+    def rebase_namespace(self, before, after, changes):
+        """Carry the directory across a committed reservation that changes no owner record."""
+        if self.ledger.db.in_transaction:
+            fail('commit_boundary_required')
+        if (before[0] != after[0] or before[2:] != after[2:]
+                or after[1] - before[1] != changes):
+            self.abandon()
+            return
+        if self.matches(before):
+            self._epoch = after
+        else:
+            self.invalidate()
+        if self.building:
+            if self._build_epoch == before:
+                self._build_epoch = after
+            else:
+                self.discard_pass()
+
     @staticmethod
     def project(owner_id, link, outcome, payload_present):
         if link['payload_pruned']:
@@ -265,7 +283,12 @@ class OwnerAttachmentDirectory:
                 outcomes = dict(db.execute('SELECT owner_request_id,record FROM owner_attachment_outcomes WHERE owner_request_id IN (' + marks + ')', ids))
                 payloads = {r[0] for r in db.execute('SELECT id FROM requests WHERE id IN (' + marks + ')', ids)}
                 collisions = set()
+                from attachments_bridge_namespace import bridge_tables
+                bridge = bridge_tables(self.ledger, ids)
+                collisions.update(ident for ident in ids if bridge[ident]['tables'] - {'requests'})
                 for table, column in NAMESPACES[1:]:
+                    if table.startswith('peer_') or table == 'shared_bridge_requests':
+                        continue
                     collisions.update(r[0] for r in db.execute('SELECT DISTINCT ' + column + ' FROM ' + table + ' WHERE ' + column + ' IN (' + marks + ')', ids))
                 for owner_id in ids:
                     try:

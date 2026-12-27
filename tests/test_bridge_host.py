@@ -130,7 +130,7 @@ class BridgeHostTests(unittest.TestCase):
         self.assertEqual(SERVICE_MEMBERS['owner_pin'], {'prepare', 'check'})
         self.assertEqual(SERVICE_MEMBERS['attachments'], {'mount', 'bind', 'current', 'busy', 'event', 'poll'})
         self.assertEqual(HOST_CALLS, {'steered_turns'})
-        self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
+        self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots', 'reserve', 'lookup'})
         for name in ('_attachment_reserved', '_peer_payload', 'codex_available', 'codex_app_running'):
             self.assertFalse(hasattr(self.host, name))
 

@@ -65,6 +65,11 @@ def metadata(db, request_id=None):
     return result
 
 
+def has_admission(db, ident):
+    """Presence in the admission ledgers; payload validity and exact binding are separate."""
+    return ident is not None and ident in metadata(db, ident)
+
+
 def exact_admission(db, request_id):
     admission = metadata(db, request_id).get(request_id)
     if admission is None:

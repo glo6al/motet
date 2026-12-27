@@ -15,6 +15,7 @@ import uuid
 
 from attachments_owner_guards import OwnerCapacityUnavailable, OwnerGuardError
 from attachments_owner_marker import CLEAR, sqlite_payload_state
+import attachments_bridge_namespace as bridge_namespace
 
 LINK_BYTES = OUTCOME_BYTES = 4096
 PAYLOAD_BYTES = 192 * 1024
@@ -236,6 +237,7 @@ class OwnerAttachmentLedger:
     """
     def __init__(self, db, lock, *, guard=None, maintenance_only=False, _native_permission=None):
         self.db, self.lock = db, lock
+        self.namespace = bridge_namespace.namespace.Namespace(db, lock)
         if _native_permission is not None and not maintenance_only:
             fail('owner_guard_required')
         if guard is not None:
@@ -264,6 +266,7 @@ class OwnerAttachmentLedger:
                     fail('owner_schema_missing')
                 db.execute('CREATE TABLE IF NOT EXISTS owner_attachment_links (owner_request_id TEXT PRIMARY KEY, record BLOB NOT NULL CHECK(length(record)=4096))')
                 db.execute('CREATE TABLE IF NOT EXISTS owner_attachment_outcomes (owner_request_id TEXT PRIMARY KEY, record BLOB NOT NULL CHECK(length(record)=4096))')
+                bridge_namespace.bootstrap(db, lock, protected_payloads=True)
         from attachments_owner_directory import OwnerAttachmentDirectory
         self.directory = OwnerAttachmentDirectory(self)
         if not maintenance_only:
@@ -445,7 +448,12 @@ class OwnerAttachmentLedger:
         raw = self.db.execute('SELECT record FROM owner_attachment_links WHERE owner_request_id=?', (owner_id,)).fetchone()
         if raw is None:
             fail('not_found')
+        owned = bridge_namespace.bridge_tables(self, (owner_id,))[owner_id]
+        if owned['tables'] - {'requests'}:
+            fail('namespace_conflict')
         for table, column in NAMESPACES[1:]:
+            if table.startswith('peer_') or table == 'shared_bridge_requests':
+                continue
             if self.db.execute('SELECT 1 FROM ' + table + ' WHERE ' + column + '=? LIMIT 1', (owner_id,)).fetchone():
                 fail('namespace_conflict')
         outcome_row = self.db.execute('SELECT record FROM owner_attachment_outcomes WHERE owner_request_id=?', (owner_id,)).fetchone()
@@ -551,13 +559,8 @@ class OwnerAttachmentLedger:
         if retained >= MAX_LINKS and not include_full_history:
             return retained, linked_history, pending, recent
         history = linked_history
-        body = 'r.data' if self.guard is None else f'CASE WHEN {sqlite_payload_state("r.data")} = {CLEAR} THEN r.data END'
-        rows = self.db.execute(f"""SELECT r.id,{body} FROM requests r
-            WHERE NOT EXISTS (SELECT 1 FROM owner_attachment_links l WHERE l.owner_request_id=r.id)
-              AND NOT EXISTS (SELECT 1 FROM owner_attachment_outcomes o WHERE o.owner_request_id=r.id)
-              AND NOT EXISTS (SELECT 1 FROM peer_requests p WHERE p.transport_id=r.id)
-              AND NOT EXISTS (SELECT 1 FROM shared_bridge_requests p WHERE p.transport_id=r.id)
-            LIMIT ?""", (MAX_HISTORY + 1,)).fetchall()
+        rows = bridge_namespace.ordinary_history(self, MAX_HISTORY + 1,
+                                                None if self.guard is None else sqlite_payload_state)
         if len(rows) > MAX_HISTORY:
             fail('history_capacity')
         for owner_id, raw in rows:
@@ -633,16 +636,38 @@ class OwnerAttachmentLedger:
             permission.bind_admission(self, admission, identity_hash)
         check = self._require_native_writer('admit', owner_id, identity_hash)
         fence = permission.admission_fence(self, owner_id) if permission is not None else nullcontext()
-        with fence, self._transaction(native=check):
+        with fence, self.lock:
+            if self._owner_namespace_conflict(owner_id):
+                fail('namespace_conflict')
+            try:
+                acknowledgement_error = bridge_namespace.reserve(self, owner_id)
+            except bridge_namespace.namespace.NamespaceError as error:
+                fail('nested_transaction' if error.code == 'transaction_active' else 'namespace_conflict')
+            result = self._admit_reserved(admission, identity, frozen, identity_hash, check, now_ms)
+            # Completing the owner record must not turn a lost acknowledgement into success.
+            if acknowledgement_error is not None:
+                raise acknowledgement_error
+            return result
+
+    def _owner_namespace_conflict(self, owner_id, *, include_payload=False):
+        columns = NAMESPACES + (('owner_attachment_outcomes', 'owner_request_id'),) if include_payload else NAMESPACES[1:]
+        columns = tuple((table, column) for table, column in columns
+                        if (table, column) not in bridge_namespace.namespace.BRIDGE_COLUMNS)
+        query = ' UNION ALL '.join('SELECT 1 FROM ' + table + ' WHERE ' + column + '=?'
+                                   for table, column in columns)
+        return self.db.execute(query + ' LIMIT 1', (owner_id,) * len(columns)).fetchone() is not None
+
+    def _admit_reserved(self, admission, identity, frozen, identity_hash, check, now_ms):
+        owner_id = admission.owner_request_id
+        with self._transaction(native=check):
             if self.db.execute('SELECT 1 FROM owner_attachment_links WHERE owner_request_id=?', (owner_id,)).fetchone():
                 link, outcome, _ = self._read(owner_id)
                 self._match(link, identity_hash)
                 if link['payload_pruned']:
                     fail('retained_tombstone')
                 return dict(self._status(link, outcome), new_admission=False)
-            for table, column in NAMESPACES + (('owner_attachment_outcomes', 'owner_request_id'),):
-                if self.db.execute('SELECT 1 FROM ' + table + ' WHERE ' + column + '=? LIMIT 1', (owner_id,)).fetchone():
-                    fail('namespace_conflict')
+            if self._owner_namespace_conflict(owner_id, include_payload=True):
+                fail('namespace_conflict')
             retained, history, pending, recent = self._counts(now_ms)
             for count, maximum, code in ((retained, MAX_LINKS, 'link_capacity'), (history, MAX_HISTORY, 'history_capacity'),
                                           (pending, MAX_PENDING, 'pending_capacity'), (recent, MAX_RATE, 'rate_capacity')):

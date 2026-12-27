@@ -200,6 +200,11 @@ def _install_protection(db):
     db.execute(f'INSERT INTO {PERMIT} VALUES (1,?,\'-\')', (NEUTRAL,))
     for statement in _trigger_definitions().values():
         db.execute(statement)
+    from attachments_bridge_namespace import bootstrap, namespace
+    try:
+        bootstrap(db, None, protected_payloads=True)
+    except namespace.NamespaceError:
+        raise OwnerGuardError('Owner attachment protection schema is unavailable.') from None
 
 
 class OwnerAttachmentGuard:

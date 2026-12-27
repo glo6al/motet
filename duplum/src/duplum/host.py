@@ -11,7 +11,7 @@ SERVICE_MEMBERS = {
     'owner_pin': frozenset({'prepare', 'check'}),
     'attachments': frozenset({'mount', 'bind', 'current', 'busy', 'event', 'poll'}),
     'requests': frozenset({'rows', 'save', 'put', 'writer'}),
-    'reservation': frozenset({'reserved', 'payload', 'owner_slots'}),
+    'reservation': frozenset({'reserved', 'payload', 'owner_slots', 'reserve', 'lookup'}),
 }
 ADAPTER_MEMBERS = {
     'mods': frozenset({'active_entry', 'get', 'readiness_cause', 'peer_capability', 'peer_ready', 'peer_row', 'rows'}),
