@@ -32,6 +32,7 @@ from attachments_owner_guards import (OwnerAttachmentGuard, OwnerCapacityUnavail
 from attachments_owner_marker import CLEAR, UNCERTAIN
 import claude_channel
 import claude_mod
+from claude_delivery_host import OwnerPin, Attachments
 import continued_chats
 import peer_admin
 import peer_bridge
@@ -336,6 +337,13 @@ class _Requests:
         except OwnerGuardError as error:
             raise RequestStorageError(str(error)) from None
 
+    def put(self, row):
+        try:
+            return self.__store.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)',
+                                          (row['request_id'], json.dumps(row)))
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None
+
     @contextmanager
     def writer(self):
         store = self.__store
@@ -436,6 +444,7 @@ class MessagingStore:
         self.channel_root = channel_root or os.path.join(state_dir, "claude-channels")
         self.codex_available, self.worker_failed = None, False
         self.lock, self.stop = threading.RLock(), threading.Event()
+        self.owner_pin, self.attachments = OwnerPin(self), Attachments(self)
         self.thread, self.available, self.reason = None, False, 'Messaging has not started.'
         self._attachment_reconciliation_held = False
         self._native_owner_lock = threading.Lock()
@@ -502,7 +511,7 @@ class MessagingStore:
                     control.update(state='unknown', error='Motet restarted during control dispatch. It will not retry.')
                     self.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(control), control['request_id']))
             self.db.execute('CREATE TABLE IF NOT EXISTS asks (id TEXT PRIMARY KEY, user_text TEXT NOT NULL, created REAL NOT NULL, decision TEXT)')
-            self.mods = claude_mod.ClaudeMod(self)
+            self.mods = claude_mod.ClaudeMod(self.bridge_host)
             for row in self._rows():
                 if row.get('transport') == claude_mod.TRANSPORT:
                     continue
@@ -519,11 +528,12 @@ class MessagingStore:
             import antigravity_messages
             adapter = antigravity_messages.Messages(self.bridge_host, os.path.dirname(self.state_dir))
             shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers, codex=self.codex,
-                                              antigravity=adapter)
+                                              antigravity=adapter, mods=self.mods)
             adapter.shared = shared
             self.shared, self.antigravity = shared, adapter
             import peer_reply_delivery
             self.reply_delivery = peer_reply_delivery.ReplyDelivery(self.bridge_host)
+            self.mods.bind_bridges(shared=self.shared, peers=self.peers, reply_delivery=self.reply_delivery)
         except BaseException:
             if self.db is not None:
                 self.db.close()
@@ -1076,7 +1086,7 @@ class MessagingStore:
                 transport = self.shared._preflight(target)
                 if 'codex_quiet' in target:
                     transport['codex_quiet'] = target['codex_quiet']
-        except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+        except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
             raise
         except (MessagingError, peer_bridge.PeerError, DirectoryError, OSError, ValueError) as error:
             if isinstance(error, peer_bridge.QuietCheckLimit):
@@ -1947,7 +1957,7 @@ class MessagingStore:
                     self.mods.maintain()
                     peer_inbox.cleanup(self.db)
                 rows = self._prune(self._rows(), time.time())
-            except (sqlite3.OperationalError, OwnerGuardError):
+            except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
                 self.db.rollback()
                 return
         for row in rows:
@@ -1979,7 +1989,7 @@ class MessagingStore:
                             try:
                                 self.directory_owner_target(row['agent'], row['directory_revision'],
                                                             quiet='recheck' if isinstance(row.get('codex_quiet'), dict) else False)
-                            except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+                            except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
                                 raise  # The outer loop rolls back transient failures and retries next tick.
                             except Exception as error:
                                 reason = (str(error) if isinstance(error, MessagingError) else
@@ -2007,7 +2017,7 @@ class MessagingStore:
                     observed = self._poll(row)
                     if observations is not None and observed:
                         observations.extend(observed)
-            except (sqlite3.OperationalError, OwnerGuardError):
+            except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
                 with self.lock:
                     self.db.rollback()
                 continue

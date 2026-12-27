@@ -19,6 +19,18 @@ CANONICAL = {'antigravity_messages': 'duplum.antigravity_delivery',
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_windows_helper_exports_and_old_drive_patch_reach_delivery(self):
+        import claude_mod
+        import new_chat_folder_chooser_windows as old
+        from duplum import windows_paths
+        for name in ('windows_path', 'drive_type', 'remote_drive'):
+            self.assertIs(getattr(old, name), getattr(windows_paths, name))
+        with patch.object(old, 'drive_type', return_value=4) as drive:
+            self.assertIs(windows_paths.drive_type, drive)
+            self.assertIs(old.__dict__['drive_type'], drive)
+            self.assertTrue(claude_mod._network('Z:\\Fictional'))
+            drive.assert_called_once_with('Z:\\Fictional')
+
     def test_codex_primitives_keep_legacy_import_identity(self):
         old = importlib.import_module('officer_messaging')
         canonical = importlib.import_module('duplum.codex_delivery')

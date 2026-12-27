@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from attachments_owner_guards import OwnerGuardError
+from duplum.host import RequestStorageError
 from duplum.readiness import readiness_reason, readiness_refusal
 from duplum.claude_receipts import EmptyReplyError, ModError, ReceiptError, reply_text, turn_id
 
@@ -67,7 +67,7 @@ def _network(path):
     letter Windows reports as mapped to a share (the same test the folder window uses for its hint). Such a folder is
     never resolved, so an unreachable server cannot hold a check up. Mounted shares elsewhere cannot be told apart
     by name; they are resolved only on the resolver thread, never under a lock."""
-    import new_chat_folder_chooser_windows as windows
+    from duplum import windows_paths as windows
     return PATH.splitdrive(path)[0].startswith(('\\\\', '//')) or windows.remote_drive(path, windows.drive_type)
 
 
@@ -281,6 +281,7 @@ def eligible(agent, item):
 class ClaudeMod:
     def __init__(self, store):
         self.store, self.db = store, store.db
+        self.shared = self.peers = self.reply_delivery = None
         self.room_snapshot = None
         self.attachment_mount = None
         self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_pairs (
@@ -348,7 +349,7 @@ class ClaudeMod:
         self.db.commit()
 
     def rows(self):
-        return [r for r in self.store._rows() if r.get('transport') == TRANSPORT
+        return [r for r in self.store.requests.rows() if r.get('transport') == TRANSPORT
                 and (r.get('origin') in (None, 'owner') or self.peer_row(r))]
 
     def peer_row(self, row):
@@ -363,8 +364,19 @@ class ClaudeMod:
 
     def put(self, row, *, hold_observed=False):
         peer_lifecycle.reconcile(self.db, row, hold_observed=hold_observed)
-        self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (row['request_id'], json.dumps(row)))
-        peer_progress.ensure(self.store.bridge_host, row)
+        self.store.requests.put(row)
+        peer_progress.ensure(self.store, row)
+
+    def bind_bridges(self, *, shared, peers, reply_delivery):
+        self.shared, self.peers, self.reply_delivery = shared, peers, reply_delivery
+
+    @property
+    def attachment_mount(self):
+        return self.store.attachments.mount()
+
+    @attachment_mount.setter
+    def attachment_mount(self, value):
+        self.store.attachments.bind(value)
 
     def uncertain(self, enrollment, reason):
         for row in self.rows():
@@ -685,7 +697,7 @@ class ClaudeMod:
             if isinstance(agents, dict) and aid in agents:
                 if not local_parent(aid, item):
                     raise ModError(409, 'This is not an eligible local parent Claude chat and project.', 'identity_rejected')
-            elif not (proof and proof['agent'] == aid and self.store.shared.metadata_current(proof)
+            elif not (proof and proof['agent'] == aid and self.shared.metadata_current(proof)
                       and (proof['project'] == data['project'] or _textually_inside(data['project'], proof['project']))):
                 raise ModError(409, 'Waiting for verified local Claude parent metadata.', 'not_observed')
             current = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (aid,)).fetchone()
@@ -710,7 +722,7 @@ class ClaudeMod:
                     # Not resolved yet, or it resolves outside: retry later rather than a final rejection.
                     raise ModError(409, 'Waiting for Motet to observe this local Claude project.', 'not_observed')
         elif (not proof or proof['agent'] != aid or proof['project'] != data['project']
-              or not self.store.shared.metadata_current(proof)):
+              or not self.shared.metadata_current(proof)):
             raise ModError(409, 'Waiting for verified local Claude parent metadata.', 'not_observed')
         active = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (aid,)).fetchone()
         entry = self.get(active[0]) if active else None
@@ -864,14 +876,14 @@ class ClaudeMod:
 
     def _launch_proof(self, aid, project):
         try:
-            return self.store.shared.metadata_target(aid, project)
+            return self.shared.metadata_target(aid, project)
         except Exception:
             return None
 
     def _launch_proven(self, aid, project, proof):
         """The chat directory's fresh proof that `project` is this chat's launch folder (first transcript cwd)."""
         return bool(isinstance(proof, dict) and proof.get('agent') == aid and proof.get('project') == project
-                    and self.store.shared.metadata_current(proof))
+                    and self.shared.metadata_current(proof))
 
     def _pair(self, data):
         """The unexpired pairing for this code and chat, checked before any discovery; no filesystem work."""
@@ -915,7 +927,7 @@ class ClaudeMod:
         return dict(result, enrollment_id=eid, token=token)
 
     def statuses(self, entry):
-        notices = self.store.reply_delivery.statuses(entry) if hasattr(self.store, 'reply_delivery') and entry['reply_notice_protocol'] == 1 else []
+        notices = self.reply_delivery.statuses(entry) if self.reply_delivery is not None and entry['reply_notice_protocol'] == 1 else []
         return notices + [dict(request_id=r['request_id'], attempt_id=r['mod_attempt_id'], state=r['state'], turn_id=r.get('mod_turn', ''), error=r.get('error', ''))
                 for r in sorted(self.rows(), key=lambda r: r['created']) if r.get('mod_enrollment') == entry['id'] and r.get('mod_attempt_id')][-32:]
 
@@ -1006,8 +1018,6 @@ class ClaudeMod:
         return entry
 
     def attachment_event(self, mount, token, data):
-        adapter, activity = mount
-
         def recheck(*, native=True):
             if self.attachment_mount is not mount:
                 raise ModError(409, 'Claude request does not match its original claim.')
@@ -1018,17 +1028,7 @@ class ClaudeMod:
                     raise ModError(409, 'Reconnect the Claude mod before reporting the original receipt.')
             return entry
 
-        from attachments_owner_transport import LedgerError
-        from attachments_types import AttachmentError
-        try:
-            with activity():
-                with self.store.lock:
-                    entry = recheck(native=False)
-                    if not adapter.handles(data.get('request_id')):
-                        return None
-                return adapter.event(entry, data, recheck=recheck)
-        except (LedgerError, AttachmentError) as error:
-            raise ModError(getattr(error, 'status', 409), 'The Claude attachment receipt could not be verified.', error.code) from None
+        return self.store.attachments.event(mount, data, recheck=recheck)
 
     def poll_call(self, data, token, agents):
         # Preparation can read files/directory, so it cannot run under our SQLite
@@ -1048,25 +1048,21 @@ class ClaudeMod:
         proof = None
         if new_rows and (not isinstance(snapshot, dict) or entry['agent'] not in snapshot):
             try:
-                proof = self.store.shared.metadata_target(entry['agent'], entry['project'])
+                proof = self.shared.metadata_target(entry['agent'], entry['project'])
             except Exception:
                 pass  # Heartbeats and original receipts do not require new-claim evidence.
         prepared = {}
         for row in candidates:
             try:
-                prepared[row['request_id']] = self.store.shared.prepare_mod_claim(row)
+                prepared[row['request_id']] = self.shared.prepare_mod_claim(row)
             except peer_bridge.PeerRetry:
                 continue  # A later poll can verify the same unclaimed request before its deadline.
             except Exception:
                 prepared[row['request_id']] = None
         for row in owner_pins:
             try:
-                _, transport = self.store.directory_owner_target(row['agent'], row['directory_revision'], retry_deferred=True)
-                prepared[row['request_id']] = (transport.get('runtime') == 'claude'
-                    and transport.get('transport') == TRANSPORT
-                    and transport.get('mod_enrollment') == row.get('mod_enrollment')
-                    and transport.get('mod_project') == row.get('mod_project'))
-            except (peer_bridge.PeerRetry, sqlite3.OperationalError, OwnerGuardError):
+                prepared[row['request_id']] = self.store.owner_pin.prepare(row)
+            except (peer_bridge.PeerRetry, sqlite3.OperationalError, RequestStorageError):
                 continue  # Transient preparation leaves the same row for a later poll.
             except Exception:
                 prepared[row['request_id']] = False
@@ -1081,7 +1077,7 @@ class ClaudeMod:
         with self.store.lock, self.db:
             snapshot = agents() if callable(agents) else agents  # pure current room vetoes
             snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
-            if entry['agent'] not in snapshot and proof and self.store.shared.metadata_current(proof):
+            if entry['agent'] not in snapshot and proof and self.shared.metadata_current(proof):
                 snapshot[entry['agent']] = self.metadata_item(proof)
             self.maintain()
             # Connection or grant replacement during preparation invalidates this
@@ -1094,34 +1090,14 @@ class ClaudeMod:
             mount = self.attachment_mount
         if mount is None or not data['accept'] or result['claim'] is not None or entry['lifecycle_protocol'] != 2:
             return result
-        from attachments_owner_transport import LedgerError
-        from attachments_types import AttachmentError
-        try:
-            adapter, activity = mount
-            with activity():
-                if self.attachment_mount is mount:
-                    result['claim'] = adapter.poll(entry, recheck=lambda: self.attachment_claim_entry(mount, token, data, agents))
-        except (LedgerError, AttachmentError):
-            # An uncertain local or owner commit must never return a claim.
-            pass
+        result['claim'] = self.store.attachments.poll(
+            mount, entry, recheck=lambda: self.attachment_claim_entry(mount, token, data, agents))
         return result
 
     def attachment_busy(self, agent):
-        mount = self.attachment_mount
-        if mount is None and self.store._attachment_guard is None:
-            return False  # Never-installed state has no protected reader.
-        from attachments_owner_transport import LedgerError
-        from attachments_types import AttachmentError
-        try:
-            if mount is not None:
-                return mount[0].busy(agent)
-            from claude_attachment_adapter import protected_busy
-            return protected_busy(self.db, agent)
-        except (LedgerError, AttachmentError):
-            return True
+        return self.store.attachments.busy(agent)
 
     def poll(self, entry, data, agents, prepared, notice_proofs=None, observed=None):
-        from officer_messaging import MessagingError
         self.validate_poll(entry, data)
         self.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?', (time.time(), entry['id']))
         if entry['release_protocol'] == 1:
@@ -1150,7 +1126,7 @@ class ClaudeMod:
                     try:
                         if evidence is None:
                             raise ValueError('Claude peer preflight failed.')
-                        self.store.shared.authorize_mod_claim_in_transaction(row, entry, evidence, item)
+                        self.shared.authorize_mod_claim_in_transaction(row, entry, evidence, item)
                     except (ValueError, peer_bridge.PeerError):
                         row.update(state='failed', error='Claude peer authorization changed before claim. Nothing was submitted.')
                         self.put(row)
@@ -1162,8 +1138,8 @@ class ClaudeMod:
                         if (prepared[row['request_id']] is not True or entry['agent'] != row['agent']
                                 or entry['id'] != row.get('mod_enrollment') or entry['project'] != row.get('mod_project')):
                             raise ValueError('Claude owner preflight failed.')
-                        self.store._check_directory_owner(row['agent'], row['directory_revision'])
-                    except (ValueError, MessagingError):
+                        self.store.owner_pin.check(row['agent'], row['directory_revision'])
+                    except ValueError:
                         row.update(state='failed', error='The selected chat changed, so nothing was sent.')
                         self.put(row)
                         continue
@@ -1174,7 +1150,7 @@ class ClaudeMod:
                 claim = dict(request_id=row['request_id'], attempt_id=attempt, native_id=entry['agent'][2:], generation=entry['generation'], envelope=row['envelope'], expires_at=row['created']+TTL, lifecycle_protocol=entry['lifecycle_protocol'])
                 if row.get('origin') == 'peer':
                     claim['origin'] = 'peer'
-                    peer_progress.observe(self.store.bridge_host, row, 'claim_issued')
+                    peer_progress.observe(self.store, row, 'claim_issued')
                 break
         result = dict(version=1, native_id=entry['agent'][2:], generation=entry['generation'], peer_protocol=entry['peer_protocol'], reply_notice_protocol=entry['reply_notice_protocol'], lifecycle_protocol=entry['lifecycle_protocol'], supported_lifecycle_protocol=2, peer_envelope_limit=entry['peer_envelope_limit'], supported_peer_envelope_limit=100000, claim=claim, requests=self.statuses(entry), recoverable_turns=self.recoverable_turns(entry))
         if entry['release_protocol'] == 1:
@@ -1201,9 +1177,9 @@ class ClaudeMod:
 
     def event(self, entry, data):
         self.native(entry, data)
-        if hasattr(self.store, 'reply_delivery'):
+        if self.reply_delivery is not None:
             try:
-                result = self.store.reply_delivery.event_in_transaction(entry, data)
+                result = self.reply_delivery.event_in_transaction(entry, data)
             except peer_bridge.PeerError as error:
                 raise ModError(error.status, str(error)) from None
             if result is not None:
@@ -1215,7 +1191,7 @@ class ClaudeMod:
             raise ReceiptError(400, 'Invalid Claude request event.')
         if set(data) != set(self.fields(entry, ('generation', 'native_id', 'request_id', 'attempt_id', 'kind') + extras[kind])):
             raise ReceiptError(400, 'Invalid Claude event fields.')
-        if self.store._attachment_reserved(data['request_id']):
+        if self.store.reservation.reserved(data['request_id']):
             raise ReceiptError(409, 'Claude request does not match its original claim.')
         lifecycle = peer_lifecycle.get(self.db, data['request_id'])
         row = next((r for r in self.rows() if r['request_id'] == data['request_id']), None)
@@ -1345,7 +1321,7 @@ class ClaudeMod:
                 row.update(state='unknown', error='Claude submission could not be confirmed. Nothing was resubmitted.')
         peer_lifecycle.project_terminal(self.db, row['request_id'], row)
         if row['state'] == 'answered':
-            self.store.peers.owner_warning(row)
+            self.peers.owner_warning(row)
         if payload_expired:
             # Only an explicit authenticated unknown receipt observes a hold.
             # The synthesized unknown body used for other late events is not one.
@@ -1353,8 +1329,8 @@ class ClaudeMod:
         else:
             self.put(row, hold_observed=kind == 'unknown')
             if fresh_start or fresh_end:
-                peer_progress.observe(self.store.bridge_host, row, 'started' if fresh_start else 'ended')
-                peer_progress.observe(self.store.bridge_host, row, 'checked')
+                peer_progress.observe(self.store, row, 'started' if fresh_start else 'ended')
+                peer_progress.observe(self.store, row, 'checked')
         after = peer_lifecycle.get(self.db, row['request_id'])
         peer_lifecycle.record_event(self.db, row['request_id'], kind, outcome, before,
                                     after['execution'] if after else row.get('execution_outcome', row['state']),
@@ -1392,7 +1368,7 @@ class ClaudeMod:
                     proof = self._launch_proof(aid, None)
             elif not isinstance(snapshot, dict) or aid not in snapshot:
                 try:
-                    proof = self.store.shared.metadata_target(aid, data['project'])
+                    proof = self.shared.metadata_target(aid, data['project'])
                 except Exception:
                     raise ModError(409, 'Waiting for verified local Claude parent metadata.', 'not_observed') from None
             elif (data.get('receipt_only') is not True and project_text(cwd) and cwd != data['project']
@@ -1483,7 +1459,7 @@ class ClaudeMod:
             raise ModError(404, 'Unknown Claude mod operation.')
 
 
-def handle_http(handler, store, agents):
+def handle_http(handler, service, agents):
     """Dedicated purpose-scoped service routes; owner key is never accepted."""
     handler.connection.settimeout(10)
     method = handler.path.removeprefix('/claude-mod/')
@@ -1518,7 +1494,7 @@ def handle_http(handler, store, agents):
             raise ModError(403, 'Claude mod service access is required.')
         if method in ('setup', 'enroll') and auth:
             raise ModError(403, 'Claude setup and pairing use one-time codes only.')
-        result = store.mods.call(method, data, auth[0][7:] if auth else '', agents=agents, port=port)
+        result = service.call(method, data, auth[0][7:] if auth else '', agents=agents, port=port)
         status = 200
     except ModError as error:
         status, result = error.status, {'error': str(error), 'error_code': error.code}

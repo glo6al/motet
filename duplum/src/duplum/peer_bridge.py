@@ -804,11 +804,12 @@ def _adapter_result(result, revision, *, listing=False):
 
 
 class SharedBridge:
-    def __init__(self, store, directory=None, *, peers=None, codex=None, antigravity=None):
+    def __init__(self, store, directory=None, *, peers=None, codex=None, antigravity=None, mods=None):
         from duplum.peer_inbox import PeerInbox
         self.store, self.directory = store, directory
         self.codex = codex
         self.antigravity = antigravity
+        self.mods = mods
         self.peers = peers  # Codex callers must supply the sibling bridge; list-only callers need not.
         self.inbox = PeerInbox(store)
         self.directory_factory = None
@@ -1147,8 +1148,10 @@ class SharedBridge:
             from duplum import readiness
             if target.get('supported_transport') != 'claude_mod':
                 raise PeerError(409, readiness.readiness_refusal('unverified', target.get('name')))
+            if self.mods is None:
+                raise PeerError(503, 'The selected chat transport is unavailable.')
             item = dict(runtime='Claude', cwd=target['project'])
-            ready, entry, reason = self.store.mods.peer_capability(target['agent_id'], item)
+            ready, entry, reason = self.mods.peer_capability(target['agent_id'], item)
             if not ready:
                 raise PeerError(409, reason or readiness.readiness_refusal('unverified'))
             if entry['id'] != target['identity'].get('mod_enrollment'):
@@ -1203,8 +1206,8 @@ class SharedBridge:
             from duplum import readiness
             from duplum import chat_directory
             with self.store.lock:
-                entry = self.store.mods.active_entry(agent_id)
-                cause = self.store.mods.readiness_cause(agent_id, entry, peer=True)
+                entry = self.mods.active_entry(agent_id)
+                cause = self.mods.readiness_cause(agent_id, entry, peer=True)
             if cause:
                 if cause != 'lease_absent':
                     raise PeerError(409, readiness.readiness_refusal(cause))
@@ -1220,8 +1223,8 @@ class SharedBridge:
                         or pinned['identity'].get('mod_enrollment') != entry['id'] or pinned['project'] != entry['project']):
                     raise PeerError(409, readiness.readiness_refusal('unverified'))
                 with self.store.lock:
-                    current = self.store.mods.get(entry['id'])
-                    cause = self.store.mods.readiness_cause(agent_id, current, peer=True)
+                    current = self.mods.get(entry['id'])
+                    cause = self.mods.readiness_cause(agent_id, current, peer=True)
                 if cause == 'lease_absent' and pinned.get('readiness_cause') == 'identity_unverified':
                     raise PeerError(409, pinned['reason'].rstrip('.') + ', so nothing was sent.')
                 if cause:
@@ -1261,8 +1264,8 @@ class SharedBridge:
             if old:
                 return old
             if transport.get('transport') == 'claude_mod':
-                current = self.store.mods.get(transport['mod_enrollment'])
-                if (not self.store.mods.peer_ready(current)
+                current = self.mods.get(transport['mod_enrollment'])
+                if (not self.mods.peer_ready(current)
                         or current['generation'] != transport['mod_capacity_generation']
                         or current['peer_envelope_limit'] != transport['mod_peer_envelope_limit']):
                     raise PeerError(409, 'Claude plugin capacity changed before reservation. Nothing was sent; list agents again.')
@@ -1418,7 +1421,7 @@ class SharedBridge:
         """
         db = self.store.db
         target = prepared['target']
-        if (not db.in_transaction or row != prepared['row'] or not self.store.mods.peer_row(row)
+        if (not db.in_transaction or row != prepared['row'] or not self.mods.peer_row(row)
                 or row.get('launched') or row['state'] != 'sending' or row.get('mod_attempt_id')
                 or row['created'] + TTL <= time.time() or self.store.worker_failed
                 or row['agent'] != entry['agent'] or row['mod_enrollment'] != entry['id']
@@ -1429,7 +1432,7 @@ class SharedBridge:
                 or prepared['transport'].get('mod_peer_envelope_limit') != entry['peer_envelope_limit']
                 or len(row['envelope']) > entry['peer_envelope_limit']
                 or len(row['envelope'].encode('utf-8')) > MAX_PEER_ENVELOPE
-                or not self.store.mods.peer_ready(entry, item)):
+                or not self.mods.peer_ready(entry, item)):
             raise PeerError(409, 'Claude peer claim authorization changed.')
         ledger = db.execute('SELECT target,credential_id,launched,target_snapshot,created FROM shared_bridge_requests WHERE transport_id=?',
                             (row['request_id'],)).fetchone()
@@ -1440,7 +1443,7 @@ class SharedBridge:
         service_credential(db, ledger[1])
         if peer_lifecycle.blockers(db, row['agent'], excluding=row['request_id']) or any(r['request_id'] != row['request_id'] and r.get('mod_enrollment') == entry['id']
                and r.get('launched') and not r.get('settled') and not peer_lifecycle.is_terminal(db, r['request_id'])
-               and r['state'] in ('queued', 'awaiting_reply', 'unknown', 'expired') for r in self.store.mods.rows()):
+               and r['state'] in ('queued', 'awaiting_reply', 'unknown', 'expired') for r in self.mods.rows()):
             raise PeerError(409, 'The Claude conversation already has an active Motet claim.')
         launched_at = time.time()
         if launched_at >= ledger[4] + TTL:

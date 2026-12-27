@@ -151,7 +151,7 @@ class LedgerTests(unittest.TestCase):
                     if path == root / 'codex_attachment_adapter.py' and node.module == 'attachments_owner_transport':
                         self.assertEqual([(part.name, part.asname) for part in node.names], [('digest', None)])
                         continue
-                    if path.parent == root and path.name in ('claude_mod.py', 'attachments_native_composition.py',
+                    if path.parent == root and path.name in ('claude_delivery_host.py', 'attachments_native_composition.py',
                             'attachments_claude_service.py') and node.module == 'attachments_owner_transport':
                         self.assertEqual([(part.name, part.asname) for part in node.names], [('LedgerError', None)])
                         continue

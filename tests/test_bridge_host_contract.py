@@ -17,6 +17,10 @@ class BridgeHostContractTests(unittest.TestCase):
             path = source_path(name, ROOT)
             failures.extend((name, line, reason) for line, reason in check_host_contract(
                 path.read_text(encoding='utf-8'), forbid_host_sql=True))
+        # The in-place adapter's table ownership is narrowed when the whole module moves.
+        path = source_path('claude_mod', ROOT)
+        failures.extend(('claude_mod', line, reason) for line, reason in check_host_contract(
+            path.read_text(encoding='utf-8'), forbid_host_sql=False))
         self.assertEqual(failures, [])
 
 

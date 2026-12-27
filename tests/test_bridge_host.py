@@ -43,6 +43,11 @@ class BridgeHostTests(unittest.TestCase):
         self.assertIs(self.store.shared.antigravity, self.store.antigravity)
         self.assertIs(self.store.antigravity.shared, self.store.shared)
         self.assertIs(self.store.antigravity.store, self.host)
+        self.assertIs(self.store.mods.store, self.host)
+        self.assertIs(self.store.shared.mods, self.store.mods)
+        self.assertIs(self.store.mods.shared, self.store.shared)
+        self.assertIs(self.store.mods.peers, self.store.peers)
+        self.assertIs(self.store.mods.reply_delivery, self.store.reply_delivery)
         with self.assertRaises(AttributeError):
             self.host.peers
         self.assertIs(self.store.shared.inbox.store, self.host)
@@ -114,13 +119,16 @@ class BridgeHostTests(unittest.TestCase):
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
 
-    def test_complete_contract_has_exactly_fifteen_names(self):
-        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 15)
+    def test_complete_contract_has_exactly_sixteen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 16)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
         self.assertNotIn('antigravity', HOST_MEMBERS)
         self.assertNotIn('antigravity', SERVICE_MEMBERS)
-        self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'writer'})
+        self.assertNotIn('mods', HOST_MEMBERS)
+        self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'put', 'writer'})
+        self.assertEqual(SERVICE_MEMBERS['owner_pin'], {'prepare', 'check'})
+        self.assertEqual(SERVICE_MEMBERS['attachments'], {'mount', 'bind', 'current', 'busy', 'event', 'poll'})
         self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
         self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
         for name in ('_attachment_reserved', '_peer_payload', 'codex_available', 'codex_app_running'):
@@ -366,13 +374,13 @@ class BridgeHostTests(unittest.TestCase):
         self.store.db.set_trace_callback(lambda sql: calls.append((sql, self.store.lock._is_owned())))
         try:
             with self.store.lock, self.store.db, patch.object(self.store.mods, 'maintain', side_effect=AssertionError('unexpected maintenance')):
-                self.assertIsNone(self.host.mods.active_entry(agent))
+                self.assertIsNone(self.store.shared.mods.active_entry(agent))
                 self.store.db.execute('INSERT INTO claude_mod_enrollments (id,token_hash,agent,project,generation,last_seen,active) VALUES (?,?,?,?,?,?,?)',
                                       ('entry', 'fictional-token-hash', agent, 'fictional-project', None, 0, 1))
                 expected = self.store.mods.get('entry')
-                self.assertEqual(self.host.mods.active_entry(agent), expected)
+                self.assertEqual(self.store.shared.mods.active_entry(agent), expected)
                 self.store.db.execute('UPDATE claude_mod_enrollments SET active=0 WHERE id=?', ('entry',))
-                self.assertIsNone(self.host.mods.active_entry(agent))
+                self.assertIsNone(self.store.shared.mods.active_entry(agent))
         finally:
             self.store.db.set_trace_callback(None)
         reads = [(sql, held) for sql, held in calls if sql.startswith('SELECT id FROM claude_mod_enrollments WHERE agent=')]

@@ -159,10 +159,42 @@ class _Requests:
     def save(self, row, commit=True, ordinary_proof=None):
         raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
 
+    def put(self, row):
+        raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
+
     @contextmanager
     def writer(self):
         raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
         yield  # Keep this a context manager; entry always raises.
+
+
+class _OwnerPin:
+    def prepare(self, row):
+        raise AloneError('Owner delivery is unavailable in the Duplum proof window.')
+
+    def check(self, agent, revision):
+        raise AloneError('Owner delivery is unavailable in the Duplum proof window.')
+
+
+class _Attachments:
+    def mount(self):
+        return None
+
+    def bind(self, value):
+        if value is not None:
+            raise AloneError('Attachments are unavailable in the Duplum proof window.')
+
+    def current(self, mount):
+        return mount is None
+
+    def busy(self, agent):
+        return True
+
+    def event(self, mount, data, *, recheck):
+        raise AloneError('Attachments are unavailable in the Duplum proof window.')
+
+    def poll(self, mount, entry, *, recheck):
+        raise AloneError('Attachments are unavailable in the Duplum proof window.')
 
 
 class _Host:
@@ -198,6 +230,7 @@ class AloneStore:
         self._driver_started = False
         self._peer_progress_clock = None
         self.mods, self.requests = _Mods(), _Requests()
+        self.owner_pin, self.attachments = _OwnerPin(), _Attachments()
         self.reservation = _Reservation(self)
         self.host = _Host(self)
         self.codex = codex_delivery.CodexDelivery(self.host)
@@ -244,7 +277,7 @@ class AloneStore:
                         row.update(state='unknown', error='Motet restarted during sending. Delivery is unknown; it will not resend.')
                     self._write_request(row)
             self.peers = peer_bridge.PeerBridge(self.host, codex=self.codex)
-            self.shared = _ProofBridge(self.host, peers=self.peers, codex=self.codex)
+            self.shared = _ProofBridge(self.host, peers=self.peers, codex=self.codex, mods=self.mods)
         except BaseException:
             self.close()
             raise

@@ -451,6 +451,161 @@ class ClaudeAttachmentIntegration(unittest.TestCase):
         self.wait_for_directory()
         return request_id
 
+    def queued_peer_for_attachment_race(self):
+        import chat_directory
+        import peer_bridge
+        setup = self.http('POST', '/claude-mod-setup', {'peer_receive': True})
+        grant = self.http('POST', '/claude-mod/setup', {'code': setup['pair_code']}, owner=False)
+        body = dict(native_id=self.destination[2:], project=str(self.project), client_id=uid(),
+                    connection_seq=0, lifecycle_protocol=2, peer_protocol=1)
+        registered = self.http('POST', '/claude-mod/register', body, token=grant['grant'], owner=False)
+        session = {**body, **registered}
+        self.wait_for_directory()
+        intent = self.prepare(self.selection())
+        self.send(intent)
+        projects = self.home / 'fictional-native-chats'
+        native = projects / 'project'
+        native.mkdir(parents=True)
+        (native / (self.destination[2:] + '.jsonl')).write_text(json.dumps(dict(
+            type='custom-title', customTitle='Fictional orchard', sessionId=self.destination[2:],
+            cwd=str(self.project))) + '\n', encoding='utf-8')
+        codex = self.home / 'fictional-codex'
+        (codex / 'sessions').mkdir(parents=True)
+        directory = chat_directory.ChatDirectory(str(codex), str(projects),
+            policy={'providers': ['claude'], 'history_days': 'all'}, cache_seconds=0,
+            live_snapshot=lambda: server.shared_directory_snapshot(self.messaging))
+        self.messaging.shared.directory = directory
+        credential = peer_bridge.initialize_service(self.messaging.db, {'providers': ['claude'], 'history_days': 'all'})
+        credential = peer_bridge.service_credential(self.messaging.db, credential['credential_id'])
+        for _ in range(30):
+            if directory.refresh(force=True)['complete']:
+                break
+        self.assertTrue(directory.status()['complete'])
+        target = directory.list_agents(provider='claude')['agents'][0]
+        result = self.messaging.shared.send(credential, self.destination, target['identity_revision'],
+                                           'Report the fictional agent result.', uid())
+        transport_id = self.messaging.db.execute('SELECT transport_id FROM shared_bridge_requests WHERE client_id=?',
+                                                 (result['request_id'],)).fetchone()[0]
+        self.wait_for_directory()
+        return session, transport_id
+
+    def test_attachment_and_agent_claims_share_the_busy_check_claim_transaction(self):
+        self.start()
+        session, transport_id = self.queued_peer_for_attachment_race()
+        mods = self.messaging.mods
+        mount = mods.attachment_mount
+        owner = self.comp.owner_runtime.ledger
+        self.assertIs(owner.lock, self.messaging.lock)
+        underlying = self.messaging.lock
+        busy_entered, attachment_attempted, release = threading.Event(), threading.Event(), threading.Event()
+        transactions, active, busy_tokens, put_tokens = {}, {}, [], []
+        results, errors = {}, {}
+        data = {key: session[key] for key in ('native_id', 'generation', 'client_id', 'project')}
+        data['accept'] = True
+        with underlying:
+            entry = mods.active_entry(self.destination)
+        self.assertIsNotNone(entry)
+
+        class ObservedLock:
+            # Both fields still acquire the same original mutex; this observes an acquire attempt, not a new lock.
+            def acquire(self, *args, **kwargs):
+                if threading.current_thread().name == 'fictional-attachment-claim':
+                    attachment_attempted.set()
+                return underlying.acquire(*args, **kwargs)
+
+            def release(self):
+                return underlying.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_):
+                self.release()
+
+            def __getattr__(self, name):
+                return getattr(underlying, name)
+
+        observed_lock = ObservedLock()
+
+        def trace(statement):
+            thread = threading.get_ident()
+            statement = statement.strip().upper()
+            if statement.startswith('BEGIN'):
+                transactions[thread] = transactions.get(thread, 0) + 1
+                active[thread] = (thread, transactions[thread])
+            elif statement in ('COMMIT', 'ROLLBACK'):
+                active.pop(thread, None)
+
+        attachment_type = type(self.messaging.attachments)
+        busy = attachment_type.busy
+        put = mods.put
+
+        def checked_busy(attachments, agent):
+            if threading.current_thread().name != 'fictional-agent-claim':
+                return busy(attachments, agent)
+            self.assertTrue(underlying._is_owned(), 'The attachment busy check must hold the claim lock.')
+            self.assertTrue(self.messaging.db.in_transaction, 'The attachment busy check needs the claim transaction.')
+            token = active.get(threading.get_ident())
+            self.assertIsNotNone(token)
+            busy_tokens.append(token)
+            result = busy(attachments, agent)
+            self.assertFalse(result)
+            busy_entered.set()
+            self.assertTrue(release.wait(15), 'The claim writer was not released.')
+            return result
+
+        def checked_put(row, **kwargs):
+            if row['request_id'] == transport_id:
+                token = active.get(threading.get_ident())
+                self.assertEqual(busy_tokens, [token], 'Busy evidence and the agent claim must share one transaction.')
+                put_tokens.append(token)
+            return put(row, **kwargs)
+
+        def agent_claim():
+            try:
+                results['agent'] = mods.poll_call(data, session['token'], lambda: self.room)
+            except BaseException as error:
+                errors['agent'] = error
+
+        def attachment_claim():
+            try:
+                results['attachment'] = self.messaging.attachments.poll(mount, entry,
+                    recheck=lambda: mods.attachment_claim_entry(mount, session['token'], data, lambda: self.room))
+            except BaseException as error:
+                errors['attachment'] = error
+
+        agent_thread = threading.Thread(target=agent_claim, name='fictional-agent-claim')
+        attachment_thread = threading.Thread(target=attachment_claim, name='fictional-attachment-claim')
+        self.messaging.db.set_trace_callback(trace)
+        try:
+            with patch.object(self.messaging, 'lock', observed_lock), patch.object(owner, 'lock', observed_lock), \
+                    patch.object(attachment_type, 'busy', checked_busy), patch.object(mods, 'put', checked_put):
+                try:
+                    agent_thread.start()
+                    self.assertTrue(busy_entered.wait(15), repr(errors))
+                    attachment_thread.start()
+                    self.assertTrue(attachment_attempted.wait(15), 'The attachment writer never attempted the shared lock.')
+                finally:
+                    release.set()
+                    agent_thread.join(20)
+                    if attachment_thread.ident is not None:
+                        attachment_thread.join(20)
+                self.assertFalse(agent_thread.is_alive())
+                self.assertFalse(attachment_thread.is_alive())
+        finally:
+            self.messaging.db.set_trace_callback(None)
+        self.assertEqual(errors, {})
+        self.assertEqual(results['agent']['claim']['request_id'], transport_id)
+        self.assertIsNone(results['attachment'])
+        self.assertEqual(len(busy_tokens), 1)
+        self.assertEqual(put_tokens, busy_tokens)
+        self.assertEqual(self.messaging.db.execute('SELECT COUNT(*) FROM ' + CLAUDE_CLAIMS).fetchone()[0], 0)
+        row = next(row for row in self.messaging._rows() if row['request_id'] == transport_id)
+        self.assertTrue(row['launched'])
+        self.assertIsNotNone(self.messaging.db.execute('SELECT launched FROM shared_bridge_requests WHERE transport_id=?',
+                                                      (transport_id,)).fetchone()[0])
+
     def retire_fixture_peer(self, request_id):
         with self.messaging.lock, self.messaging.db:
             peer_lifecycle.retire(self.messaging.db, request_id, peer_lifecycle.RETIRE_REASON,

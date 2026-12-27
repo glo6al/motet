@@ -78,7 +78,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "34c2de809811ad658770bfd608f00cab0e14fa228e378890870f2913fac0698c"
+      "dispatch": "fe6b0a26288f4a58d9d22ae1eb18908bef5cbb499d00b57123413ab14892711b"
     },
     "attachments_http": {
       "route_strings": [
@@ -167,7 +167,7 @@
       "route_strings": [
         "/claude-mod/"
       ],
-      "dispatch": "1ec2063c612c615949db971549d8a7bf91aa087d1aa8cda8fc940e199162d219"
+      "dispatch": "ab6700e254ab87cd3ca8e51a239d91399dffb32a7be0def4e7e2e5c125164abc"
     },
     "peer_bridge": {
       "route_strings": [

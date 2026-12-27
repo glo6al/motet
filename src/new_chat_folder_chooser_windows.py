@@ -16,6 +16,13 @@ import sys
 import threading
 import time
 import uuid
+import types as _types
+
+# The chooser is also launched as an isolated file, with its own source folder absent.
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _duplum_path
+from duplum import windows_paths as _paths
 
 TITLE = 'Choose a project folder for Motet. Add only folders you trust.'
 LIFETIME = 120
@@ -31,48 +38,31 @@ SHOW, SET_OPTIONS, GET_OPTIONS, SET_FOLDER, SET_TITLE, GET_RESULT, RELEASE = 3, 
 ITEM_DISPLAY_NAME = 5                   # IShellItem::GetDisplayName
 
 
-def windows_path(value, *, share=True):
-    """A folder path as the dialog gives it on Windows: a drive path (C:\\Projects\\Orchard) or, with `share`, a
-    path inside a network share (\\\\server\\share\\Orchard), as the Mac accepts mounted network volumes. Never a
-    device or long-path prefix (\\\\?\\, \\\\.\\), a relative or drive-relative path, a stream (a second ':'), '/',
-    '.' or '..' parts, an empty part except at the end, or a control character."""
-    if (type(value) is not str or not 3 <= len(value) <= 4096
-            or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value) or '/' in value):
-        return False
-    if re.match(r'[A-Za-z]:\\', value):
-        parts = value[3:].split('\\')
-        if ':' in value[2:]:
-            return False
-    elif share and value.startswith('\\\\'):
-        parts = value[2:].split('\\')
-        if (len(parts) < 2 or ':' in value or parts[0] in ('', '.', '?') or not parts[1]
-                or parts[0].strip('.') == ''):
-            return False
-    else:
-        return False
-    if parts == ['']:
-        return True                     # a drive's root; the folder rules refuse it later, as they refuse '/'
-    return all(p not in ('.', '..') for p in parts) and '' not in parts[:-1]
+windows_path = _paths.windows_path
+drive_type = _paths.drive_type
+remote_drive = _paths.remote_drive
+
+_PATH_HELPERS = frozenset({'windows_path', 'drive_type', 'remote_drive'})
 
 
-def drive_type(path):
-    """GetDriveTypeW for the drive a drive path is on (4 is DRIVE_REMOTE, a letter mapped to a network share);
-    0 when it cannot be told, or off Windows."""
-    if os.name != 'nt' or not windows_path(path, share=False):
-        return 0
-    try:
-        import ctypes
-        from ctypes import wintypes
-        k = ctypes.WinDLL('kernel32')
-        k.GetDriveTypeW.argtypes, k.GetDriveTypeW.restype = [wintypes.LPCWSTR], ctypes.c_uint
-        return k.GetDriveTypeW(path[:3])
-    except (AttributeError, OSError):
-        return 0
+class _PathModule(_types.ModuleType):
+    def __getattribute__(self, name):
+        if name in _PATH_HELPERS:
+            return getattr(_paths, name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name, value):
+        if name in _PATH_HELPERS:
+            setattr(_paths, name, value)
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if name in _PATH_HELPERS:
+            delattr(_paths, name)
+        super().__delattr__(name)
 
 
-def remote_drive(path, kind=drive_type):
-    """Whether a drive path is on a drive letter mapped to a network share."""
-    return kind(path) == 4
+sys.modules[__name__].__class__ = _PathModule
 
 
 def initial_folder(hint, isdir=os.path.isdir, kind=drive_type):

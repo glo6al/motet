@@ -1,5 +1,6 @@
 """Official-mod owner HTTP/outbox contract, fictional service identities only."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
 import json
 import os
@@ -18,6 +19,7 @@ import claude_mod as mod
 import officer_messaging as messaging
 import peer_lifecycle
 import server
+from duplum.host import RequestStorageError
 
 # How long a test request may wait for the server. Windows CI runners are slow at times (on one Python 3.9 run a
 # whole unchanged suite took twice its usual time), and twelve concurrent polls queue there on the store's lock;
@@ -442,6 +444,33 @@ class ClaudeModTests(unittest.TestCase):
             self.store.tick()
         self.assertEqual(self.row(payload['request_id'])['state'],'answered')
 
+    def test_transient_guarded_rows_refusal_retries_the_claude_maintenance_path(self):
+        self.enroll()
+        payload, _ = self.request()
+        request_id = payload['request_id']
+        before = next(row for row in self.store._rows() if row['request_id'] == request_id)
+        with patch.object(self.store.antigravity, 'tick'), \
+                patch.object(self.store, '_rows', side_effect=messaging.OwnerGuardError('Fictional row protection.')):
+            self.store.tick()
+        self.assertFalse(self.store.worker_failed)
+        self.assertEqual(next(row for row in self.store._rows() if row['request_id'] == request_id), before)
+        status, polled = self.poll()
+        self.assertEqual(status, 200, polled)
+        self.assertEqual(polled['claim']['request_id'], request_id)
+
+    def test_owner_pin_preparation_preserves_a_transient_capability_refusal(self):
+        request_id, _ = self.pinned_owner_request()
+        row = next(row for row in self.store._rows() if row['request_id'] == request_id)
+        directory = self.store.shared.directory
+        target = directory.resolve(row['agent'], row['directory_revision'], require_reachable=False)
+        # Keep this already verified pin stable so the injected failure belongs to the owner capability check.
+        with patch.object(directory, 'resolve', return_value=target), \
+                patch.object(self.store.mods, 'capability',
+                             side_effect=RequestStorageError('Fictional capability protection.')):
+            with self.assertRaises(RequestStorageError):
+                self.store.owner_pin.prepare(row)
+        self.assertFalse(next(row for row in self.store._rows() if row['request_id'] == request_id)['launched'])
+
     def test_busy_pipeline_waits_distinct_rows_and_duplicate_clicks_do_not_reclaim(self):
         self.enroll();payload,_=self.request()
         self.assertEqual(self.http('/agent-message',payload,owner=True)[0],200)
@@ -701,6 +730,113 @@ class ClaudeModTests(unittest.TestCase):
         tid = self.store.db.execute('SELECT transport_id FROM shared_bridge_requests WHERE client_id=?',
                                     (sent['request_id'],)).fetchone()[0]
         return tid, sent['request_id'], body['client_id']
+
+    def pinned_owner_request(self):
+        import chat_directory
+        _, grant = self.global_setup()
+        status, _, body = self.register_global(grant, lifecycle_protocol=2)
+        self.assertEqual(status, 200)
+        root = self.base.resolve() / 'pinned-claude' / 'fictional'
+        root.mkdir(parents=True)
+        (root / (self.sid + '.jsonl')).write_text(json.dumps(dict(type='custom-title', customTitle='Fictional',
+            sessionId=self.sid, cwd=self.project)) + '\n', encoding='utf-8')
+        codex = self.base.resolve() / 'pinned-codex'
+        (codex / 'sessions').mkdir(parents=True)
+        directory = chat_directory.ChatDirectory(str(codex), str(root.parent),
+            policy={'providers': ['claude'], 'history_days': 'all'}, cache_seconds=0,
+            live_snapshot=lambda: server.shared_directory_snapshot(self.store))
+        self.store.shared.directory = directory
+        for _ in range(30):
+            if directory.refresh(force=True)['complete']:
+                break
+        self.assertTrue(directory.status()['complete'])
+        target = directory.list_agents(provider='claude')['agents'][0]
+        request_id = uid()
+        self.store.owner_action('queue', self.aid, 'Fictional pinned owner request.', request_id,
+                                self.agents, directory_revision=target['identity_revision'])
+        return request_id, body['client_id']
+
+    def test_owner_pin_preparation_is_off_lock_and_cached_check_is_inside_the_claim_transaction(self):
+        request_id, client = self.pinned_owner_request()
+        pin_type = type(self.store.owner_pin)
+        prepare, check = pin_type.prepare, pin_type.check
+        calls = []
+
+        def preparing(pin, row):
+            self.assertFalse(self.store.lock._is_owned())
+            self.assertFalse(self.store.db.in_transaction)
+            calls.append('prepare')
+            return prepare(pin, row)
+
+        def checking(pin, agent, revision):
+            self.assertTrue(self.store.lock._is_owned())
+            self.assertTrue(self.store.db.in_transaction)
+            calls.append('check')
+            return check(pin, agent, revision)
+
+        with patch.object(pin_type, 'prepare', preparing), patch.object(pin_type, 'check', checking):
+            status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertEqual(polled['claim']['request_id'], request_id)
+        self.assertEqual(calls, ['prepare', 'check'])
+
+    def test_owner_pin_transient_preparation_keeps_the_same_request_for_a_later_poll(self):
+        request_id, client = self.pinned_owner_request()
+        with patch.object(type(self.store.owner_pin), 'prepare',
+                          side_effect=RequestStorageError('Fictional temporary pin refusal.')):
+            status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertIsNone(polled['claim'])
+        raw = next(row for row in self.store._rows() if row['request_id'] == request_id)
+        self.assertEqual((raw['state'], raw['launched']), ('sending', False))
+        status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertEqual(polled['claim']['request_id'], request_id)
+
+    def test_cached_owner_pin_refusal_keeps_the_existing_failed_wording(self):
+        request_id, client = self.pinned_owner_request()
+        with patch.object(type(self.store.owner_pin), 'check',
+                          side_effect=RequestStorageError('Fictional changed pin.')):
+            status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertIsNone(polled['claim'])
+        self.assertEqual((self.row(request_id)['state'], self.row(request_id)['error']),
+                         ('failed', 'The selected chat changed, so nothing was sent.'))
+
+    def test_shared_claim_put_keeps_direct_storage_and_progress_order_without_save(self):
+        tid, _, client = self.shared_progress_request()
+        ensure, observe = mod.peer_progress.ensure, mod.peer_progress.observe
+        calls = []
+
+        def checked_ensure(host, row):
+            if row['request_id'] == tid:
+                self.assertTrue(self.store.lock._is_owned())
+                self.assertTrue(self.store.db.in_transaction)
+                current = json.loads(self.store.db.execute('SELECT data FROM requests WHERE id=?', (tid,)).fetchone()[0])
+                self.assertTrue(current['launched'])
+                calls.append('ensure')
+                with closing(sqlite3.connect(str(self.base / 'state/officer-messages.sqlite3'))) as observer:
+                    previous = json.loads(observer.execute('SELECT data FROM requests WHERE id=?', (tid,)).fetchone()[0])
+                    self.assertFalse(previous['launched'])
+            return ensure(host, row)
+
+        def checked_observe(host, row, kind):
+            if row['request_id'] == tid:
+                self.assertTrue(self.store.lock._is_owned())
+                self.assertTrue(self.store.db.in_transaction)
+                self.assertEqual(calls, ['ensure'])
+                calls.append(kind)
+            return observe(host, row, kind)
+
+        with patch.object(self.store, '_save', side_effect=AssertionError('Claude put must not use ordinary save.')), \
+                patch.object(mod.peer_progress, 'ensure', checked_ensure), \
+                patch.object(mod.peer_progress, 'observe', checked_observe):
+            status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertEqual(polled['claim']['request_id'], tid)
+        self.assertEqual(calls, ['ensure', 'claim_issued'])
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertIsNotNone(peer_lifecycle.get(self.store.db, tid)['evidence']['progress']['claim_issued_at'])
 
     def progress_event(self, claim, client, kind, **extra):
         return self.http('/claude-mod/event', dict(generation=self.generation, native_id=self.sid,

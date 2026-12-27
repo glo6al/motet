@@ -21,7 +21,7 @@ TABLES = {'requests', 'peer_principals', 'peer_requests', 'peer_nonces', 'shared
           'shared_bridge_credentials', 'shared_bridge_requests', 'shared_bridge_nonces', 'peer_reply_admissions',
           'peer_execution', 'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads'}
 HOST = {'db', 'lock', 'state_dir', 'sessions_dir', 'stop', 'available', 'worker_failed', 'reservation',
-        '_peer_progress_clock', '_metadata', 'mods', 'requests', 'steered_turns', 'held_acceptance', 'release_eligible'}
+        '_peer_progress_clock', '_metadata', 'owner_pin', 'attachments', 'requests', 'steered_turns', 'held_acceptance', 'release_eligible'}
 
 
 class AloneStoreTests(unittest.TestCase):
@@ -105,7 +105,7 @@ class AloneStoreTests(unittest.TestCase):
         self.initialize()
         store = self.open()
         self.assertEqual(HOST_MEMBERS | HOST_CALLS, HOST)
-        self.assertEqual(len(HOST), 15)
+        self.assertEqual(len(HOST), 16)
         for name in HOST:
             self.assertTrue(hasattr(store.host, name), name)
         for name in set(dir(store)) - HOST:
@@ -127,8 +127,14 @@ class AloneStoreTests(unittest.TestCase):
         self.assertEqual(tuple(store.host.steered_turns()), ())
         self.assertIsNone(store.host.held_acceptance('fictional-request'))
         self.assertFalse(store.host.release_eligible('fictional-request'))
-        self.assertIsNone(store.host.mods.active_entry('fictional-chat'))
-        self.assertEqual(store.host.mods.readiness_cause('fictional-chat'), 'unverified')
+        with self.assertRaises(AttributeError):
+            store.host.mods
+        self.assertIsNone(store.host.attachments.mount())
+        self.assertTrue(store.host.attachments.busy('fictional-chat'))
+        with self.assertRaises(alone.AloneError):
+            store.host.owner_pin.prepare({})
+        with self.assertRaises(alone.AloneError):
+            store.host.requests.put({})
         with ThreadPoolExecutor(max_workers=1) as pool:
             def read():
                 with store.lock:

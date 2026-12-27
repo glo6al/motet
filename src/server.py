@@ -7587,7 +7587,7 @@ class H(BaseHTTPRequestHandler):
             def snapshot():
                 with LOCK:
                     return {aid: dict(item) for aid, item in AGENTS.items()}
-            return claude_mod.handle_http(self, MESSAGING, snapshot)
+            return claude_mod.handle_http(self, MESSAGING.mods, snapshot)
         if self.path.startswith('/peer-reply/v1/'):
             if MESSAGING is None:
                 return self.send(503, b'{"error":"Reply notices unavailable."}', 'application/json')

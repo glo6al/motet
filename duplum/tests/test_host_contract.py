@@ -204,6 +204,7 @@ class HostContractTests(unittest.TestCase):
 
     def test_each_forbidden_dependency_is_detected(self):
         samples = {
+            'removed Claude adapter member': 'store.mods.active_entry("fictional")',
             'removed controls call': 'store.owner_controls()',
             'removed reserved call': 'store._attachment_reserved("fictional")',
             'removed payload call': 'store._peer_payload("fictional")',
@@ -211,13 +212,13 @@ class HostContractTests(unittest.TestCase):
             'passive request errors': 'store.requests.errors',
             'undeclared request operation': 'store.requests.remove("fictional")',
             'member': 'store.owner_key',
-            'service': 'self.store.mods.maintain()',
+            'service': 'self.store.requests.maintain()',
             'write': 'store.available = True',
             'delete': 'del self.store.available',
             'dynamic': 'getattr(store, name)',
-            'dynamic service': 'getattr(self.store.mods, name)',
-            'wrapped service': 'getattr(store, "mods").maintain()',
-            'nested dynamic service': 'getattr(getattr(store, "mods"), name)',
+            'dynamic service': 'getattr(self.store.requests, name)',
+            'wrapped service': 'getattr(store, "requests").maintain()',
+            'nested dynamic service': 'getattr(getattr(store, "requests"), name)',
             'dynamic write': 'setattr(store, "available", True)',
             'alias': 'other = store',
             'tuple alias': 'other, row = store, row',
@@ -227,25 +228,25 @@ class HostContractTests(unittest.TestCase):
             'store keyword': 'helper(host=self.store)',
             'store lambda': 'getter = lambda: store',
             'store container': '[store]',
-            'store loop': 'for host in (store,):\n    host.mods.maintain()',
+            'store loop': 'for host in (store,):\n    host.requests.maintain()',
             'store deletion': 'del self.store',
             'store augmented assignment': 'store += another_store',
             'self store rebinding': 'self.store = another_store',
             'tuple rebinding': 'self.store, self.directory = another_store, directory',
-            'dynamic method alias': 'other = getattr(self.store.mods, "get")',
-            'dynamic method traversal': 'getattr(self.store.mods, "get").__globals__',
-            'service alias': 'other = self.store.mods',
-            'service escape': 'other(self.store.mods)',
-            'service keyword': 'helper(mods=store.mods)',
-            'service return': 'def mods(self):\n    return self.store.mods',
-            'service tuple': '(store.mods,)',
-            'service list': '[store.mods][0].maintain()',
-            'service loop': 'for m in (store.mods,):\n    m.maintain()',
-            'service lambda': 'getter = lambda: store.mods',
-            'service context': 'with store.mods as m:\n    m.maintain()',
-            'service comparison': 'store.mods is None',
-            'service method alias': 'other = self.store.mods.get',
-            'service traversal': 'self.store.mods.get.__globals__',
+            'dynamic method alias': 'other = getattr(self.store.requests, "rows")',
+            'dynamic method traversal': 'getattr(self.store.requests, "rows").__globals__',
+            'service alias': 'other = self.store.requests',
+            'service escape': 'other(self.store.requests)',
+            'service keyword': 'helper(requests=store.requests)',
+            'service return': 'def requests(self):\n    return self.store.requests',
+            'service tuple': '(store.requests,)',
+            'service list': '[store.requests][0].maintain()',
+            'service loop': 'for m in (store.requests,):\n    m.maintain()',
+            'service lambda': 'getter = lambda: store.requests',
+            'service context': 'with store.requests as m:\n    m.maintain()',
+            'service comparison': 'store.requests is None',
+            'service method alias': 'other = self.store.requests.rows',
+            'service traversal': 'self.store.requests.rows.__globals__',
             'removed Codex readiness': 'store.codex_available',
             'removed Codex desktop': 'getattr(store, \"codex_app_running\", None)',
             'controls SQL': 'db.execute("SELECT data FROM controls")',
@@ -275,15 +276,15 @@ class Bridge:
     def read(self):
         with self.store.lock:
             self.store.db.execute("SELECT data FROM transports")
-            getattr(self.store.mods, "get")("entry")
-            return self.store.mods.get("entry")
+            getattr(self.store.requests, "rows")()
+            return self.store.requests.rows()
     def request(self, row):
         with self.store.requests.writer() as proof:
             self.store.requests.rows()
             self.store.requests.save(row, commit=False, ordinary_proof=proof)
 def read(store):
     db = store.db
-    hasattr(store.mods, "get")
+    hasattr(store.requests, "rows")
     helper(store)
     return getattr(store, "_peer_progress_clock", None)
 '''
