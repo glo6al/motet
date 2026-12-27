@@ -5,7 +5,7 @@ by a matching completed turn can produce an answer. Uncertain sends are never re
 """
 import _duplum_path
 from duplum.host import HOST_MEMBERS, RequestStorageError
-from duplum import owner_admission, codex_delivery
+from duplum import owner_admission, codex_delivery, storage as duplum_storage
 from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL, CODEX_REPLY_EXPIRED,
                                    CODEX_PREVIOUS_SOURCE_UNAVAILABLE, CODEX_NEEDS_MAC)
 
@@ -475,6 +475,17 @@ class MessagingStore:
                         from attachments_native_namespace import descriptor_identity
                         if descriptor_identity(fd) != expected:
                             raise OSError(DATABASE_REFUSED)
+                    # Read through the existing checked descriptor, before SQLite
+                    # can recover a journal or write any schema. No partner is
+                    # inspected on the ordinary, unmarked startup path.
+                    try:
+                        marker = duplum_storage.read_host_header(fd)
+                    except duplum_storage.StorageError as error:
+                        reason = (duplum_storage.READER_REFUSAL if error.kind == 'reader'
+                                  else duplum_storage.HOST_START_REFUSED)
+                        raise MessagingStorageUnavailable(reason) from None
+                    if marker is not None:
+                        raise MessagingStorageUnavailable(duplum_storage.HOST_START_REFUSED)
                     if private_storage.WIN:
                         check_database_companions(path)
                     if expected is not None:

@@ -1,0 +1,469 @@
+"""Checked storage and offline recovery; record migration is not implemented here."""
+from collections import namedtuple
+from contextlib import ExitStack, closing
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+
+from duplum import private_storage
+
+
+DATABASE = 'duplum.sqlite3'
+LOCK_FILE = 'duplum.lock'
+ORIGIN_FILE = 'duplum-origin.json'
+HOST_DATABASE = 'officer-messages.sqlite3'
+HOST_LOCK = 'officer-messages.lock'
+FORMAT_VERSION = CURRENT_READER = 1
+META_TABLE = 'duplum_meta'
+META_SQL = ('CREATE TABLE duplum_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, '
+            'origin INTEGER NOT NULL, min_reader INTEGER NOT NULL, state TEXT NOT NULL)')
+READER_REFUSAL = 'Agent messaging is off: these records need a newer Duplum build.'
+HOST_START_REFUSED = 'Agent messaging is off: this build cannot use the prepared Duplum storage layout.'
+
+BRIDGE_TABLES = frozenset({
+    'shared_bridge_service', 'shared_bridge_credentials', 'shared_bridge_requests', 'shared_bridge_nonces',
+    'peer_principals', 'peer_requests', 'peer_nonces', 'peer_reply_admissions', 'peer_execution',
+    'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads', 'claude_mod_pairs',
+    'claude_mod_enrollments', 'claude_mod_decisions', 'claude_mod_decision_counter',
+    'claude_mod_reservations', 'claude_mod_setup_codes', 'claude_mod_grants',
+    'peer_reply_hook_credentials', 'peer_reply_nonces', 'peer_reply_deliveries', 'antigravity_message_claims',
+})
+INDEXES = {
+    'peer_requests_target': 'peer_requests', 'peer_requests_created': 'peer_requests',
+    'peer_principals_session': 'peer_principals',
+    'shared_bridge_requests_target': 'shared_bridge_requests',
+    'shared_bridge_requests_created': 'shared_bridge_requests',
+    'peer_execution_agent': 'peer_execution', 'peer_execution_active_created': 'peer_execution',
+    'peer_inbox_history': 'peer_inbox_requests', 'peer_inbox_target': 'peer_inbox_requests',
+    'peer_inbox_open': 'peer_inbox_requests', 'peer_inbox_expiry': 'peer_inbox_payloads',
+    'claude_mod_agents': 'claude_mod_enrollments', 'claude_mod_active_agent': 'claude_mod_enrollments',
+    'claude_mod_reservations_created': 'claude_mod_reservations', 'peer_reply_live': 'peer_reply_deliveries',
+}
+TOMBSTONES = {name: 'CREATE TABLE ' + name + ' (unavailable INTEGER NOT NULL CHECK(0))'
+              for name in sorted(BRIDGE_TABLES)}
+PROOF_TABLES = frozenset({'requests', 'peer_principals', 'peer_requests', 'peer_nonces',
+    'shared_bridge_service', 'shared_bridge_credentials', 'shared_bridge_requests',
+    'shared_bridge_nonces', 'peer_reply_admissions', 'peer_execution', 'peer_execution_events',
+    'peer_inbox_requests', 'peer_inbox_payloads'})
+Layout = namedtuple('Layout', 'database lock_file origin_file tables proof forbidden_files')
+PRODUCTION_LAYOUT = Layout(DATABASE, LOCK_FILE, ORIGIN_FILE, BRIDGE_TABLES | {'requests', META_TABLE}, False, ())
+PROOF_LAYOUT = Layout(HOST_DATABASE, HOST_LOCK, ORIGIN_FILE, PROOF_TABLES, True, ('antigravity-inbox.json',))
+HOST_MARKER_MAGIC = 0x44550000
+
+
+class StorageError(OSError):
+    """A checked-storage refusal, with a stable kind for a caller's existing wording."""
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _canonical(state_dir, layout=PRODUCTION_LAYOUT):
+    path = os.fspath(state_dir)
+    if (not isinstance(path, str) or not os.path.isabs(path) or os.path.abspath(path) != path
+            or os.path.realpath(path) != path):
+        raise StorageError('canonical', 'Duplum needs a private canonical state folder' +
+                           (' for this proof.' if layout.proof else '.'))
+    return path
+
+
+def _pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError('Repeated origin field.')
+        value[key] = item
+    return value
+
+
+def _origin(folder, layout=PRODUCTION_LAYOUT):
+    try:
+        fd = folder.open(layout.origin_file, private=True, single_link=True)
+    except OSError:
+        raise StorageError('origin', 'Duplum state has no readable ' +
+                           ('proof origin marker.' if layout.proof else 'origin marker.')) from None
+    try:
+        raw = os.read(fd, 513)
+    finally:
+        os.close(fd)
+    try:
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs)
+        if (len(raw) > 512 or not isinstance(value, dict) or set(value) != {'version', 'origin'}
+                or type(value['version']) is not int or value['version'] != 1
+                or type(value['origin']) is not int or not 0 < value['origin'] < 2 ** 31):
+            raise ValueError()
+        return value['origin']
+    except (ValueError, TypeError, UnicodeError):
+        raise StorageError('origin', 'Duplum state has no valid ' +
+                           ('proof origin.' if layout.proof else 'origin.')) from None
+
+
+def _connect(path, readonly=False, immutable=False):
+    from duplum.peer_bridge import DB_TIMEOUT
+    uri = Path(path).as_uri() + ('?mode=ro' if readonly else '?mode=rw')
+    if immutable:
+        uri += '&immutable=1'
+    return sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=DB_TIMEOUT)
+
+
+def _full_sync(db, schemas=('main',)):
+    for schema in schemas:
+        db.execute('PRAGMA ' + schema + '.synchronous=FULL')
+        if db.execute('PRAGMA ' + schema + '.synchronous').fetchone() != (2,):
+            raise StorageError('synchronous', 'Duplum storage requires full synchronisation.')
+
+
+def _delete_mode(db, schemas=('main',)):
+    for schema in schemas:
+        if db.execute('PRAGMA ' + schema + '.journal_mode').fetchone() != ('delete',):
+            raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
+
+
+def _companions(folder, database, *, allow_journals, proof=False):
+    journals = []
+    for name in folder.names():
+        if not name.startswith(database + '-'):
+            continue
+        if (name != database + '-journal' and not (proof and name in (database + '-wal', database + '-shm'))
+                and not re.fullmatch(re.escape(database) + r'-mj[0-9a-fA-F]+', name)):
+            raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+        try:
+            fd = folder.open(name, private=not private_storage.WIN, single_link=True)
+        except OSError:
+            raise StorageError('companions', 'Duplum SQLite companion files are unavailable.') from None
+        try:
+            if private_storage.WIN:
+                handle = private_storage._win_handle_of(fd)
+                private_storage._win_companion_check(handle)
+            elif stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+        finally:
+            os.close(fd)
+        journals.append(name)
+    if journals and not allow_journals:
+        raise StorageError('recovery', 'Duplum storage needs offline journal recovery.')
+    return journals
+
+
+def _lock(folder, state_dir, filename, *, proof=False):
+    checked = folder.open(filename, private=True, single_link=True)
+    try:
+        identity = private_storage.file_identity(checked)[:2]
+        fd = private_storage.open_private_rw(os.path.join(state_dir, filename))
+        if private_storage.file_identity(fd)[:2] != identity:
+            private_storage.close_lock(fd)
+            raise StorageError('changed', 'Duplum storage lock changed while opening.')
+    finally:
+        os.close(checked)
+    try:
+        if not private_storage.try_lock(fd):
+            raise BlockingIOError(errno.EWOULDBLOCK, 'Duplum proof storage is already in use.' if proof else
+                                  'Duplum storage is already in use.')
+        return fd
+    except BaseException:
+        private_storage.close_lock(fd)
+        raise
+
+
+class OpenedStorage:
+    def __init__(self):
+        self.db = self.folder = self.owner_fd = self.origin = None
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        if self.owner_fd is not None:
+            private_storage.close_lock(self.owner_fd)
+            self.owner_fd = None
+        if self.folder is not None:
+            self.folder.close()
+            self.folder = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def _marker(value, reader):
+    if (not isinstance(value, dict) or set(value) != {'id', 'version', 'origin', 'min_reader', 'state'}
+            or type(value['id']) is not int or value['id'] != 1
+            or type(value['version']) is not int or not 1 <= value['version'] <= 127
+            or type(value['origin']) is not int or not 0 < value['origin'] < 2 ** 31
+            or type(value['min_reader']) is not int or not 1 <= value['min_reader'] <= 255
+            or value['state'] not in ('prepared', 'split')):
+        raise StorageError('marker', 'Duplum storage markers are unavailable.')
+    if type(reader) is not int or reader < value['min_reader'] or value['version'] != FORMAT_VERSION:
+        raise StorageError('reader', READER_REFUSAL)
+    return value
+
+
+def encode_host_marker(origin, min_reader, state, version=FORMAT_VERSION):
+    """Return header values as data; this function never opens or writes a file."""
+    value = _marker(dict(id=1, version=version, origin=origin, min_reader=min_reader, state=state), 255)
+    return dict(application_id=origin, user_version=HOST_MARKER_MAGIC | (version << 9)
+                | (min_reader << 1) | (value['state'] == 'split'))
+
+
+def _decode_host(application_id, user_version, reader):
+    if user_version & 0xffff0000 != HOST_MARKER_MAGIC:
+        return None
+    return _marker(dict(id=1, version=(user_version >> 9) & 127, origin=application_id,
+                        min_reader=(user_version >> 1) & 255,
+                        state='split' if user_version & 1 else 'prepared'), reader)
+
+
+def read_host_header(fd, reader=CURRENT_READER):
+    """Read the authoritative marker before SQLite can recover; preserve the descriptor offset."""
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 100)
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
+    if len(raw) >= 64 and int.from_bytes(raw[60:64], 'big') & 0xffff0000 == HOST_MARKER_MAGIC and len(raw) < 100:
+        raise StorageError('marker', 'Duplum storage markers are unavailable.')
+    if len(raw) < 100 or raw[:16] != b'SQLite format 3\0':
+        return None
+    return _decode_host(int.from_bytes(raw[68:72], 'big'), int.from_bytes(raw[60:64], 'big'), reader)
+
+
+def read_host_marker(db, reader=CURRENT_READER):
+    return _decode_host(db.execute('PRAGMA main.application_id').fetchone()[0],
+                        db.execute('PRAGMA main.user_version').fetchone()[0], reader)
+
+
+def _read_meta(db, reader=CURRENT_READER, schema='main'):
+    try:
+        rows = db.execute('SELECT id,version,origin,min_reader,state FROM ' + schema + '.duplum_meta').fetchmany(2)
+        if len(rows) != 1:
+            raise ValueError()
+        return _marker(dict(zip(('id', 'version', 'origin', 'min_reader', 'state'), rows[0])), reader)
+    except (sqlite3.Error, ValueError, TypeError):
+        raise StorageError('marker', 'Duplum storage markers are unavailable.') from None
+
+
+def _header_origin(fd, origin, layout=PRODUCTION_LAYOUT):
+    raw = os.read(fd, 100)
+    if (len(raw) != 100 or raw[:16] != b'SQLite format 3\0'
+            or int.from_bytes(raw[68:72], 'big') != origin):
+        raise StorageError('origin', 'Duplum records do not match their ' +
+                           ('proof origin.' if layout.proof else 'origin.'))
+    if raw[18:20] != b'\x01\x01':
+        raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
+
+
+def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
+    """Open an existing checked file; production storage is never initialized here."""
+    state_dir = _canonical(state_dir, layout)
+    opened = OpenedStorage()
+    try:
+        opened.folder = private_storage.open_folder(state_dir, private=True, listing=True, writable=True, alone=True)
+        opened.origin = _origin(opened.folder, layout)
+        if set(layout.forbidden_files) & set(opened.folder.names()):
+            raise StorageError('schema', 'A shared inbox is unavailable in the Duplum proof window.')
+        opened.owner_fd = _lock(opened.folder, state_dir, layout.lock_file, proof=layout.proof)
+        path = os.path.join(state_dir, layout.database)
+        fd = opened.folder.open(layout.database, private=True, single_link=True)
+        try:
+            _header_origin(fd, opened.origin, layout)
+            if layout.proof:
+                if not private_storage.sqlite_companions_private(path, opened.folder):
+                    raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+                _companions(opened.folder, layout.database, allow_journals=True, proof=True)
+            else:
+                _companions(opened.folder, layout.database, allow_journals=False)
+            identity = private_storage.file_identity(fd)[:2]
+            opened.db = _connect(path)
+            if private_storage.path_identity(path) != identity:
+                raise StorageError('changed', 'Duplum records changed while opening.')
+        finally:
+            os.close(fd)
+        _delete_mode(opened.db)
+        _full_sync(opened.db)
+        tables = {name for name, in opened.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables - layout.tables:
+            raise StorageError('records', 'The records contain tables outside the Duplum proof.' if layout.proof else
+                               'The records contain tables outside Duplum storage.')
+        if tables != layout.tables or opened.db.execute('PRAGMA application_id').fetchone()[0] != opened.origin:
+            raise StorageError('schema', 'Duplum proof tables or origin do not match.' if layout.proof else
+                               'Duplum tables or origin do not match.')
+        if not layout.proof:
+            marker = _read_meta(opened.db, reader)
+            if marker['origin'] != opened.origin:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+        return opened
+    except BaseException:
+        opened.close()
+        raise
+
+
+def initialize_proof(state_dir):
+    """Preserve the isolated proof's explicit initialization; not a production initializer."""
+    import secrets
+    from duplum import peer_bridge, peer_inbox
+    state_dir = _canonical(state_dir, PROOF_LAYOUT)
+    if not os.path.lexists(state_dir):
+        private_storage.make_private_folder(state_dir)
+    with private_storage.open_folder(state_dir, private=True, listing=True, writable=True, alone=True) as folder:
+        if folder.names():
+            raise StorageError('schema', 'Duplum can initialize only an empty proof folder.')
+        owner_fd = folder.create(PROOF_LAYOUT.lock_file)
+        db = None
+        try:
+            if not private_storage.try_lock(owner_fd):
+                raise StorageError('locked', 'Duplum proof storage is already in use.')
+            fd = folder.create(PROOF_LAYOUT.database)
+            os.close(fd)
+            fd = private_storage.open_private_rw(os.path.join(state_dir, PROOF_LAYOUT.database))
+            try:
+                db = _connect(os.path.join(state_dir, PROOF_LAYOUT.database))
+                db.execute('PRAGMA secure_delete = ON')
+                origin = secrets.randbelow(2 ** 31 - 1) + 1
+                with peer_bridge.transaction(db):
+                    db.execute('PRAGMA application_id = %d' % origin)
+                    peer_bridge.schema(db)
+                    peer_bridge.shared_schema(db)
+                    peer_inbox.schema(db)
+                if {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} != PROOF_TABLES:
+                    raise StorageError('schema', 'Duplum proof tables do not match.')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            raw = (json.dumps(dict(version=1, origin=origin), sort_keys=True) + '\n').encode('utf-8')
+            with os.fdopen(folder.create(ORIGIN_FILE), 'wb') as marker:
+                marker.write(raw)
+                marker.flush()
+                os.fsync(marker.fileno())
+            folder.sync()
+        finally:
+            if db is not None:
+                db.close()
+            private_storage.close_lock(owner_fd)
+    return state_dir
+
+
+def _report(marker, partner=None, reader=CURRENT_READER):
+    return dict(state=marker['state'] if marker else 'unsplit', origin_match=True if marker else None,
+                origin=marker['origin'] if marker else None, reader=reader,
+                host_reader=marker['min_reader'] if marker else None,
+                duplum_reader=partner['min_reader'] if partner else None)
+
+
+def _same_markers(host, partner):
+    if host != partner:
+        raise StorageError('marker', 'Duplum storage markers do not match.')
+
+
+def _require_paths(pins):
+    for path, identity in pins:
+        if private_storage.path_identity(path) != identity:
+            raise StorageError('changed', 'Duplum records changed while opening.')
+
+
+def _pair(host_state_dir, reader, *, recovery):
+    """Own checked existing descriptors and locks for one offline operation."""
+    stack = ExitStack()
+    try:
+        directory = _canonical(host_state_dir)
+        folder = stack.enter_context(private_storage.open_folder(directory, private=True, listing=True, writable=recovery, alone=True))
+        lock = _lock(folder, directory, HOST_LOCK)
+        stack.callback(private_storage.close_lock, lock)
+        fd = folder.open(HOST_DATABASE, private=True, single_link=True)
+        stack.callback(os.close, fd)
+        pins = [(os.path.join(directory, HOST_DATABASE), private_storage.file_identity(fd)[:2])]
+        host = read_host_header(fd, reader)
+        os.lseek(fd, 18, os.SEEK_SET)
+        if os.read(fd, 2) != b'\x01\x01':
+            raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
+        _companions(folder, HOST_DATABASE, allow_journals=recovery)
+        partner = target = None
+        if host is not None:
+            target_dir = os.path.join(directory, 'duplum')
+            target_folder = stack.enter_context(folder.folder('duplum', private=True, listing=True, writable=recovery))
+            lock = _lock(target_folder, target_dir, LOCK_FILE)
+            stack.callback(private_storage.close_lock, lock)
+            origin = _origin(target_folder)
+            if origin != host['origin']:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            target_fd = target_folder.open(DATABASE, private=True, single_link=True)
+            stack.callback(os.close, target_fd)
+            _header_origin(target_fd, origin)
+            _companions(target_folder, DATABASE, allow_journals=recovery)
+            target = os.path.join(target_dir, DATABASE)
+            pins.append((target, private_storage.file_identity(target_fd)[:2]))
+            _require_paths(pins)
+            with closing(_connect(target, readonly=True, immutable=True)) as db:
+                partner = _read_meta(db, reader)
+            _require_paths(pins)
+            if partner['origin'] != origin:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            if not recovery:
+                _same_markers(host, partner)
+        elif not recovery:
+            # Status also checks an existing partner lock, but never opens an unmarked partner database.
+            try:
+                target_folder = stack.enter_context(folder.folder('duplum', private=True))
+                lock = _lock(target_folder, os.path.join(directory, 'duplum'), LOCK_FILE)
+            except FileNotFoundError:
+                pass
+            else:
+                stack.callback(private_storage.close_lock, lock)
+        return stack, directory, host, partner, target, pins
+    except BaseException:
+        stack.close()
+        raise
+
+
+def status(host_state_dir, reader=CURRENT_READER):
+    """Read-only status never repairs or recovers a journal."""
+    stack, directory, host, partner, target, pins = _pair(host_state_dir, reader, recovery=False)
+    with stack:
+        _require_paths(pins)
+        with closing(_connect(os.path.join(directory, HOST_DATABASE), readonly=True, immutable=True)) as db:
+            _delete_mode(db)
+            _same_markers(host, read_host_marker(db, reader))
+        _require_paths(pins)
+        return _report(host, partner, reader)
+
+
+def recover(host_state_dir, reader=CURRENT_READER):
+    """Recover validated existing files on a private, structurally separate coordinator connection."""
+    stack, directory, host, partner, target, pins = _pair(host_state_dir, reader, recovery=True)
+    with stack:
+        _require_paths(pins)
+        db = _connect(os.path.join(directory, HOST_DATABASE))
+        try:
+            db.execute("ATTACH DATABASE ':memory:' AS recovery_scope")
+            schemas = ['main']
+            if target is not None:
+                db.execute('ATTACH DATABASE ? AS duplum', (Path(target).as_uri() + '?mode=rw',))
+                schemas.append('duplum')
+            _require_paths(pins)
+            _delete_mode(db, schemas)
+            _full_sync(db, schemas)
+            db.execute('SELECT COUNT(*) FROM main.sqlite_schema').fetchone()
+            recovered_host = read_host_marker(db, reader)
+            if target is None:
+                if recovered_host is not None:
+                    raise StorageError('marker', 'Duplum storage markers changed during recovery.')
+                _require_paths(pins)
+                return _report(None, reader=reader)
+            db.execute('SELECT COUNT(*) FROM duplum.sqlite_schema').fetchone()
+            recovered_partner = _read_meta(db, reader, 'duplum')
+            _same_markers(recovered_host, recovered_partner)
+            if recovered_host is None or recovered_host['origin'] != host['origin']:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            if db.execute('PRAGMA duplum.application_id').fetchone() != (host['origin'],):
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            _require_paths(pins)
+            return _report(recovered_host, recovered_partner, reader)
+        finally:
+            db.close()

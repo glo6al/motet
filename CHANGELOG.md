@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Duplum has checked storage gates and a read-only storage status command. Daily messaging keeps its existing records and startup path.
+
 - Claude message delivery now lives in Duplum. Existing plugin hooks and installed connections keep working without setup changes.
 
 - Antigravity message delivery and helper installation now live in Duplum. Existing messages and installed connections keep working without setup changes.

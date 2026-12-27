@@ -72,7 +72,8 @@ def stock_core_mixed_suites():
                  'test_claude_peer_backend.ClaudePeerBackendTests',
                  'test_bridge_reservation.ReservationTests',
                  'test_owner_admission_routes.OwnerAdmissionRouteTests',
-                 'test_owner_retry_process_stop.RetryProcessStopTests'):
+                 'test_owner_retry_process_stop.RetryProcessStopTests',
+                 'test_duplum_storage.StorageHostTests'):
         for test in unittest.defaultTestLoader.loadTestsFromName(name):
             identity = test.id()
             all_ids.add(identity)

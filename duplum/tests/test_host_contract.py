@@ -18,6 +18,40 @@ _CLAUDE_TABLES = frozenset({'claude_mod_pairs', 'claude_mod_enrollments', 'claud
                           'claude_mod_decision_counter', 'claude_mod_reservations',
                           'claude_mod_setup_codes', 'claude_mod_grants'})
 _CLAUDE_TABLE = re.compile(r'\b(?:' + '|'.join(sorted(_CLAUDE_TABLES)) + r')\b', re.I)
+_STORAGE_INDEXES = {'claude_mod_agents': 'claude_mod_enrollments',
+                    'claude_mod_active_agent': 'claude_mod_enrollments',
+                    'claude_mod_reservations_created': 'claude_mod_reservations'}
+
+
+def _data_assignment(tree, name):
+    assignments = []
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id == name for target in targets):
+                assignments.append(node)
+    if (len(assignments) == 1 and isinstance(assignments[0], ast.Assign)
+            and len(assignments[0].targets) == 1):
+        return assignments[0].value
+    return None
+
+
+def _storage_data_sql(tree):
+    """The future table map is data, not permission for storage to query host tables."""
+    permitted = set()
+    tables = _data_assignment(tree, 'BRIDGE_TABLES')
+    if (isinstance(tables, ast.Call) and isinstance(tables.func, ast.Name) and tables.func.id == 'frozenset'
+            and len(tables.args) == 1 and not tables.keywords and isinstance(tables.args[0], ast.Set)
+            and all(isinstance(node, ast.Constant) and isinstance(node.value, str) for node in tables.args[0].elts)):
+        permitted.update(id(node) for node in tables.args[0].elts if node.value in _CLAUDE_TABLES)
+    indexes = _data_assignment(tree, 'INDEXES')
+    if isinstance(indexes, ast.Dict):
+        for key, value in zip(indexes.keys, indexes.values):
+            if (isinstance(key, ast.Constant) and isinstance(value, ast.Constant)
+                    and isinstance(key.value, str) and key.value in _STORAGE_INDEXES
+                    and _STORAGE_INDEXES[key.value] == value.value):
+                permitted.update((id(key), id(value)))
+    return permitted
 
 
 def _claude_owned_sql(tree, parents):
@@ -143,6 +177,8 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
         failures.extend(pin_failures)
     if forbid_host_sql and module_path == 'claude_delivery.py':
         permitted_sql.update(_claude_owned_sql(tree, parents))
+    if forbid_host_sql and module_path == 'storage.py':
+        permitted_sql.update(_storage_data_sql(tree))
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)
     constructor_references = set()
     for node in ast.walk(tree):
@@ -243,6 +279,31 @@ class HostContractTests(unittest.TestCase):
                             for line, reason in check_host_contract(path.read_text(encoding='utf-8'),
                                 module_path=path.relative_to(PACKAGE).as_posix()))
         self.assertEqual(failures, [])
+
+    def test_storage_table_map_is_only_declared_data(self):
+        tables = 'BRIDGE_TABLES = frozenset(' + repr(set(_CLAUDE_TABLES)) + ')\n'
+        indexes = 'INDEXES = ' + repr(_STORAGE_INDEXES) + '\n'
+        self.assertEqual(check_host_contract(tables + indexes, module_path='storage.py'), [])
+        actual = (PACKAGE / 'storage.py').read_text(encoding='utf-8')
+        self.assertEqual(check_host_contract(actual, module_path='storage.py'), [])
+        injected = actual + '\ndef other(db):\n    return db.execute("SELECT id FROM claude_mod_enrollments")\n'
+        self.assertIn('host-owned SQL table', [reason for _, reason in
+            check_host_contract(injected, module_path='storage.py')])
+        for source in (tables.replace('BRIDGE_TABLES', 'OTHER'), indexes.replace('INDEXES', 'OTHER'),
+                       tables + tables, indexes + indexes,
+                       tables.replace("'claude_mod_pairs'", "'controls'"),
+                       'BRIDGE_TABLES = frozenset({"SELECT id FROM claude_mod_pairs"})\n',
+                       'INDEXES = {"claude_mod_agents": "claude_mod_grants"}\n',
+                       'INDEXES = {"claude_mod_other": "claude_mod_enrollments"}\n',
+                       'INDEXES = {"controls": None}\n',
+                       'db.execute("SELECT id FROM claude_mod_pairs")\n'):
+            with self.subTest(source=source):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(source, module_path='storage.py')])
+        for module in (None, 'other.py', 'nested/storage.py'):
+            with self.subTest(module=module):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(tables + indexes, module_path=module)])
 
     def test_shared_adapter_operations_keep_the_existing_seven_and_target(self):
         self.assertEqual(ADAPTER_MEMBERS, {

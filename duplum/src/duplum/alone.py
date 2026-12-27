@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import threading
 
-from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage
+from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage, storage
 from duplum.host import HOST_MEMBERS
 from duplum.codex_readiness import WORKER_STOPPED
 
@@ -41,90 +41,34 @@ class _ProofBridge(peer_bridge.SharedBridge):
         return super()._resolve(agent_id, revision, quiet=quiet, admission=admission)
 
 
+def _storage_call(function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except storage.StorageError as error:
+        if error.kind == 'locked':
+            raise BlockingIOError(errno.EWOULDBLOCK, str(error)) from None
+        error_type = {'origin': OriginError, 'records': RecordsError}.get(error.kind, AloneError)
+        raise error_type(str(error)) from None
+
+
 def _canonical(state_dir):
-    path = os.fspath(state_dir)
-    if (not isinstance(path, str) or not os.path.isabs(path) or os.path.abspath(path) != path
-            or os.path.realpath(path) != path):
-        raise AloneError('Duplum needs a private canonical state folder for this proof.')
-    return path
+    return _storage_call(storage._canonical, state_dir, storage.PROOF_LAYOUT)
 
 
-def _pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError('Repeated origin field.')
-        result[key] = value
-    return result
+_pairs = storage._pairs
 
 
 def _origin(folder):
-    try:
-        fd = folder.open(ORIGIN_FILE, private=True, single_link=True)
-    except OSError:
-        raise OriginError('Duplum state has no readable proof origin marker.') from None
-    try:
-        raw = os.read(fd, 513)
-    finally:
-        os.close(fd)
-    try:
-        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs)
-        if (len(raw) > 512 or not isinstance(value, dict) or set(value) != {'version', 'origin'}
-                or type(value['version']) is not int or value['version'] != 1
-                or type(value['origin']) is not int or not 0 < value['origin'] < 2 ** 31):
-            raise ValueError()
-        return value['origin']
-    except (ValueError, TypeError, UnicodeError):
-        raise OriginError('Duplum state has no valid proof origin.') from None
+    return _storage_call(storage._origin, folder, storage.PROOF_LAYOUT)
 
 
 def _connect(path):
-    return sqlite3.connect(Path(path).as_uri() + '?mode=rw', uri=True,
-                           check_same_thread=False, timeout=peer_bridge.DB_TIMEOUT)
+    return storage._connect(path)
 
 
 def initialize(state_dir):
-    """Create a new proof ledger, before the offline setup command writes its credential."""
-    state_dir = _canonical(state_dir)
-    if not os.path.lexists(state_dir):
-        private_storage.make_private_folder(state_dir)
-    with private_storage.open_folder(state_dir, private=True, listing=True, writable=True, alone=True) as folder:
-        if folder.names():
-            raise AloneError('Duplum can initialize only an empty proof folder.')
-        owner_fd = folder.create(LOCK_FILE)
-        db = None
-        try:
-            if not private_storage.try_lock(owner_fd):
-                raise AloneError('Duplum proof storage is already in use.')
-            fd = folder.create(DATABASE)
-            os.close(fd)
-            # A Windows create handle has DELETE access. Reopen without it before SQLite opens the same file.
-            fd = private_storage.open_private_rw(os.path.join(state_dir, DATABASE))
-            try:
-                db = _connect(os.path.join(state_dir, DATABASE))
-                db.execute('PRAGMA secure_delete = ON')
-                origin = secrets.randbelow(2 ** 31 - 1) + 1
-                with peer_bridge.transaction(db):
-                    db.execute('PRAGMA application_id = %d' % origin)
-                    peer_bridge.schema(db)
-                    peer_bridge.shared_schema(db)
-                    peer_inbox.schema(db)
-                if {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} != TABLES:
-                    raise AloneError('Duplum proof tables do not match.')
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            raw = (json.dumps(dict(version=1, origin=origin), sort_keys=True) + '\n').encode('utf-8')
-            with os.fdopen(folder.create(ORIGIN_FILE), 'wb') as marker:
-                marker.write(raw)
-                marker.flush()
-                os.fsync(marker.fileno())
-            folder.sync()
-        finally:
-            if db is not None:
-                db.close()
-            private_storage.close_lock(owner_fd)
-    return state_dir
+    """Create the same isolated proof records through the checked storage module."""
+    return _storage_call(storage.initialize_proof, state_dir)
 
 
 class _Reservation:
@@ -235,34 +179,10 @@ class AloneStore:
         self.host = _Host(self)
         self.codex = codex_delivery.CodexDelivery(self.host)
         self.db = self.owner_fd = self.folder = None
+        self._storage = None
         try:
-            self.folder = private_storage.open_folder(self.state_dir, private=True, listing=True, writable=True, alone=True)
-            origin = _origin(self.folder)
-            if peer_inbox.CONFIG_NAME in self.folder.names():
-                raise AloneError('A shared inbox is unavailable in the Duplum proof window.')
-            self.owner_fd = private_storage.open_private_rw(os.path.join(self.state_dir, LOCK_FILE))
-            if not private_storage.try_lock(self.owner_fd):
-                raise BlockingIOError(errno.EWOULDBLOCK, 'Duplum proof storage is already in use.')
-            path = os.path.join(self.state_dir, DATABASE)
-            fd = self.folder.open(DATABASE, private=True, single_link=True)
-            try:
-                header = os.read(fd, 100)
-                if (len(header) != 100 or header[:16] != b'SQLite format 3\0'
-                        or int.from_bytes(header[68:72], 'big') != origin):
-                    raise OriginError('Duplum records do not match their proof origin.')
-                if not private_storage.sqlite_companions_private(path, self.folder):
-                    raise AloneError('Duplum SQLite companion files are unavailable.')
-                identity = private_storage.file_identity(fd)[:2]
-                self.db = _connect(path)
-                if private_storage.path_identity(path) != identity:
-                    raise AloneError('Duplum records changed while opening.')
-            finally:
-                os.close(fd)
-            tables = {name for name, in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if tables - TABLES:
-                raise RecordsError('The records contain tables outside the Duplum proof.')
-            if tables != TABLES or self.db.execute('PRAGMA application_id').fetchone()[0] != origin:
-                raise AloneError('Duplum proof tables or origin do not match.')
+            self._storage = _storage_call(storage.open_checked, self.state_dir, layout=storage.PROOF_LAYOUT)
+            self.db, self.owner_fd, self.folder = self._storage.db, self._storage.owner_fd, self._storage.folder
             rows = self._rows()
             self.db.execute('PRAGMA secure_delete = ON')
             with peer_bridge.transaction(self.db, self.lock):
@@ -328,15 +248,10 @@ class AloneStore:
     def close(self):
         self.stop.set()
         with self.lock:
-            if self.db is not None:
-                self.db.close()
-                self.db = None
-            if self.owner_fd is not None:
-                private_storage.close_lock(self.owner_fd)
-                self.owner_fd = None
-            if self.folder is not None:
-                self.folder.close()
-                self.folder = None
+            if self._storage is not None:
+                self._storage.close()
+                self._storage = None
+            self.db = self.owner_fd = self.folder = None
 
     def __enter__(self):
         return self
