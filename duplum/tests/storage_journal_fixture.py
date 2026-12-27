@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import struct
 
+from duplum import private_storage
+
 
 MAGIC = bytes.fromhex('d9d505f920a163d7')
 
@@ -35,7 +37,7 @@ def write_hot_journal(path, old_bytes, pages=(1,), super_journal=None):
         parts.extend((struct.pack('>I', 0x40000000 // size + 1), name,
                       struct.pack('>II', len(name), sum(name) & 0xffffffff), MAGIC))
     journal = Path(str(path) + '-journal')
-    fd = os.open(str(journal), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+    fd = private_storage.create_private_file(str(journal))
     try:
         raw = b''.join(parts)
         while raw:
