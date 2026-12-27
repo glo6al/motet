@@ -29,6 +29,13 @@ def source_path(module, root=None):
     compatibility aliases. Missing implementations fail on read, as before.
     """
     root = ROOT if root is None else Path(root)
+    if module == 'peer_admin':
+        host = root / 'src' / 'peer_admin_host.py'
+        if host.is_file():
+            return host
+    if module == 'owner_api':
+        implementation = root / 'duplum' / 'src' / 'duplum' / 'owner_api.py'
+        return implementation if implementation.is_file() else root / 'src' / 'peer_admin.py'
     canonical = {'antigravity_messages': 'antigravity_delivery',
                  'claude_mod': 'claude_delivery'}.get(module, module)
     extracted = root / 'duplum' / 'src' / 'duplum' / (canonical + '.py')

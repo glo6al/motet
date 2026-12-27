@@ -7679,14 +7679,8 @@ class H(BaseHTTPRequestHandler):
             try:
                 antigravity_messages_install.install(HOME, os.path.dirname(HERE), self.server.server_address[1])
                 MESSAGING.antigravity.configuration()
-                with antigravity_messages.writer(MESSAGING):
-                    row = MESSAGING.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
-                    if row:
-                        policy = json.loads(row[0])
-                        if 'antigravity' not in policy['providers']:
-                            policy['providers'].append('antigravity')
-                            MESSAGING.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1', (json.dumps(policy),))
-                            MESSAGING.shared.directory = None
+                import peer_admin
+                peer_admin.enable_antigravity(MESSAGING, MESSAGING.shared, antigravity_messages.writer)
                 return self.send(200, json.dumps(MESSAGING.antigravity.status()).encode(), 'application/json')
             except (OSError, ValueError, sqlite3.Error):
                 return self.send(503, b'Antigravity messaging setup unavailable.')

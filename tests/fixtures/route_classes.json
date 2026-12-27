@@ -78,7 +78,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "fe6b0a26288f4a58d9d22ae1eb18908bef5cbb499d00b57123413ab14892711b"
+      "dispatch": "aee4c329cfe1bcf1926e724acb07a2f8edb3409f11d129d0abb44a9581f3f37a"
     },
     "attachments_http": {
       "route_strings": [
@@ -147,7 +147,7 @@
         "/bridge-admin/v1/retire",
         "/bridge-admin/v1/waiting"
       ],
-      "dispatch": "0b18d8d1146d7df9c6fecd14530cb73bd9506ed4ed322d6cd2a2c800bca941fd"
+      "dispatch": "cb348a7289167c202bbce16bdf5e0bc28d134226768bf5e4d2cf0afa2f00cfe2"
     },
     "native_observation": {
       "route_strings": [

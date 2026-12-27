@@ -393,6 +393,14 @@ class BridgeHost:
 
 class MessagingStore:
     @property
+    def _release_scanned_at(self):
+        return self._owner_release_clock.scanned_at
+
+    @_release_scanned_at.setter
+    def _release_scanned_at(self, value):
+        self._owner_release_clock.scanned_at = value
+
+    @property
     def codex_available(self):
         return self.codex.available
 
@@ -438,6 +446,7 @@ class MessagingStore:
 
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
+        self._owner_release_clock = peer_admin.ReleaseClock()
         self.bridge_host = BridgeHost(self)
         self.codex = codex_delivery.CodexDelivery(self.bridge_host)
         self.state_dir = os.path.abspath(state_dir)
@@ -540,7 +549,7 @@ class MessagingStore:
                 if row.get('transport') == claude_mod.TRANSPORT:
                     continue
                 if row['state'] == 'sending' and row.get('transport') != 'antigravity_messages':
-                    peer_meta = peer_bridge.transport_metadata(self.db, transport_ids=(row['request_id'],)).get(row['request_id'])
+                    peer_meta = peer_admin.peer_ids(self, (row['request_id'],)).get(row['request_id'])
                     if peer_meta is not None and peer_meta['launched_at'] is None:
                         row.update(state='failed', settled=True, error='Motet restarted before peer dispatch was authorized. Nothing was sent.')
                     else:
@@ -797,7 +806,7 @@ class MessagingStore:
             stored = self.db.execute(f'SELECT id,data FROM requests WHERE {state} = {CLEAR}').fetchall()
         else:
             stored = self._attachment_guard.legacy_rows()
-        peer_meta = peer_bridge.transport_metadata(self.db, transport_ids=(ident for ident, _ in stored))
+        peer_meta = peer_admin.peer_ids(self, (ident for ident, _ in stored))
         peer_ids = set(peer_meta)
         for ident, raw in stored:
             try:
@@ -864,7 +873,7 @@ class MessagingStore:
             raise
 
     def _ordinary_row(self, row):
-        return row.get('origin') != 'peer' and not peer_lifecycle.metadata(self.db, row['request_id'])
+        return row.get('origin') != 'peer' and row['request_id'] not in peer_admin.peer_ids(self, (row['request_id'],))
 
     def _write_request(self, row, proof, observations=(), *, hold_observed=False):
         if self._attachment_reserved(row['request_id']):
@@ -1052,8 +1061,7 @@ class MessagingStore:
     def _unavailable_reason(self):
         # Off a Mac only Codex is out of reach: say how Claude chats become reachable instead.
         if self.reason == CODEX_NEEDS_MAC:
-            set_up = self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 UNION ALL '
-                                     'SELECT 1 FROM claude_mod_enrollments WHERE active=1 LIMIT 1').fetchone()
+            set_up = peer_admin.claude_setup_present(self.mods)
             return CODEX_NEEDS_MAC + ' ' + (CLAUDE_CONNECT_HINT if set_up else CLAUDE_SETUP_HINT)
         return self.reason
 
@@ -1808,7 +1816,10 @@ class MessagingStore:
                 # Launched peer input remains interference even if its payload
                 # was malformed and isolated by _rows(). Reservation may predate
                 # the authority interval, so compare durable launch time instead.
-                peer_launches = peer_bridge.transport_metadata(self.db, agent_id=agent, launched_since=source[1])
+                try:
+                    peer_launches = peer_admin.launches(self, agent, source[1])
+                except peer_admin.ReadUnavailable:
+                    continue  # Unknown interference cannot satisfy an owner's pause.
                 if any(not self._timestamp(meta['launched_at']) or source[1] <= meta['launched_at'] <= ended
                        for meta in peer_launches.values()):
                     continue

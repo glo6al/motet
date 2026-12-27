@@ -104,7 +104,7 @@ def _candidate(store, row, now):
                 'tracking_stopped', 'codex_tracking', 'codex_tail_wait', 'codex_discard_record'))):
         return None
     if row.get('origin') == 'peer':
-        item = next((item for item in peer_admin._waiting(store, now)[0]
+        item = next((item for item in peer_admin.waiting_items(store, now)[0]
                      if item['transport_id'] == row['request_id']), None)
         accepted = item['accepted_at'] if item else None
     else:

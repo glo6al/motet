@@ -1,14 +1,14 @@
 """Owner metadata and exact retirement for native peer requests."""
-from room_auth import header_key
 from copy import deepcopy
-import hmac
+from dataclasses import dataclass
+from types import MappingProxyType
+from weakref import WeakKeyDictionary
 import json
 import math
+import operator
 import re
-import socket
 import sqlite3
 import time
-import urllib.parse
 
 import peer_bridge
 import peer_lifecycle as lifecycle
@@ -95,13 +95,13 @@ def _selection(store, selector, identifier):
             or meta[2] is not None and (type(meta[2]) not in (int, float)
                                       or not math.isfinite(meta[2]) or meta[2] < meta[1])):
         raise peer_bridge.PeerError(409, 'Exact admission metadata is required.')
-    record = lifecycle.get(db, transport_id)
-    if record and (record['agent'] != meta[0] or record['created'] != meta[1]):
+    execution = lifecycle.get(db, transport_id)
+    if execution and (execution['agent'] != meta[0] or execution['created'] != meta[1]):
         raise peer_bridge.PeerError(409, 'Execution identity conflicts with its admission.')
-    payload_state, raw = store._peer_payload(transport_id)
+    payload_state, raw = record(store, transport_id)
     if payload_state != 'clear':
         raise peer_bridge.PeerError(409, 'Retirement conflicts with execution evidence.')
-    return transport_id, meta, record, raw, revision
+    return transport_id, meta, execution, raw, revision
 
 
 def _candidate(meta, record):
@@ -315,7 +315,7 @@ def _released_items(db, now):
     return out
 
 
-def held(store, data):
+def held_state(store, data):
     if set(data) - {'cursor'} or 'cursor' in data and not isinstance(data['cursor'], str):
         raise peer_bridge.PeerError(400, 'Expected an optional Bridge held cursor.')
     with store.lock:
@@ -338,7 +338,7 @@ def held(store, data):
         released = _released_items(store.db, now) if first else []
         held_items, waiting_next = _waiting(store, now, limit=WAITING_PAGE) if first else ([], None)
     return dict(items=items, next_cursor=next_cursor, checked_at=now, released=released,
-                waiting=_waiting_public(held_items, store), waiting_next_cursor=waiting_next)
+                waiting=held_items, waiting_next_cursor=waiting_next)
 
 
 def retire(store, data):
@@ -423,26 +423,22 @@ def _waiting(store, now, after=None, limit=None):
     return out, more
 
 
-def _waiting_public(items, store=None):
-    import officer_wake
-    out = []
-    for item in items:
-        row = dict(item_id=item['item_id'], provider='codex', name=item['name'],
-                   accepted_at=item['accepted_at'], can_open=item['can_open'])
-        notice = officer_wake.owner_warning(store, dict(request_id=item['transport_id'], agent=item['agent'], name=item['name'])) if store is not None else ''
-        if notice:
-            row['open_notice'] = notice
-        out.append(row)
-    return out
-
-
-def waiting(store, data):
-    """Later pages of the waiting messages; the first page comes with `held`."""
+def waiting_state(store, data):
+    """Later pages, before the host adds its own opening notice."""
     if set(data) != {'cursor'} or not isinstance(data['cursor'], str):
         raise peer_bridge.PeerError(400, 'Expected one waiting message cursor.')
     with store.lock:
         items, more = _waiting(store, time.time(), _waiting_cursor(data['cursor']), WAITING_PAGE)
-    return dict(waiting=_waiting_public(items, store), next_cursor=more)
+    return dict(waiting=items, next_cursor=more)
+
+
+def waiting_items(store, now, after=None, limit=None):
+    """Authoritative waiting selection; retain the existing item/cursor pair."""
+    try:
+        with store.lock:
+            return _waiting(store, now, after, limit)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+        raise ReadUnavailable('Bridge waiting records are unavailable.') from error
 
 
 def _waiting_item(store, data):
@@ -466,13 +462,13 @@ def _pinned_log(store, row):
     return source, st
 
 
-def _caught_up(store, row, name):
+def caught_up(store, row, name, consume, pinned):
     """None when everything in the chat's log up to its end has been read by the worker; otherwise why Open must not
     switch Codex now. Read only: the worker alone writes transcript progress back."""
     cant = f"Motet can't check {name}'s log right now, so it wasn't opened."
     if row.get('codex_tracking') or row.get('codex_tail_wait') or row.get('codex_discard_record'):
         return cant
-    pinned = _pinned_log(store, row)
+    pinned = pinned(store, row)
     if pinned is None:
         return f"{name} changed or was archived, so it wasn't opened."
     source, st = pinned
@@ -498,7 +494,7 @@ def _caught_up(store, row, name):
             event = json.loads(raw)
             if not isinstance(event, dict):
                 return cant
-            observation = store._consume(probe, event)
+            observation = consume(probe, event)
         except (KeyError, TypeError, ValueError, RecursionError):
             return cant
         if observation == 'started':
@@ -506,46 +502,80 @@ def _caught_up(store, row, name):
     return f"{name} is busy right now, so it wasn't opened."
 
 
-def open_waiting(store, data):
-    """The owner's Open: one foreground open of the exact chat, after every check, under the store lock."""
-    with store.lock:
-        item = _waiting_item(store, data)
-        if item is None:
-            return dict(status='not_opened', message=_NOT_WAITING)
-        name, row = item['name'], item['row']
-        if not item['can_open']:
-            return dict(status='not_opened', message=f"Motet lost track of {name}'s log, so it can't open it. "
-                                                     'You can dismiss the message.')
-        refusal = _caught_up(store, row, name)
-        if refusal:
-            return dict(status='not_opened', message=refusal)
-        running = getattr(store, 'codex_app_running', None)
-        launch = getattr(store, 'codex_open', None)
-        if not callable(running) or not callable(launch):
-            return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
-        # The last checks sit right next to the open: that Codex is running, then the same bounded read on a fresh
-        # pin (identity, archive, nothing new, a partial record meaning "can't check"), so a change during the
-        # running check is still seen.
-        try:
-            ready = running() is True
-        except Exception:
-            ready = False
-        if not ready:
-            return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
-        refusal = _caught_up(store, row, name)
-        if refusal:
-            return dict(status='not_opened', message=refusal)
-        try:
-            launch('codex://threads/' + row['agent'][2:])
-        except Exception:
-            return dict(status='not_opened', message=f"Motet couldn't open {name} in Codex.")
-        try:
-            with peer_bridge.transaction(store.db):
-                lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
-                                       'submitted', 'submitted')
-        except (sqlite3.Error, RuntimeError, ValueError):
-            pass      # the journal line is only a record; the open has already happened
-        return dict(status='opened', message='')
+def _freeze(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True, eq=False)
+class _Preparation:
+    item: object
+    pin: tuple
+
+
+class _Issuer:
+    def __init__(self, store):
+        self.store = store
+
+    def matches(self, candidate):
+        return operator.is_(self.store, candidate)
+
+
+_preparations = WeakKeyDictionary()
+
+
+def _prepared(store, preparation):
+    issued = _preparations.get(preparation) if type(preparation) is _Preparation else None
+    if (issued is None or not issued[0].matches(store) or preparation.item is not issued[1]
+            or preparation.pin != issued[2]):
+        raise peer_bridge.PeerError(409, 'The prepared Open is unavailable or was already used.')
+    return issued[1]
+
+
+def prepare_open(store, data, verify):
+    """Freeze today's checked item while the caller keeps the existing store lock."""
+    item = _waiting_item(store, data)
+    if item is None:
+        return dict(status='not_opened', message=_NOT_WAITING)
+    name, row = item['name'], item['row']
+    if not item['can_open']:
+        return dict(status='not_opened', message=f"Motet lost track of {name}'s log, so it can't open it. "
+                                                 'You can dismiss the message.')
+    refusal = verify(store, row, name)
+    if refusal:
+        return dict(status='not_opened', message=refusal)
+    frozen = _freeze(item)
+    pin = tuple(row.get(key) for key in ('agent', 'path', 'device', 'inode', 'cursor', 'target_project'))
+    preparation = _Preparation(frozen, pin)
+    _preparations[preparation] = (_Issuer(store), frozen, pin)
+    return preparation
+
+
+def verify_open(store, preparation, verify):
+    """Run the same fresh native check immediately before the host launches."""
+    item = _prepared(store, preparation)
+    # Verification consumes a copy: neither the verifier nor the host can rewrite its authority.
+    return verify(store, _thaw(item['row']), item['name'])
+
+
+def _thaw(value):
+    if isinstance(value, MappingProxyType):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def record_opened(store, preparation):
+    """Record an issued Open once, after launch; a failed journal never restores authority."""
+    item = _prepared(store, preparation)
+    del _preparations[preparation]
+    with peer_bridge.transaction(store.db):
+        lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
+                               'submitted', 'submitted')
 
 
 def dismiss_waiting(store, data):
@@ -570,7 +600,7 @@ def _release_candidates(db):
                       "WHERE execution IN ('submitted','running','uncertain') ORDER BY created").fetchall()
 
 
-def release_overdue(store, now=None):
+def release_due(store, clock, now=None):
     """Motet's automatic release: free each open delivery whose stored deadline has passed.
 
     Runs at the end of the messaging tick, after the polls. Each release takes the owner retire's path in its
@@ -578,9 +608,9 @@ def release_overdue(store, now=None):
     left for a later pass. Returns the transport IDs released.
     """
     now = time.time() if now is None else now
-    if _time(now) is None or now < getattr(store, '_release_scanned_at', 0) + RELEASE_SCAN_INTERVAL:
+    if _time(now) is None or now < clock.scanned_at + RELEASE_SCAN_INTERVAL:
         return []
-    store._release_scanned_at = now
+    clock.scanned_at = now
     released, due = [], []
     with store.lock:
         rows = _release_candidates(store.db)
@@ -686,86 +716,97 @@ def _automatic_retire_in_transaction(store, tid, when):
     return True
 
 
-def handle_http(handler, store, owner_key, port):
-    handler.close_connection = True
-    handler.request_body_limit = MAX_BODY
+class ReleaseClock:
+    """Per-store release scan clock, owned independently of the host object."""
+    def __init__(self):
+        self.scanned_at = 0
 
-    def reply(status, value):
-        handler.connection.settimeout(2)
-        try:
-            return handler.send(status, json.dumps(value, allow_nan=False).encode(), 'application/json; charset=utf-8')
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
-            return None
 
-    def headers(name):
-        return handler.headers.get_all(name, [])
+class ReadUnavailable(ValueError):
+    """An authoritative bridge read could not be completed."""
 
-    hosts, origins = headers('Host'), headers('Origin')
-    local = ['127.0.0.1:%d' % port, 'localhost:%d' % port]
-    if (len(hosts) != 1 or hosts[0] not in local or len(origins) > 1
-            or origins and origins[0] not in ['http://' + x for x in local]
-            or not header_key(handler.headers, owner_key)):
-        return reply(403, {'error': 'Owner authentication is required.'})
+
+def _require_admission_reads(store):
+    # A missing ledger is unavailable, not proof that no peer delivery exists.
+    for table in ('peer_requests', 'shared_bridge_requests'):
+        store.db.execute('SELECT transport_id FROM ' + table + ' LIMIT 0')
+
+
+def record(store, transport_id):
+    """Return the protected request lookup's exact (state, raw) pair, without reinterpretation."""
     try:
-        parsed = urllib.parse.urlsplit(handler.path)
-        operations = {'/bridge-admin/v1/inspect': inspect, '/bridge-admin/v1/retire': retire, '/bridge-admin/v1/held': held,
-                      '/bridge-admin/v1/waiting': waiting, '/bridge-admin/v1/open-waiting': open_waiting,
-                      '/bridge-admin/v1/dismiss-waiting': dismiss_waiting}
-        if (handler.command != 'POST' or handler.path not in operations
-                or parsed.query or parsed.fragment or parsed.scheme or parsed.netloc):
-            raise peer_bridge.PeerError(400, 'Invalid owner bridge route.')
-        if store is None:
-            raise peer_bridge.PeerError(503, 'Owner bridge administration is unavailable.')
-        lengths = headers('Content-Length')
-        if (headers('Transfer-Encoding') or headers('Content-Encoding') or len(lengths) != 1
-                or not re.fullmatch(r'[0-9]+', lengths[0]) or len(lengths[0]) > 6
-                or int(lengths[0]) < 1):
-            handler.request_body_rejected = True
-            raise peer_bridge.PeerError(400, 'A bounded JSON body is required.')
-        if int(lengths[0]) > MAX_BODY:
-            handler.request_body_rejected = True
-            raise peer_bridge.PeerError(413, 'Owner bridge request is too large.')
-        types = headers('Content-Type')
-        if len(types) != 1 or types[0].lower().replace(' ', '') not in ('application/json', 'application/json;charset=utf-8'):
-            raise peer_bridge.PeerError(400, 'Use an application/json body.')
+        with store.lock:
+            return store.reservation.payload(transport_id)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+        raise ReadUnavailable('Bridge request records are unavailable.') from error
 
-        def pairs(items):
-            out = {}
-            for key, value in items:
-                if key in out:
-                    raise ValueError()
-                out[key] = value
-            return out
 
-        def constant(_):
-            raise ValueError()
+def peer_ids(store, ids):
+    try:
+        _require_admission_reads(store)
+        return peer_bridge.transport_metadata(store.db, transport_ids=ids)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+        raise ReadUnavailable('Bridge records are unavailable.') from error
 
-        def finite(value):
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError()
-            return number
 
-        try:
-            deadline, raw = time.monotonic() + 2, bytearray()
-            while len(raw) < int(lengths[0]):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError()
-                handler.connection.settimeout(remaining)
-                chunk = handler.rfile.read1(int(lengths[0]) - len(raw))
-                if not chunk:
-                    raise ValueError()
-                raw.extend(chunk)
-            data = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs,
-                              parse_constant=constant, parse_float=finite)
-            if type(data) is not dict:
-                raise ValueError()
-        except (ValueError, UnicodeError, OSError, RecursionError):
-            raise peer_bridge.PeerError(400, 'Invalid JSON request body.') from None
-        out = operations[handler.path](store, data)
-        return reply(200, out)
-    except peer_bridge.PeerError as error:
-        return reply(error.status, {'error': str(error)})
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-        return reply(503, {'error': 'Owner bridge administration is unavailable.'})
+def launches(store, agent, since):
+    try:
+        _require_admission_reads(store)
+        return peer_bridge.transport_metadata(store.db, agent_id=agent, launched_since=since)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+        raise ReadUnavailable('Bridge records are unavailable.') from error
+
+
+def claude_setup_present(mods):
+    try:
+        return mods.setup_present()
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+        raise ReadUnavailable('Bridge setup records are unavailable.') from error
+
+
+def enable_antigravity(store, shared, writer):
+    with writer(store):
+        row = store.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
+        if row:
+            policy = json.loads(row[0])
+            if 'antigravity' not in policy['providers']:
+                policy['providers'].append('antigravity')
+                store.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1',
+                                 (json.dumps(policy),))
+                shared.directory = None
+
+
+# These entry points retain their old signatures while the host owns page and application work.
+def held(store, data):
+    import peer_admin_host
+    return peer_admin_host.held(store, data)
+
+
+def waiting(store, data):
+    import peer_admin_host
+    return peer_admin_host.waiting(store, data)
+
+
+def _waiting_public(items, store=None):
+    import peer_admin_host
+    return peer_admin_host.waiting_public(items, store)
+
+
+def _caught_up(store, row, name):
+    import peer_admin_host
+    return peer_admin_host.caught_up(store, row, name)
+
+
+def open_waiting(store, data):
+    import peer_admin_host
+    return peer_admin_host.open_waiting(store, data)
+
+
+def release_overdue(store, now=None):
+    import peer_admin_host
+    return peer_admin_host.release_overdue(store, now)
+
+
+def handle_http(handler, store, owner_key, port):
+    import peer_admin_host
+    return peer_admin_host.handle_http(handler, store, owner_key, port)

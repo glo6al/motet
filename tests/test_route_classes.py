@@ -133,6 +133,43 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 inventory.source_path('claude_mod', root).read_text(encoding='utf-8')
 
+    def test_source_resolver_keeps_owner_http_on_the_host_side_of_the_split(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'src' / 'peer_admin.py'
+            host = root / 'src' / 'peer_admin_host.py'
+            bridge = root / 'duplum' / 'src' / 'duplum' / 'owner_api.py'
+            legacy.parent.mkdir()
+            bridge.parent.mkdir(parents=True)
+            legacy.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/legacy'\n", encoding='utf-8')
+            bridge.write_text("raise RuntimeError('never import')\ndef inspect(): return '/bridge-only'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('peer_admin', root), legacy)
+            host.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/actual'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('peer_admin', root), host)
+            with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('peer_admin',)):
+                self.assertEqual(inventory.source_inventory()['peer_admin']['route_strings'], ['/actual'])
+            host.unlink()
+            self.assertEqual(inventory.source_path('peer_admin', root), legacy)
+
+    def test_source_resolver_finds_bridge_owner_api_without_substituting_host_http(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'src' / 'peer_admin.py'
+            host = root / 'src' / 'peer_admin_host.py'
+            bridge = root / 'duplum' / 'src' / 'duplum' / 'owner_api.py'
+            legacy.parent.mkdir()
+            bridge.parent.mkdir(parents=True)
+            legacy.write_text("raise RuntimeError('never import')\ndef inspect(): return 'bridge'\n", encoding='utf-8')
+            host.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/page'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('owner_api', root), legacy)
+            bridge.write_text("raise RuntimeError('never import')\ndef inspect(): return 'canonical'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('owner_api', root), bridge)
+            bridge.unlink()
+            self.assertEqual(inventory.source_path('owner_api', root), legacy)
+            legacy.unlink()
+            with self.assertRaises(FileNotFoundError):
+                inventory.source_path('owner_api', root).read_text(encoding='utf-8')
+
     def test_fingerprints_ignore_interpreter_ast_metadata_fields(self):
         expected = inventory.source_inventory()
         fields = ast.iter_fields

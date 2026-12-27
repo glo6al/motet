@@ -446,6 +446,11 @@ class ClaudeMod:
                             (digest(code), expiry, int(peer_receive)))
         return dict(version=1, port=port, pair_code=code, expires_at=expiry, command=f'/watch-setup {port}:{code}', peer_receive=peer_receive)
 
+    def setup_present(self):
+        """Read the existing connection hint without maintenance or a commit."""
+        return bool(self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 UNION ALL '
+                                    'SELECT 1 FROM claude_mod_enrollments WHERE active=1 LIMIT 1').fetchone())
+
     def setup_status(self, agents=None):
         with self.store.lock, self.db:
             self.maintain()
