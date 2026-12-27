@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
@@ -39,6 +40,51 @@ class DatabaseReadTests(unittest.TestCase):
         sessions.mkdir()
         self.store = messaging.MessagingStore(str(root / 'state'), str(sessions))
         self.addCleanup(self.store.close)
+
+    def test_missing_bridge_tables_roll_back_and_retry_without_stopping_the_worker(self):
+        for missing in ('peer_principals', 'peer_requests', 'shared_bridge_requests', 'metadata_read'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                sessions = root / 'sessions'
+                sessions.mkdir()
+                store = messaging.MessagingStore(str(root / 'state'), str(sessions))
+                try:
+                    store.submit('x:' + str(uuid.uuid4()), 'Fictional unsent note.', str(uuid.uuid4()), {},
+                                 failure={'reason': 'Fictional unavailable target.'})
+                    with store.db:
+                        store.db.execute('CREATE TABLE retry_probe (attempt INTEGER)')
+                        if missing != 'metadata_read':
+                            store.db.execute('DROP TABLE ' + missing)
+                    attempts = []
+                    original = store.tick
+
+                    def tick():
+                        attempts.append(len(attempts))
+                        store.db.execute('INSERT INTO retry_probe VALUES (?)', (attempts[-1],))
+                        try:
+                            original()
+                        finally:
+                            if len(attempts) == 2:
+                                store.stop.set()
+
+                    def metadata(*args, **kwargs):
+                        raise sqlite3.OperationalError('no such table: fictional_metadata')
+
+                    from contextlib import nullcontext
+                    import peer_bridge
+                    injection = (patch.object(peer_bridge, 'transport_metadata', side_effect=metadata)
+                                 if missing == 'metadata_read' else nullcontext())
+                    store.available = True
+                    with injection, patch.object(store, 'tick', side_effect=tick), \
+                            patch.object(store.stop, 'wait', return_value=False):
+                        store._run()
+                    self.assertEqual(attempts, [0, 1])
+                    self.assertFalse(store.worker_failed)
+                    self.assertTrue(store.available)
+                    self.assertFalse(store.db.in_transaction)
+                    self.assertEqual(store.db.execute('SELECT COUNT(*) FROM retry_probe').fetchone(), (0,))
+                finally:
+                    store.close()
 
     def test_real_exclusive_peer_read_lock_does_not_stop_the_worker_or_its_next_tick(self):
         path = self.store.db.execute('PRAGMA database_list').fetchone()[2]

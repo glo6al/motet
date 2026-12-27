@@ -2140,7 +2140,7 @@ class MessagingStore:
         while not self.stop.is_set():
             try:
                 self.tick()
-            except sqlite3.OperationalError:
+            except (sqlite3.OperationalError, peer_admin.ReadUnavailable):
                 with self.lock:
                     self.db.rollback()
             except Exception:
