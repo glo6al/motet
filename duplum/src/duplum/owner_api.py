@@ -277,6 +277,8 @@ def _held_item(store, candidate, now):
             return item
         name = json.loads(snapshot).get('name') if version == 2 else label
         eligible = _eligible(meta, record, row, now)
+    except ReadUnavailable:
+        raise
     except (peer_bridge.PeerError, ValueError, TypeError, KeyError, RecursionError):
         return item
     item.update(name=_display_name(name, provider), clearable=eligible, unavailable_reason=None,
@@ -437,7 +439,9 @@ def waiting_items(store, now, after=None, limit=None):
     try:
         with store.lock:
             return _waiting(store, now, after, limit)
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except sqlite3.OperationalError as error:
+        if not str(error).startswith('no such table:'):
+            raise
         raise ReadUnavailable('Bridge waiting records are unavailable.') from error
 
 
@@ -723,7 +727,7 @@ class ReleaseClock:
 
 
 class ReadUnavailable(ValueError):
-    """An authoritative bridge read could not be completed."""
+    """An authoritative bridge table required by the read is missing."""
 
 
 def _require_admission_reads(store):
@@ -737,7 +741,9 @@ def record(store, transport_id):
     try:
         with store.lock:
             return store.reservation.payload(transport_id)
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except sqlite3.OperationalError as error:
+        if not str(error).startswith('no such table:'):
+            raise
         raise ReadUnavailable('Bridge request records are unavailable.') from error
 
 
@@ -745,7 +751,9 @@ def peer_ids(store, ids):
     try:
         _require_admission_reads(store)
         return peer_bridge.transport_metadata(store.db, transport_ids=ids)
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except sqlite3.OperationalError as error:
+        if not str(error).startswith('no such table:'):
+            raise
         raise ReadUnavailable('Bridge records are unavailable.') from error
 
 
@@ -753,14 +761,18 @@ def launches(store, agent, since):
     try:
         _require_admission_reads(store)
         return peer_bridge.transport_metadata(store.db, agent_id=agent, launched_since=since)
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except sqlite3.OperationalError as error:
+        if not str(error).startswith('no such table:'):
+            raise
         raise ReadUnavailable('Bridge records are unavailable.') from error
 
 
 def claude_setup_present(mods):
     try:
         return mods.setup_present()
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except sqlite3.OperationalError as error:
+        if not str(error).startswith('no such table:'):
+            raise
         raise ReadUnavailable('Bridge setup records are unavailable.') from error
 
 

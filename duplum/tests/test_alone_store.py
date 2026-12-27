@@ -125,8 +125,8 @@ class AloneStoreTests(unittest.TestCase):
             self.fail('The Codex-only proof cannot open another delivery writer.')
         self.assertIsNone(store.host._peer_progress_clock)
         self.assertEqual(tuple(store.host.steered_turns()), ())
-        self.assertIsNone(store.host.held_acceptance('fictional-request'))
-        self.assertFalse(store.host.release_eligible('fictional-request'))
+        self.assertFalse(hasattr(store.host, 'held_acceptance'))
+        self.assertFalse(hasattr(store.host, 'release_eligible'))
         with self.assertRaises(AttributeError):
             store.host.mods
         self.assertIsNone(store.host.attachments.mount())

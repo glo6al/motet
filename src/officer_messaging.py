@@ -384,13 +384,6 @@ class BridgeHost:
         return _SteeredTurns([{key: control.get(key) for key in ('action', 'agent', 'expected_turn_id')}
                               if isinstance(control, dict) else control for control in controls])
 
-    def held_acceptance(self, request_id):
-        return peer_admin.held_acceptance(self.__store, request_id)
-
-    def release_eligible(self, request_id):
-        return peer_admin.release_eligible(self.__store, request_id)
-
-
 class MessagingStore:
     @property
     def _release_scanned_at(self):

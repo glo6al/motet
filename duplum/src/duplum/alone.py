@@ -172,13 +172,6 @@ class _Host:
     def steered_turns(self):
         return ()
 
-    def held_acceptance(self, request_id):
-        return None
-
-    def release_eligible(self, request_id):
-        return False
-
-
 class AloneStore:
     def __init__(self, state_dir, sessions_dir):
         self.state_dir = _canonical(state_dir)

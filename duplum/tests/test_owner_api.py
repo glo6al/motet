@@ -33,11 +33,44 @@ class OwnerAPITests(unittest.TestCase):
         self.assertEqual(self.db.total_changes, before)
         self.assertFalse(self.db.in_transaction)
 
-    def test_record_reports_an_unavailable_storage_read_instead_of_absence(self):
+    def test_record_propagates_a_database_error_without_reinterpreting_it(self):
         self.store.reservation = SimpleNamespace(payload=lambda request_id: None)
-        with patch.object(self.store.reservation, 'payload', side_effect=sqlite3.OperationalError('fixture refusal')):
-            with self.assertRaises(owner_api.ReadUnavailable):
+        error = sqlite3.OperationalError('fixture refusal')
+        with patch.object(self.store.reservation, 'payload', side_effect=error):
+            with self.assertRaises(sqlite3.OperationalError) as refused:
                 owner_api.record(self.store, str(uuid.uuid4()))
+        self.assertIs(refused.exception, error)
+
+    def read_calls(self):
+        ident = str(uuid.uuid4())
+        self.store.reservation = SimpleNamespace(payload=lambda request_id: None)
+        mods = SimpleNamespace(setup_present=lambda: False)
+        return (
+            ('record', self.store.reservation, 'payload', lambda: owner_api.record(self.store, ident)),
+            ('peer_ids', peer_bridge, 'transport_metadata', lambda: owner_api.peer_ids(self.store, (ident,))),
+            ('launches', peer_bridge, 'transport_metadata', lambda: owner_api.launches(self.store, 'x:' + ident, 0)),
+            ('waiting_items', owner_api, '_waiting', lambda: owner_api.waiting_items(self.store, 0)),
+            ('claude_setup_present', mods, 'setup_present', lambda: owner_api.claude_setup_present(mods)),
+        )
+
+    def test_named_reads_preserve_every_non_missing_table_exception(self):
+        for error in (sqlite3.OperationalError('database is locked'), sqlite3.DatabaseError('fixture fault'),
+                      OSError('fixture fault'), ValueError('fixture fault'), TypeError('fixture fault'),
+                      KeyError('fixture fault')):
+            for name, target, attribute, call in self.read_calls():
+                with self.subTest(read=name, error=type(error).__name__), \
+                        patch.object(target, attribute, side_effect=error):
+                    with self.assertRaises(type(error)) as refused:
+                        call()
+                    self.assertIs(refused.exception, error)
+
+    def test_only_a_missing_table_becomes_read_unavailable(self):
+        for name, target, attribute, call in self.read_calls():
+            error = sqlite3.OperationalError('no such table: fictional_missing_table')
+            with self.subTest(read=name), patch.object(target, attribute, side_effect=error):
+                with self.assertRaises(owner_api.ReadUnavailable) as refused:
+                    call()
+                self.assertIs(refused.exception.__cause__, error)
 
     def test_empty_admission_reads_and_hold_policy_need_no_host_module(self):
         ident = str(uuid.uuid4())

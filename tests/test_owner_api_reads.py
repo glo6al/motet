@@ -81,9 +81,11 @@ class OwnerReadTests(unittest.TestCase):
         self.assertFalse(self.store.db.in_transaction)
         self.assertTrue(statements)
         self.assertTrue(all(query.lstrip().upper().startswith(('SELECT', 'WITH')) for query in statements))
-        with patch.object(type(self.store.reservation), 'payload', side_effect=sqlite3.OperationalError('Fictional read unavailable.')):
-            with self.assertRaises(peer_admin.ReadUnavailable):
+        unavailable = sqlite3.OperationalError('Fictional read unavailable.')
+        with patch.object(type(self.store.reservation), 'payload', side_effect=unavailable):
+            with self.assertRaises(sqlite3.OperationalError) as caught:
                 peer_admin.record(self.store, identity)
+        self.assertIs(caught.exception, unavailable)
 
     def test_unavailable_record_cannot_open_or_retire_an_otherwise_openable_request(self):
         with fixture(waiting_fixture.WaitingTests) as current:

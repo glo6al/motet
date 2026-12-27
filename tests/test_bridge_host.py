@@ -387,20 +387,22 @@ class BridgeHostTests(unittest.TestCase):
         self.assertEqual(len(reads), 3)
         self.assertTrue(all(held for _, held in reads))
 
-    def test_admin_callbacks_keep_the_original_store_lock_transaction_and_live_patch(self):
+    def test_bridge_admin_calls_keep_the_original_store_lock_transaction_and_live_patch(self):
         for name, expected in [('held_acceptance', 42), ('release_eligible', True)]:
             def callback(store, request_id):
-                self.assertIs(store, self.store)
+                self.assertIs(store, self.host)
+                self.assertIs(store.db, self.store.db)
                 self.assertEqual(request_id, 'fictional-id')
                 self.assertTrue(store.lock._is_owned())
                 self.assertTrue(store.db.in_transaction)
                 return expected
             with self.subTest(name=name), peer_bridge.transaction(self.store.db, self.store.lock):
+                self.assertFalse(hasattr(self.host, name))
                 with patch.object(peer_admin, name, side_effect=callback) as called:
-                    self.assertEqual(getattr(self.host, name)('fictional-id'), expected)
-                    called.assert_called_once_with(self.store, 'fictional-id')
+                    self.assertEqual(getattr(self.store.shared, '_' + name)('fictional-id'), expected)
+                    called.assert_called_once_with(self.host, 'fictional-id')
                 with patch.object(peer_admin, name, return_value='replacement'):
-                    self.assertEqual(getattr(self.host, name)('fictional-id'), 'replacement')
+                    self.assertEqual(getattr(self.store.shared, '_' + name)('fictional-id'), 'replacement')
 
     def test_capacity_calls_keep_the_same_short_circuit_order(self):
         calls = []
