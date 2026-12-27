@@ -21,7 +21,7 @@ TABLES = {'requests', 'peer_principals', 'peer_requests', 'peer_nonces', 'shared
           'shared_bridge_credentials', 'shared_bridge_requests', 'shared_bridge_nonces', 'peer_reply_admissions',
           'peer_execution', 'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads'}
 HOST = {'db', 'lock', 'state_dir', 'sessions_dir', 'stop', 'available', 'worker_failed', 'reservation',
-        '_peer_progress_clock', '_metadata', 'mods', 'antigravity', 'steered_turns', 'held_acceptance', 'release_eligible'}
+        '_peer_progress_clock', '_metadata', 'mods', 'requests', 'steered_turns', 'held_acceptance', 'release_eligible'}
 
 
 class AloneStoreTests(unittest.TestCase):
@@ -115,7 +115,14 @@ class AloneStoreTests(unittest.TestCase):
         self.assertIs(store.host.db, store.db)
         self.assertIs(store.host.lock, store.lock)
         self.assertIs(type(store.host.available), bool)
-        self.assertIsNone(store.host.antigravity)
+        with self.assertRaises(AttributeError):
+            store.host.antigravity
+        with self.assertRaises(alone.AloneError):
+            store.host.requests.rows()
+        with self.assertRaises(alone.AloneError):
+            store.host.requests.save({})
+        with self.assertRaises(alone.AloneError), store.host.requests.writer():
+            self.fail('The Codex-only proof cannot open another delivery writer.')
         self.assertIsNone(store.host._peer_progress_clock)
         self.assertEqual(tuple(store.host.steered_turns()), ())
         self.assertIsNone(store.host.held_acceptance('fictional-request'))

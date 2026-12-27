@@ -13,7 +13,7 @@ from route_inventory import source_path
 class BridgeHostContractTests(unittest.TestCase):
     def test_bridge_reads_only_declared_host_members(self):
         failures = []
-        for name in ('peer_bridge', 'peer_inbox'):
+        for name in ('peer_bridge', 'peer_inbox', 'antigravity_messages'):
             path = source_path(name, ROOT)
             failures.extend((name, line, reason) for line, reason in check_host_contract(
                 path.read_text(encoding='utf-8'), forbid_host_sql=True))

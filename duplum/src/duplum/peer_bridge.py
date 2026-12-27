@@ -804,10 +804,11 @@ def _adapter_result(result, revision, *, listing=False):
 
 
 class SharedBridge:
-    def __init__(self, store, directory=None, *, peers=None, codex=None):
+    def __init__(self, store, directory=None, *, peers=None, codex=None, antigravity=None):
         from duplum.peer_inbox import PeerInbox
         self.store, self.directory = store, directory
         self.codex = codex
+        self.antigravity = antigravity
         self.peers = peers  # Codex callers must supply the sibling bridge; list-only callers need not.
         self.inbox = PeerInbox(store)
         self.directory_factory = None
@@ -1139,7 +1140,9 @@ class SharedBridge:
         if target['provider'] == 'codex' and (self.store.worker_failed or not ready):
             raise PeerError(503, 'The selected chat transport is unavailable.')
         if target['provider'] == 'antigravity':
-            return self.store.antigravity.target(target)
+            if self.antigravity is None:
+                raise PeerError(503, 'The selected chat transport is unavailable.')
+            return self.antigravity.target(target)
         if target['provider'] == 'claude':
             from duplum import readiness
             if target.get('supported_transport') != 'claude_mod':

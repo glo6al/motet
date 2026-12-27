@@ -207,6 +207,9 @@ class HostContractTests(unittest.TestCase):
             'removed controls call': 'store.owner_controls()',
             'removed reserved call': 'store._attachment_reserved("fictional")',
             'removed payload call': 'store._peer_payload("fictional")',
+            'removed adapter member': 'store.antigravity.target({})',
+            'passive request errors': 'store.requests.errors',
+            'undeclared request operation': 'store.requests.remove("fictional")',
             'member': 'store.owner_key',
             'service': 'self.store.mods.maintain()',
             'write': 'store.available = True',
@@ -274,6 +277,10 @@ class Bridge:
             self.store.db.execute("SELECT data FROM transports")
             getattr(self.store.mods, "get")("entry")
             return self.store.mods.get("entry")
+    def request(self, row):
+        with self.store.requests.writer() as proof:
+            self.store.requests.rows()
+            self.store.requests.save(row, commit=False, ordinary_proof=proof)
 def read(store):
     db = store.db
     hasattr(store.mods, "get")

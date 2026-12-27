@@ -40,6 +40,9 @@ class BridgeHostTests(unittest.TestCase):
         self.assertIs(self.store.peers.store, self.host)
         self.assertIs(self.store.shared.store, self.host)
         self.assertIs(self.store.shared.peers, self.store.peers)
+        self.assertIs(self.store.shared.antigravity, self.store.antigravity)
+        self.assertIs(self.store.antigravity.shared, self.store.shared)
+        self.assertIs(self.store.antigravity.store, self.host)
         with self.assertRaises(AttributeError):
             self.host.peers
         self.assertIs(self.store.shared.inbox.store, self.host)
@@ -93,7 +96,7 @@ class BridgeHostTests(unittest.TestCase):
     def test_optional_absence_and_late_services_stay_live(self):
         raw = SimpleNamespace()
         host = messaging.BridgeHost(raw)
-        for name in ('_peer_progress_clock', 'state_dir', 'antigravity'):
+        for name in ('_peer_progress_clock', 'state_dir', 'requests'):
             with self.subTest(name=name):
                 self.assertFalse(hasattr(host, name))
                 self.assertIsNone(getattr(host, name, None))
@@ -107,6 +110,9 @@ class BridgeHostTests(unittest.TestCase):
         self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 15)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
+        self.assertNotIn('antigravity', HOST_MEMBERS)
+        self.assertNotIn('antigravity', SERVICE_MEMBERS)
+        self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'writer'})
         self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
         self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
         for name in ('_attachment_reserved', '_peer_payload', 'codex_available', 'codex_app_running'):

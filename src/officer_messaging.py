@@ -4,7 +4,7 @@ Queue acceptance is not delivery. Only the exact outgoing user envelope followed
 by a matching completed turn can produce an answer. Uncertain sends are never retried.
 """
 import _duplum_path
-from duplum.host import HOST_MEMBERS
+from duplum.host import HOST_MEMBERS, RequestStorageError
 from duplum import owner_admission, codex_delivery
 from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL, CODEX_REPLY_EXPIRED,
                                    CODEX_PREVIOUS_SOURCE_UNAVAILABLE, CODEX_NEEDS_MAC)
@@ -317,6 +317,44 @@ class _Reservation:
                 raise
 
 
+class _Requests:
+    """Keep adapter request access inside the owner's existing guarded storage."""
+    __slots__ = ('__store',)
+
+    def __init__(self, store):
+        self.__store = store
+
+    def rows(self):
+        try:
+            return self.__store._rows()
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None
+
+    def save(self, row, commit=True, ordinary_proof=None):
+        try:
+            return self.__store._save(row, commit=commit, ordinary_proof=ordinary_proof)
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None
+
+    @contextmanager
+    def writer(self):
+        store = self.__store
+        try:
+            with store.lock:
+                runtime = store._native_owner_runtime
+                if runtime is not None:
+                    with runtime.ledger.ordinary_writer() as proof:
+                        yield proof
+                else:
+                    with peer_bridge.transaction(store.db):
+                        guard = store._attachment_guard
+                        if guard is not None:
+                            guard.require_schema(); guard.require_neutral()
+                        yield None
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None
+
+
 class BridgeHost:
     """Read the agreed host members live; a dependency boundary, not isolation."""
     __slots__ = ('__store',)
@@ -372,6 +410,22 @@ class MessagingStore:
     @property
     def reservation(self):
         return _Reservation(self)
+
+    @property
+    def requests(self):
+        return _Requests(self)
+
+    @property
+    def antigravity(self):
+        return self._antigravity
+
+    @antigravity.setter
+    def antigravity(self, value):
+        shared = getattr(self, 'shared', None)
+        if shared is not None:
+            value.shared = shared
+            shared.antigravity = value
+        self._antigravity = value
 
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
@@ -462,9 +516,12 @@ class MessagingStore:
             self._reconcile_fulfillments()
             self.db.commit()
             self.peers = peer_bridge.PeerBridge(self.bridge_host, codex=self.codex)
-            self.shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers, codex=self.codex)
             import antigravity_messages
-            self.antigravity = antigravity_messages.Messages(self, os.path.dirname(self.state_dir))
+            adapter = antigravity_messages.Messages(self.bridge_host, os.path.dirname(self.state_dir))
+            shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers, codex=self.codex,
+                                              antigravity=adapter)
+            adapter.shared = shared
+            self.shared, self.antigravity = shared, adapter
             import peer_reply_delivery
             self.reply_delivery = peer_reply_delivery.ReplyDelivery(self.bridge_host)
         except BaseException:
@@ -1881,7 +1938,7 @@ class MessagingStore:
     def tick(self):
         try:
             self.antigravity.tick()
-        except (sqlite3.OperationalError, OwnerGuardError):
+        except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
             return  # A competing ordinary writer never kills delivery.
         # A competing owner CLI transaction is transient; never kill the owner worker.
         with self.lock:

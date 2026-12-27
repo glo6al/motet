@@ -12,7 +12,6 @@ import time
 import antigravity
 import peer_bridge
 import private_storage
-from attachments_owner_guards import OwnerGuardError
 
 TRANSPORT = 'antigravity_messages'
 OFF = 'Messaging is off in Antigravity'
@@ -31,24 +30,15 @@ def schema(store):
 
 @contextmanager
 def writer(store):
-    with store.lock:
-        runtime = store._native_owner_runtime
-        if runtime is not None:
-            with runtime.ledger.ordinary_writer() as proof:
-                schema(store)
-                yield proof
-        else:
-            with peer_bridge.transaction(store.db):
-                guard = store._attachment_guard
-                if guard is not None:
-                    guard.require_schema(); guard.require_neutral()
-                schema(store)
-                yield None
+    with store.requests.writer() as proof:
+        schema(store)
+        yield proof
 
 
 class Messages:
     def __init__(self, store, home):
         self.store, self.home = store, os.path.realpath(home)
+        self.shared = None
         self.seen, self.key, self.owner_pins = 0, None, {}
         self._configured_key = None
         with writer(store) as proof:
@@ -112,7 +102,7 @@ class Messages:
                     device=meta['device'], inode=meta['inode'], ag_identity=target['identity'])
 
     def _rows(self):
-        return [r for r in self.store._rows() if r.get('transport') == TRANSPORT]
+        return [r for r in self.store.requests.rows() if r.get('transport') == TRANSPORT]
 
     @staticmethod
     def _stamp(info):
@@ -121,8 +111,8 @@ class Messages:
     def _quiet(self, row):
         revision = row.get('identity_revision') or row.get('directory_revision')
         if row.get('origin') == 'peer':
-            self.store.shared.ensure_directory()
-            directory = self.store.shared.directory
+            self.shared.ensure_directory()
+            directory = self.shared.directory
             if directory is None:
                 return None
             target = directory.resolve(row['agent'], revision)
@@ -173,7 +163,7 @@ class Messages:
                         continue
                     if time.time() >= row['created'] + 900:
                         row.update(state='failed', error='The message expired before delivery.', execution_outcome='dropped')
-                        self.store._save(row, commit=False, ordinary_proof=proof); continue
+                        self.store.requests.save(row, commit=False, ordinary_proof=proof); continue
                     if row.get('origin') == 'peer':
                         ledger = self.store.db.execute('SELECT credential_id,launched FROM shared_bridge_requests '
                             'WHERE transport_id=?', (row['request_id'],)).fetchone()
@@ -192,8 +182,8 @@ class Messages:
                                 and not older.get('tracking_stopped') and not older.get('settled')):
                             older.update(tracking_stopped=True,
                                          error='A newer message was delivered; any later answer stays in the chat.')
-                            self.store._save(older, commit=False, ordinary_proof=proof)
-                    self.store._save(row, commit=False, ordinary_proof=proof)
+                            self.store.requests.save(older, commit=False, ordinary_proof=proof)
+                    self.store.requests.save(row, commit=False, ordinary_proof=proof)
                 return dict(request_id=row['request_id'], chat_id=row['agent'][2:], envelope=row['envelope'], token=token)
             except (DirectoryError, peer_bridge.PeerError, OSError, ValueError):
                 continue
@@ -222,7 +212,7 @@ class Messages:
                                error='Antigravity could not start the delivery; nothing was sent.')
                 elif result == 'unknown':
                     row.update(state='unknown', error='Delivery could not be confirmed. Motet will not resend.')
-                self.store._save(row, commit=False, ordinary_proof=proof)
+                self.store.requests.save(row, commit=False, ordinary_proof=proof)
 
     @staticmethod
     def _withhold(row, reason):
@@ -312,7 +302,7 @@ class Messages:
                     current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                     if current == row and not current.get('launched'):
                         row.update(state='failed', error='The message expired before delivery.', execution_outcome='dropped')
-                        self.store._save(row)
+                        self.store.requests.save(row)
                 continue
             if not row.get('launched') or row.get('settled') or row.get('tracking_stopped'):
                 continue
@@ -327,7 +317,7 @@ class Messages:
             with self.store.lock:
                 current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                 if current == original:
-                    self.store._save(row)
+                    self.store.requests.save(row)
 
 
 def handle_http(handler, service):
@@ -356,5 +346,5 @@ def handle_http(handler, service):
         return handler.send(200, json.dumps(result).encode(), 'application/json')
     except peer_bridge.PeerError as error:
         return handler.send(error.status, json.dumps({'error': str(error)}).encode(), 'application/json')
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OwnerGuardError):
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return handler.send(503, b'{"error":"Antigravity messaging unavailable."}', 'application/json')

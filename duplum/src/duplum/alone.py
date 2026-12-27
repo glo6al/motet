@@ -152,6 +152,19 @@ class _Mods:
         return 'unverified'
 
 
+class _Requests:
+    def rows(self):
+        raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
+
+    def save(self, row, commit=True, ordinary_proof=None):
+        raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
+
+    @contextmanager
+    def writer(self):
+        raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
+        yield
+
+
 class _Host:
     __slots__ = ('__store',)
 
@@ -184,7 +197,7 @@ class AloneStore:
         self.available, self.worker_failed = False, False
         self._driver_started = False
         self._peer_progress_clock = None
-        self.mods, self.antigravity = _Mods(), None
+        self.mods, self.requests = _Mods(), _Requests()
         self.reservation = _Reservation(self)
         self.host = _Host(self)
         self.codex = codex_delivery.CodexDelivery(self.host)

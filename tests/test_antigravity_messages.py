@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fictional native records and scoped helper claims; no provider programs."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import http.client
 import json
@@ -24,6 +24,7 @@ import peer_admin
 import server
 from loopback_http_fixture import LoopbackHTTPServer
 import test_antigravity_directory as fixtures
+from duplum.host import RequestStorageError
 
 
 class AntigravityMessagesTests(unittest.TestCase):
@@ -750,6 +751,132 @@ class AntigravityMessagesTests(unittest.TestCase):
                     self.fail('A non-neutral attachment guard must refuse before any claim write')
         guard.require_schema.assert_called_once_with()
         guard.require_neutral.assert_called_once_with()
+
+    def test_production_and_replaced_adapters_are_explicitly_bound_to_the_shared_bridge(self):
+        made = officer_messaging.MessagingStore(str(self.f.home / 'another-state'), str(self.f.home / 'sessions'))
+        self.addCleanup(made.close)
+        self.assertIs(made.antigravity.store, made.bridge_host)
+        self.assertIs(made.shared.antigravity, made.antigravity)
+        self.assertIs(made.antigravity.shared, made.shared)
+        self.assertIs(self.store.shared.antigravity, self.service)
+        self.assertIs(self.service.shared, self.store.shared)
+        self.assertFalse(hasattr(made.bridge_host.requests, 'errors'))
+        with self.assertRaises(AttributeError):
+            getattr(made.bridge_host, 'antigravity')
+
+    def test_request_rows_replacement_controls_the_real_helper_claim(self):
+        request_id = self.queue()
+        with patch.object(type(self.store.requests), 'rows', return_value=[]) as rows:
+            self.assertIsNone(self.service.poll())
+            self.assertTrue(rows.called)
+        self.assertEqual((self.row(request_id)['state'], self.row(request_id)['launched']), ('sending', False))
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 0)
+        self.assertEqual(self.claim(request_id)['request_id'], request_id)
+
+    def test_row_storage_guard_refusal_is_translated_and_retried_without_stopping_the_worker(self):
+        request_id = self.queue()
+        before = self.row(request_id)
+        with patch.object(self.store, '_rows', side_effect=officer_messaging.OwnerGuardError('Fictional row protection.')):
+            with self.assertRaises(RequestStorageError):
+                self.service.tick()
+            self.store.tick()
+            self.assertFalse(self.store.worker_failed)
+            with self.http_fixture() as (port, _):
+                self.assertEqual(self.http(port, '/antigravity-messages/poll',
+                    headers=(('Authorization', 'Bearer ' + 'a' * 64),)),
+                    (503, {'error': 'Antigravity messaging unavailable.'}))
+        self.assertEqual(self.row(request_id), before)
+        claim = self.claim(request_id)
+        self.bound(claim); self.answer(request_id)
+        self.store.tick()
+        self.assertFalse(self.store.worker_failed)
+        self.assertEqual(self.row(request_id)['state'], 'answered')
+
+    def test_save_storage_guard_refusal_rolls_back_the_claim_and_the_same_request_retries(self):
+        request_id = self.queue()
+        before = self.row(request_id)
+        with patch.object(self.store, '_save', side_effect=officer_messaging.OwnerGuardError('Fictional save protection.')):
+            with self.assertRaises(RequestStorageError):
+                self.store.requests.save(before, commit=False, ordinary_proof=None)
+            with self.http_fixture() as (port, _):
+                self.assertEqual(self.http(port, '/antigravity-messages/poll',
+                    headers=(('Authorization', 'Bearer ' + 'a' * 64),)), (200, {'claim': None}))
+        self.assertEqual(self.row(request_id), before)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 0)
+        self.assertEqual(self.claim(request_id)['request_id'], request_id)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 1)
+
+    def test_writer_storage_guard_refusal_preserves_the_claim_and_owner_setup_outcomes(self):
+        request_id = self.queue()
+        before = self.row(request_id)
+        peer_bridge.initialize_service(self.store.db, {'providers': ['codex'], 'history_days': 'all'})
+        runtime = SimpleNamespace(ledger=SimpleNamespace(ordinary_writer=Mock(
+            side_effect=officer_messaging.OwnerGuardError('Fictional writer protection.'))))
+        with patch.object(self.store, '_native_owner_runtime', runtime):
+            with self.assertRaises(RequestStorageError):
+                with self.store.requests.writer():
+                    self.fail('A refused writer cannot yield a proof.')
+            with self.http_fixture() as (port, _):
+                self.assertEqual(self.http(port, '/antigravity-messages/poll',
+                    headers=(('Authorization', 'Bearer ' + 'a' * 64),)), (200, {'claim': None}))
+                self.assertEqual(self.http(port, '/antigravity-messages/setup',
+                    headers=(('X-Live-Room-Key', 'fictional-owner-key'),)),
+                    (503, 'Antigravity messaging setup unavailable.'))
+        self.assertEqual(self.row(request_id), before)
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 0)
+        self.assertEqual(self.claim(request_id)['request_id'], request_id)
+
+    def test_claim_keeps_the_writer_proof_schema_check_and_save_in_one_transaction(self):
+        request_id = self.queue()
+        order, records = [], []
+        proof = SimpleNamespace(eligible=True, record=lambda cursor: records.append(cursor.rowcount))
+
+        @contextmanager
+        def ordinary_writer():
+            self.assertTrue(self.store.lock._is_owned())
+            with peer_bridge.transaction(self.store.db):
+                order.append('begin')
+                yield proof
+                order.append('commit')
+
+        runtime = SimpleNamespace(ledger=SimpleNamespace(ordinary_writer=ordinary_writer))
+        request_type = type(self.store.requests)
+        save = request_type.save
+        schema = antigravity_messages.schema
+
+        def checked_schema(store):
+            self.assertTrue(self.store.lock._is_owned())
+            self.assertTrue(self.store.db.in_transaction)
+            order.append('schema')
+            return schema(store)
+
+        def checked_save(requests, row, commit=True, ordinary_proof=None):
+            self.assertFalse(commit)
+            self.assertIs(ordinary_proof, proof)
+            self.assertTrue(self.store.lock._is_owned())
+            self.assertTrue(self.store.db.in_transaction)
+            result = save(requests, row, commit=commit, ordinary_proof=ordinary_proof)
+            with closing(sqlite3.connect(str(Path(self.store.state_dir) / 'officer-messages.sqlite3'))) as observer:
+                previous = json.loads(observer.execute('SELECT data FROM requests WHERE id=?', (request_id,)).fetchone()[0])
+                self.assertFalse(previous['launched'])
+                self.assertEqual(observer.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 0)
+            order.append('save')
+            return result
+
+        with patch.object(self.store, '_native_owner_runtime', runtime), \
+                patch.object(antigravity_messages, 'schema', side_effect=checked_schema), \
+                patch.object(request_type, 'save', checked_save):
+            claim = self.service.poll()
+        self.assertEqual(claim['request_id'], request_id)
+        self.assertEqual(order, ['begin', 'schema', 'save', 'commit'])
+        self.assertEqual(records, [1])
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertTrue(self.row(request_id)['launched'])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 1)
+        with closing(sqlite3.connect(str(Path(self.store.state_dir) / 'officer-messages.sqlite3'))) as observer:
+            saved = json.loads(observer.execute('SELECT data FROM requests WHERE id=?', (request_id,)).fetchone()[0])
+            self.assertTrue(saved['launched'])
+            self.assertEqual(observer.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone()[0], 1)
 
     def owner_without_directory(self):
         self.store.shared.directory = None
