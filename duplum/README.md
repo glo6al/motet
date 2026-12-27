@@ -20,6 +20,7 @@ It is its own project, living in this repository beside [Motet](../README.md), n
 - **Only the Python standard library.** Python 3.9 or later.
 - **Its own modules.** It imports nothing from Motet. The tests run with only Duplum's source and tests on the import path, without Motet's source.
 - **Antigravity message delivery and helper installation.** Existing installed helper paths stay unchanged.
+- **Claude message delivery.** Existing plugin hooks and installed paths stay unchanged.
 - **Its own licence and notice.** Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Not yet
@@ -49,7 +50,7 @@ Run its isolated tests from the repository root using the command in the CI work
 <details>
 <summary>What Duplum contains</summary>
 
-Duplum contains request lifecycle rules, transcript primitives, continuation utilities, private-file handling, progress metadata, provider and bounded chat discovery, readiness wording, shared channel checks, Claude reply receipt validation, offline recovery, Codex delivery and reply capture, and retired reply-notice compatibility. It also contains the bridge's request record and reply handling (`peer_bridge.py`), the shared Antigravity inbox (`peer_inbox.py`), admission of ordinary owner messages (`owner_admission.py`) and the contract with the host app (`host.py`). The Python package uses only the standard library and supports Python 3.9 or later. The MCP connector, its fixtures and Node tests live in `connector/`, with its own pinned SDK dependency.
+Duplum contains request lifecycle rules, transcript primitives, continuation utilities, private-file handling, progress metadata, provider and bounded chat discovery, readiness wording, shared channel checks, Claude reply receipt validation, offline recovery, Codex and Claude delivery and reply capture, and retired reply-notice compatibility. It also contains the bridge's request record and reply handling (`peer_bridge.py`), the shared Antigravity inbox (`peer_inbox.py`), admission of ordinary owner messages (`owner_admission.py`) and the contract with the host app (`host.py`). The Python package uses only the standard library and supports Python 3.9 or later. The MCP connector, its fixtures and Node tests live in `connector/`, with its own pinned SDK dependency.
 
 </details>
 

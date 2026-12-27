@@ -15,7 +15,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 CANONICAL = {'antigravity_messages': 'duplum.antigravity_delivery',
-             'antigravity_messages_install': 'duplum.antigravity_messages_install'}
+             'antigravity_messages_install': 'duplum.antigravity_messages_install',
+             'claude_mod': 'duplum.claude_delivery'}
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -40,7 +41,7 @@ class CompatibilityTests(unittest.TestCase):
     def test_old_paths_share_the_canonical_module_and_patch_targets(self):
         for name in ('peer_lifecycle', 'codex_transcript', 'continued_chats',
                      'continuation_storage', 'private_storage', 'peer_progress', 'antigravity', 'chat_directory', 'peer_bridge', 'peer_inbox', 'peer_recovery', 'peer_reply_delivery',
-                     'antigravity_messages', 'antigravity_messages_install'):
+                     'antigravity_messages', 'antigravity_messages_install', 'claude_mod'):
             with self.subTest(module=name):
                 old = importlib.import_module(name)
                 package = importlib.import_module(CANONICAL.get(name, 'duplum.' + name))
@@ -48,13 +49,17 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertIs(importlib.import_module(name), package)
                 if name == 'antigravity_messages_install':
                     self.assertIs(old.InstallError, package.InstallError)
+                if name == 'claude_mod':
+                    from duplum import claude_receipts
+                    for error in ('ModError', 'ReceiptError', 'EmptyReplyError'):
+                        self.assertIs(getattr(old, error), getattr(claude_receipts, error))
                 with patch.object(old, '_compat_probe', 'fictional', create=True):
                     self.assertEqual(package._compat_probe, 'fictional')
                 self.assertFalse(hasattr(package, '_compat_probe'))
 
     def test_moved_functions_read_globals_from_the_canonical_module(self):
         for name in ('peer_bridge', 'peer_inbox', 'peer_recovery', 'peer_reply_delivery',
-                     'antigravity_messages', 'antigravity_messages_install'):
+                     'antigravity_messages', 'antigravity_messages_install', 'claude_mod'):
             old = importlib.import_module(name)
             canonical = importlib.import_module(CANONICAL.get(name, 'duplum.' + name))
             self.assertIs(old, canonical)
@@ -375,7 +380,8 @@ class CompatibilityTests(unittest.TestCase):
                                 ('chat_directory', 'ChatDirectory'),
                                 ('peer_bridge', 'PeerBridge'), ('peer_inbox', 'PeerInbox'),
                                 ('peer_recovery', 'recover'), ('peer_reply_delivery', 'ReplyDelivery'),
-                                ('antigravity_messages', 'writer'), ('antigravity_messages_install', 'InstallError')]:
+                                ('antigravity_messages', 'writer'), ('antigravity_messages_install', 'InstallError'),
+                                ('claude_mod', 'ClaudeMod')]:
             with self.subTest(module=name):
                 result = subprocess.run([sys.executable, '-I', str(probe), str(root / 'src'), name, attribute,
                                          CANONICAL.get(name, 'duplum.' + name)],

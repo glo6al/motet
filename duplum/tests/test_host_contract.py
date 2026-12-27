@@ -14,6 +14,29 @@ _HOST_TABLE = re.compile(
     r'(?:\b(?:from|join|on|update(?:\s+or\s+\w+)?|into|table(?:\s+if\s+(?:not\s+)?exists)?)\s+'
     r'|[.,(]\s*)["`\[]?' + _HOST_NAME + r'\b', re.I)
 _HOST_TABLE_NAME = re.compile(r'\s*' + _HOST_NAME + r'\s*', re.I)
+_CLAUDE_TABLES = frozenset({'claude_mod_pairs', 'claude_mod_enrollments', 'claude_mod_decisions',
+                          'claude_mod_decision_counter', 'claude_mod_reservations',
+                          'claude_mod_setup_codes', 'claude_mod_grants'})
+_CLAUDE_TABLE = re.compile(r'\b(?:' + '|'.join(sorted(_CLAUDE_TABLES)) + r')\b', re.I)
+
+
+def _claude_owned_sql(tree, parents):
+    """Permit the adapter class's exact tables, never a module-wide SQL exception."""
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'ClaudeMod']
+    if len(owners) != 1:
+        return set()
+    permitted = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        owner = parents.get(node)
+        while owner is not None and not isinstance(owner, ast.ClassDef):
+            owner = parents.get(owner)
+        if owner is owners[0] and _CLAUDE_TABLE.search(node.value):
+            remaining = _CLAUDE_TABLE.sub('delivery_table', node.value)
+            if not (_HOST_TABLE.search(remaining) or _HOST_TABLE_NAME.fullmatch(remaining)):
+                permitted.add(id(node))
+    return permitted
 
 # Transitional offline-recovery dependency, on recovery's own locked or read-only connection.
 _RECOVERY_SQL = 'SELECT agent,project,token_hash,grant_id FROM claude_mod_enrollments WHERE id=?'
@@ -63,6 +86,8 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
     if forbid_host_sql and module_path == 'peer_recovery.py':
         permitted_sql, pin_failures = _recovery_enrollment_pin(tree, parents)
         failures.extend(pin_failures)
+    if forbid_host_sql and module_path == 'claude_delivery.py':
+        permitted_sql.update(_claude_owned_sql(tree, parents))
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)
     constructor_references = set()
     for node in ast.walk(tree):
@@ -163,6 +188,43 @@ class HostContractTests(unittest.TestCase):
                             for line, reason in check_host_contract(path.read_text(encoding='utf-8'),
                                 module_path=path.relative_to(PACKAGE).as_posix()))
         self.assertEqual(failures, [])
+
+    def test_claude_table_ownership_accepts_exact_tables_in_the_adapter_class(self):
+        for table in sorted(_CLAUDE_TABLES):
+            statements = (f'SELECT id FROM main.{table}', f'PRAGMA table_info({table})', table)
+            for statement in statements:
+                source = 'class ClaudeMod:\n    def read(self):\n        self.db.execute(' + repr(statement) + ')\n'
+                with self.subTest(table=table, statement=statement):
+                    self.assertEqual(check_host_contract(source, module_path='claude_delivery.py'), [])
+
+    def test_claude_table_ownership_rejects_other_modules_and_classes(self):
+        query = "self.db.execute('SELECT id FROM claude_mod_enrollments')"
+        source = 'class ClaudeMod:\n    def read(self):\n        ' + query + '\n'
+        for module in (None, 'other.py', 'nested/claude_delivery.py'):
+            with self.subTest(module=module):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(source, module_path=module)])
+        invalid = (
+            source.replace('class ClaudeMod:', 'class Other:'),
+            query + '\n' + source.replace(query, 'pass'),
+            source + '\nclass ClaudeMod:\n    pass\n',
+            'class ClaudeMod:\n    class Other:\n        def read(self):\n            ' + query + '\n',
+            'class ClaudeMod:\n    class ClaudeMod:\n        def read(self):\n            ' + query + '\n',
+        )
+        for changed in invalid:
+            with self.subTest(source=changed):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(changed, module_path='claude_delivery.py')])
+
+    def test_claude_table_ownership_preserves_other_host_sql_refusals(self):
+        for query in ('SELECT id FROM claude_mod_unknown',
+                      'SELECT id FROM claude_mod_enrollments_extra',
+                      'SELECT c.id FROM claude_mod_enrollments c JOIN controls ON c.id=controls.id',
+                      'SELECT data FROM controls', 'owner_attachment_links'):
+            source = 'class ClaudeMod:\n    def read(self):\n        self.db.execute(' + repr(query) + ')\n'
+            with self.subTest(query=query):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(source, module_path='claude_delivery.py')])
 
     def test_recovery_exemption_is_only_for_the_named_module(self):
         source = (PACKAGE / 'peer_recovery.py').read_text(encoding='utf-8')

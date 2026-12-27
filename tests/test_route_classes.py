@@ -114,6 +114,25 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(inventory.source_inventory({'server':changed}),inventory.source_inventory())
         self.assertIn('/fictional-new-route',inventory.source_inventory({'server':changed})['server']['route_strings'])
 
+    def test_source_resolver_follows_the_renamed_plugin_implementation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'src' / 'claude_mod.py'
+            implementation = root / 'duplum' / 'src' / 'duplum' / 'claude_delivery.py'
+            legacy.parent.mkdir()
+            implementation.parent.mkdir(parents=True)
+            legacy.write_text("raise RuntimeError('never import legacy')\ndef handle_http(): return '/legacy'\n", encoding='utf-8')
+            implementation.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/actual'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('claude_mod', root), implementation)
+            with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('claude_mod',)):
+                result = inventory.source_inventory()
+            self.assertEqual(result['claude_mod']['route_strings'], ['/actual'])
+            implementation.unlink()
+            self.assertEqual(inventory.source_path('claude_mod', root), legacy)
+            legacy.unlink()
+            with self.assertRaises(FileNotFoundError):
+                inventory.source_path('claude_mod', root).read_text(encoding='utf-8')
+
     def test_fingerprints_ignore_interpreter_ast_metadata_fields(self):
         expected = inventory.source_inventory()
         fields = ast.iter_fields

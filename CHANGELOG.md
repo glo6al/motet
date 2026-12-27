@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Claude message delivery now lives in Duplum. Existing plugin hooks and installed connections keep working without setup changes.
+
 - Antigravity message delivery and helper installation now live in Duplum. Existing messages and installed connections keep working without setup changes.
 
 - Duplum has a bounded test-window start for one explicitly selected Codex chat, with its own private records and loopback connection. Daily messaging still uses the host app; installed connections are unchanged.

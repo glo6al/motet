@@ -29,7 +29,8 @@ def source_path(module, root=None):
     compatibility aliases. Missing implementations fail on read, as before.
     """
     root = ROOT if root is None else Path(root)
-    canonical = {'antigravity_messages': 'antigravity_delivery'}.get(module, module)
+    canonical = {'antigravity_messages': 'antigravity_delivery',
+                 'claude_mod': 'claude_delivery'}.get(module, module)
     extracted = root / 'duplum' / 'src' / 'duplum' / (canonical + '.py')
     return extracted if extracted.is_file() else root / 'src' / (module + '.py')
 
