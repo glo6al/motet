@@ -19,6 +19,7 @@ It is its own project, living in this repository beside [Motet](../README.md), n
 - **Its own source and tests,** in [`src/`](src/) and [`tests/`](tests/).
 - **Only the Python standard library.** Python 3.9 or later.
 - **Its own modules.** It imports nothing from Motet. The tests run with only Duplum's source and tests on the import path, without Motet's source.
+- **Antigravity message delivery and helper installation.** Existing installed helper paths stay unchanged.
 - **Its own licence and notice.** Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Not yet

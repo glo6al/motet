@@ -85,6 +85,24 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 inventory.source_path('peer_bridge', root).read_text(encoding='utf-8')
 
+    def test_source_resolver_follows_the_renamed_delivery_implementation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            legacy = root / 'src' / 'antigravity_messages.py'
+            implementation = root / 'duplum' / 'src' / 'duplum' / 'antigravity_delivery.py'
+            legacy.parent.mkdir()
+            implementation.parent.mkdir(parents=True)
+            legacy.write_text('# Compatibility alias: no routes here.\n', encoding='utf-8')
+            implementation.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/actual'\n", encoding='utf-8')
+            self.assertEqual(inventory.source_path('antigravity_messages', root), implementation)
+            with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('antigravity_messages',)):
+                result = inventory.source_inventory()
+            self.assertEqual(result['antigravity_messages']['route_strings'], ['/actual'])
+            implementation.unlink()
+            legacy.unlink()
+            with self.assertRaises(FileNotFoundError):
+                inventory.source_path('antigravity_messages', root).read_text(encoding='utf-8')
+
     def test_new_dispatch_shapes_fail_the_reviewed_inventory(self):
         source=inventory.source_path('server').read_text(encoding='utf-8')
         changed=source.replace('    def do_GET(self):',
