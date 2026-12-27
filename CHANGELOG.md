@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Startup logs now report stored messages that cannot yet be classified for the future bridge storage move. Message delivery is unchanged.
+
 - Duplum has checked storage gates and a read-only storage status command. Daily messaging keeps its existing records and startup path.
 
 - Claude message delivery now lives in Duplum. Existing plugin hooks and installed connections keep working without setup changes.

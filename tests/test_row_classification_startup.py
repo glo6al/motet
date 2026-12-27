@@ -1,0 +1,127 @@
+"""The startup diagnostic reads fixture records and never gates delivery."""
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+import officer_messaging as messaging
+
+
+class Worker:
+    def __init__(self):
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def join(self, *args):
+        pass
+
+    def is_alive(self):
+        return False
+
+
+class ClassificationStartupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.sessions = self.root / 'sessions'
+        self.sessions.mkdir(mode=0o700)
+        self.state = self.root / 'state'
+        self.store = messaging.MessagingStore(str(self.state), str(self.sessions))
+        self.addCleanup(self.store.close)
+
+    def receipt(self):
+        return self.store.submit('x:' + str(uuid.uuid4()), 'A fictional unsent note.', str(uuid.uuid4()), {},
+                                 failure={'reason': 'A fictional connection refusal.'})
+
+    def insert(self, raw):
+        ident = str(uuid.uuid4())
+        with self.store.db:
+            self.store.db.execute('INSERT INTO requests VALUES (?,?)', (ident, raw))
+
+    def files(self):
+        return {str(path.relative_to(self.state)): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in self.state.rglob('*') if path.is_file()}
+
+    def start(self):
+        worker, output = Worker(), io.StringIO()
+        with patch.object(self.store, 'probe', return_value=(True, '')), \
+                patch.object(messaging.threading, 'Thread', return_value=worker), redirect_stdout(output):
+            self.store.start()
+        self.assertTrue(self.store.available)
+        self.assertTrue(worker.started)
+        return output.getvalue()
+
+    def test_start_logs_exact_refusal_count_without_writing_records_or_leaking_content(self):
+        self.receipt()
+        self.insert('unreadable fictional text')
+        self.insert(json.dumps({'unknown_fixture_field': 'Private fictional contents'}))
+        self.insert('{"attachment_owner_version":1}')
+        with self.store.db:
+            self.store.db.execute('INSERT INTO requests VALUES (?,CAST(? AS TEXT))',
+                                  (str(uuid.uuid4()), b'\xff'))
+        before, statements = self.files(), []
+        self.store.db.set_trace_callback(statements.append)
+        output = self.start()
+        self.store.db.set_trace_callback(None)
+        self.assertEqual(output, 'Row classification: 3 refused.\n')
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertTrue(statements)
+        self.assertTrue(all(sql.lstrip().upper().startswith('SELECT') for sql in statements), statements)
+
+    def test_count_failure_never_changes_availability_or_worker_start(self):
+        before = self.files()
+        for error in (RuntimeError('Fictional private detail'), sqlite3.OperationalError('Fictional SQL error')):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(self.store, '_row_classification_count', side_effect=error):
+                self.assertEqual(self.start(), 'Row classification: count could not be made.\n')
+        self.assertEqual(self.files(), before)
+
+    def test_missing_classifier_does_not_switch_messaging_off(self):
+        import builtins
+        original = builtins.__import__
+        def unavailable(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == 'duplum' and 'row_classifier' in fromlist:
+                raise ImportError('Fictional missing diagnostic module')
+            return original(name, globals, locals, fromlist, level)
+        with patch.object(builtins, '__import__', side_effect=unavailable):
+            self.assertEqual(self.start(), 'Row classification: count could not be made.\n')
+
+    def test_row_cap_stops_without_reading_an_extra_request_or_reporting_a_partial_number(self):
+        for _ in range(4):
+            self.receipt()
+        from duplum import row_classifier
+        before = self.files()
+        with patch.object(messaging, 'CLASSIFICATION_ROW_LIMIT', 3), \
+                patch.object(row_classifier, 'classify_row', wraps=row_classifier.classify_row) as classify:
+            self.assertEqual(self.start(), 'Row classification: count incomplete.\n')
+        self.assertEqual(classify.call_count, 3)
+        self.assertEqual(self.files(), before)
+
+    def test_open_transaction_is_not_committed_or_rolled_back_by_the_count(self):
+        self.store.db.execute('BEGIN')
+        try:
+            self.assertEqual(self.start(), 'Row classification: count could not be made.\n')
+            self.assertTrue(self.store.db.in_transaction)
+        finally:
+            self.store.db.rollback()
+
+    def test_logging_failure_does_not_prevent_worker_start(self):
+        with patch('builtins.print', side_effect=BrokenPipeError('Fictional closed log')):
+            self.start()
+
+
+if __name__ == '__main__':
+    unittest.main()

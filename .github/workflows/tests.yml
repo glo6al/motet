@@ -41,6 +41,9 @@ jobs:
           python tests/test_bridge_host.py
           python tests/test_bridge_host_contract.py
           python tests/test_route_classes.py
+      - run: python tests/test_row_classification_startup.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
       # Run every applicable check after a failure; failed checks keep the job red.
       - name: Report stock core test runtime
         if: ${{ !cancelled() }}
@@ -645,6 +648,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       - run: python tests/test_duplum_storage.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+      - run: python tests/test_duplum_row_shapes.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
       # Workspace copies and resource locks on their Windows branch: simulated on macOS and Linux, for real on Windows

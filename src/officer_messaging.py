@@ -29,7 +29,7 @@ import time
 import uuid
 from attachments_owner_guards import (OwnerAttachmentGuard, OwnerCapacityUnavailable, OwnerGuardError,
                                       alias_state, bind_uninstalled_payload_state, check_uninstalled_peer_orphans)
-from attachments_owner_marker import CLEAR, UNCERTAIN
+from attachments_owner_marker import CLEAR, UNCERTAIN, sqlite_payload_state
 import claude_channel
 import claude_mod
 from claude_delivery_host import OwnerPin, Attachments
@@ -46,6 +46,7 @@ from attribution import AUTHORS, MOTET_GUIDANCE, MOTET_WORDING, OWNER_WORDING_V3
 CLI = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
 ACTIVE = ('sending', 'queued', 'awaiting_reply', 'unknown', 'expired')
 MAX_RECORDS, MAX_PENDING, MAX_READ = 256, 8, 2_000_000
+CLASSIFICATION_ROW_LIMIT = 1024
 # Codex compaction records are routinely several MB. They are well-formed and
 # must be parsed, not treated as transcript gaps.
 MAX_LINE = codex_transcript.MAX_RECORD
@@ -911,7 +912,56 @@ class MessagingStore:
     def probe(self):
         return self.codex.probe(self.cli)
 
+    def _row_classification_count(self):
+        """Read at most 1024 request rows once, with indexed admission lookups.
+
+        Reaching the cap is conservatively incomplete, including exactly the
+        cap: proving EOF would require reading another row. No write transaction
+        is opened, and this diagnostic never participates in a send.
+        """
+        from duplum import row_classifier
+        with self.lock:
+            if self.db.in_transaction:
+                raise ValueError('Classification needs an idle connection.')
+            predicate = (self._uninstalled_payload_state if self._attachment_guard is None
+                         else sqlite_payload_state)
+            payload = predicate('requests.data')
+            cursor = self.db.execute('SELECT id,CASE WHEN ' + payload + '=' + str(CLEAR) +
+                                     ' THEN data END,' + payload +
+                                     ' FROM requests LIMIT ?', (CLASSIFICATION_ROW_LIMIT,))
+            refused = 0
+            try:
+                for _ in range(CLASSIFICATION_ROW_LIMIT):
+                    stored = cursor.fetchone()
+                    if stored is None:
+                        return refused
+                    ident, raw, payload_state = stored
+                    admission = None
+                    if payload_state == CLEAR and ident in peer_lifecycle.metadata(self.db, ident):
+                        admission = peer_lifecycle.exact_admission(self.db, ident)
+                        if admission is None:
+                            admission = ()  # Present but contradictory immutable admissions.
+                    result = row_classifier.classify_row(ident, raw, payload_state=payload_state,
+                                                        admission=admission)
+                    refused += result.kind == 'refuse'
+            finally:
+                cursor.close()
+            return None
+
+    def _log_row_classification(self):
+        try:
+            count = self._row_classification_count()
+            message = ('Row classification: count incomplete.' if count is None else
+                       'Row classification: %d refused.' % count)
+        except Exception:
+            message = 'Row classification: count could not be made.'
+        try:
+            print(message, flush=True)
+        except Exception:
+            pass  # A log failure cannot change messaging availability.
+
     def start(self):
+        self._log_row_classification()
         self.codex_available, self.reason = self.probe()
         self.available = self.codex_available or claude_channel.any_configured(self.channel_root)
         if self.shared.enabled:

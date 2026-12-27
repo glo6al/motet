@@ -50,6 +50,7 @@ def stock_sqlite_supported():
 # These cases require an installed attachment guard and run in their
 # original complete file suites after the attachment runtime is selected.
 ATTACHMENT_POSITIVE = {
+    'test_duplum_row_shapes.RowShapeTests.test_real_attachment_ledger_payload_stays_before_json_shape_checks',
     'test_owner_actions.OwnerActionsTests.test_direct_capacity_refusal_is_distinct_from_a_lost_commit_response',
     'test_claude_peer_backend.ClaudePeerBackendTests.test_held_body_cannot_be_reconstructed_as_pruned_installed',
     'test_claude_peer_backend.ClaudePeerBackendTests.test_installed_genuinely_pruned_completion_keeps_existing_receipt_path',
@@ -73,7 +74,9 @@ def stock_core_mixed_suites():
                  'test_bridge_reservation.ReservationTests',
                  'test_owner_admission_routes.OwnerAdmissionRouteTests',
                  'test_owner_retry_process_stop.RetryProcessStopTests',
-                 'test_duplum_storage.StorageHostTests'):
+                 'test_duplum_storage.StorageHostTests',
+                 'test_row_classification_startup.ClassificationStartupTests',
+                 'test_duplum_row_shapes.RowShapeTests'):
         for test in unittest.defaultTestLoader.loadTestsFromName(name):
             identity = test.id()
             all_ids.add(identity)
