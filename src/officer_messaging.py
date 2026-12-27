@@ -422,7 +422,7 @@ class MessagingStore:
     @antigravity.setter
     def antigravity(self, value):
         shared = getattr(self, 'shared', None)
-        if shared is not None:
+        if shared is not None and value is not None:
             value.shared = shared
             shared.antigravity = value
         self._antigravity = value

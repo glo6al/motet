@@ -38,7 +38,8 @@ class AntigravityMessagesTests(unittest.TestCase):
         self.store = officer_messaging.MessagingStore(str(self.f.home / 'state'), str(self.f.home / 'sessions'))
         self.addCleanup(self.store.close)
         self.store.shared.directory = self.f.directory
-        self.service = antigravity_messages.Messages(self.store, self.f.home)
+        self.service = antigravity_messages.Messages(self.store.bridge_host, self.f.home)
+        self.assertIs(self.service.store, self.store.bridge_host)
         self.store.antigravity = self.service
         self.read_configuration = antigravity_messages_install.configuration
         config = patch.object(antigravity_messages_install, 'configuration', return_value={'key': 'a' * 64})

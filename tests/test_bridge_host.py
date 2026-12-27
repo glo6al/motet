@@ -81,6 +81,14 @@ class BridgeHostTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(AttributeError):
                 setattr(self.host, name, None)
 
+    def test_absent_adapter_assignment_does_not_attempt_a_binding(self):
+        adapter = self.store.antigravity
+        self.store.antigravity = None
+        self.assertIsNone(self.store.antigravity)
+        self.store.antigravity = adapter
+        self.assertIs(self.store.shared.antigravity, adapter)
+        self.assertIs(adapter.shared, self.store.shared)
+
     def test_live_values_and_replaced_callbacks_are_not_cached(self):
         for name in ('available', 'worker_failed'):
             setattr(self.store, name, False)

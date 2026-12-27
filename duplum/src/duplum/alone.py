@@ -162,7 +162,7 @@ class _Requests:
     @contextmanager
     def writer(self):
         raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
-        yield
+        yield  # Keep this a context manager; entry always raises.
 
 
 class _Host:

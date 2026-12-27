@@ -92,13 +92,17 @@ class InventoryTests(unittest.TestCase):
             implementation = root / 'duplum' / 'src' / 'duplum' / 'antigravity_delivery.py'
             legacy.parent.mkdir()
             implementation.parent.mkdir(parents=True)
-            legacy.write_text('# Compatibility alias: no routes here.\n', encoding='utf-8')
+            legacy.write_text("raise RuntimeError('never import legacy')\ndef handle_http(): return '/legacy'\n", encoding='utf-8')
             implementation.write_text("raise RuntimeError('never import')\ndef handle_http(): return '/actual'\n", encoding='utf-8')
             self.assertEqual(inventory.source_path('antigravity_messages', root), implementation)
             with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('antigravity_messages',)):
                 result = inventory.source_inventory()
             self.assertEqual(result['antigravity_messages']['route_strings'], ['/actual'])
             implementation.unlink()
+            self.assertEqual(inventory.source_path('antigravity_messages', root), legacy)
+            with patch.object(inventory, 'ROOT', root), patch.object(inventory, 'MODULES', ('antigravity_messages',)):
+                result = inventory.source_inventory()
+            self.assertEqual(result['antigravity_messages']['route_strings'], ['/legacy'])
             legacy.unlink()
             with self.assertRaises(FileNotFoundError):
                 inventory.source_path('antigravity_messages', root).read_text(encoding='utf-8')
