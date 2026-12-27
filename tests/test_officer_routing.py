@@ -27,7 +27,8 @@ def run_action(user_text, request_id, scripted_tool, **unused):
     The callable supplies a fixture tool request, not a production classification step.
     Retained decisions bypass it just as retained delivery receipts bypass new admission.
     """
-    retained = server.MESSAGING.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
+    with server.MESSAGING.lock:
+        retained = server.MESSAGING.db.execute('SELECT decision FROM asks WHERE id=?', (request_id,)).fetchone()
     if retained and retained[0] is not None:
         name, arguments = 'relay_question', {}
     else:
