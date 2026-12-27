@@ -182,8 +182,8 @@ def _companions(folder, database, *, allow_journals, proof=False, state_folder=N
         try:
             if name != database + '-journal':
                 continue
-            # SQLite ignores empty/short journals and a cleared journal header.
-            if os.fstat(fd).st_size <= 512 or not any(os.read(fd, 8)):
+            # Only an empty file or a cleared first byte is not unfinished.
+            if os.read(fd, 1) in (b'', b'\0'):
                 continue
             journals.append(name)
             if not allow_journals:
@@ -198,10 +198,11 @@ def _companions(folder, database, *, allow_journals, proof=False, state_folder=N
                 try:
                     master_fd = _private_companion(state_folder, master_name)
                 except OSError:
-                    if not os.path.lexists(os.path.join(state_folder.path, master_name)):
-                        raise StorageError('recovery', SUPERJOURNAL_REFUSAL) from None
-                    raise
-                os.close(master_fd)
+                    if os.path.lexists(os.path.join(state_folder.path, master_name)):
+                        raise
+                    # Deleting the local superjournal is SQLite's commit point.
+                else:
+                    os.close(master_fd)
         finally:
             os.close(fd)
     return journals

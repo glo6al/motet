@@ -7,6 +7,7 @@ import random
 import runpy
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -149,24 +150,80 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(storage.read_host_marker(db)['version'], storage.FORMAT_VERSION)
 
     def test_cold_zero_and_zeroed_journals_do_not_strand_verified_storage(self):
-        main, partner = self.pair()
-        for path, raw in ((main, b''), (partner, bytes(1024))):
-            self.private_bytes(Path(str(path) + '-journal'), raw)
-        self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+        for number, raw in enumerate((b'', bytes(1024), b'\0x', b'\0' + b'x' * 511)):
+            with self.subTest(number=number):
+                self.host = self.root / ('cold-' + str(number))
+                private_storage.make_private_folder(str(self.host))
+                self.partner = self.host / 'duplum'
+                main, partner = self.pair()
+                for path in (main, partner):
+                    self.private_bytes(Path(str(path) + '-journal'), raw)
+                self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
 
     def test_an_unreferenced_private_superjournal_does_not_strand_verified_storage(self):
         self.pair()
         self.private_bytes(self.host / (storage.HOST_DATABASE + '-mjA123'), b'No hot child journal names this fixture.')
         self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
 
-    def test_a_hot_journal_with_a_dangling_superjournal_refuses_before_sqlite(self):
+    def test_committed_missing_inside_superjournal_keeps_the_committed_pair_healthy(self):
         main, partner = self.pair()
-        write_hot_journal(main, main.read_bytes(), super_journal=self.host / (storage.HOST_DATABASE + '-mjA123'))
+        original = partner.read_bytes()
+        for path in (main, partner):
+            with closing(sqlite3.connect(str(path))) as db, db:
+                db.execute('UPDATE requests SET value=1')
+        master = self.host / (storage.HOST_DATABASE + '-mjA123')
+        write_hot_journal(partner, original, changed_pages(original, partner.read_bytes()), super_journal=master)
+        self.assertFalse(Path(str(main) + '-journal').exists())
+        self.assertFalse(master.exists())
         before = self.files()
-        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+        with self.assertRaises(storage.StorageError):
+            storage.status(str(self.host))
+        with self.assertRaises(storage.StorageError):
+            with closing(storage.open_checked(str(self.partner))):
+                pass
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+        self.assertEqual(self.values(main), [1])
+        self.assertEqual(self.values(partner), [1])
+
+    def test_production_opener_refuses_nonzero_journals_of_every_length_before_sqlite(self):
+        main, partner = self.pair()
+        size = int.from_bytes(partner.read_bytes()[16:18], 'big')
+        size = 65536 if size == 1 else size
+        header = JOURNAL_FIXTURE['MAGIC'] + struct.pack('>IIIII', 0, 0x1234567, 1, 512, size)
+        open_ended = JOURNAL_FIXTURE['MAGIC'] + struct.pack('>IIIII', 0xffffffff, 0x1234567, 1, 512, size)
+        for raw in (b'\x01', b'\x01' + bytes(126), header + bytes(512 - len(header)),
+                    open_ended + bytes(512 - len(open_ended))):
+            with self.subTest(length=len(raw)):
+                journal = Path(str(partner) + '-journal')
+                self.private_bytes(journal, raw)
+                before = self.files()
+                with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+                    with self.assertRaises(storage.StorageError) as refusal:
+                        with closing(storage.open_checked(str(self.partner))):
+                            pass
+                connect.assert_not_called()
+                self.assertEqual(refusal.exception.kind, 'recovery')
+                self.assertEqual(self.files(), before)
+                journal.unlink()
+
+    def test_superjournal_checksum_rejects_an_altered_sum_with_valid_name_and_length(self):
+        main, partner = self.pair()
+        master = self.host / (storage.HOST_DATABASE + '-mjA123')
+        self.private_bytes(master, os.fsencode(str(partner) + '-journal') + b'\0')
+        journal = write_hot_journal(partner, partner.read_bytes(), super_journal=master)
+        raw = bytearray(journal.read_bytes())
+        raw[-12:-8] = (int.from_bytes(raw[-12:-8], 'big') ^ 1).to_bytes(4, 'big')
+        self.private_bytes(journal, raw)
+        self.assertEqual(int.from_bytes(raw[-16:-12], 'big'), len(os.fsencode(master)))
+        before = self.files()
+        fd = os.open(str(journal), os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        try:
             with self.assertRaises(storage.StorageError) as refusal:
-                storage.recover(str(self.host))
-        connect.assert_not_called()
+                storage._journal_master(fd)
+        finally:
+            os.close(fd)
+        self.assertEqual(refusal.exception.kind, 'recovery')
         self.assertEqual(str(refusal.exception), storage.SUPERJOURNAL_REFUSAL)
         self.assertEqual(self.files(), before)
 
@@ -679,14 +736,7 @@ class StorageTests(unittest.TestCase):
                 child = self.child(main, partner, 'random')
                 time.sleep(delays(0, .02))
                 self.kill(child)
-                before = self.files()
-                try:
-                    report = self.healthy_and_idempotent()
-                except storage.StorageError as error:
-                    self.assertEqual(error.kind, 'recovery')
-                    self.assertEqual(str(error), storage.SUPERJOURNAL_REFUSAL)
-                    self.assertEqual(self.files(), before)
-                    continue
+                report = self.healthy_and_idempotent()
                 self.assertEqual(report['state'], 'split')
                 self.assertEqual(self.values(main), self.values(partner))
                 self.assertEqual(len(self.values(main)), 1)
