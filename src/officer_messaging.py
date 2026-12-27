@@ -486,6 +486,7 @@ class MessagingStore:
                         raise MessagingStorageUnavailable(reason) from None
                     if marker is not None:
                         raise MessagingStorageUnavailable(duplum_storage.HOST_START_REFUSED)
+                    unfinished_journal = os.path.lexists(path + '-journal')
                     if private_storage.WIN:
                         check_database_companions(path)
                     if expected is not None:
@@ -494,6 +495,17 @@ class MessagingStore:
                         fence.require_owner_connection(self.db, expected)
                     else:
                         self.db = sqlite3.connect(path, check_same_thread=False, timeout=peer_bridge.DB_TIMEOUT)
+                    if unfinished_journal:
+                        # SQLite may restore a committed marker while rolling
+                        # back page 1. Refuse before any host schema or writes.
+                        try:
+                            marker = duplum_storage.read_host_marker(self.db)
+                        except duplum_storage.StorageError as error:
+                            reason = (duplum_storage.READER_REFUSAL if error.kind == 'reader'
+                                      else duplum_storage.HOST_START_REFUSED)
+                            raise MessagingStorageUnavailable(reason) from None
+                        if marker is not None:
+                            raise MessagingStorageUnavailable(duplum_storage.HOST_START_REFUSED)
                 finally:
                     os.close(fd)
             self.db.execute('PRAGMA secure_delete = ON')

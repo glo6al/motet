@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import random
+import runpy
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +15,11 @@ import unittest
 from unittest.mock import patch
 
 from duplum import private_storage, storage
+
+
+JOURNAL_FIXTURE = runpy.run_path(str(Path(__file__).with_name('storage_journal_fixture.py')))
+write_hot_journal = JOURNAL_FIXTURE['write_hot_journal']
+changed_pages = JOURNAL_FIXTURE['changed_pages']
 
 
 class StorageTests(unittest.TestCase):
@@ -58,6 +65,25 @@ class StorageTests(unittest.TestCase):
     def names(self):
         return sorted(str(path.relative_to(self.host)) for path in self.host.rglob('*'))
 
+    def files(self):
+        return {name: (self.host / name).read_bytes() for name in self.names() if (self.host / name).is_file()}
+
+    def rollback_change(self, path, sql):
+        old = path.read_bytes()
+        with closing(sqlite3.connect(str(path))) as db, db:
+            db.execute(sql)
+        write_hot_journal(path, old, changed_pages(old, path.read_bytes()))
+
+    def healthy_and_idempotent(self):
+        report = storage.recover(str(self.host))
+        before = self.files()
+        self.assertEqual(storage.status(str(self.host)), report)
+        with closing(storage.open_checked(str(self.partner))):
+            pass
+        self.assertEqual(storage.recover(str(self.host)), report)
+        self.assertEqual(self.files(), before)
+        return report
+
     def proof(self):
         path = self.root / 'proof'
         storage.initialize_proof(str(path))
@@ -88,6 +114,364 @@ class StorageTests(unittest.TestCase):
         with closing(sqlite3.connect(str(path))) as db, db:
             for name, value in storage.encode_host_marker(self.origin, minimum, state).items():
                 db.execute('PRAGMA %s=%d' % (name, value))
+
+    def test_recovery_rolls_back_an_uncommitted_bogus_partner_state(self):
+        main, partner = self.pair()
+        self.rollback_change(partner, "UPDATE duplum_meta SET state='bogus'")
+        self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+        with closing(sqlite3.connect(str(partner))) as db:
+            self.assertEqual(db.execute('SELECT state FROM duplum_meta').fetchone()[0], 'split')
+
+    def test_recovery_rolls_back_an_uncommitted_higher_partner_reader(self):
+        main, partner = self.pair()
+        self.rollback_change(partner, 'UPDATE duplum_meta SET min_reader=%d' % (storage.CURRENT_READER + 1))
+        self.assertEqual(self.healthy_and_idempotent()['duplum_reader'], storage.CURRENT_READER)
+
+    def test_recovery_judges_host_reader_and_format_only_after_rollback(self):
+        for variant in ('reader', 'format'):
+            with self.subTest(variant=variant):
+                self.host = self.root / ('host-' + variant)
+                private_storage.make_private_folder(str(self.host))
+                self.partner = self.host / 'duplum'
+                main, partner = self.pair()
+                old = main.read_bytes()
+                header = storage.encode_host_marker(self.origin, storage.CURRENT_READER + 1, 'split')
+                if variant == 'format':
+                    header = storage.encode_host_marker(self.origin, storage.CURRENT_READER, 'split')
+                    header['user_version'] = ((header['user_version'] & ~(127 << 9)) |
+                                              ((storage.FORMAT_VERSION + 1) << 9))
+                with closing(sqlite3.connect(str(main))) as db:
+                    db.execute('PRAGMA user_version=%d' % header['user_version'])
+                write_hot_journal(main, old, changed_pages(old, main.read_bytes()))
+                report = self.healthy_and_idempotent()
+                self.assertEqual(report['host_reader'], storage.CURRENT_READER)
+                with closing(sqlite3.connect(str(main))) as db:
+                    self.assertEqual(storage.read_host_marker(db)['version'], storage.FORMAT_VERSION)
+
+    def test_cold_zero_and_zeroed_journals_do_not_strand_verified_storage(self):
+        main, partner = self.pair()
+        for path, raw in ((main, b''), (partner, bytes(1024))):
+            self.private_bytes(Path(str(path) + '-journal'), raw)
+        self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+
+    def test_an_unreferenced_private_superjournal_does_not_strand_verified_storage(self):
+        self.pair()
+        self.private_bytes(self.host / (storage.HOST_DATABASE + '-mjA123'), b'No hot child journal names this fixture.')
+        self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+
+    def test_a_hot_journal_with_a_dangling_superjournal_refuses_before_sqlite(self):
+        main, partner = self.pair()
+        write_hot_journal(main, main.read_bytes(), super_journal=self.host / (storage.HOST_DATABASE + '-mjA123'))
+        before = self.files()
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.recover(str(self.host))
+        connect.assert_not_called()
+        self.assertEqual(str(refusal.exception), storage.SUPERJOURNAL_REFUSAL)
+        self.assertEqual(self.files(), before)
+
+    def test_a_moved_hot_journal_cannot_report_a_half_applied_pair_as_healthy(self):
+        main, partner = self.pair()
+        master = self.host / (storage.HOST_DATABASE + '-mjA123')
+        self.private_bytes(master, os.fsencode(str(main) + '-journal') + b'\0' + os.fsencode(str(partner) + '-journal') + b'\0')
+        write_hot_journal(main, main.read_bytes(), super_journal=master)
+        write_hot_journal(partner, partner.read_bytes(), super_journal=master)
+        moved = self.root / 'moved'
+        self.host.rename(moved)
+        self.host, self.partner = moved, moved / 'duplum'
+        before = self.files()
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.recover(str(self.host))
+        connect.assert_not_called()
+        self.assertEqual(str(refusal.exception), storage.SUPERJOURNAL_REFUSAL)
+        self.assertEqual(self.files(), before)
+
+    def test_unicode_superjournal_names_accept_signed_and_unsigned_sqlite_checksums(self):
+        for representation in ('signed', 'unsigned'):
+            with self.subTest(representation=representation):
+                self.host = self.root / ('state-\u00e9-' + representation)
+                private_storage.make_private_folder(str(self.host))
+                self.partner = self.host / 'duplum'
+                main, partner = self.pair()
+                master = self.host / (storage.HOST_DATABASE + '-mjA123')
+                self.private_bytes(master, os.fsencode(str(main) + '-journal') + b'\0' +
+                                   os.fsencode(str(partner) + '-journal') + b'\0')
+                for path in (main, partner):
+                    journal = write_hot_journal(path, path.read_bytes(), super_journal=master)
+                    if representation == 'signed':
+                        raw = bytearray(journal.read_bytes())
+                        checksum = sum(byte if byte < 128 else byte - 256 for byte in os.fsencode(master))
+                        raw[-12:-8] = (checksum & 0xffffffff).to_bytes(4, 'big')
+                        self.private_bytes(journal, raw)
+                    fd = os.open(str(journal), os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+                    try:
+                        self.assertEqual(storage._journal_master(fd), str(master))
+                    finally:
+                        os.close(fd)
+                self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+
+    @unittest.skipUnless(os.name == 'posix', 'The ordinary umask refusal is a POSIX permission rule.')
+    def test_an_ordinary_mask_two_file_writer_leaves_a_named_private_storage_refusal(self):
+        main, partner = self.pair()
+        child = self.child(main, partner, 'ordinary_mask')
+        deadline = time.monotonic() + 15
+        while True:
+            pid, status = os.waitpid(child.pid, os.WNOHANG | os.WUNTRACED)
+            if pid and os.WIFSTOPPED(status):
+                masters = list(self.host.glob(storage.HOST_DATABASE + '-mj*'))
+                if masters:
+                    self.assertTrue(all(path.stat().st_mode & 0o777 == 0o644 for path in masters))
+                    break
+                os.kill(child.pid, signal.SIGCONT)
+            if child.poll() is not None:
+                self.fail('The ordinary-mask writer ended before its commit-window stop.')
+            if time.monotonic() >= deadline:
+                self.fail('The ordinary-mask writer did not stop with its actual superjournal.')
+            time.sleep(.001)
+        self.kill(child)
+        before = self.files()
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'companions')
+        self.assertEqual(str(refusal.exception), 'Duplum SQLite companion files are unavailable.')
+        self.assertEqual(self.files(), before)
+
+    def test_short_header_with_recognized_marker_is_not_an_unmarked_store(self):
+        raw = bytearray(80)
+        raw[60:64] = storage.encode_host_marker(self.origin, 1, 'split')['user_version'].to_bytes(4, 'big')
+        path = self.root / 'short-record'
+        self.private_bytes(path, raw)
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        try:
+            os.lseek(fd, 7, os.SEEK_SET)
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.read_host_header(fd)
+            self.assertEqual(refusal.exception.kind, 'marker')
+            self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 7)
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(os.name == 'posix', 'This check pins POSIX file modes; Windows checks private ACLs.')
+    def test_companion_requires_mode_600_even_without_group_or_other_access(self):
+        self.pair()
+        journal = self.host / (storage.HOST_DATABASE + '-journal')
+        self.private_bytes(journal, b'')
+        journal.chmod(0o400)
+        try:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.status(str(self.host))
+            self.assertEqual(refusal.exception.kind, 'companions')
+        finally:
+            journal.chmod(0o600)
+
+    def test_recovered_host_and_partner_markers_must_agree(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db, db:
+            db.execute("UPDATE duplum_meta SET state='prepared'")
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'marker')
+
+    def test_an_unsplit_recovery_cannot_silently_restore_a_split_marker(self):
+        main, partner = self.pair()
+        old = main.read_bytes()
+        with closing(sqlite3.connect(str(main))) as db:
+            db.execute('PRAGMA application_id=0')
+            db.execute('PRAGMA user_version=0')
+        write_hot_journal(main, old, changed_pages(old, main.read_bytes()))
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'marker')
+
+    def test_changed_path_identity_is_refused_before_sqlite_access(self):
+        self.pair()
+        with patch.object(storage.private_storage, 'path_identity', return_value=(-1, -1)), \
+                patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.recover(str(self.host))
+        connect.assert_not_called()
+        self.assertEqual(refusal.exception.kind, 'changed')
+
+    def test_status_partner_meta_origin_is_checked_before_marker_comparison(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db, db:
+            db.execute('UPDATE duplum_meta SET origin=?', (self.origin + 1,))
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.status(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'origin')
+
+    def test_status_on_an_unmarked_host_still_respects_an_existing_partner_lock(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(main))) as db:
+            db.execute('PRAGMA application_id=0')
+            db.execute('PRAGMA user_version=0')
+        fd = private_storage.open_private_rw(str(self.partner / storage.LOCK_FILE))
+        try:
+            self.assertTrue(private_storage.try_lock(fd))
+            with self.assertRaises(BlockingIOError):
+                storage.status(str(self.host))
+        finally:
+            private_storage.close_lock(fd)
+
+    def test_opener_checks_header_journal_mode_before_sqlite_access(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.open_checked(str(self.partner))
+        connect.assert_not_called()
+        self.assertEqual(refusal.exception.kind, 'journal_mode')
+
+    def test_status_host_and_partner_markers_must_agree(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db, db:
+            db.execute("UPDATE duplum_meta SET state='prepared'")
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.status(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'marker')
+
+    def test_recovered_partner_application_id_must_match_the_origin(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db:
+            db.execute('PRAGMA application_id=%d' % (self.origin + 1))
+        old = partner.read_bytes()
+        with closing(sqlite3.connect(str(partner))) as db:
+            db.execute('PRAGMA application_id=%d' % self.origin)
+        write_hot_journal(partner, old, changed_pages(old, partner.read_bytes()))
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'origin')
+
+    def test_opener_refuses_a_different_format_version_even_with_a_supported_reader(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db, db:
+            db.execute('UPDATE duplum_meta SET version=?', (storage.FORMAT_VERSION + 1,))
+        with self.assertRaises(storage.StorageError) as refusal:
+            with closing(storage.open_checked(str(self.partner))):
+                pass
+        self.assertEqual(refusal.exception.kind, 'reader')
+        self.assertEqual(str(refusal.exception), storage.READER_REFUSAL)
+
+    def test_opener_meta_origin_must_match_the_private_marker(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db, db:
+            db.execute('UPDATE duplum_meta SET origin=?', (self.origin + 1,))
+        with self.assertRaises(storage.StorageError) as refusal:
+            with closing(storage.open_checked(str(self.partner))):
+                pass
+        self.assertEqual(refusal.exception.kind, 'origin')
+
+    def test_origin_file_size_limit_includes_otherwise_valid_json_whitespace(self):
+        path = self.proof()
+        marker = path / storage.ORIGIN_FILE
+        raw = marker.read_bytes()
+        self.private_bytes(marker, raw + b' ' * (513 - len(raw)))
+        with self.assertRaises(storage.StorageError) as refusal:
+            with closing(storage.open_checked(str(path), layout=storage.PROOF_LAYOUT)):
+                pass
+        self.assertEqual(refusal.exception.kind, 'origin')
+
+    def test_status_checks_its_header_view_against_the_opened_read_only_connection(self):
+        self.pair()
+        original = storage.read_host_marker
+        def changed(db, reader=storage.CURRENT_READER):
+            return dict(original(db, reader), state='prepared')
+        with patch.object(storage, 'read_host_marker', side_effect=changed):
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.status(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'marker')
+
+    def test_status_refuses_a_hot_host_journal_even_when_the_partner_is_clean(self):
+        main, partner = self.pair()
+        self.rollback_change(main, 'UPDATE requests SET value=1')
+        before = self.files()
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.status(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'recovery')
+        self.assertEqual(self.files(), before)
+
+    def test_production_opener_refuses_a_hot_partner_journal(self):
+        main, partner = self.pair()
+        self.rollback_change(partner, 'UPDATE requests SET value=1')
+        before = self.files()
+        with self.assertRaises(storage.StorageError) as refusal:
+            with closing(storage.open_checked(str(self.partner))):
+                pass
+        self.assertEqual(refusal.exception.kind, 'recovery')
+        self.assertEqual(self.files(), before)
+
+    def test_recovery_verifies_journal_mode_on_its_actual_opened_connection(self):
+        main = self.database(self.host / storage.HOST_DATABASE)
+        self.private_bytes(self.host / storage.HOST_LOCK, b'')
+        original = storage._connect
+        def changed(*args, **kwargs):
+            db = original(*args, **kwargs)
+            if not kwargs.get('readonly'):
+                db.execute('PRAGMA journal_mode=WAL')
+            return db
+        with patch.object(storage, '_connect', side_effect=changed):
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'journal_mode')
+
+    def test_recovery_checks_the_host_header_mode_before_opening_sqlite(self):
+        main = self.database(self.host / storage.HOST_DATABASE)
+        self.private_bytes(self.host / storage.HOST_LOCK, b'')
+        with closing(sqlite3.connect(str(main))) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            with self.assertRaises(storage.StorageError) as refusal:
+                storage.recover(str(self.host))
+        connect.assert_not_called()
+        self.assertEqual(refusal.exception.kind, 'journal_mode')
+
+    def test_recovered_host_origin_cannot_switch_to_a_different_matching_pair(self):
+        main, partner = self.pair()
+        for path, sqls in ((main, ('PRAGMA application_id=%d' % (self.origin + 1),)),
+                           (partner, ('UPDATE duplum_meta SET origin=%d' % (self.origin + 1),))):
+            old = path.read_bytes()
+            with closing(sqlite3.connect(str(path))) as db, db:
+                for sql in sqls:
+                    db.execute(sql)
+            other = path.read_bytes()
+            self.private_bytes(path, old)
+            write_hot_journal(path, other, changed_pages(other, old))
+        with self.assertRaises(storage.StorageError) as refusal:
+            storage.recover(str(self.host))
+        self.assertEqual(refusal.exception.kind, 'origin')
+
+    def test_production_opener_rejects_extra_tables_as_records_outside_duplum(self):
+        main, partner = self.pair()
+        with closing(sqlite3.connect(str(partner))) as db:
+            db.execute('CREATE TABLE extra_fixture(value INTEGER)')
+        with self.assertRaises(storage.StorageError) as refusal:
+            with closing(storage.open_checked(str(self.partner))):
+                pass
+        self.assertEqual(refusal.exception.kind, 'records')
+
+    def test_production_opener_checks_missing_tables_and_its_opened_application_id(self):
+        for defect in ('missing_table', 'changed_application_id'):
+            with self.subTest(defect=defect):
+                self.host = self.root / defect
+                private_storage.make_private_folder(str(self.host))
+                self.partner = self.host / 'duplum'
+                main, partner = self.pair()
+                if defect == 'missing_table':
+                    with closing(sqlite3.connect(str(partner))) as db:
+                        db.execute('DROP TABLE peer_requests')
+                connect = storage._connect
+                def changed(*args, **kwargs):
+                    db = connect(*args, **kwargs)
+                    if defect == 'changed_application_id':
+                        db.execute('PRAGMA application_id=%d' % (self.origin + 1))
+                    return db
+                with patch.object(storage, '_connect', side_effect=changed):
+                    with self.assertRaises(storage.StorageError) as refusal:
+                        with closing(storage.open_checked(str(self.partner))):
+                            pass
+                self.assertEqual(refusal.exception.kind, 'schema')
 
     def test_proof_opener_reopens_same_origin_and_releases_the_lock(self):
         path = self.proof()
@@ -295,7 +679,15 @@ class StorageTests(unittest.TestCase):
                 child = self.child(main, partner, 'random')
                 time.sleep(delays(0, .02))
                 self.kill(child)
-                self.assertEqual(storage.recover(str(self.host))['state'], 'split')
+                before = self.files()
+                try:
+                    report = self.healthy_and_idempotent()
+                except storage.StorageError as error:
+                    self.assertEqual(error.kind, 'recovery')
+                    self.assertEqual(str(error), storage.SUPERJOURNAL_REFUSAL)
+                    self.assertEqual(self.files(), before)
+                    continue
+                self.assertEqual(report['state'], 'split')
                 self.assertEqual(self.values(main), self.values(partner))
                 self.assertEqual(len(self.values(main)), 1)
 

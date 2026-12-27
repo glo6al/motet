@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import sys
 import tempfile
@@ -18,6 +19,8 @@ import attachments_native_namespace as namespace
 from attachments_owner_marker import sqlite_marker_available
 from duplum import storage
 from duplum.__main__ import main
+
+JOURNALS = runpy.run_path(str(ROOT / 'duplum' / 'tests' / 'storage_journal_fixture.py'))
 
 
 def native_supported():
@@ -78,6 +81,8 @@ class StorageHostTests(unittest.TestCase):
                 stack.enter_context(patch.object(module, name, traced(getattr(module, name), name)))
             no_partner = stack.enter_context(patch.object(storage, 'open_checked', side_effect=AssertionError('No partner opener')))
             no_recovery = stack.enter_context(patch.object(storage, 'recover', side_effect=AssertionError('No recovery coordinator')))
+            no_recovered_marker = stack.enter_context(patch.object(storage, 'read_host_marker',
+                side_effect=AssertionError('No extra SQLite read without a journal')))
             connections = stack.enter_context(patch.object(sqlite3, 'connect', wraps=connect))
             with closing(self.open_store()):
                 pass
@@ -87,9 +92,52 @@ class StorageHostTests(unittest.TestCase):
         self.assertEqual(connections.call_args.args[0], str(self.state / storage.HOST_DATABASE))
         no_partner.assert_not_called()
         no_recovery.assert_not_called()
+        no_recovered_marker.assert_not_called()
         self.assertFalse((self.state / 'duplum').exists())
         self.assertEqual(self.files(), before)
         self.assertEqual(self.schema(), schema)
+
+    def test_hot_journal_restoring_a_marker_refuses_before_host_writes(self):
+        database = self.state / storage.HOST_DATABASE
+        for state, reader in (('prepared', storage.CURRENT_READER), ('split', storage.CURRENT_READER),
+                              ('split', storage.CURRENT_READER + 1)):
+            with self.subTest(state=state, reader=reader):
+                self.marker(state, reader)
+                committed = database.read_bytes()
+                with closing(sqlite3.connect(str(database))) as db:
+                    db.execute('PRAGMA application_id=0')
+                    db.execute('PRAGMA user_version=0')
+                JOURNALS['write_hot_journal'](str(database), committed)
+                statements = []
+                connect = sqlite3.connect
+                def traced(*args, **kwargs):
+                    db = connect(*args, **kwargs)
+                    db.set_trace_callback(statements.append)
+                    return db
+                reason = storage.READER_REFUSAL if reader > storage.CURRENT_READER else storage.HOST_START_REFUSED
+                with patch.object(sqlite3, 'connect', side_effect=traced), \
+                        patch.object(messaging.peer_bridge, 'shared_schema',
+                                     side_effect=AssertionError('No host schema after rollback')):
+                    with self.assertRaisesRegex(messaging.MessagingStorageUnavailable, reason):
+                        self.open_store()
+                self.assertEqual(database.read_bytes(), committed)
+                self.assertFalse(Path(str(database) + '-journal').exists())
+                self.assertTrue(statements)
+                self.assertTrue(all(sql in ('PRAGMA main.application_id', 'PRAGMA main.user_version')
+                                    for sql in statements), statements)
+
+    def test_hot_journal_without_a_marker_recovers_on_the_existing_start_path(self):
+        database = self.state / storage.HOST_DATABASE
+        committed = database.read_bytes()
+        with closing(sqlite3.connect(str(database))) as db:
+            db.execute('PRAGMA user_version=9')
+        JOURNALS['write_hot_journal'](str(database), committed)
+        with patch.object(storage, 'read_host_marker', wraps=storage.read_host_marker) as recovered_marker:
+            with closing(self.open_store()) as store:
+                self.assertEqual(store.db.execute('PRAGMA user_version').fetchone(), (0,))
+                self.assertEqual(store._rows(), [])
+        recovered_marker.assert_called_once()
+        self.assertFalse(Path(str(database) + '-journal').exists())
 
     def test_prepared_or_split_start_refuses_before_sqlite_opens_or_changes_records(self):
         for state in ('prepared', 'split'):

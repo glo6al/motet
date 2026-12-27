@@ -1,4 +1,9 @@
-"""Checked storage and offline recovery; record migration is not implemented here."""
+"""Checked storage and offline recovery; record migration is not implemented here.
+
+Every writer of a two-file transaction must set a private file mask (0077)
+before attaching the second database. SQLite creates superjournals with that
+mask; recovery refuses companions that were not created privately.
+"""
 from collections import namedtuple
 from contextlib import ExitStack, closing
 import errno
@@ -123,7 +128,49 @@ def _delete_mode(db, schemas=('main',)):
             raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
 
 
-def _companions(folder, database, *, allow_journals, proof=False):
+_JOURNAL_MAGIC = bytes.fromhex('d9d505f920a163d7')
+SUPERJOURNAL_REFUSAL = 'Duplum journal names an unavailable superjournal in this state folder.'
+
+
+def _journal_master(fd):
+    """Read an optional SQLite superjournal trailer from a checked hot journal."""
+    size = os.fstat(fd).st_size
+    os.lseek(fd, max(0, size - 16), os.SEEK_SET)
+    trailer = os.read(fd, 16)
+    if len(trailer) != 16 or trailer[8:] != _JOURNAL_MAGIC:
+        return None
+    length = int.from_bytes(trailer[:4], 'big')
+    checksum = int.from_bytes(trailer[4:8], 'big')
+    if not 0 < length <= min(size - 16, 32768):
+        raise StorageError('recovery', SUPERJOURNAL_REFUSAL)
+    os.lseek(fd, size - 16 - length, os.SEEK_SET)
+    raw = os.read(fd, length)
+    # SQLite's C-char signedness changes the sum for non-ASCII filenames.
+    sums = {sum(raw) & 0xffffffff,
+            sum(byte if byte < 128 else byte - 256 for byte in raw) & 0xffffffff}
+    if len(raw) != length or checksum not in sums or b'\0' in raw:
+        raise StorageError('recovery', SUPERJOURNAL_REFUSAL)
+    return os.fsdecode(raw)
+
+
+def _private_companion(folder, name):
+    try:
+        fd = folder.open(name, private=not private_storage.WIN, single_link=True)
+    except OSError:
+        raise StorageError('companions', 'Duplum SQLite companion files are unavailable.') from None
+    try:
+        if private_storage.WIN:
+            private_storage._win_companion_check(private_storage._win_handle_of(fd))
+        elif stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _companions(folder, database, *, allow_journals, proof=False, state_folder=None):
+    state_folder = state_folder if state_folder is not None else folder
     journals = []
     for name in folder.names():
         if not name.startswith(database + '-'):
@@ -131,21 +178,32 @@ def _companions(folder, database, *, allow_journals, proof=False):
         if (name != database + '-journal' and not (proof and name in (database + '-wal', database + '-shm'))
                 and not re.fullmatch(re.escape(database) + r'-mj[0-9a-fA-F]+', name)):
             raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+        fd = _private_companion(folder, name)
         try:
-            fd = folder.open(name, private=not private_storage.WIN, single_link=True)
-        except OSError:
-            raise StorageError('companions', 'Duplum SQLite companion files are unavailable.') from None
-        try:
-            if private_storage.WIN:
-                handle = private_storage._win_handle_of(fd)
-                private_storage._win_companion_check(handle)
-            elif stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
-                raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+            if name != database + '-journal':
+                continue
+            # SQLite ignores empty/short journals and a cleared journal header.
+            if os.fstat(fd).st_size <= 512 or not any(os.read(fd, 8)):
+                continue
+            journals.append(name)
+            if not allow_journals:
+                raise StorageError('recovery', 'Duplum storage needs offline journal recovery.')
+            master = _journal_master(fd)
+            if master is not None:
+                master_name = os.path.basename(master)
+                if (os.path.normcase(os.path.dirname(master)) != os.path.normcase(state_folder.path)
+                        or os.path.normcase(os.path.realpath(master)) != os.path.normcase(master)
+                        or not re.fullmatch(re.escape(HOST_DATABASE) + r'-mj[0-9a-fA-F]+', master_name)):
+                    raise StorageError('recovery', SUPERJOURNAL_REFUSAL)
+                try:
+                    master_fd = _private_companion(state_folder, master_name)
+                except OSError:
+                    if not os.path.lexists(os.path.join(state_folder.path, master_name)):
+                        raise StorageError('recovery', SUPERJOURNAL_REFUSAL) from None
+                    raise
+                os.close(master_fd)
         finally:
             os.close(fd)
-        journals.append(name)
-    if journals and not allow_journals:
-        raise StorageError('recovery', 'Duplum storage needs offline journal recovery.')
     return journals
 
 
@@ -220,8 +278,7 @@ def _decode_host(application_id, user_version, reader):
                         state='split' if user_version & 1 else 'prepared'), reader)
 
 
-def read_host_header(fd, reader=CURRENT_READER):
-    """Read the authoritative marker before SQLite can recover; preserve the descriptor offset."""
+def _host_header(fd):
     position = os.lseek(fd, 0, os.SEEK_CUR)
     try:
         os.lseek(fd, 0, os.SEEK_SET)
@@ -232,7 +289,23 @@ def read_host_header(fd, reader=CURRENT_READER):
         raise StorageError('marker', 'Duplum storage markers are unavailable.')
     if len(raw) < 100 or raw[:16] != b'SQLite format 3\0':
         return None
-    return _decode_host(int.from_bytes(raw[68:72], 'big'), int.from_bytes(raw[60:64], 'big'), reader)
+    return int.from_bytes(raw[68:72], 'big'), int.from_bytes(raw[60:64], 'big')
+
+
+def read_host_header(fd, reader=CURRENT_READER):
+    """Read the authoritative marker before SQLite can recover; preserve the descriptor offset."""
+    fields = _host_header(fd)
+    return _decode_host(fields[0], fields[1], reader) if fields is not None else None
+
+
+def _attachment_marker(fd):
+    """Use only stable origin binding to choose an existing recovery partner."""
+    fields = _host_header(fd)
+    if fields is None or fields[1] & 0xffff0000 != HOST_MARKER_MAGIC:
+        return None
+    if not 0 < fields[0] < 2 ** 31:
+        raise StorageError('origin', 'Duplum records do not match their origin.')
+    return {'origin': fields[0]}
 
 
 def read_host_marker(db, reader=CURRENT_READER):
@@ -292,7 +365,7 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
         if tables - layout.tables:
             raise StorageError('records', 'The records contain tables outside the Duplum proof.' if layout.proof else
                                'The records contain tables outside Duplum storage.')
-        if tables != layout.tables or opened.db.execute('PRAGMA application_id').fetchone()[0] != opened.origin:
+        if layout.tables - tables or opened.db.execute('PRAGMA application_id').fetchone()[0] != opened.origin:
             raise StorageError('schema', 'Duplum proof tables or origin do not match.' if layout.proof else
                                'Duplum tables or origin do not match.')
         if not layout.proof:
@@ -379,7 +452,7 @@ def _pair(host_state_dir, reader, *, recovery):
         fd = folder.open(HOST_DATABASE, private=True, single_link=True)
         stack.callback(os.close, fd)
         pins = [(os.path.join(directory, HOST_DATABASE), private_storage.file_identity(fd)[:2])]
-        host = read_host_header(fd, reader)
+        host = _attachment_marker(fd) if recovery else read_host_header(fd, reader)
         os.lseek(fd, 18, os.SEEK_SET)
         if os.read(fd, 2) != b'\x01\x01':
             raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
@@ -396,16 +469,16 @@ def _pair(host_state_dir, reader, *, recovery):
             target_fd = target_folder.open(DATABASE, private=True, single_link=True)
             stack.callback(os.close, target_fd)
             _header_origin(target_fd, origin)
-            _companions(target_folder, DATABASE, allow_journals=recovery)
+            _companions(target_folder, DATABASE, allow_journals=recovery, state_folder=folder)
             target = os.path.join(target_dir, DATABASE)
             pins.append((target, private_storage.file_identity(target_fd)[:2]))
-            _require_paths(pins)
-            with closing(_connect(target, readonly=True, immutable=True)) as db:
-                partner = _read_meta(db, reader)
-            _require_paths(pins)
-            if partner['origin'] != origin:
-                raise StorageError('origin', 'Duplum records do not match their origin.')
             if not recovery:
+                _require_paths(pins)
+                with closing(_connect(target, readonly=True, immutable=True)) as db:
+                    partner = _read_meta(db, reader)
+                _require_paths(pins)
+                if partner['origin'] != origin:
+                    raise StorageError('origin', 'Duplum records do not match their origin.')
                 _same_markers(host, partner)
         elif not recovery:
             # Status also checks an existing partner lock, but never opens an unmarked partner database.
