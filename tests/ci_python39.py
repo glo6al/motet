@@ -80,6 +80,8 @@ def stock_core_mixed_suites(*, row_classification=False):
                  'test_claude_peer_backend.ClaudePeerBackendTests',
                  'test_bridge_reservation.ReservationTests',
                  'test_owner_admission_routes.OwnerAdmissionRouteTests',
+                 'test_owner_intents.OwnerIntentTests',
+                 'test_owner_mirror.OwnerMirrorTests',
                  'test_owner_retry_process_stop.RetryProcessStopTests',
                  'test_duplum_storage.StorageHostTests',
                  'test_row_classification_startup.ClassificationStartupTests',

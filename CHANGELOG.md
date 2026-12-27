@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepared dormant owner admission, retry settlement and message copies for the bridge's future storage move.
+
 - Attachment messages keep their identifiers reserved so other messages cannot reuse them.
 
 - Prepared bridge administration to run separately; messages and opening waiting chats work as before.
