@@ -227,13 +227,13 @@ def classify_row(stored_id, stored_text, *, payload_state, admission=None):
     expected = {'codex': 'x:', 'claude': 'c:', 'antigravity': 'a:'}.get(runtime)
     if expected is not None and row['agent'][:2] != expected:
         return _answer('refuse', 'conflicting_shape')
-    if runtime == 'codex' and transport is None and 'channel' not in row:
+    if runtime == 'codex' and 'channel' not in row:
         kind, allowed, required = 'owner_codex', _CODEX, {'path', 'inode', 'cursor', 'envelope'}
     elif runtime == 'claude' and transport == 'claude_mod' and 'channel' not in row:
         kind, allowed, required = 'owner_claude', _CLAUDE, {'mod_enrollment', 'mod_project', 'envelope'}
     elif runtime == 'antigravity' and transport == 'antigravity_messages' and 'channel' not in row:
         kind, allowed, required = 'owner_antigravity', _ANTIGRAVITY, {'path', 'device', 'inode', 'ag_identity', 'target_project', 'envelope'}
-    elif runtime == 'claude' and 'channel' in row and transport is None:
+    elif runtime == 'claude' and 'channel' in row:
         kind, allowed, required = 'legacy', {'runtime', 'channel'}, {'envelope'}
     elif runtime is None and 'runtime' not in row and 'transport' not in row and 'channel' not in row and row['state'] == 'failed' and row['launched'] is False:
         kind, allowed, required = 'unsent', set(), set()

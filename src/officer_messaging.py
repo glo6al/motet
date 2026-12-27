@@ -913,11 +913,11 @@ class MessagingStore:
         return self.codex.probe(self.cli)
 
     def _row_classification_count(self):
-        """Read at most 1024 request rows once, with indexed admission lookups.
+        """Classify at most 1024 rows, with indexed admission lookups.
 
-        Reaching the cap is conservatively incomplete, including exactly the
-        cap: proving EOF would require reading another row. No write transaction
-        is opened, and this diagnostic never participates in a send.
+        Read at most 1025 rows: the last is only an overflow sentinel, so
+        exactly 1024 rows is complete. No write transaction is opened, and
+        this diagnostic never participates in a send.
         """
         from duplum import row_classifier
         with self.lock:
@@ -928,16 +928,19 @@ class MessagingStore:
             payload = predicate('requests.data')
             cursor = self.db.execute('SELECT id,CASE WHEN ' + payload + '=' + str(CLEAR) +
                                      ' THEN data END,' + payload +
-                                     ' FROM requests LIMIT ?', (CLASSIFICATION_ROW_LIMIT,))
+                                     ' FROM requests LIMIT ?', (CLASSIFICATION_ROW_LIMIT + 1,))
             refused = 0
             try:
-                for _ in range(CLASSIFICATION_ROW_LIMIT):
+                for number in range(CLASSIFICATION_ROW_LIMIT + 1):
                     stored = cursor.fetchone()
                     if stored is None:
                         return refused
+                    if number == CLASSIFICATION_ROW_LIMIT:
+                        return None
                     ident, raw, payload_state = stored
                     admission = None
-                    if payload_state == CLEAR and ident in peer_lifecycle.metadata(self.db, ident):
+                    if (payload_state == CLEAR and ident is not None
+                            and ident in peer_lifecycle.metadata(self.db, ident)):
                         admission = peer_lifecycle.exact_admission(self.db, ident)
                         if admission is None:
                             admission = ()  # Present but contradictory immutable admissions.
@@ -946,7 +949,6 @@ class MessagingStore:
                     refused += result.kind == 'refuse'
             finally:
                 cursor.close()
-            return None
 
     def _log_row_classification(self):
         try:

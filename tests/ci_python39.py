@@ -76,7 +76,8 @@ def stock_core_mixed_suites():
                  'test_owner_retry_process_stop.RetryProcessStopTests',
                  'test_duplum_storage.StorageHostTests',
                  'test_row_classification_startup.ClassificationStartupTests',
-                 'test_duplum_row_shapes.RowShapeTests'):
+                 'test_duplum_row_shapes.RowShapeTests',
+                 'test_row_classifier_required_rules.RequiredRuleTests'):
         for test in unittest.defaultTestLoader.loadTestsFromName(name):
             identity = test.id()
             all_ids.add(identity)

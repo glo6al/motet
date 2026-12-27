@@ -1,11 +1,12 @@
 """Classify rows emitted by disposable stores, never by a provider program."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import copy
 import json
 from pathlib import Path
 import sys
 import tempfile
 import time
+import sqlite3
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -141,6 +142,75 @@ class RowShapeTests(unittest.TestCase):
             occurred_at=int(time.time() * 1000)), token, agents=agents, port=19001)
         self.assertEqual(self.check(self.store, identity, 'owner_claude')['state'], 'answered')
 
+    def test_claude_plugin_lifecycle_states_and_terminal_outcomes_are_classified_per_shape(self):
+        states, captures, executions = set(), set(), set()
+
+        def observe(identity, expected):
+            row = self.check(self.store, identity, 'owner_claude')
+            self.assertEqual(row['state'], expected)
+            states.add(row['state'])
+            captures.update([row['capture_disposition']] if row.get('capture_disposition') else [])
+            executions.update([row['execution_outcome']] if row.get('execution_outcome') else [])
+            return row
+
+        def prepared():
+            identity, agent, agents, client, registration = self.claude()
+            observe(identity, 'sending')
+            data = dict(generation=registration['generation'], native_id=agent[2:], client_id=client,
+                        project=str(self.project), accept=True)
+            claim = self.store.mods.call('poll', data, registration['token'], agents=agents, port=19001)['claim']
+            self.assertIsNotNone(claim)
+            observe(identity, 'queued')
+            event = dict(generation=registration['generation'], native_id=agent[2:], client_id=client,
+                         request_id=identity, attempt_id=claim['attempt_id'])
+
+            def emit(kind, **extra):
+                return self.store.mods.call('event', dict(event, kind=kind, **extra), registration['token'],
+                                            agents=agents, port=19001)
+            return identity, emit
+
+        for outcome, capture in (('answered', 'captured'), ('unusable', 'unusable'),
+                                 ('aborted', 'unusable'), ('withheld', 'withheld')):
+            with self.subTest(outcome=outcome):
+                identity, emit = prepared()
+                turn = uid()
+                emit('started', turn_id=turn)
+                observe(identity, 'awaiting_reply')
+                emit('completed', turn_id=turn, outcome=outcome,
+                     answer='WATCH_REPLY ' + identity + '\nA fictional result.' if outcome == 'answered' else '',
+                     event_id=uid(), occurred_at=int(time.time() * 1000))
+                row = observe(identity, 'answered' if outcome == 'answered' else 'unknown')
+                self.assertEqual((row['capture_disposition'], row['execution_outcome']), (capture, 'completed'))
+                self.assertTrue(row['settled'])
+
+        identity, emit = prepared()
+        emit('unknown')
+        observe(identity, 'unknown')
+        identity, emit = prepared()
+        emit('dropped')
+        row = observe(identity, 'failed')
+        self.assertEqual(row['execution_outcome'], 'dropped')
+
+        identity, _ = prepared()
+        created = observe(identity, 'queued')['created']
+        # Keep the real lease live so the owner reply deadline, rather than
+        # disconnection, exercises the production expired transition.
+        with patch.object(messaging.claude_mod, 'LEASE', messaging.TTL * 2), \
+                patch('time.time', return_value=created + messaging.TTL + 1), self.store.db:
+            self.store.mods.maintain()
+        observe(identity, 'expired')
+
+        identity, *_ = self.claude()
+        created = observe(identity, 'sending')['created']
+        with patch('time.time', return_value=created + messaging.TTL + 1), self.store.db:
+            self.store.mods.maintain()
+        observe(identity, 'failed')
+        # Claude plugin writes no quarantined state: that is a Codex peer
+        # candidate waiting for transcript cursors, not a plugin lifecycle.
+        self.assertEqual(states, {'sending', 'queued', 'awaiting_reply', 'answered', 'unknown', 'failed', 'expired'})
+        self.assertEqual(captures, {'captured', 'unusable', 'withheld'})
+        self.assertEqual(executions, {'completed', 'dropped'})
+
     def test_real_antigravity_claim_binding_and_capture_fields_remain_classifiable(self):
         with fixture(antigravity_fixture.AntigravityMessagesTests) as current:
             identity = current.queue()
@@ -152,6 +222,57 @@ class RowShapeTests(unittest.TestCase):
             current.answer(identity)
             current.service.tick()
             self.assertEqual(self.check(current.store, identity, 'owner_antigravity')['state'], 'answered')
+
+    def test_antigravity_lifecycle_states_and_terminal_outcomes_are_classified_per_shape(self):
+        states, captures, executions = set(), set(), set()
+
+        def observe(current, identity, expected):
+            row = self.check(current.store, identity, 'owner_antigravity')
+            self.assertEqual(row['state'], expected)
+            states.add(row['state'])
+            captures.update([row['capture_disposition']] if row.get('capture_disposition') else [])
+            executions.update([row['execution_outcome']] if row.get('execution_outcome') else [])
+            return row
+
+        for scenario in ('answered', 'withheld', 'unknown', 'failed', 'expired', 'unclaimed'):
+            with self.subTest(scenario=scenario), fixture(antigravity_fixture.AntigravityMessagesTests) as current:
+                identity = current.queue()
+                observe(current, identity, 'sending')
+                if scenario == 'unclaimed':
+                    current.now += 901
+                    current.service.tick()
+                    observe(current, identity, 'failed')
+                    continue
+                claim = current.service.poll()
+                self.assertIsNotNone(claim)
+                observe(current, identity, 'queued')
+                if scenario in ('unknown', 'failed'):
+                    current.service.report(identity, claim['token'], scenario)
+                    observe(current, identity, scenario)
+                    continue
+                current.service.report(identity, claim['token'], 'accepted')
+                current.bound(claim)
+                current.service.tick()
+                observe(current, identity, 'awaiting_reply')
+                if scenario == 'expired':
+                    current.now += 901
+                    current.service.tick()
+                    observe(current, identity, 'expired')
+                elif scenario == 'withheld':
+                    current.append(2, 'USER_INPUT', 'A different fictional request.', source='USER')
+                    current.service.tick()
+                    row = observe(current, identity, 'unknown')
+                    self.assertEqual(row['capture_disposition'], 'withheld')
+                else:
+                    current.answer(identity)
+                    current.service.tick()
+                    row = observe(current, identity, 'answered')
+                    self.assertEqual((row['execution_outcome'], row['capture_disposition']), ('completed', 'captured'))
+        # This adapter withholds unusable native answers; it never writes the
+        # Claude-specific unusable disposition or Codex-specific quarantine.
+        self.assertEqual(states, {'sending', 'queued', 'awaiting_reply', 'answered', 'unknown', 'failed', 'expired'})
+        self.assertEqual(captures, {'captured', 'withheld'})
+        self.assertEqual(executions, {'completed', 'dropped'})
 
     def test_real_antigravity_target_and_owner_builder_are_copied(self):
         with fixture(antigravity_fixture.AntigravityMessagesTests) as current:
@@ -257,6 +378,79 @@ class RowShapeTests(unittest.TestCase):
         self.store._save(row)
         self.check(self.store, identity, 'owner_codex')
 
+    def native_tick(self):
+        process = Mock()
+        process.wait.return_value = 0
+        with patch.object(messaging.subprocess, 'Popen', return_value=process):
+            self.store.tick()
+
+    @unittest.skipUnless(messaging.codex_records_checkable(), 'Native Codex transcript identity is unavailable on this platform.')
+    def test_native_continuation_and_tracking_fields_are_written_by_the_real_worker(self):
+        for _ in range(30):
+            self.append(self.path, 'event_msg', dict(type='fixture', value='x' * 100))
+        identity = self.codex()
+        self.native_tick()
+        original = self.check(self.store, identity, 'owner_codex')
+        self.assertEqual(original['state'], 'queued')
+        raw = self.path.read_bytes()
+        successor = self.sessions / ('rollout-' + self.native + '_' + uid() + '.jsonl')
+        self.append(successor, 'session_meta', dict(id=self.native, session_id=self.native,
+            cwd=str(self.project), source='vscode', history_mode='paginated',
+            history_base=dict(thread_id=self.native, end_byte_offset=len(raw), end_ordinal_exclusive=raw.count(b'\n'))))
+        with closing(sqlite3.connect(self.root / 'state_5.sqlite')) as index:
+            index.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, archived INTEGER, source TEXT)')
+            index.execute('INSERT INTO threads VALUES (?,?,?,?,?)',
+                          (self.native, str(successor), str(self.project), 0, 'vscode'))
+            index.commit()
+        with patch.object(messaging, 'MAX_READ', 512):
+            self.native_tick()
+            partial = self.check(self.store, identity, 'owner_codex')
+            self.assertEqual(partial['codex_continuation']['offset'], 512)
+            self.assertNotIn('codex_tracking', partial)
+            for _ in range(30):
+                self.native_tick()
+                tracked = self.check(self.store, identity, 'owner_codex')
+                if 'codex_tracking' in tracked:
+                    break
+        self.assertEqual(tracked['codex_tracking']['path'], str(successor))
+        self.assertEqual(tracked['path'], original['path'])
+        self.assertEqual(set(tracked['codex_tracking']), {'path', 'device', 'inode', 'cursor'})
+        self.assertEqual(set(tracked['codex_continuation']), {'signature', 'offset', 'ordinal'})
+        self.append(successor, 'event_msg', dict(type='task_started', turn_id='continued-turn'))
+        self.append(successor, 'response_item', dict(type='message', role='user',
+                                                   content=[dict(text=original['envelope'])]))
+        self.append(successor, 'event_msg', dict(type='task_complete', turn_id='continued-turn',
+            last_agent_message='WATCH_REPLY ' + identity + '\nA continued fictional answer.'))
+        self.native_tick()
+        finished = self.check(self.store, identity, 'owner_codex')
+        self.assertEqual((finished['state'], finished['reply']), ('answered', 'A continued fictional answer.'))
+
+    @unittest.skipUnless(messaging.codex_records_checkable(), 'Native Codex transcript identity is unavailable on this platform.')
+    def test_native_oversized_record_discard_fields_are_written_by_the_real_worker(self):
+        # Only peer captures discard and continue after an oversized record.
+        # Owner Codex captures stop instead; do not invent this field on one.
+        with fixture(peer_fixture.PeerTests) as current:
+            current.send()
+            current.tick()
+            initial = current.row()
+            identity, path = initial['request_id'], Path(initial['path'])
+            with path.open('ab') as output:
+                output.write(b'{"type":"compacted","payload":{"opaque":"' + b'x' * 600)
+            with patch.object(messaging, 'MAX_LINE', 200), patch.object(messaging, 'MAX_READ', 400):
+                current.tick()
+            discarded = self.check(current.store, identity, 'peer')
+            self.assertTrue(discarded.get('codex_discard_record'))
+            self.assertTrue(discarded['codex_gap_seen'])
+            self.assertTrue(discarded['codex_gap_needs_envelope'])
+            self.assertEqual(discarded['state'], 'unknown')
+            self.assertLess(discarded['cursor'], path.stat().st_size)
+            with path.open('ab') as output:
+                output.write(b'"}}\n')
+            current.tick()
+            drained = self.check(current.store, identity, 'peer')
+            self.assertNotIn('codex_discard_record', drained)
+            self.assertEqual(drained['cursor'], path.stat().st_size)
+
     def test_missing_required_owner_fields_never_default_to_a_copy(self):
         for field in ('request_id', 'agent', 'name', 'question', 'created', 'launched', 'state', 'reply', 'error'):
             with self.subTest(field=field):
@@ -343,11 +537,11 @@ class RowShapeTests(unittest.TestCase):
 
     @unittest.skipUnless(messaging.codex_records_checkable(), 'Native Codex capture is unavailable on this platform.')
     def test_actual_producers_and_worker_transitions_classify_every_persisted_state(self):
-        seen = set()
+        seen = {'owner_codex': set(), 'peer': set()}
 
         def record(store, identity, kind):
             row = self.check(store, identity, kind)
-            seen.add(row['state'])
+            seen[kind].add(row['state'])
             return row
 
         def tick(store, process=None):
@@ -410,7 +604,12 @@ class RowShapeTests(unittest.TestCase):
                 current.tick()
             self.assertEqual(current.row()['state'], 'answered')
             self.assertIn(owner['request_id'], {row['request_id'] for row in current.store._rows()})
-        self.assertEqual(seen, classifier.STATES)
+        self.assertEqual(seen['owner_codex'],
+                         {'sending', 'queued', 'awaiting_reply', 'answered', 'expired', 'unknown', 'failed'})
+        # This peer scenario specifically checks the private candidate and its
+        # publication. It does not claim a complete peer transport state walk.
+        self.assertEqual(seen['peer'], {'quarantined', 'answered'})
+        self.assertEqual(seen['owner_codex'] | seen['peer'], classifier.STATES)
 
 
 if __name__ == '__main__':

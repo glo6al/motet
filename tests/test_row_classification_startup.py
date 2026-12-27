@@ -99,7 +99,7 @@ class ClassificationStartupTests(unittest.TestCase):
         with patch.object(builtins, '__import__', side_effect=unavailable):
             self.assertEqual(self.start(), 'Row classification: count could not be made.\n')
 
-    def test_row_cap_stops_without_reading_an_extra_request_or_reporting_a_partial_number(self):
+    def test_row_cap_does_not_classify_the_overflow_row_or_report_a_partial_number(self):
         for _ in range(4):
             self.receipt()
         from duplum import row_classifier
@@ -108,6 +108,29 @@ class ClassificationStartupTests(unittest.TestCase):
                 patch.object(row_classifier, 'classify_row', wraps=row_classifier.classify_row) as classify:
             self.assertEqual(self.start(), 'Row classification: count incomplete.\n')
         self.assertEqual(classify.call_count, 3)
+        self.assertEqual(self.files(), before)
+
+    def test_exactly_1024_rows_is_complete_and_one_more_is_incomplete(self):
+        self.assertEqual(messaging.CLASSIFICATION_ROW_LIMIT, 1024)
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO requests VALUES (?,?)',
+                                     ((str(uuid.uuid4()), 'Fictional unreadable row') for _ in range(1024)))
+        before = self.files()
+        self.assertEqual(self.start(), 'Row classification: 1024 refused.\n')
+        self.assertEqual(self.files(), before)
+        self.insert('One more fictional unreadable row')
+        before = self.files()
+        self.assertEqual(self.start(), 'Row classification: count incomplete.\n')
+        self.assertEqual(self.files(), before)
+
+    def test_null_request_id_does_not_scan_all_admission_metadata(self):
+        with self.store.db:
+            self.store.db.execute('INSERT INTO requests VALUES (NULL,?)', ('{}',))
+        before = self.files()
+        with patch.object(messaging.peer_lifecycle, 'metadata',
+                          side_effect=AssertionError('A null ID must not request all admissions.')) as metadata:
+            self.assertEqual(self.start(), 'Row classification: 1 refused.\n')
+        metadata.assert_not_called()
         self.assertEqual(self.files(), before)
 
     def test_open_transaction_is_not_committed_or_rolled_back_by_the_count(self):
