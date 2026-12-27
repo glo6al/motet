@@ -141,6 +141,58 @@ class ClassificationStartupTests(unittest.TestCase):
         finally:
             self.store.db.rollback()
 
+    def test_count_closes_its_real_cursor_on_success_and_classification_failure(self):
+        from duplum import row_classifier
+        self.receipt()
+        connection = self.store.db
+
+        class Cursor:
+            def __init__(self, real):
+                self.real = real
+                self.closed = False
+
+            def fetchone(self):
+                return self.real.fetchone()
+
+            def close(self):
+                self.closed = True
+                self.real.close()
+
+        class Connection:
+            def __init__(self):
+                self.cursors = []
+
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+            def execute(self, sql, *args):
+                real = connection.execute(sql, *args)
+                if sql.startswith('SELECT id,CASE WHEN '):
+                    cursor = Cursor(real)
+                    self.cursors.append(cursor)
+                    return cursor
+                return real
+
+        for fails in (False, True):
+            with self.subTest(classification_fails=fails):
+                proxy = Connection()
+                try:
+                    with patch.object(self.store, 'db', proxy):
+                        if fails:
+                            with patch.object(row_classifier, 'classify_row',
+                                              side_effect=RuntimeError('Fictional classification failure')):
+                                with self.assertRaises(RuntimeError):
+                                    self.store._row_classification_count()
+                        else:
+                            self.assertEqual(self.store._row_classification_count(), 0)
+                    self.assertEqual(len(proxy.cursors), 1)
+                    self.assertTrue(proxy.cursors[0].closed)
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        proxy.cursors[0].real.fetchone()
+                finally:
+                    for cursor in proxy.cursors:
+                        cursor.real.close()
+
     def test_logging_failure_does_not_prevent_worker_start(self):
         with patch('builtins.print', side_effect=BrokenPipeError('Fictional closed log')):
             self.start()

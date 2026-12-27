@@ -522,6 +522,46 @@ class RowShapeTests(unittest.TestCase):
                 current.store.db.execute('DELETE FROM peer_requests WHERE transport_id=?', (identity,))
             self.check(current.store, identity, 'refuse', 'peer_without_admission')
 
+    def test_admitted_peer_stays_bridge_owned_when_its_transport_body_is_damaged(self):
+        # The immutable admission and today's row validation decide ownership.
+        # The existing bridge still handles (and may refuse) the damaged body;
+        # owner-only transport-shape rules do not take that request away from it.
+        with fixture(peer_fixture.PeerTests) as current:
+            current.send()
+            original = current.row()
+            identity = original['request_id']
+            _, clear, admission = self.facts(current.store, identity)
+            self.assertEqual(clear, 0)
+            self.assertIsNotNone(admission)
+
+            native, client = uid(), uid()
+            agent = 'c:' + native
+            agents = {agent: dict(runtime='Claude', name='Brook', cwd=current.project)}
+            code = current.store.mods.setup_code(19001)
+            grant = current.store.mods.call('setup', {'code': code['pair_code']}, agents=agents, port=19001)
+            current.store.mods.call('register', dict(native_id=native, project=current.project,
+                client_id=client, connection_seq=0, lifecycle_protocol=2), grant['grant'], agents=agents, port=19001)
+            enrollment = current.store.mods.active_entry(agent)['id']
+
+            variants = {
+                'runtime absent': lambda row: row.pop('runtime'),
+                'runtime disagrees with agent': lambda row: row.update(runtime='antigravity'),
+                'Claude plugin on Codex agent': lambda row: row.update(runtime='claude', transport='claude_mod',
+                    mod_enrollment=enrollment, mod_project=current.project),
+                'question absent': lambda row: row.pop('question'),
+                'envelope absent': lambda row: row.pop('envelope'),
+                'native file fields absent': lambda row: [row.pop(key) for key in ('path', 'device', 'inode', 'cursor')],
+            }
+            for label, damage in variants.items():
+                with self.subTest(damage=label):
+                    row = copy.deepcopy(original)
+                    damage(row)
+                    with current.store.db:
+                        current.store.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), identity))
+                    _, clear, still_admitted = self.facts(current.store, identity)
+                    self.assertEqual((clear, still_admitted), (0, admission))
+                    self.assertEqual(self.check(current.store, identity, 'peer'), row)
+
     def test_peer_fields_must_match_every_immutable_admission_binding(self):
         changes = (dict(agent='x:' + uid()), dict(created=123.0), dict(launched=True),
                    dict(bridge_version=2), dict(origin='owner'))

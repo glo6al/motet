@@ -9,6 +9,21 @@ import test_duplum_row_shapes as shapes
 
 
 class RequiredRuleTests(unittest.TestCase):
+    def refuse_written_text(self, helper, store, identity, text, *, admitted=False):
+        with store.db:
+            store.db.execute('UPDATE requests SET data=? WHERE id=?', (text, identity))
+        try:
+            _, state, admission = helper.facts(store, identity)
+            self.assertEqual(state, 0, 'The real payload predicate must reach the shape rule.')
+            if admitted:
+                self.assertIsNotNone(admission)
+            else:
+                self.assertIsNone(admission)
+            helper.check(store, identity, 'refuse', 'invalid_row')
+        finally:
+            with store.db:
+                store.db.execute('DELETE FROM requests WHERE id=?', (identity,))
+
     def refuse_changed(self, helper, store, identity, change, reason):
         raw = helper.facts(store, identity)[0]
         row = json.loads(raw)
@@ -107,6 +122,66 @@ class RequiredRuleTests(unittest.TestCase):
             result = shapes.classifier.classify_row(None, damaged,
                 payload_state=state, admission=admission)
             self.assertEqual(result, shapes.classifier.Classification('refuse', 'invalid_row'))
+
+    @unittest.skipUnless(shapes.messaging.codex_records_checkable(),
+                         'The real Codex row builder needs native transcript identity checks.')
+    def test_legacy_codex_without_envelope_is_a_needs_recovery_refusal(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper:
+            identity = helper.codex()
+            row = helper.check(helper.store, identity, 'owner_codex')
+            row.pop('envelope')
+            # Delivery still has its upgrade fallback; migration intentionally
+            # refuses this older retained shape instead of inventing a new rule.
+            self.assertEqual(shapes.messaging.outgoing_message(row),
+                             shapes.messaging.envelope(identity, row['question'], version=1))
+            self.refuse_changed(helper, helper.store, identity,
+                                lambda value: value.pop('envelope'), 'invalid_row')
+
+    def test_created_boolean_is_not_a_numeric_timestamp(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper:
+            identity = helper.failed_receipt()
+            helper.check(helper.store, identity, 'unsent')
+            self.refuse_changed(helper, helper.store, identity,
+                                lambda row: row.update(created=True), 'invalid_row')
+
+    def test_created_numeric_overflow_is_not_a_finite_timestamp(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper:
+            identity = helper.failed_receipt()
+            row = helper.check(helper.store, identity, 'unsent')
+            row['created'] = 0
+            text = json.dumps(row)
+            self.assertEqual(text.count('"created": 0'), 1)
+            # 1e400 is valid JSON and decodes to infinity without entering the
+            # parser's NaN/Infinity-token refusal, so _time decides this case.
+            text = text.replace('"created": 0', '"created": 1e400', 1)
+            self.refuse_written_text(helper, helper.store, identity, text)
+
+    def test_question_with_a_nul_is_refused_after_the_payload_check(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper:
+            identity = helper.failed_receipt()
+            helper.check(helper.store, identity, 'unsent')
+            self.refuse_changed(helper, helper.store, identity,
+                                lambda row: row.update(question=row['question'] + '\x00'), 'invalid_row')
+
+    def test_admitted_peer_target_identity_must_keep_its_pin_shape(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper, \
+                shapes.fixture(shapes.shared_fixture.SharedTests) as current:
+            client_id = shapes.uid()
+            current.send(rid=client_id)
+            identity = current.row(client_id)['request_id']
+            row = helper.check(current.store, identity, 'peer')
+            self.assertIn('target_identity', row)
+            row['target_identity'] = {}
+            self.refuse_written_text(helper, current.store, identity, json.dumps(row), admitted=True)
+
+    def test_antigravity_identity_must_keep_its_pin_shape(self):
+        with shapes.fixture(shapes.RowShapeTests) as helper, \
+                shapes.fixture(shapes.antigravity_fixture.AntigravityMessagesTests) as current:
+            identity = current.queue()
+            row = helper.check(current.store, identity, 'owner_antigravity')
+            self.assertIn('ag_identity', row)
+            self.refuse_changed(helper, current.store, identity,
+                                lambda value: value.update(ag_identity={}), 'invalid_row')
 
 
 if __name__ == '__main__':

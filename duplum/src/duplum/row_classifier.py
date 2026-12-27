@@ -1,4 +1,7 @@
-"""Pure classification of retained request text; no records are moved here."""
+"""Pure classification of retained request text; no records are moved here.
+
+Shape rules apply to owner rows; agent rows are owned by admission and the store's peer validation.
+"""
 from collections import namedtuple
 import json
 import math
