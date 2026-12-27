@@ -51,7 +51,9 @@ class ClassificationStartupTests(unittest.TestCase):
             self.store.db.execute('INSERT INTO requests VALUES (?,?)', (ident, raw))
 
     def files(self):
-        return {str(path.relative_to(self.state)): hashlib.sha256(path.read_bytes()).hexdigest()
+        # Windows denies reads of the held lifetime lock; retain its presence in the snapshot.
+        return {str(path.relative_to(self.state)): (None if path == self.state / 'officer-messages.lock'
+                                                  else hashlib.sha256(path.read_bytes()).hexdigest())
                 for path in self.state.rglob('*') if path.is_file()}
 
     def start(self):
