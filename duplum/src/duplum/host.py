@@ -6,7 +6,7 @@ HOST_MEMBERS = frozenset({
     '_peer_progress_clock', '_metadata', 'owner_pin', 'attachments',
     'requests',
 })
-HOST_CALLS = frozenset({'steered_turns', 'held_acceptance', 'release_eligible'})
+HOST_CALLS = frozenset({'steered_turns'})
 SERVICE_MEMBERS = {
     'owner_pin': frozenset({'prepare', 'check'}),
     'attachments': frozenset({'mount', 'bind', 'current', 'busy', 'event', 'poll'}),

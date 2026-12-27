@@ -21,7 +21,7 @@ TABLES = {'requests', 'peer_principals', 'peer_requests', 'peer_nonces', 'shared
           'shared_bridge_credentials', 'shared_bridge_requests', 'shared_bridge_nonces', 'peer_reply_admissions',
           'peer_execution', 'peer_execution_events', 'peer_inbox_requests', 'peer_inbox_payloads'}
 HOST = {'db', 'lock', 'state_dir', 'sessions_dir', 'stop', 'available', 'worker_failed', 'reservation',
-        '_peer_progress_clock', '_metadata', 'owner_pin', 'attachments', 'requests', 'steered_turns', 'held_acceptance', 'release_eligible'}
+        '_peer_progress_clock', '_metadata', 'owner_pin', 'attachments', 'requests', 'steered_turns'}
 
 
 class AloneStoreTests(unittest.TestCase):
@@ -105,7 +105,7 @@ class AloneStoreTests(unittest.TestCase):
         self.initialize()
         store = self.open()
         self.assertEqual(HOST_MEMBERS | HOST_CALLS, HOST)
-        self.assertEqual(len(HOST), 16)
+        self.assertEqual(len(HOST), 14)
         for name in HOST:
             self.assertTrue(hasattr(store.host, name), name)
         for name in set(dir(store)) - HOST:

@@ -35,10 +35,24 @@ class RecordsError(AloneError):
 
 
 class _ProofBridge(peer_bridge.SharedBridge):
+    def _held_acceptance(self, request_id):
+        return None
+
+    def _release_eligible(self, request_id):
+        return False
+
     def _resolve(self, agent_id, revision, *, quiet=False, admission=False):
         if self.store.worker_failed:
             raise peer_bridge.PeerError(503, WORKER_STOPPED)
         return super()._resolve(agent_id, revision, quiet=quiet, admission=admission)
+
+
+class _ProofPeers(peer_bridge.PeerBridge):
+    def _held_acceptance(self, request_id):
+        return None
+
+    def _release_eligible(self, request_id):
+        return False
 
 
 def _storage_call(function, *args, **kwargs):
@@ -196,7 +210,7 @@ class AloneStore:
                     else:
                         row.update(state='unknown', error='Motet restarted during sending. Delivery is unknown; it will not resend.')
                     self._write_request(row)
-            self.peers = peer_bridge.PeerBridge(self.host, codex=self.codex)
+            self.peers = _ProofPeers(self.host, codex=self.codex)
             self.shared = _ProofBridge(self.host, peers=self.peers, codex=self.codex, mods=self.mods)
         except BaseException:
             self.close()

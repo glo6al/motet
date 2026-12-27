@@ -119,8 +119,8 @@ class BridgeHostTests(unittest.TestCase):
                 delattr(raw, name)
                 self.assertFalse(hasattr(host, name))
 
-    def test_complete_contract_has_exactly_sixteen_names(self):
-        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 16)
+    def test_complete_contract_has_exactly_fourteen_names(self):
+        self.assertEqual(len(HOST_MEMBERS | HOST_CALLS), 14)
         self.assertNotIn('peers', HOST_MEMBERS)
         self.assertNotIn('peers', SERVICE_MEMBERS)
         self.assertNotIn('antigravity', HOST_MEMBERS)
@@ -129,7 +129,7 @@ class BridgeHostTests(unittest.TestCase):
         self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'put', 'writer'})
         self.assertEqual(SERVICE_MEMBERS['owner_pin'], {'prepare', 'check'})
         self.assertEqual(SERVICE_MEMBERS['attachments'], {'mount', 'bind', 'current', 'busy', 'event', 'poll'})
-        self.assertEqual(HOST_CALLS, {'steered_turns', 'held_acceptance', 'release_eligible'})
+        self.assertEqual(HOST_CALLS, {'steered_turns'})
         self.assertEqual(SERVICE_MEMBERS['reservation'], {'reserved', 'payload', 'owner_slots'})
         for name in ('_attachment_reserved', '_peer_payload', 'codex_available', 'codex_app_running'):
             self.assertFalse(hasattr(self.host, name))

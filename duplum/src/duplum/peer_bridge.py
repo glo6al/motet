@@ -273,6 +273,14 @@ class PeerBridge:
         with transaction(store.db, store.lock):
             schema(store.db)
 
+    def _held_acceptance(self, request_id):
+        from duplum import owner_api
+        return owner_api.held_acceptance(self.store, request_id)
+
+    def _release_eligible(self, request_id):
+        from duplum import owner_api
+        return owner_api.release_eligible(self.store, request_id)
+
     def _endpoint(self, endpoint_id):
         return principal(self.store.db, endpoint_id)
 
@@ -474,8 +482,8 @@ class PeerBridge:
                 raise PeerError(409, 'Answer the pending inbound peer request before sending another.')
             capacity = peer_lifecycle.capacity_error(db, row['agent'], now, TTL, describe_recipient=lambda tid, state: (
                 peer_lifecycle.capacity_message(db, tid, state, now,
-                                                releasable=state != 'uncertain' or self.store.release_eligible(tid),
-                                                held_accepted_at=self.store.held_acceptance(tid))))
+                                                releasable=state != 'uncertain' or self._release_eligible(tid),
+                                                held_accepted_at=self._held_acceptance(tid))))
             if capacity:
                 raise PeerError(429, capacity)
             if (sum(source == sender['id'] and created > now - 3600 for source, _, created, _, _ in rows) >= 10
@@ -804,6 +812,14 @@ def _adapter_result(result, revision, *, listing=False):
 
 
 class SharedBridge:
+    def _held_acceptance(self, request_id):
+        from duplum import owner_api
+        return owner_api.held_acceptance(self.store, request_id)
+
+    def _release_eligible(self, request_id):
+        from duplum import owner_api
+        return owner_api.release_eligible(self.store, request_id)
+
     def __init__(self, store, directory=None, *, peers=None, codex=None, antigravity=None, mods=None):
         from duplum.peer_inbox import PeerInbox
         self.store, self.directory = store, directory
@@ -1318,8 +1334,8 @@ class SharedBridge:
                                 detail = found.removesuffix('.')
         except (PeerError, ValueError, TypeError, sqlite3.Error, RecursionError):
             pass  # Optional progress cannot change a capacity denial.
-        held_at = self.store.held_acceptance(transport_id) if state in ('submitted', 'uncertain') else None
-        releasable = state != 'uncertain' or (held_at is None and self.store.release_eligible(transport_id))
+        held_at = self._held_acceptance(transport_id) if state in ('submitted', 'uncertain') else None
+        releasable = state != 'uncertain' or (held_at is None and self._release_eligible(transport_id))
         return peer_lifecycle.capacity_message(self.store.db, transport_id, state, now,
                                                public_id=public, detail=detail, releasable=releasable, held_accepted_at=held_at)
 

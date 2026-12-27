@@ -33,6 +33,17 @@ class BridgeHostContractTests(unittest.TestCase):
                 self.assertTrue(any('unlisted' in reason for _, reason in
                                     check_host_contract(changed, module_path=path.name)))
 
+    def test_bridge_owns_hold_policy_instead_of_calling_the_removed_host_members(self):
+        from duplum.host import HOST_CALLS, HOST_MEMBERS
+        self.assertEqual(len(HOST_CALLS | HOST_MEMBERS), 14)
+        source = source_path('peer_bridge', ROOT).read_text(encoding='utf-8')
+        for name in ('held_acceptance', 'release_eligible'):
+            with self.subTest(name=name):
+                self.assertNotIn(name, HOST_CALLS | HOST_MEMBERS)
+                injected = source + '\ndef injected(store):\n    return store.' + name + "('fictional-id')\n"
+                self.assertIn('unlisted store member: ' + name,
+                              [reason for _, reason in check_host_contract(injected, module_path='peer_bridge.py')])
+
 
 if __name__ == '__main__':
     unittest.main()
