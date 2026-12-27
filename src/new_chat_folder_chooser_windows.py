@@ -1,4 +1,6 @@
-"""Isolated Windows folder chooser. No UI, COM or filesystem work on import.
+"""Isolated Windows folder chooser. Loads shared path helpers on import.
+
+Import does not open a dialog or initialize COM.
 
 The server runs this file with its own Python in isolated mode (-I), one process per folder window, and reads
 JSON lines from it: {"state": "started"} once the window is about to show, then one of {"state": "selected",

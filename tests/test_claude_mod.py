@@ -803,6 +803,42 @@ class ClaudeModTests(unittest.TestCase):
         self.assertEqual((self.row(request_id)['state'], self.row(request_id)['error']),
                          ('failed', 'The selected chat changed, so nothing was sent.'))
 
+    def test_real_cached_owner_pin_change_after_preparation_prevents_the_claim(self):
+        request_id, client = self.pinned_owner_request()
+        directory = self.store.shared.directory
+        pin_type = type(self.store.owner_pin)
+        prepare = pin_type.prepare
+        revisions = []
+
+        def prepare_then_change_title(pin, row):
+            ready = prepare(pin, row)
+            self.assertTrue(ready)
+            self.assertFalse(self.store.lock._is_owned())
+            self.assertFalse(self.store.db.in_transaction)
+            path = self.base.resolve() / 'pinned-claude/fictional' / (self.sid + '.jsonl')
+            with path.open('a', encoding='utf-8') as transcript:
+                transcript.write(json.dumps(dict(type='custom-title', customTitle='Changed fictional title',
+                                                 sessionId=self.sid, cwd=self.project)) + '\n')
+            for _ in range(30):
+                if directory.refresh(force=True)['complete']:
+                    break
+            self.assertTrue(directory.status()['complete'])
+            current = directory.list_agents(provider='claude')['agents'][0]
+            self.assertNotEqual(current['identity_revision'], row['directory_revision'])
+            revisions.append((row['directory_revision'], current['identity_revision']))
+            return ready
+
+        with patch.object(pin_type, 'prepare', prepare_then_change_title):
+            status, polled = self.global_poll(client)
+        self.assertEqual(status, 200, polled)
+        self.assertEqual(len(revisions), 1)
+        self.assertIsNone(polled['claim'])
+        raw = next(row for row in self.store._rows() if row['request_id'] == request_id)
+        self.assertEqual((raw['state'], raw['error']),
+                         ('failed', 'The selected chat changed, so nothing was sent.'))
+        self.assertFalse(raw['launched'])
+        self.assertFalse(raw.get('mod_attempt_id'))
+
     def test_shared_claim_put_keeps_direct_storage_and_progress_order_without_save(self):
         tid, _, client = self.shared_progress_request()
         ensure, observe = mod.peer_progress.ensure, mod.peer_progress.observe

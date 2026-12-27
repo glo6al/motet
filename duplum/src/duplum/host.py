@@ -13,6 +13,10 @@ SERVICE_MEMBERS = {
     'requests': frozenset({'rows', 'save', 'put', 'writer'}),
     'reservation': frozenset({'reserved', 'payload', 'owner_slots'}),
 }
+ADAPTER_MEMBERS = {
+    'mods': frozenset({'active_entry', 'get', 'readiness_cause', 'peer_capability', 'peer_ready', 'peer_row', 'rows'}),
+    'antigravity': frozenset({'target'}),
+}
 
 
 class RequestStorageError(ValueError):

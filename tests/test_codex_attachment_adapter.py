@@ -575,15 +575,27 @@ class OfflineBoundaryTests(unittest.TestCase):
 
     def test_adapter_does_not_import_native_launchers_or_generic_messaging(self):
         root = Path(__file__).resolve().parents[1] / 'src'
-        restricted = {'officer_messaging', 'codex_new_chat', 'codex_desktop_control', 'subprocess', 'socket',
-                      'peer_bridge', 'native_observation', 'claude_mod'}
         for name in ('attachments_native_handoff.py', 'codex_attachment_adapter.py', 'codex_attachment_evidence.py'):
-            tree = ast.parse((root / name).read_text(encoding='utf-8'), filename=name)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    self.assertTrue(restricted.isdisjoint(alias.name.split('.')[-1] for alias in node.names), name)
-                elif isinstance(node, ast.ImportFrom):
-                    self.assertNotIn((node.module or '').split('.')[-1], restricted, name)
+            self.assert_restricted_imports_absent((root / name).read_text(encoding='utf-8'), name)
+
+    def assert_restricted_imports_absent(self, source, name):
+        restricted = {'officer_messaging', 'codex_new_chat', 'codex_desktop_control', 'subprocess', 'socket',
+                      'peer_bridge', 'native_observation', 'claude_mod', 'claude_delivery'}
+        tree = ast.parse(source, filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertTrue(restricted.isdisjoint(alias.name.split('.')[-1] for alias in node.names), name)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotIn((node.module or '').split('.')[-1], restricted, name)
+                self.assertTrue(restricted.isdisjoint(alias.name.split('.')[-1] for alias in node.names), name)
+
+    def test_import_restriction_checks_canonical_adapter_and_imported_names(self):
+        for source in ('import duplum.claude_delivery',
+                       'from duplum.claude_delivery import ClaudeMod',
+                       'from duplum import claude_delivery as delivery',
+                       'from fictional import claude_mod as delivery'):
+            with self.subTest(source=source), self.assertRaises(AssertionError):
+                self.assert_restricted_imports_absent(source, 'fictional.py')
 
 
 if __name__ == '__main__':

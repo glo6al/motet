@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import unittest
 
-from duplum.host import HOST_CALLS, HOST_MEMBERS, SERVICE_MEMBERS
+from duplum.host import ADAPTER_MEMBERS, HOST_CALLS, HOST_MEMBERS, SERVICE_MEMBERS
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'src' / 'duplum'
@@ -77,11 +77,66 @@ def _service(node):
     return None
 
 
+def _adapter(node):
+    if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == 'self' and node.attr in ADAPTER_MEMBERS):
+        return node.attr
+    return None
+
+
+def _adapter_contract(tree, parents):
+    failures = []
+    for node in ast.walk(tree):
+        adapter = _adapter(node.value) if isinstance(node, ast.Attribute) else None
+        if adapter:
+            if node.attr not in ADAPTER_MEMBERS[adapter]:
+                failures.append((node.lineno, 'unlisted adapter operation: ' + adapter + '.' + node.attr))
+            if not isinstance(node.ctx, ast.Load):
+                failures.append((node.lineno, 'adapter operation write'))
+            parent = parents.get(node)
+            if not isinstance(parent, ast.Call) or parent.func is not node:
+                failures.append((node.lineno, 'adapter operation escapes named call'))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args:
+            adapter = _adapter(node.args[0])
+            if adapter and node.func.id in ('getattr', 'hasattr', 'setattr', 'delattr'):
+                name = node.args[1] if len(node.args) > 1 else None
+                if (node.func.id in ('setattr', 'delattr') or not isinstance(name, ast.Constant)
+                        or name.value not in ADAPTER_MEMBERS[adapter]):
+                    failures.append((node.lineno, 'unlisted or writable dynamic adapter operation'))
+                parent = parents.get(node)
+                if node.func.id == 'getattr' and (not isinstance(parent, ast.Call) or parent.func is not node):
+                    failures.append((node.lineno, 'dynamic adapter operation escapes named call'))
+        adapter = _adapter(node)
+        if not adapter:
+            continue
+        parent = parents.get(node)
+        if not isinstance(node.ctx, ast.Load):
+            owner = parent
+            while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = parents.get(owner)
+            binding = (isinstance(parent, ast.Assign) and parent.targets == [node]
+                       and isinstance(parent.value, ast.Name) and parent.value.id == adapter
+                       and owner is not None and owner.name == '__init__')
+            if not binding:
+                failures.append((node.lineno, 'adapter reference write'))
+            continue
+        member = isinstance(parent, ast.Attribute) and parent.value is node
+        lookup = (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+                  and parent.func.id in ('getattr', 'hasattr') and bool(parent.args) and parent.args[0] is node)
+        absent = (isinstance(parent, ast.Compare) and len(parent.ops) == 1
+                  and isinstance(parent.ops[0], (ast.Is, ast.IsNot))
+                  and any(isinstance(value, ast.Constant) and value.value is None
+                          for value in [parent.left, *parent.comparators]))
+        if not (member or lookup or absent):
+            failures.append((node.lineno, 'adapter escapes named operations'))
+    return failures
+
+
 def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
     """Return line/reason pairs. This catches accidental dependencies, not evasion."""
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    failures = []
+    failures = _adapter_contract(tree, parents) if module_path == 'peer_bridge.py' else []
     permitted_sql = set()
     if forbid_host_sql and module_path == 'peer_recovery.py':
         permitted_sql, pin_failures = _recovery_enrollment_pin(tree, parents)
@@ -188,6 +243,40 @@ class HostContractTests(unittest.TestCase):
                             for line, reason in check_host_contract(path.read_text(encoding='utf-8'),
                                 module_path=path.relative_to(PACKAGE).as_posix()))
         self.assertEqual(failures, [])
+
+    def test_shared_adapter_operations_keep_the_existing_seven_and_target(self):
+        self.assertEqual(ADAPTER_MEMBERS, {
+            'mods': {'active_entry', 'get', 'readiness_cause', 'peer_capability', 'peer_ready', 'peer_row', 'rows'},
+            'antigravity': {'target'},
+        })
+        source = 'class SharedBridge:\n    def __init__(self, mods, antigravity):\n        self.mods = mods\n        self.antigravity = antigravity\n'
+        for adapter, names in ADAPTER_MEMBERS.items():
+            for name in sorted(names):
+                source += '    def ' + adapter + '_' + name + '(self):\n        if self.' + adapter + ' is not None:\n            return self.' + adapter + '.' + name + '()\n'
+        self.assertEqual(check_host_contract(source, module_path='peer_bridge.py'), [])
+
+    def test_shared_adapter_operations_reject_storage_unlisted_calls_and_escapes(self):
+        for expression in ('self.mods.db', 'self.antigravity.db', 'self.mods.maintain()',
+                           'self.antigravity.reset()', 'other = self.mods', 'self.mods.rows',
+                           'self.mods.rows.__globals__', 'getattr(self.mods, name)()',
+                           'getattr(self.antigravity, "db")', 'getattr(obj=self.mods, name="rows")', 'self.mods = other',
+                           'del self.antigravity', 'self.mods.rows = other'):
+            source = 'class SharedBridge:\n    def read(self):\n        ' + expression + '\n'
+            with self.subTest(expression=expression):
+                for class_name in ('SharedBridge', 'OtherBridge'):
+                    self.assertTrue(any('adapter' in reason for _, reason in
+                        check_host_contract(source.replace('SharedBridge', class_name), module_path='peer_bridge.py')))
+
+    def test_shared_adapter_injected_operations_fail_the_real_bridge_check(self):
+        source = (PACKAGE / 'peer_bridge.py').read_text(encoding='utf-8')
+        self.assertEqual(check_host_contract(source, module_path='peer_bridge.py'), [])
+        anchor = 'class SharedBridge:\n'
+        self.assertEqual(source.count(anchor), 1)
+        for expression in ('self.mods.db', 'self.mods.maintain()', 'self.antigravity.reset()'):
+            changed = source.replace(anchor, anchor + '    def injected(self):\n        return ' + expression + '\n')
+            with self.subTest(expression=expression):
+                self.assertTrue(any('adapter' in reason for _, reason in
+                                    check_host_contract(changed, module_path='peer_bridge.py')))
 
     def test_claude_table_ownership_accepts_exact_tables_in_the_adapter_class(self):
         for table in sorted(_CLAUDE_TABLES):

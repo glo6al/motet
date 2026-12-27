@@ -16,7 +16,7 @@ class BridgeHostContractTests(unittest.TestCase):
         for name in ('peer_bridge', 'peer_inbox', 'antigravity_messages'):
             path = source_path(name, ROOT)
             failures.extend((name, line, reason) for line, reason in check_host_contract(
-                path.read_text(encoding='utf-8'), forbid_host_sql=True))
+                path.read_text(encoding='utf-8'), forbid_host_sql=True, module_path=path.name))
         path = source_path('claude_mod', ROOT)
         failures.extend(('claude_mod', line, reason) for line, reason in check_host_contract(
             path.read_text(encoding='utf-8'), forbid_host_sql=True, module_path=path.name))
