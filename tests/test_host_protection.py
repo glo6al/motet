@@ -1,5 +1,5 @@
 """Real host policy over two fixture files; no production split is activated."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -670,6 +670,170 @@ class HostProtectionTests(unittest.TestCase):
                     HostProtection(self.store, mismatch)
         finally:
             alternate.close()
+
+    def late_utf16_creation(self, operation):
+        for creator in ('bound', 'other'):
+            with self.subTest(creator=creator):
+                self.late_utf16_creation_by(operation, creator)
+
+    def late_utf16_creation_by(self, operation, creator):
+        # Bare SQLite connections are adversarial fixtures, not client openers.
+        # A connection to an empty file initially reports UTF-8; its own writer
+        # or another connection establishes UTF-16 after the operation is bound.
+        ident = uid()
+        encoded = b'{"m":"Fictional"} '
+        body = encoded.decode('utf-16le')
+        with self.host:
+            put(self.host, ident, body)
+        self.assertEqual(self.store._peer_payload(ident), ('uncertain', None))
+        shared = HostProtection(self.store).classified_rows(self.host).fetchall()
+        self.assertEqual(next(row for row in shared if row[0] == ident),
+                         (ident, None, marker.UNCERTAIN))
+        with self.host:
+            self.host.execute('DELETE FROM requests WHERE id=?', (ident,))
+
+        with tempfile.TemporaryDirectory(prefix='late-encoding-', dir=str(self.root)) as folder:
+            path = Path(folder) / 'delivery.sqlite3'
+            with closing(sqlite3.connect(str(path))) as delivery:
+                views = StorageViews.split(self.host, self.store.lock,
+                                           delivery, threading.RLock())
+                protection = HostProtection(self.store, views)
+                self.assertEqual(delivery.execute('PRAGMA encoding').fetchone(), ('UTF-8',))
+                self.assertEqual(path.stat().st_size, 0)
+                creator_connection = (nullcontext(delivery) if creator == 'bound'
+                                      else closing(sqlite3.connect(str(path))))
+                with creator_connection as other:
+                    other.execute("PRAGMA encoding='UTF-16le'")
+                    other.execute('CREATE TABLE requests(id TEXT PRIMARY KEY,data TEXT)')
+                    put(other, ident, body)
+                    other.commit()
+                    self.assertEqual(other.execute('PRAGMA encoding').fetchone(), ('UTF-16le',))
+                    self.assertEqual(other.execute('SELECT CAST(data AS BLOB) FROM requests').fetchone(),
+                                     (encoded,))
+                    before = self.host.total_changes, delivery.total_changes, other.total_changes
+                    self.assertFalse(self.host.in_transaction)
+                    self.assertFalse(delivery.in_transaction)
+                    self.assertFalse(other.in_transaction)
+                    traces = []
+                    self.host.set_trace_callback(lambda sql: traces.append(sql))
+                    delivery.set_trace_callback(lambda sql: traces.append(sql))
+                    try:
+                        with self.assertRaisesRegex(guards.OwnerGuardError, UNAVAILABLE) as failure:
+                            if operation == 'point':
+                                protection.point(ident)
+                            elif operation == 'bulk':
+                                protection.classified_rows(self.host)
+                            else:
+                                # First wrapper call after the late creation;
+                                # no previous point/bulk read refreshes its schema.
+                                with patch.object(type(self.store), '_storage_views',
+                                                  property(lambda instance: views)):
+                                    self.store.bridge_host.reservation.payload(ident)
+                        self.assertEqual(str(failure.exception), UNAVAILABLE)
+                    finally:
+                        self.host.set_trace_callback(None)
+                        delivery.set_trace_callback(None)
+                    self.assertEqual((self.host.total_changes, delivery.total_changes,
+                                      other.total_changes), before)
+                    self.assertFalse(self.host.in_transaction)
+                    self.assertFalse(delivery.in_transaction)
+                    self.assertFalse(other.in_transaction)
+                    self.assertFalse(any(sql.lstrip().split(None, 1)[0].upper() in
+                                         ('BEGIN', 'COMMIT', 'ROLLBACK', 'INSERT', 'UPDATE',
+                                          'DELETE', 'REPLACE', 'CREATE', 'ALTER', 'DROP')
+                                         for sql in traces))
+
+    def test_late_utf16_creation_refuses_point_on_sql_profile(self):
+        if not marker.sqlite_marker_available(self.host):
+            self.skipTest('sqlite_marker_available is false; this case requires the SQL marker semantics.')
+        self.store._uninstalled_payload_state = marker.sqlite_payload_state
+        self.late_utf16_creation('point')
+
+    def test_late_utf16_creation_refuses_point_on_registered_fallback(self):
+        with self.fallback():
+            self.late_utf16_creation('point')
+
+    def test_late_utf16_creation_refuses_bulk_on_sql_profile(self):
+        if not marker.sqlite_marker_available(self.host):
+            self.skipTest('sqlite_marker_available is false; this case requires the SQL marker semantics.')
+        self.store._uninstalled_payload_state = marker.sqlite_payload_state
+        self.late_utf16_creation('bulk')
+
+    def test_late_utf16_creation_refuses_bulk_on_registered_fallback(self):
+        with self.fallback():
+            self.late_utf16_creation('bulk')
+
+    def test_live_wrapper_first_read_refuses_late_utf16_creation_on_sql_profile(self):
+        if not marker.sqlite_marker_available(self.host):
+            self.skipTest('sqlite_marker_available is false; this case requires the SQL marker semantics.')
+        self.store._uninstalled_payload_state = marker.sqlite_payload_state
+        self.late_utf16_creation('wrapper')
+
+    def test_live_wrapper_first_read_refuses_late_utf16_creation_on_registered_fallback(self):
+        with self.fallback():
+            self.late_utf16_creation('wrapper')
+
+    def test_bulk_encoding_refusal_closes_delivery_cursor_with_error_traceback_retained(self):
+        for profile in ('sql', 'fallback'):
+            with self.subTest(profile=profile):
+                if profile == 'sql' and not marker.sqlite_marker_available(self.host):
+                    self.skipTest('sqlite_marker_available is false; this case requires the SQL marker semantics.')
+                backend = (self.fallback() if profile == 'fallback' else
+                           patch.object(self.store, '_uninstalled_payload_state', marker.sqlite_payload_state))
+                with backend:
+                    for creator in ('bound', 'other'):
+                        with self.subTest(creator=creator), \
+                                tempfile.TemporaryDirectory(prefix='retained-error-', dir=str(self.root)) as folder:
+                            path = Path(folder) / 'delivery.sqlite3'
+                            with closing(sqlite3.connect(str(path))) as delivery:
+                                protection = HostProtection(self.store, StorageViews.split(
+                                    self.host, self.store.lock, delivery, threading.RLock()))
+                                self.assertEqual(path.stat().st_size, 0)
+                                creator_connection = (nullcontext(delivery) if creator == 'bound'
+                                                      else closing(sqlite3.connect(str(path))))
+                                with creator_connection as writer:
+                                    writer.execute("PRAGMA encoding='UTF-16le'")
+                                    writer.execute('CREATE TABLE requests(id TEXT PRIMARY KEY,data TEXT)')
+                                    ident, body = uid(), b'{"m":"Fictional"} '.decode('utf-16le')
+                                    put(writer, ident, body)
+                                    writer.commit()
+                                before = self.host.total_changes, delivery.total_changes
+                                retained = None
+                                try:
+                                    # assertRaises clears the caught traceback. Keep the actual
+                                    # error alive, including the product frame's local cursor.
+                                    try:
+                                        protection.classified_rows(self.host)
+                                    except guards.OwnerGuardError as error:
+                                        retained = error
+                                    self.assertIsNotNone(retained)
+                                    self.assertEqual(str(retained), UNAVAILABLE)
+                                    traceback = retained.__traceback__
+                                    self.assertIsNotNone(traceback)
+                                    self.assertFalse(self.host.in_transaction)
+                                    self.assertFalse(delivery.in_transaction)
+                                    with closing(sqlite3.connect(str(path), timeout=0)) as probe:
+                                        probe_before = probe.total_changes
+                                        try:
+                                            probe.execute('BEGIN EXCLUSIVE')
+                                        finally:
+                                            if probe.in_transaction:
+                                                probe.rollback()
+                                        self.assertFalse(probe.in_transaction)
+                                        self.assertEqual(probe.total_changes, probe_before)
+                                        self.assertEqual(probe.execute('SELECT id,data FROM requests').fetchall(),
+                                                         [(ident, body)])
+                                    self.assertIs(retained.__traceback__, traceback)
+                                    self.assertEqual((self.host.total_changes, delivery.total_changes), before)
+                                    self.assertFalse(self.host.in_transaction)
+                                    self.assertFalse(delivery.in_transaction)
+                                finally:
+                                    # Release test-retained frames only after the exclusive
+                                    # probe has observed the still-live refusal traceback.
+                                    if retained is not None:
+                                        retained.__traceback__ = None
+                                    retained = None
+                                    traceback = None
 
 
 if __name__ == '__main__':

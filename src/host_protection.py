@@ -4,6 +4,7 @@ The host's facts and the bridge's captured bytes have separate observation
 points. Locks order in-process callers; they promise neither a two-file
 snapshot nor freshness against another process. No read grants write authority.
 """
+from contextlib import closing
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -112,6 +113,10 @@ class HostProtection(HostProtectionOperation):
             with self.views.bridge.lock:
                 facts, host_body = self._facts(key)
                 cell = PayloadRecords(self.views.bridge.db).cell(key)
+                # The first read can discover the encoding of a newly created file.
+                if (PayloadRecords(self.views.host.db).encoding()
+                        != PayloadRecords(self.views.bridge.db).encoding()):
+                    raise OwnerGuardError(UNAVAILABLE)
                 if facts.alias_present and cell is not None:
                     return 'conflict', None
                 if facts.verdict != CLEAR:
@@ -144,11 +149,15 @@ class HostProtection(HostProtectionOperation):
                          + expression + ') FROM requests')
                 host_rows = db.execute(query).fetchall()
                 host = {key: (body, verdict) for key, body, verdict in host_rows if key is not None}
-                rows = []
-                for key, physical, raw in PayloadRecords(self.views.bridge.db).cells():
-                    if key is not None and key in host:
+                with closing(PayloadRecords(self.views.bridge.db).cells()) as cells:
+                    if (PayloadRecords(self.views.host.db).encoding()
+                            != PayloadRecords(self.views.bridge.db).encoding()):
                         raise OwnerGuardError(UNAVAILABLE)
-                    verdict, body = self._captured((physical, raw))
-                    rows.append(ClassifiedRow(key, body, verdict))
+                    rows = []
+                    for key, physical, raw in cells:
+                        if key is not None and key in host:
+                            raise OwnerGuardError(UNAVAILABLE)
+                        verdict, body = self._captured((physical, raw))
+                        rows.append(ClassifiedRow(key, body, verdict))
                 rows.extend(ClassifiedRow(*row) for row in host_rows)
                 return rows

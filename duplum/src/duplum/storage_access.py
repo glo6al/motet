@@ -3221,9 +3221,13 @@ PAYLOAD_READ_CALLS = {
     ),
     ('src/host_protection.py', 'HostProtection.point'): (
         'PayloadRecords(self.views.bridge.db).cell(key)',
+        'PayloadRecords(self.views.host.db).encoding()',
+        'PayloadRecords(self.views.bridge.db).encoding()',
     ),
     ('src/host_protection.py', 'HostProtection.classified_rows'): (
         'PayloadRecords(self.views.bridge.db).cells()',
+        'PayloadRecords(self.views.host.db).encoding()',
+        'PayloadRecords(self.views.bridge.db).encoding()',
     ),
 }
 

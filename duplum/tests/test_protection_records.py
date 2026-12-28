@@ -166,8 +166,12 @@ class PayloadRecordTests(unittest.TestCase):
     def test_payload_reader_calls_belong_to_exact_host_operations(self):
         expected = {('src/host_protection.py', 'HostProtection.__init__'): (
                         'PayloadRecords(self.views.host.db).encoding()', 'PayloadRecords(self.views.bridge.db).encoding()'),
-                    ('src/host_protection.py', 'HostProtection.point'): ('PayloadRecords(self.views.bridge.db).cell(key)',),
-                    ('src/host_protection.py', 'HostProtection.classified_rows'): ('PayloadRecords(self.views.bridge.db).cells()',)}
+                    ('src/host_protection.py', 'HostProtection.point'): (
+                        'PayloadRecords(self.views.bridge.db).cell(key)',
+                        'PayloadRecords(self.views.host.db).encoding()', 'PayloadRecords(self.views.bridge.db).encoding()'),
+                    ('src/host_protection.py', 'HostProtection.classified_rows'): (
+                        'PayloadRecords(self.views.bridge.db).cells()',
+                        'PayloadRecords(self.views.host.db).encoding()', 'PayloadRecords(self.views.bridge.db).encoding()')}
         self.assertEqual(storage_access.PAYLOAD_READ_CALLS, expected)
         check = checker()
         for (path, owner), calls in expected.items():
