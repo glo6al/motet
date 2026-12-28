@@ -73,12 +73,16 @@ _HOST_ATTACHMENT_TABLES = frozenset({
     'owner_attachment_links', 'owner_attachment_outcomes', 'owner_attachment_payload_permit',
     'owner_attachment_namespace_identity',
 })
+_HOST_CLAUDE_TABLES = frozenset({'owner_claude_attachment_claims', 'owner_claude_attachment_version'})
+_HOST_OPEN_TABLES = frozenset({'motet_codex_opens'})
 TABLE_MAP = MappingProxyType({
     **{name: TableRule('bridge', 'whole', 'ordinary') for name in BRIDGE_TABLES},
     **{name: TableRule('bridge', 'whole', 'owner_protocol') for name in _OWNER_PROTOCOL_TABLES},
     **{name: TableRule('host', 'stay', 'ordinary') for name in _HOST_TABLES},
     **{name: TableRule('host', 'stay', 'owner_protocol') for name in _HOST_OWNER_TABLES},
     **{name: TableRule('host', 'stay', 'attachment') for name in _HOST_ATTACHMENT_TABLES},
+    **{name: TableRule('host', 'stay', 'claude_attachment') for name in _HOST_CLAUDE_TABLES},
+    **{name: TableRule('host', 'stay', 'host_open') for name in _HOST_OPEN_TABLES},
     'requests': TableRule('both', 'split_rows', 'ordinary'),
     META_TABLE: TableRule('bridge', 'new_binding', 'split'),
     'owner_historical_bindings': TableRule('bridge', 'historical_import', 'split'),
@@ -100,10 +104,12 @@ _AUTO_INDEX_COUNTS = {
     'owner_intents': 1, 'owner_copies': 1,
     'owner_historical_bindings': 1,
     'owner_attachment_links': 1, 'owner_attachment_outcomes': 1,
+    'owner_claude_attachment_claims': 1, 'motet_codex_opens': 1,
 }
 IndexRule = namedtuple('IndexRule', 'table creation')
 INDEX_MAP = MappingProxyType({
     **{name: IndexRule(table, 'explicit') for name, table in INDEXES.items()},
+    'owner_claude_attachment_busy': IndexRule('owner_claude_attachment_claims', 'explicit'),
     **{'sqlite_autoindex_%s_%d' % (table, number): IndexRule(table, 'table_declaration')
        for table, count in _AUTO_INDEX_COUNTS.items() for number in range(1, count + 1)},
 })

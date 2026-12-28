@@ -5,6 +5,8 @@ import sqlite3
 import threading
 import unittest
 import uuid
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from duplum import move_preflight as move, namespace, peer_bridge, peer_inbox, peer_lifecycle, peer_reply_delivery
 from duplum import storage
@@ -39,7 +41,9 @@ def records():
         for table in storage.BRIDGE_TABLES - present:
             db.execute('CREATE TABLE ' + table + ' (fixture INTEGER)')
         db.commit()
-        yield db, threading.RLock()
+        lock = threading.RLock()
+        with move._registered_store(db, lock, lambda: (db, lock)):
+            yield db, lock
     finally:
         db.close()
 
@@ -204,11 +208,11 @@ class QuietTests(unittest.TestCase):
             self.seed(db, row)
             self.assertEqual(self.check(db, lock).get('plugin_open'), 1)
 
-    def test_antigravity_claim_without_payload_is_not_quiet_until_result(self):
+    def test_antigravity_claim_without_retained_payload_is_finished(self):
         with records() as (db, lock):
             db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,NULL)', (uid(), 'fictional'))
             db.commit()
-            self.assertEqual(self.check(db, lock).get('antigravity_open'), 1)
+            self.assertEqual(self.check(db, lock), {})
             db.execute("UPDATE antigravity_message_claims SET result='accepted'"); db.commit()
             self.assertEqual(self.check(db, lock), {})
 
@@ -257,12 +261,12 @@ class QuietTests(unittest.TestCase):
         with records() as (db, lock):
             db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,?)', (uid(), 'fictional', 'invented'))
             db.commit()
-            self.assertEqual(self.check(db, lock), dict(could_not_read=1))
+            self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
         for column, value in (('execution', 'invented'), ('capture', 'invented')):
             with self.subTest(column=column), records() as (db, lock):
                 self.peer(db)
                 db.execute('UPDATE peer_execution SET ' + column + '=?', (value,)); db.commit()
-                self.assertEqual(self.check(db, lock), dict(could_not_read=1))
+                self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
 
     def test_host_membership_requires_live_evidence_and_classifiable_rows(self):
         with records() as (db, lock):
@@ -295,6 +299,162 @@ class QuietTests(unittest.TestCase):
                 with move.inspection_window(db, lock, nullcontext()) as token:
                     self.assertEqual(move.cross_column_ids(db, token, protected_ids=frozenset({ident})), frozenset({ident}))
 
+
+
+    def notice(self, db, state, **changes):
+        row = dict(request_id=uid(), notice_id=uid(), hook_id=uid(), receipt_hash='a' * 64,
+                   attempt_id=uid(), attempted_at=1000.0, mod_enrollment=uid(),
+                   source=dict(project='/fictional', agent_id='c:' + uid()), state=state)
+        row.update(changes)
+        db.execute('INSERT INTO peer_reply_deliveries VALUES (?,?,?,?,?,?,0)',
+                   (row['request_id'], row['notice_id'], state, 999.0, 999.0, json.dumps(row)))
+        db.commit()
+        return row
+
+    def test_owner_admission_ids_share_the_cross_column_gate(self):
+        for table in ('owner_admissions',):
+            with self.subTest(table=table), records() as (db, lock):
+                for name in move._OPTIONAL_BRIDGE:
+                    db.execute('CREATE TABLE ' + name + ' (id TEXT)')
+                ident = uid()
+                db.execute('INSERT INTO ' + table + ' VALUES (?)', (ident,)); db.commit()
+                self.supplied_facts = move.HostFacts({}, 0, 0, 0, frozenset({ident}))
+                self.assertEqual(self.check(db, lock), dict(cross_column_quarantine=1))
+
+    def test_an_unregistered_or_substitute_store_lock_cannot_issue_evidence(self):
+        with records() as (db, lock):
+            for substitute in (threading.RLock(), threading.Condition()):
+                with self.subTest(substitute=type(substitute).__name__), self.assertRaises(move.PreflightUnavailable):
+                    with move.inspection_window(db, substitute, nullcontext()):
+                        self.fail('A foreign lock must not issue inspection evidence.')
+        db = sqlite3.connect(':memory:')
+        try:
+            with self.assertRaises(move.PreflightUnavailable):
+                with move.inspection_window(db, threading.RLock(), nullcontext()):
+                    self.fail('An unregistered connection must not issue evidence.')
+        finally:
+            db.close()
+
+    def test_replacing_the_store_connection_or_lock_invalidates_its_evidence(self):
+        with records() as (db, lock):
+            store = SimpleNamespace(db=db, lock=lock)
+            with move._registered_store(db, lock, lambda: (store.db, store.lock)), move.inspection_window(db, lock, nullcontext()) as token:
+                for field in ('db', 'lock'):
+                    original = getattr(store, field)
+                    try:
+                        setattr(store, field, object())
+                        self.assertEqual(move.quiet_check(db, token, payload_sql='0').reasons,
+                                         (('could_not_establish', 1),))
+                    finally:
+                        setattr(store, field, original)
+
+    def test_an_existing_store_registration_cannot_be_rebound_to_another_lock(self):
+        with records() as (db, lock), move.inspection_window(db, lock, nullcontext()) as token:
+            other = threading.RLock()
+            with self.assertRaises(move.PreflightUnavailable):
+                with move._registered_store(db, other, lambda: (db, other)):
+                    self.fail('The same connection must keep its registered store lock.')
+            self.assertTrue(move._valid(db, token))
+
+    def test_every_host_reader_exception_becomes_could_not_read(self):
+        class ReaderStopped(BaseException):
+            pass
+        with records() as (db, lock), move.inspection_window(db, lock, nullcontext()) as token:
+            for kind in (RuntimeError, SystemExit, KeyboardInterrupt, MemoryError, ReaderStopped):
+                def reader(kinds):
+                    raise kind('Fictional private content must not appear.')
+                with self.subTest(kind=kind.__name__):
+                    try:
+                        result = move.quiet_check(db, token, payload_sql='0', host_reader=reader)
+                    except BaseException:
+                        self.fail('A host reader exception escaped the check.')
+                    self.assertEqual(result, move.QuietResult(False, (('could_not_read', 1),)))
+                    self.assertFalse(db.in_transaction)
+
+    def test_pending_capture_disposition_blocks_even_without_candidate_text(self):
+        with records() as (db, lock):
+            self.seed(db, prepared(state='answered', capture_disposition='pending'))
+            self.assertEqual(self.check(db, lock), dict(candidate_pending=1))
+
+    def test_reply_notice_json_must_be_an_object(self):
+        with records() as (db, lock):
+            self.notice(db, 'queued')
+            for raw in ('[]', 'null', '1', '"Fictional"'):
+                with self.subTest(raw=raw):
+                    with self.assertRaises(move.PreflightUnavailable):
+                        move._json(raw)
+                    db.execute('UPDATE peer_reply_deliveries SET data=?', (raw,)); db.commit()
+                    self.assertEqual(self.check(db, lock), dict(could_not_read=1))
+
+    def test_unknown_notice_states_and_invalid_attempt_times_are_unestablished(self):
+        with records() as (db, lock):
+            self.notice(db, 'dispatching')
+            db.execute("UPDATE peer_reply_deliveries SET state='queued'"); db.commit()
+            self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
+        for state in ('Dispatching', 'claimed', '', 'invented'):
+            with self.subTest(state=state), records() as (db, lock):
+                self.notice(db, state)
+                self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
+        for attempted in (0, -1, True, '1000', float('inf')):
+            with self.subTest(attempted=attempted), records() as (db, lock):
+                self.notice(db, 'failed', attempted_at=attempted)
+                self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
+
+    def test_notice_startup_retirement_and_retention_are_finished(self):
+        with records() as (db, lock):
+            row = self.notice(db, 'dispatching')
+            self.assertEqual(self.check(db, lock), dict(receipt_owed=1))
+            delivery = peer_reply_delivery.ReplyDelivery(SimpleNamespace(db=db, lock=lock))
+            self.assertEqual(delivery.get(row['request_id'])['state'], 'unknown')
+            self.assertEqual(self.check(db, lock), {})
+            for method, args in ((delivery.prepare, (row['request_id'],)), (delivery.ready, (row,))):
+                with self.assertRaises(peer_bridge.PeerError) as error:
+                    method(*args)
+                self.assertEqual(error.exception.status, 410)
+                self.assertEqual(str(error.exception), peer_reply_delivery.RETIRED)
+            with patch.object(peer_reply_delivery.time, 'time', return_value=1000 + peer_bridge.RETENTION + 1):
+                delivery.tick()
+            self.assertTrue(delivery.get(row['request_id'])['ack_binding'])
+            self.assertEqual(self.check(db, lock), {})
+
+    def test_queued_notice_acknowledgement_is_finished_before_and_after_retention(self):
+        with records() as (db, lock):
+            row = self.notice(db, 'dispatching')
+            self.assertEqual(self.check(db, lock), dict(receipt_owed=1))
+            delivery = peer_reply_delivery.ReplyDelivery.__new__(peer_reply_delivery.ReplyDelivery)
+            delivery.db, delivery.store = db, SimpleNamespace(db=db, lock=lock)
+            entry = dict(id=row['mod_enrollment'], grant_id=None, project=row['source']['project'],
+                         agent=row['source']['agent_id'])
+            ack = dict(generation=uid(), native_id=uid(), request_id=row['notice_id'],
+                       attempt_id=row['attempt_id'], kind='submitted')
+            self.assertEqual(delivery.event_in_transaction(entry, ack)['state'], 'queued'); db.commit()
+            self.assertFalse(delivery.get(row['request_id']).get('ack_binding'))
+            self.assertEqual(self.check(db, lock), {})
+            self.assertEqual(delivery.event_in_transaction(entry, ack)['state'], 'queued')
+            with patch.object(peer_reply_delivery.time, 'time', return_value=1000 + peer_bridge.RETENTION + 1):
+                delivery.tick()
+            self.assertTrue(delivery.get(row['request_id'])['ack_binding'])
+            self.assertEqual(self.check(db, lock), {})
+
+    def test_acknowledged_failed_and_unknown_notices_are_finished(self):
+        for state in ('failed', 'unknown'):
+            with self.subTest(state=state), records() as (db, lock):
+                self.notice(db, state, ack_binding='a' * 64)
+                self.assertEqual(self.check(db, lock), {})
+
+    def test_rollback_failure_cannot_leave_a_quiet_answer(self):
+        class Connection:
+            def __init__(self, db):
+                self.execute = db.execute
+            def rollback(self):
+                raise sqlite3.OperationalError('Fictional rollback refusal.')
+        with records() as (db, lock):
+            proxy = Connection(db)
+            with move._registered_store(proxy, lock, lambda: (proxy, lock)):
+                with move.inspection_window(proxy, lock, nullcontext()) as token:
+                    self.assertEqual(move.quiet_check(proxy, token, payload_sql='0', host_reader=self.reader(db)).reasons,
+                                     (('could_not_read', 1),))
+            db.rollback()
 
 
 if __name__ == '__main__':

@@ -89,7 +89,7 @@ class ImportPlanTests(unittest.TestCase):
         protocol.initialize(connection)
         bridge = protocol.BridgeAdmissions(connection, threading.RLock())
         before = connection.total_changes
-        for value in (historical, historical.dump()):
+        for value in (historical, historical.dump(), json.dumps(historical.dump())):
             with self.subTest(value=type(value).__name__), self.assertRaises(protocol.ProtocolError):
                 bridge.admit(value, now=1001)
         self.assertEqual(connection.total_changes, before)
@@ -108,6 +108,16 @@ class ImportPlanTests(unittest.TestCase):
         with self.assertRaises(AttributeError):
             binding._record = '{}'
         self.assertEqual(binding.dump(), original)
+
+    def test_repeat_policy_distinguishes_retention_from_an_original_admission_binding(self):
+        historical = self.plan()
+        self.assertEqual(historical['repeat']['after_retention'], dict(
+            policy='ordinary-new-send-under-current-checks', historical_binding_authorizes=False))
+        self.assertFalse(historical['repeat']['fresh_admission'])
+        row, identity, binding = self.accepted()
+        original = self.plan(row, binding=binding, identity=identity.dump())
+        self.assertEqual(original['repeat']['after_retention'], dict(
+            policy='original-admission-replay', historical_binding_authorizes=False))
 
     def test_plan_is_independent_of_a_database_and_the_current_clock(self):
         row = prepared()

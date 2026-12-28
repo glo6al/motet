@@ -107,10 +107,12 @@ def plan_owner_import(stored_id, stored_text, *, payload_state, admission=None,
     H keeps its existing copy, retention and notes; it never dispatches that
     copy. Existing H delivery fields cannot override D's authoritative result.
 
-    Repeating a historical ID returns the retained row subject to today's
-    question/chat/author checks, never a fresh admission. After pruning, the
-    permanent binding still forbids fresh admission; this plan does not invent
-    a new public answer for the later storage build.
+    While its row is kept, repeating a historical ID returns that row subject
+    to today's question/chat/author checks, with no fresh admission. After
+    retention removes the row, today's ordinary path may accept a new send
+    using the same ID under all current checks. The historical binding grants
+    no authority in either case and does not change that existing behavior.
+    An original admission binding, when present, keeps its own replay policy.
     """
     kind = row_classifier.classify_row(stored_id, stored_text,
                                        payload_state=payload_state, admission=admission)
@@ -135,4 +137,7 @@ def plan_owner_import(stored_id, stored_text, *, payload_state, admission=None,
     return dict(request_id=stored_id, kind=kind.kind,
                 bridge=dict(stored_text=stored_text, row=value, **saved), host=host,
                 repeat=dict(policy=REPEAT_POLICY, row=repeat_row,
-                            checks=('same-chat', 'same-question', 'compatible-author'), fresh_admission=False))
+                            checks=('same-chat', 'same-question', 'compatible-author'), fresh_admission=False,
+                            after_retention=dict(policy='ordinary-new-send-under-current-checks' if binding is None
+                                                 else 'original-admission-replay',
+                                                 historical_binding_authorizes=False)))

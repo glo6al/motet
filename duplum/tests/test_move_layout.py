@@ -19,11 +19,14 @@ class LayoutDataTests(unittest.TestCase):
                 self.assertEqual(storage.TABLE_MAP[name].transfer, 'whole')
 
     def test_host_records_and_attachment_authority_stay_and_requests_split_by_row(self):
+        self.assertEqual(len(storage.TABLE_MAP), 46)
         for name in ('controls', 'expired_controls', 'asks', 'request_fulfillments',
                      'owner_intents', 'owner_copies', 'owner_mirror_cursor',
                      'owner_attachment_links', 'owner_attachment_outcomes',
-                     'owner_attachment_payload_permit', 'owner_attachment_namespace_identity'):
+                     'owner_attachment_payload_permit', 'owner_attachment_namespace_identity',
+                     'owner_claude_attachment_claims', 'owner_claude_attachment_version', 'motet_codex_opens'):
             with self.subTest(name=name):
+                self.assertIn(name, storage.TABLE_MAP)
                 self.assertEqual(storage.TABLE_MAP[name].owner, 'host')
                 self.assertEqual(storage.TABLE_MAP[name].transfer, 'stay')
         self.assertEqual(storage.TABLE_MAP['requests'], ('both', 'split_rows', 'ordinary'))
@@ -33,9 +36,10 @@ class LayoutDataTests(unittest.TestCase):
 
     def test_named_indexes_distinguish_executable_and_table_declared_indexes(self):
         explicit = {name: rule.table for name, rule in storage.INDEX_MAP.items() if rule.creation == 'explicit'}
-        self.assertEqual(explicit, storage.INDEXES)
-        self.assertEqual(len(explicit), 15)
-        self.assertEqual(len(storage.INDEX_MAP), 55)
+        self.assertEqual(explicit, dict(storage.INDEXES,
+                                       owner_claude_attachment_busy='owner_claude_attachment_claims'))
+        self.assertEqual(len(explicit), 16)
+        self.assertEqual(len(storage.INDEX_MAP), 58)
         self.assertEqual(storage.INDEX_MAP['sqlite_autoindex_peer_requests_2'].creation, 'table_declaration')
         for rule in storage.INDEX_MAP.values():
             self.assertIn(rule.table, storage.TABLE_MAP)

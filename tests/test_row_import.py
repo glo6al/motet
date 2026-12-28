@@ -11,6 +11,44 @@ import test_duplum_row_shapes as shapes
 from duplum import owner_protocol, row_import
 
 
+def historical_reuse_certificate(helper, historical_sql, historical_builder):
+    """The same real-store exercise can be run against either product tree."""
+    ident, agent, agents, client, registration = helper.claude()
+    native, token = agent[2:], registration['token']
+    poll = dict(generation=registration['generation'], native_id=native, client_id=client,
+                project=str(helper.project), accept=True)
+    claim = helper.store.mods.call('poll', poll, token, agents=agents, port=19001)['claim']
+    helper.assertIsNotNone(claim)
+    event = dict(generation=registration['generation'], native_id=native, client_id=client,
+                 request_id=ident, attempt_id=claim['attempt_id'])
+    turn = shapes.uid()
+    helper.store.mods.call('event', dict(event, kind='started', turn_id=turn), token, agents=agents, port=19001)
+    helper.store.mods.call('event', dict(event, kind='completed', turn_id=turn, outcome='answered',
+        answer='WATCH_REPLY ' + ident + '\nA fictional retained answer.', event_id=shapes.uid(),
+        occurred_at=int(shapes.time.time() * 1000)), token, agents=agents, port=19001)
+    with helper.store.lock:
+        raw, verdict, admission = helper.facts(helper.store, ident)
+        row = json.loads(raw)
+        helper.store.db.execute(historical_sql)
+        helper.store.db.execute('INSERT INTO owner_historical_bindings VALUES (?,?)',
+                                (ident, json.dumps(historical_builder(ident, raw, verdict, admission))))
+        helper.store.db.commit()
+        retained = helper.store._existing_submission(agent, row['question'], ident, 'owner')
+        helper.store._prune(helper.store._rows(), row['created'] + shapes.messaging.RETENTION + 1)
+        removed = helper.store.db.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone() is None
+        missing = helper.store._existing_submission(agent, row['question'], ident, 'owner') is None
+    question = 'A distinct fictional send after retention.'
+    fresh = helper.store.submit(agent, question, ident, agents, author='owner')
+    with helper.store.lock:
+        saved = next(row for row in helper.store._rows() if row['request_id'] == ident)
+        count = helper.store.db.execute('SELECT COUNT(*) FROM requests WHERE id=?', (ident,)).fetchone()[0]
+        historical = helper.store.db.execute('SELECT COUNT(*) FROM owner_historical_bindings WHERE id=?', (ident,)).fetchone()[0]
+    return dict(retained_state=retained['state'], removed_by_retention=removed,
+                lookup_after_retention_is_absent=missing, fresh_state=fresh['state'],
+                fresh_question=saved['question'], fresh_author=saved['author'],
+                fresh_launched=saved['launched'], kept_rows=count, kept_historical_bindings=historical)
+
+
 class RealImportPlanTests(unittest.TestCase):
     def walk(self, method, owner_kind, expected_states):
         states = set()
@@ -79,6 +117,19 @@ class RealImportPlanTests(unittest.TestCase):
                                                      (agent, row['question'], 'motet')):
                     with self.subTest(agent=other_agent, author=author), self.assertRaises(shapes.messaging.MessagingError):
                         helper.store._existing_submission(other_agent, question, ident, author)
+
+    def test_historical_id_after_real_retention_can_be_a_new_send_without_binding_authority(self):
+        def historical(ident, raw, verdict, admission):
+            plan = row_import.plan_owner_import(ident, raw, payload_state=verdict, admission=admission)
+            self.assertEqual(plan['repeat']['after_retention'], dict(
+                policy='ordinary-new-send-under-current-checks', historical_binding_authorizes=False))
+            return plan['bridge']['historical_binding'].dump()
+        with shapes.fixture(shapes.RowShapeTests) as helper:
+            certificate = historical_reuse_certificate(helper, row_import.HISTORICAL_SQL, historical)
+        self.assertEqual(certificate, dict(retained_state='answered', removed_by_retention=True,
+            lookup_after_retention_is_absent=True, fresh_state='sending',
+            fresh_question='A distinct fictional send after retention.', fresh_author='owner',
+            fresh_launched=False, kept_rows=1, kept_historical_bindings=1))
 
 
 if __name__ == '__main__':

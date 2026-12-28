@@ -11,11 +11,12 @@ from contextlib import contextmanager
 import json
 import sqlite3
 
-from duplum import namespace, peer_lifecycle, row_classifier, storage
+from duplum import namespace, peer_lifecycle, peer_reply_delivery, row_classifier, storage
 
 QuietResult = namedtuple('QuietResult', 'quiet reasons')
 HostFacts = namedtuple('HostFacts', 'memberships pending_intents admitting_copies retry_reservations protected_ids')
 _issued = {}
+_store_locks = {}
 _OWNER = frozenset(('owner_codex', 'owner_claude', 'owner_antigravity'))
 _MOVED = _OWNER | {'peer'}
 _OPTIONAL_BRIDGE = frozenset(('owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes'))
@@ -29,8 +30,33 @@ class PreflightUnavailable(ValueError):
     """Required facts are unavailable; no content is included in the error."""
 
 
+class _Unestablished(PreflightUnavailable):
+    """A retained state has no recognized completion interpretation."""
+
+
 class _Window:
     __slots__ = ()
+
+
+@contextmanager
+def _registered_store(db, lock, current_pair):
+    """Trusted store issuer only; ordinary start and schema are untouched.
+
+The host adapter supplies its actual store's pair and live pair reader. This is
+a dependency boundary, not isolation from Python's private attributes.
+"""
+    saved = _store_locks.get(db)
+    if saved is not None and saved[0] is not lock:
+        raise PreflightUnavailable('The store lock could not be established.')
+    _store_locks[db] = (lock, 1 if saved is None else saved[1] + 1, current_pair)
+    try:
+        yield
+    finally:
+        current = _store_locks[db]
+        if current[1] == 1:
+            del _store_locks[db]
+        else:
+            _store_locks[db] = (lock, current[1] - 1, current[2])
 
 
 @contextmanager
@@ -43,6 +69,9 @@ This build supplies no production caller or new producer protocol. The
 evidence is tied to this connection, thread and live scope; it cannot be
 reused after the lock is released. Lock implementations expose ownership.
 """
+    registered = _store_locks.get(db)
+    if registered is None or registered[0] is not lock:
+        raise PreflightUnavailable('The store lock could not be established.')
     with stopped_producers:
         with lock:
             if not callable(getattr(lock, '_is_owned', None)) or not lock._is_owned():
@@ -57,7 +86,13 @@ reused after the lock is released. Lock implementations expose ownership.
 
 def _valid(db, evidence):
     saved = _issued.get(evidence) if type(evidence) is _Window else None
-    return bool(saved and saved[0] is db and saved[1]._is_owned())
+    registered = _store_locks.get(db)
+    if not saved or not registered:
+        return False
+    current_db, current_lock = registered[2]()
+    return bool(saved and saved[0] is db and registered and registered[0] is saved[1]
+                and current_db is db and current_lock is saved[1]
+                and saved[1]._is_owned())
 
 
 def _tables(db):
@@ -97,7 +132,10 @@ def _rows(db, payload_sql):
 def _host_facts(host_reader, rows):
     if not callable(host_reader):
         raise PreflightUnavailable('Host facts could not be read.')
-    facts = host_reader(tuple((ident, kind) for ident, kind, _, _ in rows))
+    try:
+        facts = host_reader(tuple((ident, kind) for ident, kind, _, _ in rows))
+    except BaseException:
+        raise PreflightUnavailable('Host facts could not be read.') from None
     if (type(facts) is not HostFacts or type(facts.memberships) is not dict
             or any(type(number) is not int or number < 0 for number in facts[1:4])
             or type(facts.protected_ids) is not frozenset
@@ -127,7 +165,7 @@ The mover must carry these memberships to D and preserve that precedence.
     return dict(_host_facts(host_reader, rows).memberships)
 
 
-def cross_column_ids(db, evidence, *, protected_ids=None):
+def cross_column_ids(db, evidence, *, protected_ids=None, moving_ids=frozenset()):
     """Moving IDs still protected by the shared H link/outcome safeguard.
 
 These contradictory records stay set aside. Do not replace their protection
@@ -137,20 +175,27 @@ with a new class or infer it from foreign_ids.
         raise PreflightUnavailable('The inspection window could not be established.')
     if type(protected_ids) is not frozenset or any(type(ident) is not str or not ident for ident in protected_ids):
         raise PreflightUnavailable('Host protection facts could not be read.')
-    _tables(db)
-    found = set()
+    if type(moving_ids) is not frozenset or any(type(ident) is not str or not ident for ident in moving_ids):
+        raise PreflightUnavailable('Moving memberships could not be read.')
+    names = _tables(db)
+    found = set(moving_ids & protected_ids)
     for table, column in namespace.BRIDGE_COLUMNS:
         found.update(ident for ident, in db.execute('SELECT ' + column + ' FROM ' + table)
                      if ident in protected_ids)
+    for table in ('owner_admissions',):
+        if table in names:
+            found.update(ident for ident, in db.execute('SELECT id FROM ' + table)
+                         if ident in protected_ids)
     return frozenset(found)
 
 
 def _record(db, ident):
     record = peer_lifecycle.get(db, ident)
-    if record and (type(record['evidence']) is not dict
-                   or record['execution'] not in (*peer_lifecycle.TERMINAL, *peer_lifecycle.OPEN, 'reserved')
-                   or record['capture'] not in ('pending', 'captured', 'withheld', 'unusable')):
+    if record and type(record['evidence']) is not dict:
         raise PreflightUnavailable('Lifecycle facts could not be read.')
+    if record and (record['execution'] not in (*peer_lifecycle.TERMINAL, *peer_lifecycle.OPEN, 'reserved')
+                   or record['capture'] not in ('pending', 'captured', 'withheld', 'unusable')):
+        raise _Unestablished('Lifecycle state could not be established.')
     return record
 
 
@@ -169,7 +214,8 @@ def _scan(db, evidence, payload_sql, host_reader):
     db.execute('SELECT id,class FROM foreign_ids LIMIT 0')
     rows = _rows(db, payload_sql)
     facts = _host_facts(host_reader, rows)
-    cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids)
+    cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids,
+        moving_ids=frozenset(ident for ident, kind, _, _ in rows if kind in _MOVED))
     if cross:
         return QuietResult(False, (('cross_column_quarantine', len(cross)),))
     for ident, kind, row, meta in rows:
@@ -184,10 +230,12 @@ def _scan(db, evidence, payload_sql, host_reader):
             if row.get('transport') == 'claude_mod' and row.get('launched') and not finished:
                 counts['plugin_open'] += 1
     # Independent authorities remain significant after payload retention.
+    retained = {ident for ident, kind, _, _ in rows if kind in _MOVED}
     for ident, in db.execute('SELECT request_id FROM peer_execution'):
         record = _record(db, ident)
         terminal = peer_lifecycle.is_terminal(db, ident)
-        if not terminal or record['capture'] not in ('captured', 'withheld', 'unusable'):
+        # A completed turn's pruned candidate has no remaining capture caller.
+        if not terminal or (ident in retained and record['capture'] not in ('captured', 'withheld', 'unusable')):
             counts['lifecycle_open'] += 1
         if not terminal and record['evidence'].get('release', {}).get('receipt_wait_until'):
             counts['receipt_owed'] += 1
@@ -195,14 +243,27 @@ def _scan(db, evidence, payload_sql, host_reader):
         if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
             counts['lifecycle_open'] += 1
     counts['inbox_open'] += db.execute("SELECT COUNT(*) FROM peer_inbox_requests WHERE state IN ('queued','claimed')").fetchone()[0]
-    for result, in db.execute('SELECT result FROM antigravity_message_claims'):
+    native_rows = {ident for ident, kind, row, _ in rows
+                   if kind in _MOVED and row.get('transport') == 'antigravity_messages'}
+    for ident, result in db.execute('SELECT id,result FROM antigravity_message_claims'):
         if result is None:
-            counts['antigravity_open'] += 1
+            # report() requires a retained row in this adapter's own row view.
+            if ident in native_rows:
+                counts['antigravity_open'] += 1
         elif result not in ('accepted', 'failed', 'unknown'):
-            raise PreflightUnavailable('Delivery result could not be read.')
+            raise _Unestablished('Delivery result could not be established.')
     for state, raw in db.execute('SELECT state,data FROM peer_reply_deliveries'):
         record = _json(raw)
-        if state in ('waiting_reply', 'pending', 'dispatching', 'queued', 'unknown') or (record.get('attempted_at') and not record.get('ack_binding')):
+        if (state not in ('waiting_reply', 'pending', 'dispatching', 'queued', 'failed', 'unknown')
+                or 'state' in record and record['state'] != state):
+            raise _Unestablished('Notice state could not be established.')
+        attempted = record.get('attempted_at')
+        if attempted is not None and not peer_reply_delivery.stamp(attempted):
+            raise _Unestablished('Notice attempt could not be established.')
+        retired = (state == 'unknown' and record.get('error') ==
+            'Reply notices were removed after admission; native delivery is unknown and will not be retried.')
+        # queued is the acknowledgement itself, before retention's ack_binding.
+        if state in (*peer_reply_delivery.LIVE, 'dispatching') or (state != 'queued' and not retired and attempted is not None and not record.get('ack_binding')):
             counts['receipt_owed'] += 1
     counts['owner_intent_pending'] += facts.pending_intents
     counts['owner_copy_admitting'] += facts.admitting_copies
@@ -224,6 +285,8 @@ The caller must have no SQL transaction; no caller work is committed.
         db.execute('BEGIN')  # Deferred read snapshot; no writer reservation.
         started = True
         result = _scan(db, evidence, payload_sql, host_reader)
+    except _Unestablished:
+        result = QuietResult(False, (('could_not_establish', 1),))
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         result = QuietResult(False, (('could_not_read', 1),))
     finally:

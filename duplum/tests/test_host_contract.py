@@ -24,6 +24,7 @@ _STORAGE_INDEXES = {'claude_mod_agents': 'claude_mod_enrollments',
 _STORAGE_HOST_TABLES = frozenset({'controls', 'expired_controls', 'asks', 'request_fulfillments'})
 _STORAGE_ATTACHMENT_TABLES = frozenset({'owner_attachment_links', 'owner_attachment_outcomes',
     'owner_attachment_payload_permit', 'owner_attachment_namespace_identity'})
+_STORAGE_OPEN_TABLES = frozenset({'motet_codex_opens'})
 _STORAGE_GUARDED_TABLES = ('requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments',
     'peer_requests', 'shared_bridge_requests', 'peer_execution', 'peer_execution_events', 'peer_reply_admissions')
 
@@ -60,7 +61,8 @@ def _storage_data_sql(tree):
     # counts. Only inert literal/container/comprehension syntax is permitted;
     # even a nested call in a declaration invalidates its whole exemption.
     for name, expected in (('_HOST_TABLES', _STORAGE_HOST_TABLES),
-                           ('_HOST_ATTACHMENT_TABLES', _STORAGE_ATTACHMENT_TABLES)):
+                           ('_HOST_ATTACHMENT_TABLES', _STORAGE_ATTACHMENT_TABLES),
+                           ('_HOST_OPEN_TABLES', _STORAGE_OPEN_TABLES)):
         value = _data_assignment(tree, name)
         if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'frozenset'
                 and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Set)
@@ -79,7 +81,7 @@ def _storage_data_sql(tree):
             and all(isinstance(part, data_nodes) for part in ast.walk(counts))
             and all(part.id in {'name', 'BRIDGE_TABLES', '_HOST_TABLES'}
                     for part in ast.walk(counts) if isinstance(part, ast.Name))):
-        allowed = _CLAUDE_TABLES | _STORAGE_HOST_TABLES | _STORAGE_ATTACHMENT_TABLES
+        allowed = _CLAUDE_TABLES | _STORAGE_HOST_TABLES | _STORAGE_ATTACHMENT_TABLES | _STORAGE_OPEN_TABLES
         permitted.update(id(part) for part in ast.walk(counts)
                          if isinstance(part, ast.Constant) and isinstance(part.value, str)
                          and part.value in allowed)

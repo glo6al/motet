@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import attachments_owner_marker
@@ -40,7 +41,7 @@ def payload_sql(store):
 
 def inspect(store):
     # These fixtures have no background messaging worker or active caller.
-    with move_preflight.inspection_window(store.db, store.lock, nullcontext()) as evidence:
+    with officer_move_preflight.inspection_window(store, nullcontext()) as evidence:
         return move_preflight.quiet_check(store.db, evidence, payload_sql=payload_sql(store),
             host_reader=lambda kinds: officer_move_preflight.read_host_facts(store.db, kinds))
 
@@ -84,6 +85,12 @@ class ProducerGate:
 
 
 class PluginRetentionTests(unittest.TestCase):
+    def test_real_unclaimed_plugin_row_is_not_a_plugin_claim(self):
+        f = fixture(self, plugin_fixture.ClaudeModTests)
+        f.enroll()
+        f.request()
+        self.assertEqual(inspect(f.store).reasons, (('delivery_open', 1),))
+
     def test_old_ordinary_claim_removed_by_retention_keeps_the_base_late_answer_refusal(self):
         f = fixture(self, plugin_fixture.ClaudeModTests)
         f.enroll()
@@ -147,7 +154,7 @@ class ReadOnlyPreflightTests(unittest.TestCase):
         f.store.db.set_trace_callback(statements.append)
         try:
             result = inspect(f.store)
-            with move_preflight.inspection_window(f.store.db, f.store.lock, nullcontext()) as evidence:
+            with officer_move_preflight.inspection_window(f.store, nullcontext()) as evidence:
                 memberships = move_preflight.host_kept_ids(f.store.db, evidence,
                     payload_sql=payload_sql(f.store),
                     host_reader=lambda kinds: officer_move_preflight.read_host_facts(f.store.db, kinds))
@@ -198,7 +205,7 @@ class GuardedPreflightTests(unittest.TestCase):
 
         def inspect_after_drain():
             try:
-                with move_preflight.inspection_window(f.store.db, f.store.lock, gate.stopped()) as evidence:
+                with officer_move_preflight.inspection_window(f.store, gate.stopped()) as evidence:
                     issued.set()
                     evidence_values.append(evidence)
                     results.append(move_preflight.quiet_check(f.store.db, evidence,
@@ -212,6 +219,14 @@ class GuardedPreflightTests(unittest.TestCase):
             writer.start()
             self.addCleanup(writer.join, 20)
             self.assertTrue(paused.wait(10))
+            for substitute in (threading.RLock(), threading.Condition()):
+                with self.subTest(substitute=type(substitute).__name__), self.assertRaises(move_preflight.PreflightUnavailable):
+                    with move_preflight.inspection_window(f.store.db, substitute, nullcontext()):
+                        self.fail('A substitute lock must not issue evidence during a crossing.')
+                forged = SimpleNamespace(db=f.store.db, lock=substitute)
+                with self.assertRaises(move_preflight.PreflightUnavailable):
+                    with officer_move_preflight.inspection_window(forged, nullcontext()):
+                        self.fail('A substitute store must not register a lock.')
             absent = move_preflight.quiet_check(f.store.db, payload_sql=payload_sql(f.store))
             self.assertEqual(absent.reasons, (('could_not_establish', 1),))
             reader = threading.Thread(target=inspect_after_drain)
@@ -250,9 +265,29 @@ class GuardedPreflightTests(unittest.TestCase):
         self.assertTrue(result.quiet, result.reasons)
         self.assertEqual(ledger.status(admission.owner_request_id)['state'], 'delivery_pending')
 
+    def test_moving_owner_row_linked_to_protected_host_id_stays_set_aside(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        ledger = f.installed()
+        protected = guarded_fixture.admission(f.agent)
+        ledger.admit(protected, now_ms=int(time.time() * 1000))
+        ident = guarded_fixture.uid()
+        f.store.claim_ask(ident, 'A fictional retained question.')
+        f.store.submit(f.agent, 'A fictional send.', ident, f.agents)
+        with f.store.lock:
+            row = next(row for row in f.store._rows() if row['request_id'] == ident)
+            row.update(launched=True, state='failed', execution_outcome='dropped',
+                       error='Codex could not be launched; nothing was sent.')
+            f.store._save(row)
+            # Contradictory legacy data: current admission cannot create it.
+            f.store.db.execute('INSERT INTO owner_attachment_links SELECT ?,record FROM owner_attachment_links '
+                               'WHERE owner_request_id=?', (ident, protected.owner_request_id))
+            f.store.db.commit()
+            self.assertNotIn(ident, {row['request_id'] for row in f.store._rows()})
+        self.assertEqual(inspect(f.store).reasons, (('cross_column_quarantine', 1),))
+
 
 class NativeClaimTests(unittest.TestCase):
-    def test_real_antigravity_claim_without_result_stays_open_after_payload_retention(self):
+    def test_real_antigravity_claim_blocks_only_while_report_can_complete(self):
         f = fixture(self, native_fixture.AntigravityMessagesTests)
         ident = f.queue()
         claim = f.service.poll()
@@ -263,8 +298,13 @@ class NativeClaimTests(unittest.TestCase):
             f.store._prune(f.store._rows(), row['created'] + plugin_fixture.messaging.RETENTION + 1)
             self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone())
         result = inspect(f.store)
-        self.assertFalse(result.quiet)
-        self.assertIn(('antigravity_open', 1), result.reasons)
+        self.assertTrue(result.quiet, result.reasons)
+        for outcome in ('accepted', 'failed', 'unknown'):
+            with self.subTest(outcome=outcome), self.assertRaises(native_fixture.peer_bridge.PeerError) as error:
+                f.service.report(ident, claim['token'], outcome)
+            self.assertEqual(error.exception.status, 409)
+            self.assertEqual(str(error.exception), 'The delivery is no longer retained.')
+        self.assertEqual(inspect(f.store), result)
 
 
 class PeerLifecycleTests(unittest.TestCase):
@@ -282,7 +322,16 @@ class PeerLifecycleTests(unittest.TestCase):
             self.assertEqual(row['state'], 'quarantined')
             self.assertEqual(row['candidate_reply'], 'Answer.')
             self.assertEqual(peer_lifecycle.get(f.store.db, row['request_id'])['execution'], 'completed')
-        self.assertIn(('candidate_pending', 1), inspect(f.store).reasons)
+        result = inspect(f.store)
+        self.assertIn(('candidate_pending', 1), result.reasons)
+        self.assertIn(('lifecycle_open', 1), result.reasons)
+        with f.store.lock:
+            f.store._prune(f.store._rows(), row['created'] + plugin_fixture.messaging.RETENTION + 1)
+            self.assertIsNone(f.store.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone())
+        f.tick()  # The real worker cannot select a candidate whose body is gone.
+        with f.store.lock:
+            self.assertIsNone(f.store.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone())
+        self.assertTrue(inspect(f.store).quiet)
 
     def test_real_peer_admission_blocks_until_its_never_launched_drop_is_recorded(self):
         f = fixture(self, shared_fixture.SharedTests)

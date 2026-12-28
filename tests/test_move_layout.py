@@ -12,6 +12,7 @@ import officer_messaging as messaging
 import officer_owner_admission
 import attachments_native_namespace
 import attachments_owner_guards
+import officer_wake
 from attachments_bridge_namespace import bootstrap
 from attachments_owner_marker import sqlite_marker_available
 from duplum import owner_protocol, storage
@@ -32,12 +33,12 @@ class LayoutManifestTests(unittest.TestCase):
         self.store = messaging.MessagingStore(str(root / 'state'), str(sessions))
         self.addCleanup(self.store.close)
 
-    def schema(self):
-        return self.store.db.execute(
+    def schema(self, store=None):
+        return (self.store if store is None else store).db.execute(
             'SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').fetchall()
 
-    def assert_manifest(self):
-        for kind, name, table, sql in self.schema():
+    def assert_manifest(self, store=None):
+        for kind, name, table, sql in self.schema(store):
             if kind == 'table':
                 self.assertTrue(name in storage.TABLE_MAP, 'Unmapped table: ' + name)
             elif kind == 'index':
@@ -51,13 +52,14 @@ class LayoutManifestTests(unittest.TestCase):
             else:
                 self.fail('An unaccounted schema object was created: ' + kind)
 
-    def owner_tables(self):
-        owner_protocol.initialize(self.store.db)
-        officer_owner_admission.initialize(self.store)
-        with self.store.db:
-            self.store.db.execute('BEGIN IMMEDIATE')
-            guarded = attachments_owner_guards.OwnerAttachmentGuard.probe(self.store.db, lock=self.store.lock)
-            bootstrap(self.store.db, self.store.lock, protected_payloads=guarded is not None)
+    def owner_tables(self, store=None):
+        store = self.store if store is None else store
+        owner_protocol.initialize(store.db)
+        officer_owner_admission.initialize(store)
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            guarded = attachments_owner_guards.OwnerAttachmentGuard.probe(store.db, lock=store.lock)
+            bootstrap(store.db, store.lock, protected_payloads=guarded is not None)
 
     def test_default_store_schema_is_fully_named_without_creating_dormant_tables(self):
         before = self.schema()
@@ -84,10 +86,37 @@ class LayoutManifestTests(unittest.TestCase):
         self.owner_tables()
         self.assert_manifest()
         actual = {name for kind, name, _, _ in self.schema() if kind == 'table'}
-        self.assertEqual(actual, {name for name, rule in storage.TABLE_MAP.items() if rule.group != 'split'})
+        self.assertEqual(actual, {name for name, rule in storage.TABLE_MAP.items()
+                                 if rule.group in ('ordinary', 'owner_protocol', 'attachment')})
         triggers = {name for kind, name, _, _ in self.schema() if kind == 'trigger'}
         self.assertEqual(triggers, {name for name, rule in storage.TRIGGER_MAP.items()
                                    if rule.transfer != 'new_binding_namespace'})
+
+    @unittest.skipUnless(attachment_supported(), 'Installed safeguards require sqlite_marker_available')
+    def test_real_claude_attachment_and_open_journal_paths_are_in_the_schema_census(self):
+        import test_claude_attachment_integration as fixtures
+        kind = fixtures.ClaudeAttachmentIntegration
+        if getattr(kind, '__unittest_skip__', False):
+            self.skipTest(kind.__unittest_skip_why__)
+        kind.setUpClass()
+        helper = kind(methodName='runTest')
+        self.addCleanup(helper.doCleanups)
+        helper.setUp()
+        helper.start()
+        store = helper.messaging
+        self.owner_tables(store)
+        officer_wake.initialize(store)
+        self.assert_manifest(store)
+        actual = {name for category, name, _, _ in self.schema(store) if category == 'table'}
+        self.assertEqual(actual, {name for name, rule in storage.TABLE_MAP.items() if rule.group != 'split'})
+        for name in ('owner_claude_attachment_claims', 'owner_claude_attachment_version', 'motet_codex_opens'):
+            with self.subTest(table=name):
+                self.assertIn(name, actual)
+                self.assertEqual(storage.TABLE_MAP[name].owner, 'host')
+                self.assertEqual(storage.TABLE_MAP[name].transfer, 'stay')
+        indexes = {name for category, name, _, _ in self.schema(store) if category == 'index'}
+        self.assertTrue({'owner_claude_attachment_busy', 'sqlite_autoindex_owner_claude_attachment_claims_1',
+                         'sqlite_autoindex_motet_codex_opens_1'} <= indexes)
 
     def test_new_real_schema_table_without_a_map_entry_fails_the_drift_check(self):
         with self.store.db:

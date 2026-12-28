@@ -7,9 +7,22 @@ The caller owns the inspection window and the shared read snapshot.
 """
 import json
 import sqlite3
+from contextlib import contextmanager
 
 import _duplum_path
 from duplum.move_preflight import HostFacts, PreflightUnavailable
+from duplum import move_preflight
+
+
+@contextmanager
+def inspection_window(store, stopped_producers):
+    """Issue dormant inspection evidence from the actual store's own objects."""
+    from officer_messaging import MessagingStore
+    if not isinstance(store, MessagingStore):
+        raise PreflightUnavailable('The store could not be established.')
+    with move_preflight._registered_store(store.db, store.lock, lambda: (store.db, store.lock)):
+        with move_preflight.inspection_window(store.db, store.lock, stopped_producers) as evidence:
+            yield evidence
 
 
 _HOST_REQUEST_KINDS = frozenset(('attachment', 'legacy', 'unsent'))
