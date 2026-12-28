@@ -45,10 +45,9 @@ class RowReadRegistryTests(unittest.TestCase):
         self.assertTrue(closed <= access.CLOSED_READERS)
         self.assertIn(('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'), access.CLOSED_READERS)
         self.assertFalse(closed & remaining)
-        # Persistence and the progress recorder remain outside this read cut.
+        # Host persistence remains for the later crossing and wiring cuts.
         for item in (('src/officer_messaging.py', 'MessagingStore._write_request'),
-                     ('src/officer_messaging.py', 'MessagingStore._prune_rows'),
-                     ('duplum/src/duplum/namespace.py', 'Namespace._reserve')):
+                     ('src/officer_messaging.py', 'MessagingStore._prune_rows')):
             self.assertIn(item, remaining)
 
     def test_joint_implementations_are_declared_separately_from_delivery_only_reads(self):

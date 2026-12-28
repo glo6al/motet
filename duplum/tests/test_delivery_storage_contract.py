@@ -155,11 +155,38 @@ def _escaped_connection_context(source):
     return found
 
 
+def _namespace_install_references(source):
+    """The prepared-trigger boundary is confined to the existing schema caller."""
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = []
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+        if isinstance(node, ast.Attribute) and node.attr == 'install_trigger_change':
+            parent = parents.get(node)
+            immediate = isinstance(parent, ast.Call) and parent.func is node
+            found.append((owner, node.lineno, immediate))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == 'install_trigger_change'):
+            found.append((owner, node.lineno, False))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(tree)
+    return found
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
     implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES
-                      | access.STORAGE_IMPLEMENTATION_READERS | access.STORAGE_IMPLEMENTATION_WRITERS) if implementation is None else implementation
+                      | access.STORAGE_IMPLEMENTATION_READERS | access.STORAGE_IMPLEMENTATION_WRITERS
+                      | access.PROOF_IMPLEMENTATION_READERS | access.PROOF_IMPLEMENTATION_BOUNDARIES
+                      | access.NAMESPACE_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_WRITERS
+                      | access.NAMESPACE_IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
     closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
     facts = {path: source_facts(source) for path, source in sources.items()}
@@ -192,6 +219,9 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
+        for name, line, immediate in _namespace_install_references(sources[path]):
+            if (path, name) not in access.NAMESPACE_INSTALL_CALLERS or not immediate:
+                failures.append(('namespace_install_authority', (path, name, line)))
         for line in _escaped_connection_context(sources[path]):
             failures.append(('connection_context_escapes_with', (path, line)))
         for name, operation, line in _opaque_operations(sources[path]):

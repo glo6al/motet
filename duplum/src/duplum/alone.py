@@ -11,6 +11,7 @@ import threading
 from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage, storage
 from duplum.host import HOST_MEMBERS
 from duplum.delivery_records import DeliveryRecords
+from duplum.proof_records import ProofOperations
 from duplum.codex_readiness import WORKER_STOPPED
 
 
@@ -95,7 +96,7 @@ class _Reservation:
 
     def payload(self, request_id):
         with self.store.lock:
-            return 'clear', self.store.db.execute('SELECT data FROM requests WHERE id=?', (request_id,)).fetchone()
+            return 'clear', ProofOperations(self.store.db).payload(request_id).fetchone()
 
     @contextmanager
     def owner_slots(self, now):
@@ -192,7 +193,7 @@ class AloneStore:
             self._storage = _storage_call(storage.open_checked, self.state_dir, layout=storage.PROOF_LAYOUT)
             self.db, self.owner_fd, self.folder = self._storage.db, self._storage.owner_fd, self._storage.folder
             rows = self._rows()
-            self.db.execute('PRAGMA secure_delete = ON')
+            storage.StorageOperations(self.db).secure_delete_on()
             with peer_bridge.transaction(self.db, self.lock):
                 for row in rows:
                     if row.get('state') != 'sending':
@@ -222,7 +223,7 @@ class AloneStore:
 
     def _rows(self):
         rows = []
-        for identity, raw in self.db.execute('SELECT id,data FROM requests'):
+        for identity, raw in ProofOperations(self.db).rows():
             row = json.loads(raw)
             if (not isinstance(row, dict) or row.get('request_id') != identity
                     or row.get('origin') != 'peer' or row.get('runtime') != 'codex' or row.get('bridge_version') != 2):
@@ -232,7 +233,7 @@ class AloneStore:
 
     def _write_request(self, row, observations=(), *, hold_observed=False):
         """Persist an own peer row inside the caller's transaction; never send anything."""
-        previous = self.db.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone()
+        previous = ProofOperations(self.db).payload(row['request_id']).fetchone()
         if previous:
             try:
                 saved = json.loads(previous[0])
@@ -244,7 +245,7 @@ class AloneStore:
                     and codex_delivery.timestamp(accepted) and accepted > 0):
                 row['codex_accepted_at'] = accepted
         terminal = peer_lifecycle.project_terminal(self.db, row['request_id'], dict(row))
-        retained = self.db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone() if terminal else True
+        retained = ProofOperations(self.db).payload_exists(row['request_id']).fetchone() if terminal else True
         peer_lifecycle.reconcile(self.db, row, hold_observed=hold_observed)
         peer_lifecycle.project_terminal(self.db, row['request_id'], row)
         if not terminal or retained:

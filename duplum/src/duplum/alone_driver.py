@@ -5,6 +5,7 @@ import sqlite3
 import sys
 
 from duplum import codex_transcript, peer_bridge, private_storage
+from duplum.proof_records import ProofOperations
 
 
 DEFAULT_CLI = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
@@ -26,7 +27,7 @@ class Driver:
 
     def _current(self, row):
         with self.ledger.lock:
-            saved = self.ledger.db.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone()
+            saved = ProofOperations(self.ledger.db).payload(row['request_id']).fetchone()
             return saved is not None and json.loads(saved[0]) == row
 
     def tick(self):
@@ -38,7 +39,7 @@ class Driver:
             try:
                 rows = ledger._rows()
             except sqlite3.OperationalError:
-                ledger.db.rollback()
+                ProofOperations(ledger.db).driver_rollback()
                 return
         for row in rows:
             if ledger.stop.is_set():
@@ -63,7 +64,7 @@ class Driver:
                         observations.extend(observed)
             except sqlite3.OperationalError:
                 with ledger.lock:
-                    ledger.db.rollback()
+                    ProofOperations(ledger.db).driver_rollback()
                 continue
             except peer_bridge.PeerRetry:
                 continue
@@ -78,7 +79,7 @@ class Driver:
                     ledger._write_request(row, observations, hold_observed=True)
             except sqlite3.OperationalError:
                 with ledger.lock:
-                    ledger.db.rollback()
+                    ProofOperations(ledger.db).driver_rollback()
         try:
             with peer_bridge.transaction(ledger.db, ledger.lock):
                 current = ledger._rows()
@@ -87,7 +88,7 @@ class Driver:
                     ledger._write_request(row)
         except sqlite3.OperationalError:
             with ledger.lock:
-                ledger.db.rollback()
+                ProofOperations(ledger.db).driver_rollback()
 
     def run(self):
         with self.ledger.lock:
@@ -99,7 +100,7 @@ class Driver:
                 self.tick()
             except sqlite3.OperationalError:
                 with self.ledger.lock:
-                    self.ledger.db.rollback()
+                    ProofOperations(self.ledger.db).driver_rollback()
             except Exception:
                 self.ledger.worker_failed = True
                 self.ledger.available = False

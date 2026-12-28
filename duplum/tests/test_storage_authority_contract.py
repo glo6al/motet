@@ -59,7 +59,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
     def test_complete_opener_family_closes_without_delivery_permissions(self):
         self.assertNotIn('opener_gates_and_recovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (17, 141))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (15, 130))
         reads = {(PATH, 'StorageOperations.' + name) for name in READ_NAMES}
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
@@ -124,7 +124,10 @@ class StorageAuthorityContractTests(unittest.TestCase):
     def test_default_checker_uses_both_storage_roles_without_a_module_exemption(self):
         source = Path(storage.__file__).read_text(encoding='utf-8')
         snippet = ast.get_source_segment(source, _class(source))
-        with patch.multiple(access, IMPLEMENTATION_READERS=frozenset(), IMPLEMENTATION_WRITERS=frozenset(), IMPLEMENTATION_BOUNDARIES=frozenset()):
+        with patch.multiple(access, IMPLEMENTATION_READERS=frozenset(), IMPLEMENTATION_WRITERS=frozenset(), IMPLEMENTATION_BOUNDARIES=frozenset(),
+                            PROOF_IMPLEMENTATION_READERS=frozenset(), PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(),
+                            NAMESPACE_IMPLEMENTATION_READERS=frozenset(), NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(),
+                            NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset()):
             self.assertEqual(checker.check_storage_access({PATH: snippet}, remaining={}, closed=set(), allowed_calls={}), [])
             changed = snippet + '\ndef unrelated(db):\n    return db.execute("SELECT 1")\n'
             self.assertIn('unclassified_raw_access', {kind for kind, _ in checker.check_storage_access({PATH: changed}, remaining={}, closed=set(), allowed_calls={})})

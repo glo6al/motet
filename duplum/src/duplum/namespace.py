@@ -3,6 +3,7 @@ import re
 
 from duplum.delivery_records import DeliveryRecords
 from duplum.joint_records import JointRecords
+from duplum.namespace_records import NamespaceOperations
 
 
 FOREIGN_TABLE = 'foreign_ids'
@@ -35,7 +36,7 @@ def _normalized(sql):
 
 
 def _tables(db):
-    return {row[0] for row in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+    return {row[0] for row in NamespaceOperations(db).tables()}
 
 
 def _columns(db):
@@ -64,22 +65,20 @@ def trigger_definitions(request_exceptions=None, *, include_owner_admissions=Fal
 
 def schema(db, request_exceptions=None):
     """Install or validate in the caller's writer; only deny-all may upgrade to an explicit payload policy."""
-    if not db.in_transaction:
+    if not NamespaceOperations(db).transaction_active():
         raise NamespaceError('writer_required')
     tables = _tables(db)
-    before = db.execute("SELECT type,sql FROM main.sqlite_master WHERE name=?", (FOREIGN_TABLE,)).fetchone()
+    before = NamespaceOperations(db).schema_object(FOREIGN_TABLE).fetchone()
     fresh = before is None
     if before is not None and (before[0] != 'table' or _normalized(before[1]) != _normalized(FOREIGN_SQL)):
         raise NamespaceError('schema_unavailable')
     future = 'owner_admissions' in tables
     expected = trigger_definitions(request_exceptions, include_owner_admissions=future)
     denied = trigger_definitions(include_owner_admissions=future)
-    actual = dict(db.execute("SELECT name,sql FROM main.sqlite_master WHERE type='trigger' "
-                             'AND substr(name,1,?)=?', (len(TRIGGER_PREFIX), TRIGGER_PREFIX)))
+    actual = dict(NamespaceOperations(db).schema_triggers(TRIGGER_PREFIX))
     if set(actual) - set(expected):
         raise NamespaceError('schema_unavailable')
-    if db.execute("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? LIMIT 1",
-                  (FOREIGN_TABLE,)).fetchone():
+    if NamespaceOperations(db).foreign_triggers(FOREIGN_TABLE).fetchone():
         raise NamespaceError('schema_unavailable')
     changes = []
     future_names = {name for name in expected if name.startswith(TRIGGER_PREFIX + 'owner_admissions_')}
@@ -95,9 +94,9 @@ def schema(db, request_exceptions=None):
                 raise NamespaceError('schema_unavailable')
             changes.extend(('DROP TRIGGER ' + name, statement))
     if fresh:
-        db.execute(FOREIGN_SQL)
+        NamespaceOperations(db).create_foreign_table()
     for statement in changes:
-        db.execute(statement)
+        NamespaceOperations(db).install_trigger_change(statement)
 
 
 class Namespace:
@@ -122,7 +121,7 @@ class Namespace:
             return DeliveryRecords(self.db, self.lock).delivery_membership(ids)
 
     def _reserve(self, ident, category, *, backfill=False):
-        old = self.db.execute('SELECT class FROM main.foreign_ids WHERE id=?', (ident,)).fetchone()
+        old = NamespaceOperations(self.db).existing_class(ident).fetchone()
         if old is not None:
             if old[0] != category:
                 raise NamespaceError('class_conflict')
@@ -130,11 +129,9 @@ class Namespace:
         columns = _columns(self.db)
         if backfill:
             columns = tuple(pair for pair in columns if pair != REQUEST_COLUMN)
-        conflict = ' UNION ALL '.join(f'SELECT 1 FROM main.{table} WHERE {column}=?'
-                                      for table, column in columns)
-        if self.db.execute(conflict + ' LIMIT 1', (ident,) * len(columns)).fetchone():
+        if NamespaceOperations(self.db).conflict(ident, columns).fetchone():
             raise NamespaceError('namespace_conflict')
-        self.db.execute('INSERT INTO main.foreign_ids VALUES (?,?)', (ident, category))
+        NamespaceOperations(self.db).insert_foreign(ident, category)
         return True
 
     def reserve(self, ident, category='attachment'):
@@ -142,20 +139,20 @@ class Namespace:
         if category != 'attachment':
             raise NamespaceError('invalid_class')
         with self.lock:
-            if self.db.in_transaction:
+            if NamespaceOperations(self.db).transaction_active():
                 raise NamespaceError('transaction_active')
-            self.db.execute('BEGIN IMMEDIATE')
+            NamespaceOperations(self.db).begin_reservation()
             try:
                 changed = self._reserve(ident, category)
-                self.db.commit()
+                NamespaceOperations(self.db).commit_reservation()
                 return changed
             except BaseException:
-                self.db.rollback()
+                NamespaceOperations(self.db).rollback_reservation()
                 raise
 
     def backfill(self, ids):
         """Reserve proved attachment IDs in the caller's writer, allowing their existing payloads."""
         with self.lock:
-            if not self.db.in_transaction:
+            if not NamespaceOperations(self.db).transaction_active():
                 raise NamespaceError('writer_required')
             return sum(self._reserve(ident, 'attachment', backfill=True) for ident in ids)

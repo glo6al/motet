@@ -23,15 +23,6 @@ HOST_MODULES = (
 )
 
 REMAINING_FAMILIES = {
-    'proof_store_and_driver': (
-        ('duplum/src/duplum/alone.py', 'AloneStore.__init__'),
-        ('duplum/src/duplum/alone.py', 'AloneStore._rows'),
-        ('duplum/src/duplum/alone.py', 'AloneStore._write_request'),
-        ('duplum/src/duplum/alone.py', '_Reservation.payload'),
-        ('duplum/src/duplum/alone_driver.py', 'Driver._current'),
-        ('duplum/src/duplum/alone_driver.py', 'Driver.run'),
-        ('duplum/src/duplum/alone_driver.py', 'Driver.tick'),
-    ),
     'provider_record_discovery': (
         ('duplum/src/duplum/antigravity.py', '_metadata'),
         ('duplum/src/duplum/codex_transcript.py', 'index'),
@@ -50,12 +41,6 @@ REMAINING_FAMILIES = {
         ('duplum/src/duplum/peer_recovery.py', 'prove'),
         ('duplum/src/duplum/peer_recovery.py', 'recover'),
         ('duplum/src/duplum/peer_recovery.py', 'settle'),
-    ),
-    'namespace_mutation_and_mixed_lookup': (
-        ('duplum/src/duplum/namespace.py', 'Namespace._reserve'),
-        ('duplum/src/duplum/namespace.py', 'Namespace.reserve'),
-        ('duplum/src/duplum/namespace.py', '_tables'),
-        ('duplum/src/duplum/namespace.py', 'schema'),
     ),
     'dormant_owner_admission_and_revisions': (
         ('duplum/src/duplum/owner_admission.py', 'admit'),
@@ -478,6 +463,10 @@ CLOSED_BOUNDARIES = frozenset({
     ('duplum/src/duplum/storage.py', 'initialize_proof'),
     ('duplum/src/duplum/storage.py', 'open_checked'),
     ('duplum/src/duplum/storage.py', 'recover'),
+    ('duplum/src/duplum/alone.py', 'AloneStore.__init__'),
+    ('duplum/src/duplum/alone_driver.py', 'Driver.run'),
+    ('duplum/src/duplum/alone_driver.py', 'Driver.tick'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.reserve'),
 })
 
 CLOSED_WRITERS = frozenset({
@@ -519,6 +508,10 @@ CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/peer_reply_delivery.py', 'create_schema'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'revoke_offline.revoke'),
     ('src/officer_messaging.py', '_Requests.put'),
+    ('duplum/src/duplum/alone.py', 'AloneStore._write_request'),
+    ('duplum/src/duplum/namespace.py', 'schema'),
+    ('duplum/src/duplum/namespace.py', 'Namespace._reserve'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.backfill'),
 })
 
 # Public spellings remain for existing callers and patch targets.
@@ -577,6 +570,10 @@ CLOSED_READERS = frozenset({
     ('duplum/src/duplum/storage.py', '_read_meta'),
     ('duplum/src/duplum/storage.py', 'read_host_marker'),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload'),
+    ('duplum/src/duplum/alone.py', 'AloneStore._rows'),
+    ('duplum/src/duplum/alone.py', '_Reservation.payload'),
+    ('duplum/src/duplum/alone_driver.py', 'Driver._current'),
+    ('duplum/src/duplum/namespace.py', '_tables'),
 })
 
 # These compatibility wrappers may only compose named reads/writes and preserve
@@ -2195,6 +2192,156 @@ CLOSED_CALLS = {
         'read_host_marker',
         'schemas.append',
     }),
+    ('duplum/src/duplum/alone.py', 'AloneStore._rows'): frozenset({
+        'AloneError',
+        'ProofOperations',
+        'ProofOperations().rows',
+        'isinstance',
+        'json.loads',
+        'row.get',
+        'rows.append',
+    }),
+    ('duplum/src/duplum/alone.py', '_Reservation.payload'): frozenset({
+        'ProofOperations',
+        'ProofOperations().payload',
+        'ProofOperations().payload().fetchone',
+    }),
+    ('duplum/src/duplum/alone_driver.py', 'Driver._current'): frozenset({
+        'ProofOperations',
+        'ProofOperations().payload',
+        'ProofOperations().payload().fetchone',
+        'json.loads',
+    }),
+    ('duplum/src/duplum/namespace.py', '_tables'): frozenset({
+        'NamespaceOperations',
+        'NamespaceOperations().tables',
+    }),
+    ('duplum/src/duplum/alone.py', 'AloneStore._write_request'): frozenset({
+        'DeliveryRecords._borrowed',
+        'DeliveryRecords._borrowed().replace_request',
+        'ProofOperations',
+        'ProofOperations().payload',
+        'ProofOperations().payload().fetchone',
+        'ProofOperations().payload_exists',
+        'ProofOperations().payload_exists().fetchone',
+        'codex_delivery.timestamp',
+        'dict',
+        'isinstance',
+        'json.dumps',
+        'json.loads',
+        'peer_lifecycle.project_terminal',
+        'peer_lifecycle.reconcile',
+        'peer_progress.ensure',
+        'peer_progress.observe',
+        'row.get',
+        'saved.get',
+    }),
+    ('duplum/src/duplum/namespace.py', 'schema'): frozenset({
+        'NamespaceError',
+        'NamespaceOperations',
+        'NamespaceOperations().create_foreign_table',
+        'NamespaceOperations().foreign_triggers',
+        'NamespaceOperations().foreign_triggers().fetchone',
+        'NamespaceOperations().install_trigger_change',
+        'NamespaceOperations().schema_object',
+        'NamespaceOperations().schema_object().fetchone',
+        'NamespaceOperations().schema_triggers',
+        'NamespaceOperations().transaction_active',
+        '_normalized',
+        '_tables',
+        'actual.get',
+        'actual.keys',
+        'changes.append',
+        'changes.extend',
+        'dict',
+        'expected.items',
+        'name.startswith',
+        'set',
+        'trigger_definitions',
+    }),
+    ('duplum/src/duplum/namespace.py', 'Namespace._reserve'): frozenset({
+        'NamespaceError',
+        'NamespaceOperations',
+        'NamespaceOperations().conflict',
+        'NamespaceOperations().conflict().fetchone',
+        'NamespaceOperations().existing_class',
+        'NamespaceOperations().existing_class().fetchone',
+        'NamespaceOperations().insert_foreign',
+        '_columns',
+        'tuple',
+    }),
+    ('duplum/src/duplum/namespace.py', 'Namespace.backfill'): frozenset({
+        'NamespaceError',
+        'NamespaceOperations',
+        'NamespaceOperations().transaction_active',
+        'self._reserve',
+        'sum',
+    }),
+    ('duplum/src/duplum/alone.py', 'AloneStore.__init__'): frozenset({
+        '_Attachments',
+        '_Host',
+        '_Mods',
+        '_OwnerPin',
+        '_ProofBridge',
+        '_ProofPeers',
+        '_Requests',
+        '_Reservation',
+        '_canonical',
+        '_storage_call',
+        'codex_delivery.CodexDelivery',
+        'os.fspath',
+        'os.path.realpath',
+        'peer_bridge.transaction',
+        'peer_bridge.transport_metadata',
+        'peer_bridge.transport_metadata().get',
+        'row.get',
+        'row.update',
+        'self._rows',
+        'self._write_request',
+        'self.close',
+        'storage.StorageOperations',
+        'storage.StorageOperations().secure_delete_on',
+        'threading.Event',
+        'threading.RLock',
+    }),
+    ('duplum/src/duplum/alone_driver.py', 'Driver.run'): frozenset({
+        'ProofOperations',
+        'ProofOperations().driver_rollback',
+        'RuntimeError',
+        'print',
+        'self.ledger.stop.is_set',
+        'self.ledger.stop.wait',
+        'self.tick',
+    }),
+    ('duplum/src/duplum/alone_driver.py', 'Driver.tick'): frozenset({
+        'ProofOperations',
+        'ProofOperations().driver_rollback',
+        '_outgoing',
+        'isinstance',
+        'ledger._rows',
+        'ledger._write_request',
+        'ledger.codex._poll',
+        'ledger.codex._queue_codex',
+        'ledger.peers.reconcile',
+        'ledger.shared.authorize',
+        'ledger.stop.is_set',
+        'observations.extend',
+        'peer_bridge.transaction',
+        'private_storage.folder_walk_available',
+        'row.get',
+        'row.update',
+        'self._current',
+        'str',
+    }),
+    ('duplum/src/duplum/namespace.py', 'Namespace.reserve'): frozenset({
+        'NamespaceError',
+        'NamespaceOperations',
+        'NamespaceOperations().begin_reservation',
+        'NamespaceOperations().commit_reservation',
+        'NamespaceOperations().rollback_reservation',
+        'NamespaceOperations().transaction_active',
+        'self._reserve',
+    }),
 }
 
 
@@ -2223,6 +2370,7 @@ CONNECTION_CONTEXT_IMPLEMENTATIONS = frozenset({
 # The state probe exposes only the existing Connection.in_transaction property.
 TRANSACTION_STATE_IMPLEMENTATIONS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_transaction_active'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.transaction_active'),
 })
 
 # Only this cut closes direct state probes; prior savepoint owners keep theirs.
@@ -2254,6 +2402,9 @@ TRANSACTION_STATE_CLOSED_OWNERS = frozenset({
     ('duplum/src/duplum/peer_bridge.py', 'transaction'),
     ('duplum/src/duplum/peer_bridge.py', 'update_endpoint'),
     ('duplum/src/duplum/peer_bridge.py', 'update_service_policy'),
+    ('duplum/src/duplum/namespace.py', 'schema'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.reserve'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.backfill'),
 })
 
 # Checked-file gates and coordinator authority; these are not delivery data permissions.
@@ -2277,4 +2428,42 @@ STORAGE_IMPLEMENTATION_WRITERS = frozenset({
     ('duplum/src/duplum/storage.py', 'StorageOperations.secure_delete_on'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.set_full_sync'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.set_proof_origin'),
+})
+
+# Existing proof-file and mixed namespace authority, not ordinary delivery metadata.
+PROOF_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/proof_records.py', 'ProofOperations.payload'),
+    ('duplum/src/duplum/proof_records.py', 'ProofOperations.payload_exists'),
+    ('duplum/src/duplum/proof_records.py', 'ProofOperations.rows'),
+})
+
+PROOF_IMPLEMENTATION_BOUNDARIES = frozenset({
+    ('duplum/src/duplum/proof_records.py', 'ProofOperations.driver_rollback'),
+})
+
+NAMESPACE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.conflict'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.existing_class'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.foreign_triggers'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.schema_object'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.schema_triggers'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.tables'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.transaction_active'),
+})
+
+NAMESPACE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.create_foreign_table'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.insert_foreign'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.install_trigger_change'),
+})
+
+NAMESPACE_IMPLEMENTATION_BOUNDARIES = frozenset({
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.commit_reservation'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.rollback_reservation'),
+})
+
+# Only the existing schema installer may hand a prepared trigger statement to this boundary.
+NAMESPACE_INSTALL_CALLERS = frozenset({
+    ('duplum/src/duplum/namespace.py', 'schema'),
 })

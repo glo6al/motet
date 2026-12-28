@@ -131,6 +131,7 @@ WRITERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.update_delivery_request'),
 })
 CLOSED = frozenset({
+    ('duplum/src/duplum/alone.py', 'AloneStore._write_request'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'),
@@ -147,6 +148,9 @@ CLOSED = frozenset({
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.register'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.reserve'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup'),
+    ('duplum/src/duplum/namespace.py', 'Namespace._reserve'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.backfill'),
+    ('duplum/src/duplum/namespace.py', 'schema'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.rpc'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authorize_mod_claim_in_transaction'),
     ('duplum/src/duplum/peer_bridge.py', 'issue_service_credential'),
@@ -213,8 +217,7 @@ class CommonWriteContractTests(unittest.TestCase):
         self.assertEqual(access.CLOSED_WRITERS, CLOSED)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
         self.assertFalse(CLOSED & remaining)
-        for item in (('src/officer_messaging.py', 'MessagingStore._write_request'),
-                     ('duplum/src/duplum/alone.py', 'AloneStore._write_request')):
+        for item in (('src/officer_messaging.py', 'MessagingStore._write_request'),):
             self.assertIn(item, remaining)
         self.assertTrue(CLOSED <= set(access.CLOSED_CALLS))
 
