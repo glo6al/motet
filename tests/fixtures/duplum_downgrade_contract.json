@@ -8,7 +8,7 @@
     "owner_historical_bindings": ["id", "record"],
     "owner_record_identity": ["id", "identity"]
   },
-  "bound_ids": "The union of the IDs in all three binding tables: accepted and refused admissions, every refusal profile (including refusals of another operation's ID that have no admission row), and every historical import binding.",
+  "bound_ids": "The union of the IDs in all four archived tables: accepted and refused admissions, every refusal profile (including refusals of another operation's ID that have no admission row), every historical import binding, and every identity companion.",
   "archive": {
     "table": "duplum_downgrade_archive",
     "sql": "CREATE TABLE duplum_downgrade_archive (singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL, seal TEXT NOT NULL)",
@@ -26,7 +26,7 @@
     },
     "released_guard_message": "owner request storage protection conflict",
     "released_predicate": "attachments_owner_guards._protected('expired_controls', ('id',), 'candidate'), evaluated by the released code: an owner_attachment_links or owner_attachment_outcomes row names the ID.",
-    "release_writers": "The released version writes expired_controls in one place only: its control retention (officer_messaging.MessagingStore.submit_control), which expires rows of controls. Found by reading every write in the released tree, and shown by running it while back.",
+    "release_writers": "The released version writes expired_controls in one place only: its control retention (officer_messaging.MessagingStore.submit_control), which expires rows of controls. It is also the only place a controls row is deleted. Checked by scanning the exported release for every such statement (ReleasedBehaviourTests.test_released_tree_writes_its_expired_list_only_in_control_retention) and shown by running it while back.",
     "neither": "Any other outcome for any ID stops the fold-back. No ID is left uncovered.",
     "one_transaction": "Each ID is first put to the released guard with every attempt undone. Then every entry, every ownership mark, the archive and the clearing of the ledger are written in one transaction. Going forward is one transaction too. Stopping the process before any statement, either way, leaves every row as it was; a re-run then finishes correctly."
   },
@@ -108,6 +108,7 @@
     "seal_is_not_authentication": "A seal beside its body detects damage; it does not stop someone who replaces both the archive and the caller's kept anchor.",
     "consistent_rewrite": "The checks catch damage and inconsistency, not a wrong archive that is consistent with itself and resealed by whatever wrote it (rows left out, an accepted binding rewritten as refused). Only a correct fold-back command prevents that.",
     "quiet_store": "This helper does not require a quiet store; rows still in flight at fold-back are fixtures here (inflight_unlaunched, inflight_launched) and held: the release marks them interrupted when it opens the file and starts nothing. The fold-back command must still run only on a quiet store, judged by the quiet check from the second records-move build (duplum.move_preflight), as the records-move proposal requires.",
+    "completeness_blind_spots": "The writer completeness check cannot see: a writer in a branch that no product test or fixture runs, inside a function that is already walked; a table name assembled from split strings, or taken from a module on the read-site list without being spelled out, in code no test runs; a writer added inside a function listed as a read site, if no test runs it; identical source text twice in one function; a writer that runs only in a subprocess; a connection on which the recorder's authorizer was never installed (one not opened through sqlite3.connect).",
     "untested": "The limits above are not tested here; see the document's 'Not tested here' section."
   }
 }

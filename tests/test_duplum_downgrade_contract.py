@@ -272,6 +272,48 @@ class ContractHarness(unittest.TestCase):
         return data, result
 
 
+_RELEASED_WRITE = __import__('re').compile(
+    r'\b(insert|replace|update|delete)\b(?:\s+or\s+\w+)?(?:\s+into|\s+from)?\s+(?:main\.)?(expired_controls|controls)\b',
+    __import__('re').I)
+
+
+def released_writers_in_source(name, text):
+    """(file, function, verb, table) for each string that writes expired_controls or deletes controls."""
+    import ast
+    sites = set()
+
+    class Sites(ast.NodeVisitor):
+        stack = ['<module>']
+
+        def visit_FunctionDef(self, node):
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Constant(self, node):
+            if isinstance(node.value, str):
+                for verb, table in _RELEASED_WRITE.findall(node.value):
+                    verb, table = verb.lower(), table.lower()
+                    verb = 'insert' if verb == 'replace' else verb
+                    # Writes to the expired list; rows leaving controls. New controls are records the rule already holds.
+                    if table == 'expired_controls' or verb == 'delete':
+                        sites.add((name, self.stack[-1], verb, table))
+    Sites().visit(ast.parse(text))
+    return sites
+
+
+def released_writers(tree):
+    sites = set()
+    for folder in ('src', 'duplum/src'):
+        for path in sorted((tree / folder).rglob('*.py')):
+            text = path.read_text(encoding='utf-8')
+            if 'controls' in text.lower():
+                sites |= released_writers_in_source(path.relative_to(tree).as_posix(), text)
+    return sites
+
+
 def bridge_records(data):
     """Today's bridge reading every accepted admission's record."""
     with closing(sqlite3.connect(data['database'])) as db:
@@ -553,6 +595,7 @@ class ContractRuleTests(ContractHarness):
         removed = self.child('remove_expiry', dict(data, remove_id=manifest['inserted_expiry_ids'][0]))
         self.assertEqual(removed['removed'], 1)
         self.assertEqual(removed['result']['result_kind'], 'ArchiveError')
+        self.assertIs(removed['unchanged'], True)  # every row of every table, before and after the refusal
 
     def test_rule_routes_rechecked_native(self):
         data, manifest = self.prepared('attachment')
@@ -561,6 +604,7 @@ class ContractRuleTests(ContractHarness):
         self.assertEqual(set(lost['native_guard_predicates'].values()), {False})
         self.assertEqual(lost['result']['result_kind'], 'ArchiveError')
         self.assertEqual(lost['facts']['owner_refusals'], [])
+        self.assertIs(lost['unchanged'], True)  # every row of every table, before and after the refusal
 
     def corrupt(self, change, *, reseal=True, case='mixed'):
         """A wrong archive. Resealed, it arrives with a matching anchor, as if the
@@ -713,7 +757,7 @@ class ContractRuleTests(ContractHarness):
                          data['expected_data']['identities'])
 
     def test_rule_release_held_entries_stay(self):
-        """An ID the release may expire itself: its entry outlives the round trip."""
+        """An ID the release may expire itself: its entry outlives back, forward, back, forward."""
         data = self.fixture('bound_live_control')
         ident, = data['ids']
         self.assertEqual(rows(data['database'], 'SELECT id FROM controls'), [(ident,)])
@@ -728,7 +772,26 @@ class ContractRuleTests(ContractHarness):
         data['now'] = expired['now']
         self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
         self.assertEqual(rows(data['database'], 'SELECT id FROM expired_controls WHERE id=?', (ident,)), [(ident,)])
-        # Today's code, every route: refused, no new row, nothing executed.
+        self.assert_today_refuses(data, ident)
+        # Back a second time: the kept entry is now one that was already there.
+        second = self.child('prepare_and_exercise', data)
+        self.assertEqual(second['prepare']['manifest']['data'], manifest['data'])
+        self.assertEqual(second['prepare']['manifest']['preexisting_expiry_ids'], [ident])
+        self.assertEqual(second['prepare']['manifest']['inserted_expiry_ids'], [])
+        self.assertEqual(second['prepare']['manifest']['release_held_expiry_ids'], [])
+        data['expected_anchor'] = second['prepare']['manifest']['anchor']
+        for repeated in second['exercise']['repeats']:
+            with self.subTest(second_trip_route=repeated['route']):
+                self.assertEqual(repeated['result']['body'].get('error'), EXPIRED)
+                self.assertEqual(repeated['changed'], [])
+                self.assertEqual(repeated['launches'], 0)
+        # And forward again: the entry still stays, and today's code still refuses.
+        self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
+        self.assertEqual(rows(data['database'], 'SELECT id FROM expired_controls WHERE id=?', (ident,)), [(ident,)])
+        self.assert_today_refuses(data, ident)
+
+    def assert_today_refuses(self, data, ident):
+        """Today's code, every route: refused, no new row, nothing executed."""
         for route, result, changed, executed in current_repeats(data, ident, fixtures.CONTROL_AGENT, 'A fictional control.'):
             with self.subTest(route=route):
                 self.assertEqual(result['body'].get('error'), EXPIRED)
@@ -836,6 +899,24 @@ class ReleasedBehaviourTests(ContractHarness):
                     for table in ('owner_admissions', 'owner_refusals', 'owner_historical_bindings'):
                         self.assertEqual(retry['rows_with_id'].get(table, 0), 0)
         self.assertGreaterEqual(len(retried), 3)
+
+    def test_released_tree_writes_its_expired_list_only_in_control_retention(self):
+        """The rule for release-held IDs rests on this: read from the exported release itself."""
+        found = released_writers(self.release)
+        self.assertEqual(found, {
+            ('src/officer_messaging.py', 'submit_control', 'insert', 'expired_controls'),
+            ('src/officer_messaging.py', 'submit_control', 'delete', 'controls')})
+        # The scan itself sees a writer in any spelling it would meet.
+        probe = released_writers_in_source('fictional.py', """
+def other(db, name):
+    db.execute("delete from main.Controls where id=?", (name,))
+    db.execute(f'''INSERT OR REPLACE
+        INTO expired_controls VALUES ({name})''')
+    db.execute('UPDATE expired_controls SET id=?', (name,))
+""")
+        self.assertEqual(probe, {('fictional.py', 'other', 'delete', 'controls'),
+                                 ('fictional.py', 'other', 'insert', 'expired_controls'),
+                                 ('fictional.py', 'other', 'update', 'expired_controls')})
 
     def test_released_control_writer_expiry_survives_forward_restoration(self):
         data = self.fixture('accepted_pruned')

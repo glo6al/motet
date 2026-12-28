@@ -363,9 +363,11 @@ def lose_native_protection(env, config):
                 store.db.execute('DELETE FROM owner_attachment_outcomes WHERE owner_request_id=?', (ident,))
         with store.lock:
             remaining = {ident: predicate(store.db, ident) for ident in config['ids']}
+        before = facts(store)
         result = outcome(lambda: archive_api(config).restore(store.db, config['expected_anchor'],
             config['cohort'], released_guard_predicate=predicate))
-        return dict(result=result, native_guard_predicates=remaining, facts=facts(store))
+        after = facts(store)
+        return dict(result=result, native_guard_predicates=remaining, facts=after, unchanged=after == before)
 
 
 def transcript(env, config, native):
@@ -718,9 +720,10 @@ def remove_expiry(env, config):
     with opened(env, config, bind=False) as store:
         with store.lock, store.db:
             removed = store.db.execute('DELETE FROM expired_controls WHERE id=?', (config['remove_id'],)).rowcount
+        before = facts(store)
         result = outcome(lambda: archive_api(config).check(store.db, config['expected_anchor'],
             config['cohort'], released_guard_predicate=guard_predicate(env)))
-        return dict(removed=removed, result=result)
+        return dict(removed=removed, result=result, unchanged=facts(store) == before)
 
 
 def control_expiry(env, config):

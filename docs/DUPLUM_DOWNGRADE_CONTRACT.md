@@ -42,8 +42,9 @@ is any ID in any of these four.
   - an entry the fold-back wrote for an ID from which the released version may
     write that same entry itself while back: an ID with a `controls` row. The
     release writes its expired list in one place only, its control retention,
-    which expires `controls` rows (found by reading every write in the released
-    tree, and shown by running it). Such an entry is never owned;
+    which expires `controls` rows; it is also the only place a `controls` row is
+    deleted (a test scans the exported release for every such statement, and
+    another shows it by running it). Such an entry is never owned;
   - an `expired_controls` entry that was already there (relied on, never owned);
   - no entry, because the released attachment guard refused one with its own
     message, `owner request storage protection conflict`, and the released
@@ -195,8 +196,16 @@ true:
   not in CI).
 - The released tree is never added to the repository: the workflow exports it
   into the runner's temporary folder.
-- The product's own test files are run under the recorder in-process; writes
-  made only in subprocesses those files start are not recorded.
+- What the writer completeness check cannot see:
+  - a writer in a branch that no product test or fixture runs, inside a
+    function that is already walked;
+  - a table name assembled from split strings, or taken from a module on the
+    read-site list without being spelled out, in code no test runs;
+  - a writer added inside a function listed as a read site, if no test runs it;
+  - identical source text twice in one function (the same key);
+  - a writer that runs only in a subprocess that a product test file starts;
+  - a connection on which the recorder's authorizer was never installed (one
+    not opened through `sqlite3.connect`).
 
 ## How the tests reach the released code
 

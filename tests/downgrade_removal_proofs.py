@@ -28,6 +28,9 @@ HELPER = [
      "            for ident in [i for i in ids if any(r[0] == i for r in data['admissions'])]:\n                if routes[ident] == 'insert':"),
     ('release-held-not-owned', 'held-counted-as-own', "body['release_held_expiry_ids' if ident in held else 'inserted_expiry_ids']",
      "body['inserted_expiry_ids']"),
+    # On the second fold-back the release-held entry is one that was already there.
+    ('release-held-not-owned', 'held-entry-owned-on-second-trip', "        return 'preexisting' if existed else 'insert'",
+     "        return 'insert'"),
     ('identities-kept', 'identities-not-archived',
      "        identities=[list(row) for row in conn.execute(\n            'SELECT id,identity FROM main.owner_record_identity ORDER BY id')]))",
      "        identities=[]))"),
@@ -92,6 +95,9 @@ HELPER_EXTRA = {'archive-replaced': [
      "            conn.execute(ARCHIVE_SQL.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))\n"
      "            conn.execute('INSERT OR REPLACE INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))")],
     # An earlier entry recorded as the fold-back's own: the probe says insert, and the write tolerates it.
+    'held-entry-owned-on-second-trip': [
+    ("'INSERT INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount != 1:",
+     "'INSERT OR IGNORE INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount not in (0, 1):")],
     'earlier-counted-as-own': [
     ("'INSERT INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount != 1:",
      "'INSERT OR IGNORE INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount not in (0, 1):")]}
