@@ -169,6 +169,23 @@ class QuietTests(unittest.TestCase):
                 peer_lifecycle.retire(db, row['request_id'], peer_lifecycle.RETIRE_REASON)
             self.assertEqual(self.check(db, lock), {})
 
+    def test_only_retained_plugin_unusable_completion_can_gain_a_first_reply(self):
+        row = prepared(transport='claude_mod', launched=True, execution_outcome='completed',
+                       capture_disposition='unusable', state='unknown', settled=True)
+        self.assertTrue(move._awaiting_usable_plugin_reply(row))
+        for changes in (dict(transport='codex'), dict(launched=False),
+                        dict(execution_outcome='dropped'), dict(capture_disposition='withheld'),
+                        dict(capture_disposition='captured'), dict(capture_disposition='pending')):
+            with self.subTest(changes=changes):
+                self.assertFalse(move._awaiting_usable_plugin_reply(dict(row, **changes)))
+        record = dict(execution='completed', capture='unusable')
+        self.assertTrue(move._awaiting_usable_plugin_reply(row, record))
+        for changes in (dict(execution='retired'), dict(execution='dropped'),
+                        dict(capture='captured'), dict(capture='withheld')):
+            with self.subTest(changes=changes):
+                self.assertFalse(move._awaiting_usable_plugin_reply(row, dict(record, **changes)))
+        self.assertFalse(move._awaiting_usable_plugin_reply(dict(row, capture_disposition='withheld'), record))
+
     def test_lifecycle_without_payload_and_missing_execution_record_are_not_quiet(self):
         with records() as (db, lock):
             row = self.peer(db)
@@ -186,9 +203,7 @@ class QuietTests(unittest.TestCase):
 
     def test_retired_notice_with_unacknowledged_attempt_still_owes_receipt(self):
         with records() as (db, lock):
-            db.execute('INSERT INTO peer_reply_deliveries VALUES (?,?,?,?,?,?,?)',
-                       (uid(), uid(), 'failed', 1000, 1000, json.dumps(dict(attempted_at=999, attempt_id=uid())), 1))
-            db.commit()
+            self.notice(db, 'failed')
             self.assertEqual(self.check(db, lock).get('receipt_owed'), 1)
 
     def test_queued_and_claimed_inbox_without_payload_are_not_quiet(self):
@@ -400,13 +415,13 @@ class QuietTests(unittest.TestCase):
                 self.notice(db, 'failed', attempted_at=attempted)
                 self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
 
-    def test_notice_startup_retirement_and_retention_are_finished(self):
+    def test_notice_startup_retirement_owes_receipt_until_retention_binds_it(self):
         with records() as (db, lock):
             row = self.notice(db, 'dispatching')
             self.assertEqual(self.check(db, lock), dict(receipt_owed=1))
             delivery = peer_reply_delivery.ReplyDelivery(SimpleNamespace(db=db, lock=lock))
             self.assertEqual(delivery.get(row['request_id'])['state'], 'unknown')
-            self.assertEqual(self.check(db, lock), {})
+            self.assertEqual(self.check(db, lock), dict(receipt_owed=1))
             for method, args in ((delivery.prepare, (row['request_id'],)), (delivery.ready, (row,))):
                 with self.assertRaises(peer_bridge.PeerError) as error:
                     method(*args)
@@ -416,6 +431,40 @@ class QuietTests(unittest.TestCase):
                 delivery.tick()
             self.assertTrue(delivery.get(row['request_id'])['ack_binding'])
             self.assertEqual(self.check(db, lock), {})
+
+    def test_retired_notice_can_still_take_each_acknowledgement_until_bound(self):
+        for kind in ('submitted', 'dropped', 'unknown'):
+            with self.subTest(kind=kind), records() as (db, lock):
+                row = self.notice(db, 'dispatching')
+                delivery = peer_reply_delivery.ReplyDelivery(SimpleNamespace(db=db, lock=lock))
+                self.assertEqual(self.check(db, lock), dict(receipt_owed=1))
+                entry = dict(id=row['mod_enrollment'], grant_id=None, project=row['source']['project'],
+                             agent=row['source']['agent_id'])
+                ack = dict(generation=uid(), native_id=uid(), request_id=row['notice_id'],
+                           attempt_id=row['attempt_id'], kind=kind)
+                result = delivery.event_in_transaction(entry, ack); db.commit()
+                self.assertEqual(result['state'], {'submitted': 'queued', 'dropped': 'failed', 'unknown': 'unknown'}[kind])
+                self.assertEqual(delivery.get(row['request_id'])['error'], '')
+                self.assertEqual(self.check(db, lock), {} if kind == 'submitted' else dict(receipt_owed=1))
+                with patch.object(peer_reply_delivery.time, 'time', return_value=1000 + peer_bridge.RETENTION + 1):
+                    delivery.tick()
+                self.assertTrue(delivery.get(row['request_id'])['ack_binding'])
+                self.assertEqual(self.check(db, lock), {})
+                self.assertEqual(delivery.event_in_transaction(entry, ack)['state'], result['state'])
+
+    def test_retired_notice_without_enrollment_or_attempt_cannot_be_acknowledged(self):
+        for field in ('mod_enrollment', 'attempt_id'):
+            with self.subTest(field=field), records() as (db, lock):
+                row = self.notice(db, 'unknown', **{field: None})
+                delivery = peer_reply_delivery.ReplyDelivery(SimpleNamespace(db=db, lock=lock))
+                self.assertEqual(self.check(db, lock), {})
+                entry = dict(id=row.get('mod_enrollment') or uid(), grant_id=None,
+                             project=row['source']['project'], agent=row['source']['agent_id'])
+                ack = dict(generation=uid(), native_id=uid(), request_id=row['notice_id'],
+                           attempt_id=row.get('attempt_id') or uid(), kind='submitted')
+                with self.assertRaises(peer_bridge.PeerError) as error:
+                    delivery.event_in_transaction(entry, ack)
+                self.assertEqual(error.exception.status, 409)
 
     def test_queued_notice_acknowledgement_is_finished_before_and_after_retention(self):
         with records() as (db, lock):

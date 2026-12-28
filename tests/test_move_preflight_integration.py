@@ -1,20 +1,24 @@
 """Read-only move checks against real fixture admission and receipt paths."""
 from contextlib import contextmanager, nullcontext
+import copy
 import hashlib
 from pathlib import Path
 import sys
 import threading
 import time
 import unittest
+import weakref
 from unittest.mock import patch
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import attachments_owner_marker
 import officer_move_preflight
+import officer_messaging as messaging
 import test_antigravity_messages as native_fixture
 import test_attachments_owner_guards as guarded_fixture
 import test_claude_mod as plugin_fixture
+import test_claude_peer_backend as plugin_peer_fixture
 import test_peer_inbox as inbox_fixture
 import test_owner_intents as intent_fixture
 import test_shared_bridge as shared_fixture
@@ -120,11 +124,101 @@ class PluginRetentionTests(unittest.TestCase):
                                                (claim['request_id'],)).fetchone())
 
 
+class LateUsableReplyTests(unittest.TestCase):
+    def test_retained_owner_marker_only_completion_waits_for_a_usable_reply_but_pruned_work_does_not(self):
+        f = fixture(self, plugin_fixture.ClaudeModTests)
+        f.enroll()
+        for answer_before_retention in (True, False):
+            with self.subTest(answer_before_retention=answer_before_retention):
+                payload, _ = f.request('A fictional question with a late usable answer.')
+                status, polled = f.poll()
+                self.assertEqual(status, 200, polled)
+                claim = polled['claim']
+                self.assertIsNotNone(claim)
+                turn = plugin_fixture.uid()
+                self.assertEqual(f.event(claim, 'started', turn_id=turn)[0], 200)
+                completed = f.event(claim, 'answered', turn_id=turn,
+                                    answer='WATCH_REPLY ' + claim['request_id'])
+                self.assertEqual(completed, (200, dict(request_id=claim['request_id'],
+                                                       state='unknown', turn_id=turn)))
+                with f.store.lock:
+                    retained = next(row for row in f.store.mods.rows()
+                                    if row['request_id'] == claim['request_id'])
+                self.assertEqual((retained['execution_outcome'], retained['capture_disposition'],
+                                  retained['settled']), ('completed', 'unusable', True))
+                self.assertEqual(dict(inspect(f.store).reasons), dict(delivery_open=1, plugin_open=1))
+                if answer_before_retention:
+                    late = f.answer(claim, turn, text='Fictional late usable answer.')
+                    self.assertEqual(late, (200, dict(request_id=claim['request_id'],
+                                                     state='answered', turn_id=turn)))
+                    self.assertEqual(f.row(payload['request_id'])['reply'], 'Fictional late usable answer.')
+                    self.assertTrue(inspect(f.store).quiet)
+                with f.store.lock:
+                    f.store._prune(f.store._rows(), retained['created'] + messaging.RETENTION + 1)
+                    self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
+                                                       (claim['request_id'],)).fetchone())
+                self.assertTrue(inspect(f.store).quiet)
+                status, result = f.answer(claim, turn, text='Fictional late usable answer.')
+                self.assertEqual(status, 409)
+                self.assertEqual(result['error'], 'Claude request does not match its original claim.')
+                with f.store.lock:
+                    self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
+                                                       (claim['request_id'],)).fetchone())
+                self.assertTrue(inspect(f.store).quiet)
+
+    def test_retained_peer_unusable_completion_waits_for_a_usable_reply_but_pruned_receipt_cannot_save_it(self):
+        f = fixture(self, plugin_peer_fixture.ClaudePeerBackendTests)
+        f.enable_lifecycle()
+        for answer_before_retention in (True, False):
+            with self.subTest(answer_before_retention=answer_before_retention):
+                sent = f.send('A fictional peer question with a late usable answer.')
+                status, polled = f.global_poll(f.body['client_id'])
+                self.assertEqual(status, 200, polled)
+                claim = polled['claim']
+                self.assertIsNotNone(claim)
+                self.assertEqual(f.event(claim, 'started', turn_id='fictional-turn')[0], 200)
+                self.assertEqual(f.completion(claim, 'unusable')[0], 200)
+                with f.store.lock:
+                    retained = f.peer_row(sent['request_id'])
+                    life = peer_lifecycle.get(f.store.db, claim['request_id'])
+                self.assertEqual((life['execution'], life['capture']), ('completed', 'unusable'))
+                self.assertEqual(dict(inspect(f.store).reasons),
+                                 dict(delivery_open=1, plugin_open=1, lifecycle_open=1))
+                usable_event = plugin_fixture.uid()
+                if answer_before_retention:
+                    late = f.completion(claim, 'answered', event_id=usable_event)
+                    self.assertEqual(late, (200, dict(request_id=claim['request_id'],
+                                                     state='answered', turn_id='fictional-turn')))
+                    result = f.store.shared.result(sent['request_id'])
+                    self.assertEqual((result['state'], result['reply']), ('answered', 'Fictional reply.'))
+                    self.assertTrue(inspect(f.store).quiet)
+                with f.store.lock:
+                    f.store._prune(f.store._rows(), retained['created'] + messaging.RETENTION + 1)
+                    self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
+                                                       (claim['request_id'],)).fetchone())
+                self.assertTrue(inspect(f.store).quiet)
+                # A peer's durable claim can acknowledge the original receipt,
+                # even after retention; it must never recreate the usable payload.
+                late = f.completion(claim, 'answered', event_id=usable_event)
+                self.assertEqual(late, (200, dict(request_id=claim['request_id'],
+                                                 state='unknown', turn_id='fictional-turn')))
+                with f.store.lock:
+                    self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
+                                                       (claim['request_id'],)).fetchone())
+                result = f.store.shared.result(sent['request_id'])
+                self.assertEqual((result['state'], result['text_preview'], result['reply']), ('expired', '', ''))
+                self.assertTrue(inspect(f.store).quiet)
+
+
 class IntentPreflightTests(unittest.TestCase):
     def test_real_retry_writer_leaves_pending_intent_admitting_copy_and_retry_reservation(self):
         with intent_fixture.fixture() as f:
             f.seed_unsent()
             f.prepare(retry=True)
+            # The intent fixture replaces its startup lock to test lock ordering.
+            # Inspection accepts only the real pair established by successful startup.
+            f.store.close()
+            f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
             result = inspect(f.store)
             self.assertEqual(dict(result.reasons), dict(owner_intent_pending=1,
                 owner_copy_admitting=1, retry_reserved=1))
@@ -177,6 +271,169 @@ class ReadOnlyPreflightTests(unittest.TestCase):
 
 
 class GuardedPreflightTests(unittest.TestCase):
+    def test_started_identity_and_weakref_callback_only_match_their_own_registration(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        key = id(f.store)
+        saved = messaging._STARTED_STORES[key]
+        callback = saved[0].__callback__
+        self.assertTrue(callable(callback))
+
+        class Other:
+            pass
+
+        other = Other()
+        # The assertions below operate on memory only. An identical pair
+        # belongs to neither another object nor a retired startup reference.
+        with patch.dict(messaging._STARTED_STORES, {key: (weakref.ref(other), saved[1], saved[2])}):
+            self.assertIsNone(messaging.MessagingStore._inspection_pair(f.store))
+            with self.assertRaises(move_preflight.PreflightUnavailable):
+                with officer_move_preflight.inspection_window(f.store, nullcontext()):
+                    self.fail('The weak reference must name this exact started object.')
+        replacement = (weakref.ref(f.store), saved[1], saved[2])
+        self.assertIsNot(replacement[0], saved[0])
+        with patch.dict(messaging._STARTED_STORES, {key: replacement}):
+            callback(saved[0])
+            self.assertIs(messaging._STARTED_STORES.get(key), replacement)
+            self.assertIsNotNone(messaging.MessagingStore._inspection_pair(f.store))
+        with patch.dict(messaging._STARTED_STORES, {key: saved}):
+            callback(saved[0])
+            self.assertNotIn(key, messaging._STARTED_STORES)
+            self.assertIsNone(messaging.MessagingStore._inspection_pair(f.store))
+            # No garbage-collection timing is needed for the empty case.
+            try:
+                callback(saved[0])
+            except Exception as error:
+                self.fail('An already removed registration callback raised: ' + type(error).__name__)
+        self.assertIs(messaging.MessagingStore._inspection_pair(f.store)[0], saved[1])
+
+    def test_uninitialized_subclass_and_copied_stores_cannot_issue_during_a_real_crossing(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        guarded_fixture.one_thread(self)
+        ledger = f.installed()
+        admission = guarded_fixture.admission(f.agent)
+        paused, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        errors = []
+
+        def stop_before_host_write(*args, **kwargs):
+            self.assertTrue(f.store.lock._is_owned())
+            self.assertFalse(f.store.db.in_transaction)
+            paused.set()
+            if not release.wait(20):
+                raise RuntimeError('Fixture pause did not end.')
+            raise RuntimeError('Fictional host write refused after reservation.')
+
+        def admit():
+            try:
+                ledger.admit(admission, now_ms=int(time.time() * 1000))
+            except BaseException as error:
+                errors.append(error)
+
+        class OverrideStore(messaging.MessagingStore):
+            def _inspection_pair(self):
+                return self.db, self.lock
+
+        class ClassSpoof:
+            @property
+            def __class__(self):
+                return messaging.MessagingStore
+
+        with patch.object(ledger, '_admit_reserved', side_effect=stop_before_host_write):
+            writer = threading.Thread(target=admit)
+            writer.start()
+            self.addCleanup(writer.join, 20)
+            self.addCleanup(release.set)
+            self.assertTrue(paused.wait(10))
+            exact = object.__new__(messaging.MessagingStore)
+            subclass = object.__new__(OverrideStore)
+            shallow = copy.copy(f.store)
+            # Preserve uncopyable connection/lock fields explicitly; deepcopy still
+            # creates a distinct store object, not a successful startup registration.
+            deep = copy.deepcopy(f.store, {id(value): value for value in vars(f.store).values()})
+            spoof = ClassSpoof()
+            for kind, forged in (('uninitialized', exact), ('overriding subclass', subclass),
+                                 ('shallow copy', shallow), ('deep copy', deep), ('class spoof', spoof)):
+                forged.db, forged.lock = f.store.db, threading.RLock()
+                with self.subTest(kind=kind):
+                    self.assertIsNone(messaging.MessagingStore._inspection_pair(forged))
+                    with self.assertRaises(move_preflight.PreflightUnavailable):
+                        with officer_move_preflight.inspection_window(forged, nullcontext()):
+                            self.fail('A copied or uninitialized store must not issue evidence.')
+            with self.assertRaises(OSError):
+                second = f.open_store()
+                self.addCleanup(second.close)
+            release.set()
+            writer.join(20)
+            self.assertFalse(writer.is_alive())
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIsInstance(errors[0], RuntimeError)
+        self.assertIn('Fictional host write refused', str(errors[0]))
+        with officer_move_preflight.inspection_window(f.store, nullcontext()) as evidence:
+            self.assertTrue(move_preflight.quiet_check(f.store.db, evidence,
+                payload_sql=payload_sql(f.store),
+                host_reader=lambda kinds: officer_move_preflight.read_host_facts(f.store.db, kinds)).quiet)
+        self.assertEqual(move_preflight.quiet_check(f.store.db, evidence,
+                         payload_sql=payload_sql(f.store)).reasons, (('could_not_establish', 1),))
+
+    def test_real_startup_pair_rejects_connection_and_lock_replacement(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        pair = messaging.MessagingStore._inspection_pair(f.store)
+        self.assertIs(pair[0], f.store.db)
+        self.assertIs(pair[1], f.store.lock)
+        with officer_move_preflight.inspection_window(f.store, nullcontext()) as evidence:
+            for field in ('db', 'lock'):
+                original = getattr(f.store, field)
+                try:
+                    setattr(f.store, field, object() if field == 'db' else threading.RLock())
+                    with self.subTest(field=field):
+                        self.assertIsNone(messaging.MessagingStore._inspection_pair(f.store))
+                        with self.assertRaises(move_preflight.PreflightUnavailable):
+                            with officer_move_preflight.inspection_window(f.store, nullcontext()):
+                                self.fail('Changing the startup pair must not authorize another pair.')
+                        self.assertEqual(move_preflight.quiet_check(pair[0], evidence,
+                            payload_sql='0').reasons, (('could_not_establish', 1),))
+                finally:
+                    setattr(f.store, field, original)
+            self.assertTrue(move_preflight._valid(pair[0], evidence))
+
+    def test_closed_store_cannot_issue_an_inspection_window(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        closed = f.store
+        f.close_store()
+        self.assertIsNone(messaging.MessagingStore._inspection_pair(closed))
+        with self.assertRaises(move_preflight.PreflightUnavailable):
+            with officer_move_preflight.inspection_window(closed, nullcontext()):
+                self.fail('A closed store must not issue evidence.')
+
+    def test_registration_is_not_published_before_the_final_constructor_step_succeeds(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        failed = object.__new__(messaging.MessagingStore)
+        # The ordinary constructor failure handler closes its own connection and
+        # lifetime lock. The fixture uses a separate disposable state folder.
+        with patch.object(messaging.claude_mod.ClaudeMod, 'bind_bridges',
+                          side_effect=RuntimeError('Fictional final startup refusal.')):
+            with self.assertRaisesRegex(RuntimeError, 'Fictional final startup refusal'):
+                messaging.MessagingStore.__init__(failed, str(f.state / 'failed-final-step'), str(f.sessions))
+        self.assertIsNone(failed.owner_fd)
+        self.assertIsNone(messaging.MessagingStore._inspection_pair(failed))
+        with self.assertRaises(move_preflight.PreflightUnavailable):
+            with officer_move_preflight.inspection_window(failed, nullcontext()):
+                self.fail('Only a fully completed startup may issue inspection evidence.')
+
+    def test_failed_constructor_cannot_issue_even_with_a_real_connection_and_private_lock(self):
+        f = fixture(self, guarded_fixture.MessagingGuardTests)
+        failed = object.__new__(messaging.MessagingStore)
+        # Fail before opening a database or lifetime lock; this needs no private
+        # callback API and cannot leave a partially opened fixture behind.
+        with patch.object(messaging, 'private_state_folder', side_effect=OSError('Fictional startup refusal.')):
+            with self.assertRaisesRegex(OSError, 'Fictional startup refusal'):
+                messaging.MessagingStore.__init__(failed, str(f.state), str(f.sessions))
+        failed.db, failed.lock = f.store.db, threading.RLock()
+        self.assertIsNone(messaging.MessagingStore._inspection_pair(failed))
+        with self.assertRaises(move_preflight.PreflightUnavailable):
+            with officer_move_preflight.inspection_window(failed, nullcontext()):
+                self.fail('A failed startup must not issue evidence.')
+
     def test_live_prefix_then_admission_crossing_cannot_issue_a_window_until_it_finishes(self):
         f = fixture(self, guarded_fixture.MessagingGuardTests)
         guarded_fixture.one_thread(self)

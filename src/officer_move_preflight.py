@@ -18,10 +18,15 @@ from duplum import move_preflight
 def inspection_window(store, stopped_producers):
     """Issue dormant inspection evidence from the actual store's own objects."""
     from officer_messaging import MessagingStore
-    if not isinstance(store, MessagingStore):
+    pair = MessagingStore._inspection_pair(store)
+    if pair is None:
         raise PreflightUnavailable('The store could not be established.')
-    with move_preflight._registered_store(store.db, store.lock, lambda: (store.db, store.lock)):
-        with move_preflight.inspection_window(store.db, store.lock, stopped_producers) as evidence:
+    db, lock = pair
+    # Call the real implementation directly; a stand-in cannot override it.
+    def current_pair():
+        return MessagingStore._inspection_pair(store) or (None, None)
+    with move_preflight._registered_store(db, lock, current_pair):
+        with move_preflight.inspection_window(db, lock, stopped_producers) as evidence:
             yield evidence
 
 

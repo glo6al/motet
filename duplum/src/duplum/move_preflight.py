@@ -199,12 +199,25 @@ def _record(db, ident):
     return record
 
 
+def _awaiting_usable_plugin_reply(row, record=None):
+    # A completed execution need not have its first usable capture yet. The
+    # real receipt handler still accepts it while this body is retained.
+    execution = record['execution'] if record else row.get('execution_outcome')
+    capture = record['capture'] if record else row.get('capture_disposition')
+    return (row.get('transport') == 'claude_mod' and row.get('launched')
+            and execution == 'completed' and capture == 'unusable'
+            and row.get('capture_disposition') != 'withheld')
+
+
 def _finished(db, row, meta):
     if meta is not None:
         record = _record(db, row['request_id'])
         return bool(record and peer_lifecycle.is_terminal(db, row['request_id'])
-                    and record['capture'] in ('captured', 'withheld', 'unusable'))
+                    and record['capture'] in ('captured', 'withheld', 'unusable')
+                    and not _awaiting_usable_plugin_reply(row, record))
     # Owner branches of lifecycle.reconcile, without its writes.
+    if _awaiting_usable_plugin_reply(row):
+        return False
     return (row['state'] == 'answered' or row['state'] == 'failed' and row['launched'] is False
             or row.get('settled') is True or row.get('execution_outcome') in ('completed', 'dropped'))
 
@@ -230,12 +243,13 @@ def _scan(db, evidence, payload_sql, host_reader):
             if row.get('transport') == 'claude_mod' and row.get('launched') and not finished:
                 counts['plugin_open'] += 1
     # Independent authorities remain significant after payload retention.
-    retained = {ident for ident, kind, _, _ in rows if kind in _MOVED}
+    retained = {ident: row for ident, kind, row, _ in rows if kind in _MOVED}
     for ident, in db.execute('SELECT request_id FROM peer_execution'):
         record = _record(db, ident)
         terminal = peer_lifecycle.is_terminal(db, ident)
         # A completed turn's pruned candidate has no remaining capture caller.
-        if not terminal or (ident in retained and record['capture'] not in ('captured', 'withheld', 'unusable')):
+        if not terminal or (ident in retained and (record['capture'] not in ('captured', 'withheld', 'unusable')
+                or _awaiting_usable_plugin_reply(retained[ident], record))):
             counts['lifecycle_open'] += 1
         if not terminal and record['evidence'].get('release', {}).get('receipt_wait_until'):
             counts['receipt_owed'] += 1
@@ -260,10 +274,9 @@ def _scan(db, evidence, payload_sql, host_reader):
         attempted = record.get('attempted_at')
         if attempted is not None and not peer_reply_delivery.stamp(attempted):
             raise _Unestablished('Notice attempt could not be established.')
-        retired = (state == 'unknown' and record.get('error') ==
-            'Reply notices were removed after admission; native delivery is unknown and will not be retried.')
+        can_acknowledge = bool(record.get('mod_enrollment') and record.get('attempt_id'))
         # queued is the acknowledgement itself, before retention's ack_binding.
-        if state in (*peer_reply_delivery.LIVE, 'dispatching') or (state != 'queued' and not retired and attempted is not None and not record.get('ack_binding')):
+        if state in (*peer_reply_delivery.LIVE, 'dispatching') or (state != 'queued' and attempted is not None and can_acknowledge and not record.get('ack_binding')):
             counts['receipt_owed'] += 1
     counts['owner_intent_pending'] += facts.pending_intents
     counts['owner_copy_admitting'] += facts.admitting_copies

@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from attachments_owner_guards import (OwnerAttachmentGuard, OwnerCapacityUnavailable, OwnerGuardError,
                                       alias_state, bind_uninstalled_payload_state, check_uninstalled_peer_orphans)
 from attachments_owner_marker import CLEAR, UNCERTAIN, sqlite_payload_state
@@ -47,6 +48,22 @@ CLI = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
 ACTIVE = ('sending', 'queued', 'awaiting_reply', 'unknown', 'expired')
 MAX_RECORDS, MAX_PENDING, MAX_READ = 256, 8, 2_000_000
 CLASSIFICATION_ROW_LIMIT = 1024
+# Only a completed start may lend its connection and lock to dormant inspection.
+# Keep identity rather than equality, and never retain the store itself here.
+_STARTED_STORES = {}
+
+
+def _remember_started_store(store):
+    key = id(store)
+
+    def forget(reference):
+        saved = _STARTED_STORES.get(key)
+        if saved is not None and saved[0] is reference:
+            del _STARTED_STORES[key]
+
+    _STARTED_STORES[key] = (weakref.ref(store, forget), store.db, store.lock)
+
+
 # Codex compaction records are routinely several MB. They are well-formed and
 # must be parsed, not treated as transcript gaps.
 MAX_LINE = codex_transcript.MAX_RECORD
@@ -570,12 +587,21 @@ class MessagingStore:
             import peer_reply_delivery
             self.reply_delivery = peer_reply_delivery.ReplyDelivery(self.bridge_host)
             self.mods.bind_bridges(shared=self.shared, peers=self.peers, reply_delivery=self.reply_delivery)
+            _remember_started_store(self)
         except BaseException:
             if self.db is not None:
                 self.db.close()
             close_owner_lock(self.owner_fd)
             self.owner_fd = None
             raise
+
+    def _inspection_pair(self):
+        """Return only this completed start's unchanged connection and lock."""
+        saved = _STARTED_STORES.get(id(self))
+        if (saved is None or saved[0]() is not self
+                or saved[1] is not self.db or saved[2] is not self.lock):
+            return None
+        return saved[1], saved[2]
 
     @staticmethod
     def _retained_namespace_before_open(state_dir):
@@ -1015,6 +1041,7 @@ class MessagingStore:
             if self.thread and self.thread.is_alive():
                 raise RuntimeError('Messaging worker is still stopping; ownership retained.')
             self.db.close()
+            _STARTED_STORES.pop(id(self), None)
             if self.owner_fd is not None:
                 close_owner_lock(self.owner_fd)
                 self.owner_fd = None
