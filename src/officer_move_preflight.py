@@ -1,0 +1,89 @@
+"""Dormant host facts for the future records move; reads only, never startup.
+
+Delivery authority belongs to the bridge. This reader supplies only retained
+host memberships, unfinished owner bookkeeping, and attachment safeguards.
+It does not drain host-only attachment work or expose saved message content.
+The caller owns the inspection window and the shared read snapshot.
+"""
+import json
+import sqlite3
+
+import _duplum_path
+from duplum.move_preflight import HostFacts, PreflightUnavailable
+
+
+_HOST_REQUEST_KINDS = frozenset(('attachment', 'legacy', 'unsent'))
+_MIRROR_TABLES = frozenset(('owner_copies', 'owner_mirror_cursor'))
+_GUARD_TABLES = frozenset(('owner_attachment_links', 'owner_attachment_outcomes',
+                           'owner_attachment_payload_permit'))
+
+
+def _object(raw):
+    value = json.loads(raw)
+    if type(value) is not dict:
+        raise PreflightUnavailable('Host records could not be read.')
+    return value
+
+
+def read_host_facts(db, request_kinds):
+    """Read H facts in the caller's existing window, without a transaction write.
+
+The bridge classifies shared request rows; the host lists the memberships it
+keeps. An ask or fulfilment may share a delivery ID as provenance. These
+memberships are separate from attachment ownership and authorize no resend.
+Any incomplete group or unreadable fact refuses the move with no content.
+"""
+    try:
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for group in (_MIRROR_TABLES, _GUARD_TABLES):
+            if names & group and not group <= names:
+                raise PreflightUnavailable('Host records could not be read.')
+        if 'owner_intents' in names and not _MIRROR_TABLES <= names:
+            raise PreflightUnavailable('Host records could not be read.')
+
+        memberships = {}
+
+        def add(ident, source):
+            if not isinstance(ident, str) or not ident:
+                raise PreflightUnavailable('Host records could not be read.')
+            memberships.setdefault(ident, set()).add(source)
+
+        for ident, kind in request_kinds:
+            if kind in _HOST_REQUEST_KINDS:
+                add(ident, kind)
+        for table, column in (('controls', 'id'), ('expired_controls', 'id'), ('asks', 'id'),
+                              ('request_fulfillments', 'request_id'),
+                              ('request_fulfillments', 'control_request_id')):
+            for ident, in db.execute('SELECT ' + column + ' FROM ' + table):
+                add(ident, table + '.' + column)
+
+        pending_intents = 0
+        if 'owner_intents' in names:
+            for ident, source, phase in db.execute('SELECT id,source_id,phase FROM owner_intents'):
+                add(ident, 'owner_intents.id')
+                if source is not None:
+                    add(source, 'owner_intents.source_id')
+                pending_intents += phase == 'pending'
+
+        admitting_copies = 0
+        if 'owner_copies' in names:
+            for ident, raw in db.execute('SELECT id,data FROM owner_copies'):
+                add(ident, 'owner_copies.id')
+                admitting_copies += _object(raw).get('state') == 'admitting'
+
+        retry_reservations = 0
+        for raw, in db.execute('SELECT decision FROM asks WHERE decision IS NOT NULL'):
+            unsent = _object(raw).get('unsent')
+            retry_reservations += isinstance(unsent, dict) and unsent.get('state') == 'retrying'
+
+        protected = set()
+        if _GUARD_TABLES <= names:
+            for table in ('owner_attachment_links', 'owner_attachment_outcomes'):
+                for ident, in db.execute('SELECT owner_request_id FROM ' + table):
+                    if not isinstance(ident, str) or not ident:
+                        raise PreflightUnavailable('Host records could not be read.')
+                    protected.add(ident)
+        return HostFacts({ident: frozenset(sources) for ident, sources in memberships.items()},
+                         pending_intents, admitting_copies, retry_reservations, frozenset(protected))
+    except (sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        raise PreflightUnavailable('Host records could not be read.') from None

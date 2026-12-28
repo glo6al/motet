@@ -556,6 +556,16 @@ jobs:
           python tests/test_owner_mirror.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
+      - name: Check dormant records move layout and quiet checks
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tests/test_move_layout.py
+          python tests/test_row_import.py
+          python tests/test_move_preflight.py
+          python tests/test_move_preflight_integration.py
+          python tests/test_move_dormancy.py
       - run: python tests/test_officer_documents.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_document_ledger.py

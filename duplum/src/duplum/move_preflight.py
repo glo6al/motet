@@ -1,0 +1,235 @@
+"""Dormant, read-only checks for a future records move.
+
+Only retained authority can be checked. Ordinary owner plugin work already
+removed by today's retention has no independent claim ledger; its treatment
+stays as today. Host/attachment-only uncertainty need not drain. The caller
+excludes producers before taking the shared store lock for the snapshot.
+Nothing here expires a record, reconciles a lifecycle, or authorizes delivery.
+"""
+from collections import Counter, namedtuple
+from contextlib import contextmanager
+import json
+import sqlite3
+
+from duplum import namespace, peer_lifecycle, row_classifier, storage
+
+QuietResult = namedtuple('QuietResult', 'quiet reasons')
+HostFacts = namedtuple('HostFacts', 'memberships pending_intents admitting_copies retry_reservations protected_ids')
+_issued = {}
+_OWNER = frozenset(('owner_codex', 'owner_claude', 'owner_antigravity'))
+_MOVED = _OWNER | {'peer'}
+_OPTIONAL_BRIDGE = frozenset(('owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes'))
+REASONS = frozenset(('could_not_establish', 'could_not_read', 'classification_refused',
+    'delivery_open', 'candidate_pending', 'lifecycle_open', 'receipt_owed', 'inbox_open',
+    'plugin_open', 'antigravity_open', 'owner_intent_pending', 'owner_copy_admitting',
+    'retry_reserved', 'cross_column_quarantine'))
+
+
+class PreflightUnavailable(ValueError):
+    """Required facts are unavailable; no content is included in the error."""
+
+
+class _Window:
+    __slots__ = ()
+
+
+@contextmanager
+def inspection_window(db, lock, stopped_producers):
+    """Issue evidence only while this thread holds the lock and exclusion scope.
+
+stopped_producers is the host's producer-exclusion context, not a Boolean.
+Its implementation must stop entry and drain crossings before yielding.
+This build supplies no production caller or new producer protocol. The
+evidence is tied to this connection, thread and live scope; it cannot be
+reused after the lock is released. Lock implementations expose ownership.
+"""
+    with stopped_producers:
+        with lock:
+            if not callable(getattr(lock, '_is_owned', None)) or not lock._is_owned():
+                raise PreflightUnavailable('Store lock ownership could not be established.')
+            token = _Window()
+            _issued[token] = (db, lock)
+            try:
+                yield token
+            finally:
+                del _issued[token]
+
+
+def _valid(db, evidence):
+    saved = _issued.get(evidence) if type(evidence) is _Window else None
+    return bool(saved and saved[0] is db and saved[1]._is_owned())
+
+
+def _tables(db):
+    names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    required = storage.BRIDGE_TABLES | {'requests'}
+    if not required <= names:
+        raise PreflightUnavailable('Required records are unavailable.')
+    for group in (_OPTIONAL_BRIDGE,):
+        if names & group and not group <= names:
+            raise PreflightUnavailable('A record group is incomplete.')
+    return names
+
+
+def _json(raw):
+    value = json.loads(raw)
+    if type(value) is not dict:
+        raise PreflightUnavailable('A record could not be read.')
+    return value
+
+
+def _rows(db, payload_sql):
+    # The host supplies its guard expression, exactly as for P2. Avoid decoding
+    # protected payloads; never invent a second attachment predicate.
+    query = ('SELECT id,CASE WHEN (' + payload_sql + ')=0 THEN data END,(' + payload_sql + ') FROM requests')
+    out = []
+    for ident, raw, verdict in db.execute(query):
+        meta = None
+        if verdict == 0 and peer_lifecycle.has_admission(db, ident):
+            meta = peer_lifecycle.exact_admission(db, ident)
+            if meta is None:
+                meta = ()
+        kind = row_classifier.classify_row(ident, raw, payload_state=verdict, admission=meta)
+        out.append((ident, kind.kind, _json(raw) if kind.kind in _MOVED else None, meta))
+    return out
+
+
+def _host_facts(host_reader, rows):
+    if not callable(host_reader):
+        raise PreflightUnavailable('Host facts could not be read.')
+    facts = host_reader(tuple((ident, kind) for ident, kind, _, _ in rows))
+    if (type(facts) is not HostFacts or type(facts.memberships) is not dict
+            or any(type(number) is not int or number < 0 for number in facts[1:4])
+            or type(facts.protected_ids) is not frozenset
+            or any(type(ident) is not str or not ident for ident in facts.protected_ids)
+            or any(type(ident) is not str or not ident or type(sources) is not frozenset
+                   or not sources or any(type(source) is not str or not source for source in sources)
+                   for ident, sources in facts.memberships.items())):
+        raise PreflightUnavailable('Host facts could not be read.')
+    return facts
+
+
+def host_kept_ids(db, evidence, *, payload_sql, host_reader=None):
+    """List H memberships under the issued window; not attachment ownership.
+
+An ask, fulfilment request, intent or mirror may intentionally share the
+delivery's ID. These are provenance, not a fresh admission. On a repeat the
+existing attachment/ended checks retain first refusal, then the retained
+delivery wins, then controls/other H-only data retain their current refusal.
+The mover must carry these memberships to D and preserve that precedence.
+"""
+    if not _valid(db, evidence):
+        raise PreflightUnavailable('The inspection window could not be established.')
+    rows = _rows(db, payload_sql)
+    if any(kind == 'refuse' for _, kind, _, _ in rows):
+        raise PreflightUnavailable('A retained row could not be classified.')
+    _tables(db)
+    return dict(_host_facts(host_reader, rows).memberships)
+
+
+def cross_column_ids(db, evidence, *, protected_ids=None):
+    """Moving IDs still protected by the shared H link/outcome safeguard.
+
+These contradictory records stay set aside. Do not replace their protection
+with a new class or infer it from foreign_ids.
+"""
+    if not _valid(db, evidence):
+        raise PreflightUnavailable('The inspection window could not be established.')
+    if type(protected_ids) is not frozenset or any(type(ident) is not str or not ident for ident in protected_ids):
+        raise PreflightUnavailable('Host protection facts could not be read.')
+    _tables(db)
+    found = set()
+    for table, column in namespace.BRIDGE_COLUMNS:
+        found.update(ident for ident, in db.execute('SELECT ' + column + ' FROM ' + table)
+                     if ident in protected_ids)
+    return frozenset(found)
+
+
+def _record(db, ident):
+    record = peer_lifecycle.get(db, ident)
+    if record and (type(record['evidence']) is not dict
+                   or record['execution'] not in (*peer_lifecycle.TERMINAL, *peer_lifecycle.OPEN, 'reserved')
+                   or record['capture'] not in ('pending', 'captured', 'withheld', 'unusable')):
+        raise PreflightUnavailable('Lifecycle facts could not be read.')
+    return record
+
+
+def _finished(db, row, meta):
+    if meta is not None:
+        record = _record(db, row['request_id'])
+        return bool(record and peer_lifecycle.is_terminal(db, row['request_id'])
+                    and record['capture'] in ('captured', 'withheld', 'unusable'))
+    # Owner branches of lifecycle.reconcile, without its writes.
+    return (row['state'] == 'answered' or row['state'] == 'failed' and row['launched'] is False
+            or row.get('settled') is True or row.get('execution_outcome') in ('completed', 'dropped'))
+
+
+def _scan(db, evidence, payload_sql, host_reader):
+    counts, names = Counter(), _tables(db)
+    db.execute('SELECT id,class FROM foreign_ids LIMIT 0')
+    rows = _rows(db, payload_sql)
+    facts = _host_facts(host_reader, rows)
+    cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids)
+    if cross:
+        return QuietResult(False, (('cross_column_quarantine', len(cross)),))
+    for ident, kind, row, meta in rows:
+        if kind == 'refuse':
+            counts['classification_refused'] += 1
+        elif kind in _MOVED:
+            finished = _finished(db, row, meta)
+            if not finished:
+                counts['delivery_open'] += 1
+            if (row.get('candidate_reply') and not finished) or row.get('capture_disposition') == 'pending':
+                counts['candidate_pending'] += 1
+            if row.get('transport') == 'claude_mod' and row.get('launched') and not finished:
+                counts['plugin_open'] += 1
+    # Independent authorities remain significant after payload retention.
+    for ident, in db.execute('SELECT request_id FROM peer_execution'):
+        record = _record(db, ident)
+        terminal = peer_lifecycle.is_terminal(db, ident)
+        if not terminal or record['capture'] not in ('captured', 'withheld', 'unusable'):
+            counts['lifecycle_open'] += 1
+        if not terminal and record['evidence'].get('release', {}).get('receipt_wait_until'):
+            counts['receipt_owed'] += 1
+    for ident in peer_lifecycle.metadata(db):
+        if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
+            counts['lifecycle_open'] += 1
+    counts['inbox_open'] += db.execute("SELECT COUNT(*) FROM peer_inbox_requests WHERE state IN ('queued','claimed')").fetchone()[0]
+    for result, in db.execute('SELECT result FROM antigravity_message_claims'):
+        if result is None:
+            counts['antigravity_open'] += 1
+        elif result not in ('accepted', 'failed', 'unknown'):
+            raise PreflightUnavailable('Delivery result could not be read.')
+    for state, raw in db.execute('SELECT state,data FROM peer_reply_deliveries'):
+        record = _json(raw)
+        if state in ('waiting_reply', 'pending', 'dispatching', 'queued', 'unknown') or (record.get('attempted_at') and not record.get('ack_binding')):
+            counts['receipt_owed'] += 1
+    counts['owner_intent_pending'] += facts.pending_intents
+    counts['owner_copy_admitting'] += facts.admitting_copies
+    counts['retry_reserved'] += facts.retry_reservations
+    return QuietResult(not any(counts.values()), tuple(sorted((code, n) for code, n in counts.items() if n)))
+
+
+def quiet_check(db, evidence=None, *, payload_sql, host_reader=None):
+    """Return fixed codes/counts from one read-only snapshot, never content.
+
+A missing fact refuses the move, never daily messaging. A burned attachment
+reservation alone is not unfinished work in the issued exclusion window.
+The caller must have no SQL transaction; no caller work is committed.
+"""
+    if not _valid(db, evidence):
+        return QuietResult(False, (('could_not_establish', 1),))
+    started = False
+    try:
+        db.execute('BEGIN')  # Deferred read snapshot; no writer reservation.
+        started = True
+        result = _scan(db, evidence, payload_sql, host_reader)
+    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        result = QuietResult(False, (('could_not_read', 1),))
+    finally:
+        if started:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                result = QuietResult(False, (('could_not_read', 1),))
+    return result

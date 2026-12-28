@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from types import MappingProxyType
 
 from duplum import private_storage
 
@@ -58,6 +59,85 @@ Layout = namedtuple('Layout', 'database lock_file origin_file tables proof forbi
 PRODUCTION_LAYOUT = Layout(DATABASE, LOCK_FILE, ORIGIN_FILE, BRIDGE_TABLES | {'requests', META_TABLE}, False, ())
 PROOF_LAYOUT = Layout(HOST_DATABASE, HOST_LOCK, ORIGIN_FILE, PROOF_TABLES, True, ('antigravity-inbox.json',))
 HOST_MARKER_MAGIC = 0x44550000
+
+
+# The future split is a plan, not the layout opened above. In particular, adding
+# dormant owner-protocol tables here must not change ordinary startup or schema.
+TableRule = namedtuple('TableRule', 'owner transfer group')
+_OWNER_PROTOCOL_TABLES = frozenset({
+    'owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes',
+})
+_HOST_TABLES = frozenset({'controls', 'expired_controls', 'asks', 'request_fulfillments'})
+_HOST_OWNER_TABLES = frozenset({'owner_intents', 'owner_copies', 'owner_mirror_cursor'})
+_HOST_ATTACHMENT_TABLES = frozenset({
+    'owner_attachment_links', 'owner_attachment_outcomes', 'owner_attachment_payload_permit',
+    'owner_attachment_namespace_identity',
+})
+TABLE_MAP = MappingProxyType({
+    **{name: TableRule('bridge', 'whole', 'ordinary') for name in BRIDGE_TABLES},
+    **{name: TableRule('bridge', 'whole', 'owner_protocol') for name in _OWNER_PROTOCOL_TABLES},
+    **{name: TableRule('host', 'stay', 'ordinary') for name in _HOST_TABLES},
+    **{name: TableRule('host', 'stay', 'owner_protocol') for name in _HOST_OWNER_TABLES},
+    **{name: TableRule('host', 'stay', 'attachment') for name in _HOST_ATTACHMENT_TABLES},
+    'requests': TableRule('both', 'split_rows', 'ordinary'),
+    META_TABLE: TableRule('bridge', 'new_binding', 'split'),
+    'owner_historical_bindings': TableRule('bridge', 'historical_import', 'split'),
+    'sqlite_sequence': TableRule('bridge', 'selected_counter', 'owner_protocol'),
+})
+SPLIT_BRIDGE_TABLES = frozenset(name for name, rule in TABLE_MAP.items()
+                                if rule.owner in ('bridge', 'both'))
+
+# Explicit indexes move with their tables. SQLite's implicit PK/UNIQUE indexes
+# are named too: they must be recreated from table declarations, not copied as
+# executable SQL (their sqlite_schema.sql is NULL).
+_AUTO_INDEX_COUNTS = {
+    **{name: 1 for name in BRIDGE_TABLES - {'shared_bridge_service', 'claude_mod_decision_counter'}},
+    'peer_requests': 2, 'shared_bridge_requests': 2, 'claude_mod_enrollments': 2,
+    'claude_mod_grants': 2,
+    'peer_reply_deliveries': 2, 'requests': 1,
+    **{name: 1 for name in _HOST_TABLES},
+    'owner_admissions': 1, 'owner_refusals': 1, 'owner_record_identity': 1,
+    'owner_intents': 1, 'owner_copies': 1,
+    'owner_historical_bindings': 1,
+    'owner_attachment_links': 1, 'owner_attachment_outcomes': 1,
+}
+IndexRule = namedtuple('IndexRule', 'table creation')
+INDEX_MAP = MappingProxyType({
+    **{name: IndexRule(table, 'explicit') for name, table in INDEXES.items()},
+    **{'sqlite_autoindex_%s_%d' % (table, number): IndexRule(table, 'table_declaration')
+       for table, count in _AUTO_INDEX_COUNTS.items() for number in range(1, count + 1)},
+})
+
+# Namespace checks remain bridge-owned. The shared attachment triggers refer to
+# host link/outcome/permit tables and cannot be copied as unchanged SQL. Their
+# named obligations are rebound by the mover's phase-specific guard plan. The
+# cross-column quiet gate excludes existing rows that need the shared guard.
+TriggerRule = namedtuple('TriggerRule', 'table owners transfer')
+_NAMESPACE_COLUMNS = (
+    ('requests', 'id'), ('peer_requests', 'transport_id'),
+    ('shared_bridge_requests', 'transport_id'), ('peer_execution', 'request_id'),
+    ('peer_execution_events', 'request_id'), ('peer_reply_admissions', 'request_id'),
+    ('owner_admissions', 'id'),
+    ('owner_historical_bindings', 'id'),
+)
+_GUARDED_TABLES = ('requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments',
+                   'peer_requests', 'shared_bridge_requests', 'peer_execution',
+                   'peer_execution_events', 'peer_reply_admissions')
+TRIGGER_MAP = MappingProxyType({
+    **{'duplum_foreign_ids_%s_%s_%s' % (table, column, event):
+       TriggerRule(table, ('bridge',), 'rebind_request_policy' if table == 'requests' else
+                   'new_binding_namespace' if table == 'owner_historical_bindings' else 'whole')
+       for table, column in _NAMESPACE_COLUMNS for event in ('insert', 'update')},
+    **{'owner_attachment_guard_v1_%s_%s' % (table, event):
+       TriggerRule(table, ('host', 'bridge') if table == 'requests' else
+                   (('host',) if table in _HOST_TABLES else ('bridge',)), 'rebind_attachment_guard')
+       for table in _GUARDED_TABLES for event in ('insert', 'update', 'delete')},
+})
+CHANGE_COUNTER = MappingProxyType({
+    'table': 'sqlite_sequence', 'name': 'owner_changes', 'column': 'seq',
+    'transfer': 'exact_value_even_when_log_empty',
+    'other_sequence_entries': 'keep_with_their_owning_side',
+})
 
 
 class StorageError(OSError):

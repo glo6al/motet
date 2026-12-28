@@ -21,6 +21,11 @@ _CLAUDE_TABLE = re.compile(r'\b(?:' + '|'.join(sorted(_CLAUDE_TABLES)) + r')\b',
 _STORAGE_INDEXES = {'claude_mod_agents': 'claude_mod_enrollments',
                     'claude_mod_active_agent': 'claude_mod_enrollments',
                     'claude_mod_reservations_created': 'claude_mod_reservations'}
+_STORAGE_HOST_TABLES = frozenset({'controls', 'expired_controls', 'asks', 'request_fulfillments'})
+_STORAGE_ATTACHMENT_TABLES = frozenset({'owner_attachment_links', 'owner_attachment_outcomes',
+    'owner_attachment_payload_permit', 'owner_attachment_namespace_identity'})
+_STORAGE_GUARDED_TABLES = ('requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments',
+    'peer_requests', 'shared_bridge_requests', 'peer_execution', 'peer_execution_events', 'peer_reply_admissions')
 
 
 def _data_assignment(tree, name):
@@ -51,6 +56,33 @@ def _storage_data_sql(tree):
                     and isinstance(key.value, str) and key.value in _STORAGE_INDEXES
                     and _STORAGE_INDEXES[key.value] == value.value):
                 permitted.update((id(key), id(value)))
+    # These exact top-level declarations describe ownership and implicit-index
+    # counts. Only inert literal/container/comprehension syntax is permitted;
+    # even a nested call in a declaration invalidates its whole exemption.
+    for name, expected in (('_HOST_TABLES', _STORAGE_HOST_TABLES),
+                           ('_HOST_ATTACHMENT_TABLES', _STORAGE_ATTACHMENT_TABLES)):
+        value = _data_assignment(tree, name)
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'frozenset'
+                and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Set)
+                and all(isinstance(part, ast.Constant) and isinstance(part.value, str)
+                        for part in value.args[0].elts)
+                and {part.value for part in value.args[0].elts} == expected):
+            permitted.update(id(part) for part in value.args[0].elts)
+    guarded = _data_assignment(tree, '_GUARDED_TABLES')
+    if (isinstance(guarded, ast.Tuple) and all(isinstance(part, ast.Constant) for part in guarded.elts)
+            and tuple(part.value for part in guarded.elts) == _STORAGE_GUARDED_TABLES):
+        permitted.update(id(part) for part in guarded.elts)
+    counts = _data_assignment(tree, '_AUTO_INDEX_COUNTS')
+    data_nodes = (ast.Dict, ast.DictComp, ast.comprehension, ast.Name, ast.Load, ast.Store,
+                  ast.Constant, ast.BinOp, ast.Sub, ast.Set)
+    if (isinstance(counts, ast.Dict)
+            and all(isinstance(part, data_nodes) for part in ast.walk(counts))
+            and all(part.id in {'name', 'BRIDGE_TABLES', '_HOST_TABLES'}
+                    for part in ast.walk(counts) if isinstance(part, ast.Name))):
+        allowed = _CLAUDE_TABLES | _STORAGE_HOST_TABLES | _STORAGE_ATTACHMENT_TABLES
+        permitted.update(id(part) for part in ast.walk(counts)
+                         if isinstance(part, ast.Constant) and isinstance(part.value, str)
+                         and part.value in allowed)
     return permitted
 
 
@@ -304,6 +336,37 @@ class HostContractTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertIn('host-owned SQL table', [reason for _, reason in
                     check_host_contract(tables + indexes, module_path=module)])
+
+    def test_storage_manifest_exemption_rejects_calls_other_scopes_and_other_modules(self):
+        host = '_HOST_TABLES = frozenset(' + repr(set(_STORAGE_HOST_TABLES)) + ')\n'
+        attachments = '_HOST_ATTACHMENT_TABLES = frozenset(' + repr(set(_STORAGE_ATTACHMENT_TABLES)) + ')\n'
+        guarded = '_GUARDED_TABLES = ' + repr(_STORAGE_GUARDED_TABLES) + '\n'
+        counts = ('_AUTO_INDEX_COUNTS = {**{name: 1 for name in BRIDGE_TABLES - {"shared_bridge_service"}}, '
+                  '"claude_mod_grants": 2, **{name: 1 for name in _HOST_TABLES}, "owner_attachment_links": 1}\n')
+        declared = host + attachments + guarded + counts
+        self.assertEqual(check_host_contract(declared, module_path='storage.py'), [])
+        invalid = (
+            declared + 'db.execute("SELECT id FROM controls")\n',
+            declared + 'def read(db):\n    return db.execute("SELECT id FROM controls")\n',
+            '_HOST_TABLES = frozenset({"controls", db.execute("SELECT id FROM controls")})\n',
+            '_HOST_ATTACHMENT_TABLES = frozenset({"owner_attachment_links", query()})\n',
+            '_GUARDED_TABLES = ("controls", db.execute("SELECT id FROM controls"))\n',
+            '_AUTO_INDEX_COUNTS = {"controls": db.execute("SELECT id FROM controls")}\n',
+            '_AUTO_INDEX_COUNTS = {name: query("SELECT id FROM controls") for name in BRIDGE_TABLES}\n',
+            '_AUTO_INDEX_COUNTS = {"controls": reader("controls")}\n',
+            'def nested():\n' + ''.join('    ' + line + '\n' for line in declared.splitlines()),
+            'class Nested:\n' + ''.join('    ' + line + '\n' for line in declared.splitlines()),
+            host + host,
+            counts + counts,
+        )
+        for source in invalid:
+            with self.subTest(source=source):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(source, module_path='storage.py')])
+        for module in (None, 'other.py', 'nested/storage.py'):
+            with self.subTest(module=module):
+                self.assertIn('host-owned SQL table', [reason for _, reason in
+                    check_host_contract(declared, module_path=module)])
 
     def test_shared_adapter_operations_keep_the_existing_seven_and_target(self):
         self.assertEqual(ADAPTER_MEMBERS, {
