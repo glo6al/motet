@@ -42,14 +42,31 @@ def product_file(filename):
     return _RELATIVE[filename]
 
 
+def operation_module(relative):
+    """A named storage operation module: one statement per method, called by the code that owns the write."""
+    name = relative.rsplit('/', 1)[-1]
+    return relative.startswith('duplum/src/duplum/') and (name.endswith('_records.py') or name == 'storage_access.py')
+
+
 def product_site(frame):
-    """(file, function, source line) of the innermost product frame, else None."""
+    """(file, function, source line) of the innermost product frame, else None.
+
+    When that frame is a named storage operation, the first product frame outside
+    its module follows it, so two callers of one operation stay two sites.
+    """
+    site = None
     while frame is not None:
         relative = product_file(frame.f_code.co_filename)
         if relative is not None:
-            return relative, frame.f_code.co_name, linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            here = (relative, frame.f_code.co_name, linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip())
+            if site is None:
+                site = here
+                if not operation_module(relative):
+                    return site
+            elif relative != site[0]:
+                return site + here
         frame = frame.f_back
-    return None
+    return site
 
 
 class Recorder:

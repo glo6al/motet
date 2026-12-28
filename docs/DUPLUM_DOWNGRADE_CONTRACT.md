@@ -164,9 +164,14 @@ The fixture walk is checked for completeness by running the product: every
 write to the three tables and to `owner_record_identity` made by product code
 while its own test files for these modules run, however the SQL is written,
 and every refusal it builds, must also be made by the walk (`GeneratorTests`).
-A write is known by the product function and line that make it, so a writer
-moved into a named storage operation is followed without change; a product
-function that only reads one of these tables must be listed as a read site.
+A write is known by the product function and line that make it. When that
+function is a named storage operation (a module named `*_records.py`, or
+`storage_access.py`), the first product function outside that module that
+called it is part of the key too, so two callers of one operation are two
+sites (a removal proof adds an unwalked second caller and must be caught).
+A product function that only reads one of these tables must be listed
+as a read site, and a listed read site that no longer names one fails the
+check.
 
 ## Not tested here
 
@@ -203,6 +208,8 @@ true:
     read-site list without being spelled out, in code no test runs;
   - a writer added inside a function listed as a read site, if no test runs it;
   - identical source text twice in one function (the same key);
+  - two callers of a named storage operation kept in a module not named
+    `*_records.py` or `storage_access.py` (only the operation is the key);
   - a writer that runs only in a subprocess that a product test file starts;
   - a connection on which the recorder's authorizer was never installed (one
     not opened through `sqlite3.connect`).

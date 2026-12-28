@@ -395,9 +395,13 @@ class GeneratorTests(unittest.TestCase):
     # one of these tables (a named read operation, say) must be added.
     READ_SITES = frozenset({
         ('duplum/src/duplum/owner_protocol.py', '<module>'),      # table declarations
-        ('duplum/src/duplum/owner_protocol.py', '_binding'),
-        ('duplum/src/duplum/owner_protocol.py', '_receipt'),
-        ('duplum/src/duplum/owner_protocol.py', '_validate_row'),         # reads the identity companion
+        ('duplum/src/duplum/owner_records.py', '<module>'),       # table declarations and lookup queries
+        ('duplum/src/duplum/owner_records.py', 'binding'),        # SELECT from owner_admissions
+        ('duplum/src/duplum/owner_records.py', 'refusal'),        # SELECT from owner_refusals
+        ('duplum/src/duplum/owner_records.py', 'identity_blob'),  # reads the identity companion
+        ('duplum/src/duplum/owner_records.py', 'identity_exists'),
+        ('duplum/src/duplum/namespace_records.py', '<module>'),   # the ID-space conflict lookups
+        ('duplum/src/duplum/move_records.py', 'owner_admission_ids'),  # SELECT id FROM owner_admissions
         ('duplum/src/duplum/move_preflight.py', '<module>'),
         ('duplum/src/duplum/move_preflight.py', 'cross_column_ids'),
         ('duplum/src/duplum/namespace.py', '<module>'),           # the ID-space guard on admissions
@@ -460,9 +464,14 @@ class GeneratorTests(unittest.TestCase):
 
     def test_every_product_site_naming_a_binding_table_is_walked_or_reads(self):
         writers = {tuple(item[3:5]) for item in self.walk['writes']}
-        for site in sorted(trace.mention_sites()):
+        mentions = trace.mention_sites()
+        for site in sorted(mentions):
             with self.subTest(site=site):
                 self.assertTrue(site in writers or site in self.READ_SITES)
+        # No read site outlives the code it names: a stale entry would excuse a later writer there.
+        for site in sorted(self.READ_SITES - mentions):
+            with self.subTest(stale_read_site=site):
+                self.fail('A listed read site no longer names a binding table.')
         builders = {tuple(item[3:5]) for item in self.walk['refusals']}
         for site in sorted(trace.refusal_call_sites()):
             with self.subTest(refusal_site=site):
