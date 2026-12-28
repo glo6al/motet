@@ -13,11 +13,38 @@ clock failure does not roll back completion or restore an execution fence.
 """
 import json
 import math
+import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from duplum import peer_lifecycle
+from duplum.delivery_records import DeliveryRecords
+from duplum.joint_records import JointRecords
+
+
+UNAVAILABLE_LINE = 'Peer progress namespace check unavailable; count=%d.'
+UNAVAILABLE_COUNT_LIMIT = (1 << 63) - 1
+_unavailable_count = 0
+_unavailable_count_lock = threading.Lock()
+
+
+def unavailable_count():
+    """Process-local diagnostic count; no request IDs or retained event history."""
+    with _unavailable_count_lock:
+        return _unavailable_count
+
+
+def _report_unavailable():
+    global _unavailable_count
+    with _unavailable_count_lock:
+        _unavailable_count = min(_unavailable_count + 1, UNAVAILABLE_COUNT_LIMIT)
+        count = _unavailable_count
+    try:
+        sys.stderr.write(UNAVAILABLE_LINE % count + '\n')
+    except Exception:
+        pass  # A failed diagnostic sink cannot change the guarded write outcome.
 
 
 _VERSION = 1
@@ -260,9 +287,7 @@ def _write(db, transport_id, snapshot, progress):
         updated = json.dumps(dict(evidence, progress=progress), sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
         raise ProgressError('Peer progress cannot preserve the existing evidence.') from None
-    result = db.execute('''UPDATE peer_execution SET evidence=? WHERE request_id=? AND agent=?
-                           AND created=? AND execution=? AND capture=? AND evidence=?''',
-                        (updated, transport_id, agent, created, execution, capture, raw))
+    result = DeliveryRecords._borrowed(db).replace_progress_evidence(updated, transport_id, agent, created, execution, capture, raw)
     if result.rowcount != 1:
         raise ProgressError('Peer execution changed before progress could be written.')
 
@@ -353,9 +378,10 @@ def _store_observation(store, row, observation=None):
         db = store.db
         outer = db.in_transaction
         try:
-            if store.reservation.reserved(row['request_id']):
+            if JointRecords(db).reserved(row['request_id'], lambda ident: store.reservation.reserved(ident)):
                 return False
         except Exception:
+            _report_unavailable()
             if outer and not db.in_transaction:
                 raise
             return False  # Optional metadata cannot weaken an unavailable fence.

@@ -13,6 +13,10 @@ class JointRecords:
     def __init__(self, db):
         self.db = db
 
+    def reserved(self, request_id, host_check):
+        """Read the host's existing joint authority through its live callback."""
+        return host_check(request_id)
+
     def protected_payload(self, transport_id, state, *, clear=0):
         """Return the raw safeguard/body pair from the original single statement."""
         selection = self.db.execute(f'''WITH selected AS (

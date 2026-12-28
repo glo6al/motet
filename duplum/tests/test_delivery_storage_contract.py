@@ -47,11 +47,38 @@ def source_facts(source):
     return scopes, raw, calls
 
 
+_OPAQUE_OPERATIONS = frozenset({'blobopen', 'iterdump', 'backup'})
+_BACKUP_OWNERS = frozenset({
+    ('duplum/src/duplum/peer_recovery.py', 'recover'),
+    ('duplum/src/duplum/cli/watch_bridge_preflight.py', 'inspect'),
+})
+
+
+def _opaque_operations(source):
+    """Find direct or literal dynamic raw methods without relying on SQL authorizers."""
+    found = []
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+        if isinstance(node, ast.Attribute) and node.attr in _OPAQUE_OPERATIONS:
+            found.append((owner, node.attr, node.lineno))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in _OPAQUE_OPERATIONS):
+            found.append((owner, node.args[1].value, node.lineno))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(ast.parse(source))
+    return found
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
-    implementation = access.IMPLEMENTATION_READERS if implementation is None else implementation
-    closed = access.CLOSED_READERS if closed is None else closed
+    implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS) if implementation is None else implementation
+    closed = (access.CLOSED_READERS | access.CLOSED_WRITERS) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
     facts = {path: source_facts(source) for path, source in sources.items()}
     failures, owners = [], Counter()
@@ -77,6 +104,13 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
+        for name, operation, line in _opaque_operations(sources[path]):
+            key = (path, name)
+            if any(path == reader_path and (name == reader or name.startswith(reader + '.'))
+                   for reader_path, reader in access.DELIVERY_IMPLEMENTATION_READERS):
+                failures.append(('delivery_reader_opaque_access', (path, name, line, operation)))
+            if operation == 'backup' and key not in _BACKUP_OWNERS:
+                failures.append(('unlisted_backup_access', (path, name, line)))
         for name in raw:
             key = (path, name)
             if key not in owners:

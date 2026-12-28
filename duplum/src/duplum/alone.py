@@ -10,6 +10,7 @@ import threading
 
 from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage, storage
 from duplum.host import HOST_MEMBERS
+from duplum.delivery_records import DeliveryRecords
 from duplum.codex_readiness import WORKER_STOPPED
 
 
@@ -247,7 +248,7 @@ class AloneStore:
         peer_lifecycle.reconcile(self.db, row, hold_observed=hold_observed)
         peer_lifecycle.project_terminal(self.db, row['request_id'], row)
         if not terminal or retained:
-            self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (row['request_id'], json.dumps(row)))
+            DeliveryRecords._borrowed(self.db).replace_request(row['request_id'], json.dumps(row))
             peer_progress.ensure(self.host, row)
             for observation in observations:
                 peer_progress.observe(self.host, row, observation)

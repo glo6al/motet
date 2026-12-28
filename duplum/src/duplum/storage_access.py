@@ -190,7 +190,6 @@ REMAINING_FAMILIES = {
     'progress': (
         ('duplum/src/duplum/peer_progress.py', '_snapshot'),
         ('duplum/src/duplum/peer_progress.py', '_store_observation'),
-        ('duplum/src/duplum/peer_progress.py', '_write'),
     ),
     'reply_notices': (
         ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery._revoke'),
@@ -240,7 +239,6 @@ REMAINING_FAMILIES = {
         ('src/officer_messaging.py', 'MessagingStore.relay_chains'),
         ('src/officer_messaging.py', 'MessagingStore.submit_control'),
         ('src/officer_messaging.py', 'MessagingStore.tick'),
-        ('src/officer_messaging.py', '_Requests.put'),
         ('src/officer_messaging.py', '_Reservation.owner_slots'),
     ),
     'host_remaining_attachments_bridge_namespace': (
@@ -341,8 +339,21 @@ JOINT_IMPLEMENTATION_READERS = frozenset({
 })
 IMPLEMENTATION_READERS = DELIVERY_IMPLEMENTATION_READERS | JOINT_IMPLEMENTATION_READERS
 
+# Terminal statement writes borrow the caller's transaction; they are not reads
+# and are never part of the delivery-only reader's column firewall.
+IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_changed_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_progress_evidence'),
+})
+CLOSED_WRITERS = frozenset({
+    ('src/officer_messaging.py', '_Requests.put'),
+    ('duplum/src/duplum/peer_progress.py', '_write'),
+})
+
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
+    ('duplum/src/duplum/joint_records.py', 'JointRecords.reserved'),
     ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload'),
     ('duplum/src/duplum/namespace.py', 'Namespace.lookup'),
@@ -356,9 +367,16 @@ CLOSED_READERS = frozenset({
     ('duplum/src/duplum/peer_lifecycle.py', 'metadata'),
 })
 
-# These compatibility wrappers may only compose the named reads and preserve
+# These compatibility wrappers may only compose named reads/writes and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    ('src/officer_messaging.py', '_Requests.put'): frozenset({
+        'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().replace_request',
+        'json.dumps', 'str', 'RequestStorageError'}),
+    ('duplum/src/duplum/peer_progress.py', '_write'): frozenset({
+        'json.dumps', 'dict', 'ProgressError', 'DeliveryRecords._borrowed',
+        'DeliveryRecords._borrowed().replace_progress_evidence'}),
+    ('duplum/src/duplum/joint_records.py', 'JointRecords.reserved'): frozenset({'host_check'}),
     ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'): frozenset({
         'DeliveryRecords', 'DeliveryRecords().delivery_membership'}),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload'): frozenset({

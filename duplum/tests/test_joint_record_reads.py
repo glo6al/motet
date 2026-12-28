@@ -167,7 +167,7 @@ class JointCases(unittest.TestCase):
     def test_joint_object_has_only_the_two_named_reads_and_construction_has_no_io(self):
         kind = joint_records.JointRecords
         self.assertEqual({name for name in vars(kind) if not name.startswith('_') and callable(getattr(kind, name))},
-                         {'protected_payload', 'namespace_membership'})
+                         {'protected_payload', 'namespace_membership', 'reserved'})
         marker = object()
         with patch.object(threading, 'RLock', side_effect=AssertionError('No replacement lock.')), \
                 patch.object(sqlite3, 'connect', side_effect=AssertionError('No database open.')), \

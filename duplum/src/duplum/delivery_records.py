@@ -1,6 +1,6 @@
-"""Named delivery-only reads on the caller's existing connection and lock.
+"""Named delivery reads and terminal writes on the caller's existing connection and lock.
 
-No opener, schema, body write, commit or implicit snapshot lives here. Reads
+No opener, schema, commit or implicit snapshot lives here. Operations
 borrow the caller's current serialization. Compatibility functions that only
 receive a connection use a private borrowed view; they do not invent a lock.
 Namespace keeps its existing lock region around its one indexed read.
@@ -106,3 +106,18 @@ class DeliveryRecords:
                 out[batch[row[0]]] = {'class': row[1], 'tables': frozenset(
                     table for (table, _), present in zip(columns, row[2:]) if present)}
         return out
+
+    def replace_request(self, ident, payload):
+        """Run the caller-authorized plain upsert; return its exact cursor."""
+        return self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (ident, payload))
+
+    def replace_changed_request(self, ident, payload):
+        """Keep the ordinary proof's conditional upsert and change count."""
+        return self.db.execute('''INSERT OR REPLACE INTO requests SELECT ?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM requests WHERE id=? AND data=?)''', (ident, payload, ident, payload))
+
+    def replace_progress_evidence(self, updated, transport_id, agent, created, execution, capture, previous):
+        """Run the exact optimistic update; the caller checks its cursor."""
+        return self.db.execute('''UPDATE peer_execution SET evidence=? WHERE request_id=? AND agent=?
+                           AND created=? AND execution=? AND capture=? AND evidence=?''',
+                               (updated, transport_id, agent, created, execution, capture, previous))

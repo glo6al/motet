@@ -10,6 +10,7 @@ from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL
                                    CODEX_PREVIOUS_SOURCE_UNAVAILABLE, CODEX_NEEDS_MAC)
 
 from duplum.joint_records import JointRecords
+from duplum.delivery_records import DeliveryRecords
 
 import copy
 import errno
@@ -367,8 +368,7 @@ class _Requests:
 
     def put(self, row):
         try:
-            return self.__store.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)',
-                                          (row['request_id'], json.dumps(row)))
+            return DeliveryRecords._borrowed(self.__store.db).replace_request(row['request_id'], json.dumps(row))
         except OwnerGuardError as error:
             raise RequestStorageError(str(error)) from None
 
@@ -939,11 +939,9 @@ class MessagingStore:
         if not terminal or retained:
             identity, payload = row['request_id'], json.dumps(row)
             if proof is None:
-                self.db.execute('INSERT OR REPLACE INTO requests VALUES (?,?)', (identity, payload))
+                DeliveryRecords._borrowed(self.db).replace_request(identity, payload)
             else:
-                write = self.db.execute('''INSERT OR REPLACE INTO requests SELECT ?,?
-                    WHERE NOT EXISTS (SELECT 1 FROM requests WHERE id=? AND data=?)''',
-                                        (identity, payload, identity, payload))
+                write = DeliveryRecords._borrowed(self.db).replace_changed_request(identity, payload)
                 proof.record(write)
             if row.get('origin') == 'peer' and row.get('bridge_version') == 2:
                 peer_progress.ensure(self.bridge_host, row)
