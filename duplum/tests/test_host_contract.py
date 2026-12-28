@@ -106,26 +106,54 @@ def _claude_owned_sql(tree, parents, class_name='ClaudeMod'):
                 permitted.add(id(node))
     return permitted
 
-# Transitional offline-recovery dependency, on recovery's own locked or read-only connection.
+# Transitional offline recovery uses its own locked or read-only connection.
 _RECOVERY_SQL = 'SELECT agent,project,token_hash,grant_id FROM claude_mod_enrollments WHERE id=?'
 _RECOVERY_CALL = ast.parse(
-    "db.execute(" + repr(_RECOVERY_SQL) + ", (shard['enrollment_id'],)).fetchone()", mode='eval').body
+    "OfflineOperations(db).recovery_enrollment(shard['enrollment_id']).fetchone()", mode='eval').body
+_RECOVERY_BACKEND_CALL = ast.parse(
+    'self.db.execute(' + repr(_RECOVERY_SQL) + ', (enrollment_id,))', mode='eval').body
+
+
+def _recovery_reference(node):
+    return (isinstance(node, ast.Attribute) and node.attr == 'recovery_enrollment' or
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+            node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2 and
+            isinstance(node.args[1], ast.Constant) and node.args[1].value == 'recovery_enrollment')
 
 
 def _recovery_enrollment_pin(tree, parents):
-    """Permit one exact call in the top-level claude_proof function, never a file-wide SQL exemption."""
-    literals = [node for node in ast.walk(tree)
-                if isinstance(node, ast.Constant) and node.value == _RECOVERY_SQL]
+    """Pin the original enrollment identity once in top-level claude_proof."""
+    references = [node for node in ast.walk(tree) if _recovery_reference(node)]
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
              and ast.dump(node, include_attributes=False) == ast.dump(_RECOVERY_CALL, include_attributes=False)]
     proofs = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'claude_proof']
-    if len(literals) == len(calls) == 1:
+    if len(references) == len(calls) == len(proofs) == 1:
         owner = parents.get(calls[0])
         while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
             owner = parents.get(owner)
-        if len(proofs) == 1 and owner is proofs[0]:
-            return {id(literals[0])}, []
+        if owner is proofs[0] and any(part is references[0] for part in ast.walk(calls[0])):
+            return {id(references[0])}, []
     return set(), [(0, 'recovery enrollment read must be the single pinned claude_proof call')]
+
+
+def _recovery_backend_pin(tree):
+    """Permit the one exact enrollment operation, not the backend's whole class."""
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'OfflineOperations']
+    literals = [node for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == _RECOVERY_SQL]
+    if len(owners) == len(literals) == 1:
+        methods = [node for node in owners[0].body if isinstance(node, ast.FunctionDef) and node.name == 'recovery_enrollment']
+        if len(methods) == 1:
+            method = methods[0]
+            body = list(method.body)
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                body = body[1:]
+            expected_args = ast.parse('def read(self, enrollment_id): pass').body[0].args
+            expected_body = [ast.Return(value=_RECOVERY_BACKEND_CALL)]
+            if (not method.decorator_list and ast.dump(method.args, include_attributes=False) == ast.dump(expected_args, include_attributes=False)
+                    and [ast.dump(node, include_attributes=False) for node in body]
+                    == [ast.dump(node, include_attributes=False) for node in expected_body]):
+                return {id(literals[0])}, []
+    return set(), [(0, 'recovery enrollment backend must be the single pinned OfflineOperations method')]
 
 
 def _store(node):
@@ -208,6 +236,10 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
     permitted_sql = set()
     if forbid_host_sql and module_path == 'peer_recovery.py':
         permitted_sql, pin_failures = _recovery_enrollment_pin(tree, parents)
+        failures.extend(pin_failures)
+    if forbid_host_sql and module_path == 'offline_records.py':
+        backend_sql, pin_failures = _recovery_backend_pin(tree)
+        permitted_sql.update(backend_sql)
         failures.extend(pin_failures)
     if forbid_host_sql and module_path == 'claude_delivery.py':
         permitted_sql.update(_claude_owned_sql(tree, parents))
@@ -300,6 +332,8 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
                       and bool(parent.args) and parent.args[0] is node)
             if not (direct_member or lookup):
                 failures.append((node.lineno, 'service escapes named calls'))
+        if forbid_host_sql and _recovery_reference(node) and id(node) not in permitted_sql:
+            failures.append((node.lineno, 'host-owned SQL table'))
         if (forbid_host_sql and isinstance(node, ast.Constant) and
                 isinstance(node.value, str) and id(node) not in permitted_sql and
                 (_HOST_TABLE.search(node.value) or _HOST_TABLE_NAME.fullmatch(node.value))):

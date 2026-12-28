@@ -134,7 +134,7 @@ class PeerStorageContractTests(unittest.TestCase):
     def test_whole_agents_admission_family_closes_with_exact_roles(self):
         self.assertNotIn('peer_admission_and_rpc', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (15, 130))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
         closed = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
         self.assertEqual((len(CLOSED_READS), len(CLOSED_WRITES), len(CLOSED_BOUNDARIES)), (11, 5, 11))
         self.assertEqual(len(closed), 27)
@@ -142,6 +142,7 @@ class PeerStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/namespace.py', 'schema'),
             ('duplum/src/duplum/namespace.py', 'Namespace.reserve'),
             ('duplum/src/duplum/namespace.py', 'Namespace.backfill'),
+            ('duplum/src/duplum/peer_recovery.py', 'recover'),
         })
         self.assertFalse(closed & remaining)
         self.assertTrue(CLOSED_READS <= access.CLOSED_READERS)
@@ -184,8 +185,9 @@ class PeerStorageContractTests(unittest.TestCase):
     def test_transaction_state_is_only_one_exact_named_property_return(self):
         self.assertEqual(access.TRANSACTION_STATE_IMPLEMENTATIONS, {STATE,
             ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.transaction_active'),
+            ('duplum/src/duplum/offline_records.py', 'OfflineOperations.transaction_active'),
         })
-        self.assertTrue(access.TRANSACTION_STATE_IMPLEMENTATIONS <= (access.PRIVILEGED_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_READERS))
+        self.assertTrue(access.TRANSACTION_STATE_IMPLEMENTATIONS <= (access.PRIVILEGED_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_READERS))
         options = dict(remaining={}, implementation={STATE}, closed=set(), allowed_calls={})
         clean = 'class DeliveryRecords:\n    def peer_transaction_active(self):\n        return self.db.in_transaction\n'
         self.assertEqual(checker.check_storage_access({PATH: clean}, **options), [])

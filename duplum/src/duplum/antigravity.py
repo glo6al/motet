@@ -14,6 +14,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from duplum.native_records import NativeOperations
+
 
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 TRANSCRIPT = ('.system_generated', 'logs', 'transcript.jsonl')
@@ -186,14 +188,10 @@ def _metadata(path, home, messaging=False):
         if os.path.exists(database + '-wal') and not os.path.exists(database + '-shm'):
             return failed
         conn = sqlite3.connect(Path(database).as_uri() + '?mode=ro', uri=True, timeout=.05)
-        conn.execute('PRAGMA query_only=ON')
+        NativeOperations(conn).query_only()
         deadline = time.monotonic() + .1
         conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        extra = ', substr(project_id,1,201), nesting_depth, substr(last_modified_time,1,81)' if messaging else ''
-        rows = conn.execute('SELECT substr(title,1,201), substr(workspace_uris,1,8193), '
-                            'substr(status,1,129), substr(agent_name,1,121), '
-                            'substr(parent_conversation_id,1,65), not_fully_idle' + extra +
-                            ' FROM conversation_summaries WHERE conversation_id=? LIMIT 2', (ident,)).fetchall()
+        rows = NativeOperations(conn).summary(ident, messaging).fetchall()
         if len(rows) != 1:
             return failed
         title, workspaces, status, agent, parent, busy = rows[0][:6]

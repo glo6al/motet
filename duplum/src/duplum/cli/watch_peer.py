@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[4]
 from duplum import peer_bridge as p
 from duplum import channel_checks as claude_channel
 from duplum import private_storage
+from duplum.delivery_records import DeliveryRecords
+from duplum.offline_records import OfflineOperations
 
 # Commands that set up or use bridge messaging. Where the bridge cannot find chats (a system without the no-link
 # folder walk) they refuse with one reason; status and revoke still read and turn off saved access.
@@ -336,7 +338,7 @@ def antigravity_config(path, node=None, repo=None, inbox_credential=None, launch
 
 def status(db, state):
     rows = []
-    for (ident,) in db.execute('SELECT id FROM peer_principals ORDER BY created').fetchall():
+    for (ident,) in OfflineOperations(db).principal_ids().fetchall():
         endpoint = p.principal(db, ident, active=False)
         reachable, reason = False, 'Revoked.'
         if endpoint['active']:
@@ -421,31 +423,31 @@ def main(argv=None):
                 path = write_credential(args.state_dir, credential, args.port)
             except BaseException:
                 with p.transaction(db):
-                    db.execute('UPDATE shared_bridge_credentials SET active=0 WHERE id=?', (credential['credential_id'],))
+                    OfflineOperations(db).revoke_credential(credential['credential_id'])
                 raise
             print(json.dumps({'credential_file': path}))
             return
         if args.command == 'rotate':
             with p.transaction(db):
-                if not p.is_uuid(args.credential_id) or not db.execute('SELECT 1 FROM shared_bridge_credentials WHERE id=?', (args.credential_id,)).fetchone():
+                if not p.is_uuid(args.credential_id) or not OfflineOperations(db).credential_present(args.credential_id).fetchone():
                     raise ValueError('Unknown service credential.')
                 credential = p.issue_service_credential(db)
                 # Write before commit; failed file creation leaves old credential active.
                 path = write_credential(args.state_dir, credential, args.port)
-                db.execute('UPDATE shared_bridge_credentials SET active=0 WHERE id=?', (args.credential_id,))
+                OfflineOperations(db).revoke_credential(args.credential_id)
             print(json.dumps({'credential_file': path}))
             return
         if enabled:
             if args.command == 'revoke':
                 with p.transaction(db):
                     p.service_credential(db, args.endpoint_id)
-                    db.execute('UPDATE shared_bridge_credentials SET active=0 WHERE id=?', (args.endpoint_id,))
+                    OfflineOperations(db).revoke_credential(args.endpoint_id)
                 print('Service access revoked. Already-authorized deliveries cannot be recalled.')
                 return
             if args.command == 'status':
-                policy = json.loads(db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()[0])
+                policy = json.loads(DeliveryRecords._borrowed(db).shared_service_policy().fetchone()[0])
                 rows = [dict(zip(('credential_id', 'active', 'created_at'), row)) for row in
-                        db.execute('SELECT id,active,created FROM shared_bridge_credentials ORDER BY created')]
+                        OfflineOperations(db).credential_list()]
                 print(json.dumps({'version': 2, 'policy': policy, 'credentials': rows}, indent=2))
                 return
             raise ValueError('Per-chat enrollment is disabled in shared service mode.')

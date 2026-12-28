@@ -12,6 +12,7 @@ import json
 import sqlite3
 
 from duplum import namespace, peer_lifecycle, peer_reply_delivery, row_classifier, storage
+from duplum.move_records import MoveInspectionOperations
 
 QuietResult = namedtuple('QuietResult', 'quiet reasons')
 HostFacts = namedtuple('HostFacts', 'memberships pending_intents admitting_copies retry_reservations protected_ids')
@@ -96,7 +97,7 @@ def _valid(db, evidence):
 
 
 def _tables(db):
-    names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    names = {row[0] for row in MoveInspectionOperations(db).tables()}
     required = storage.BRIDGE_TABLES | {'requests'}
     if not required <= names:
         raise PreflightUnavailable('Required records are unavailable.')
@@ -116,9 +117,8 @@ def _json(raw):
 def _rows(db, payload_sql):
     # The host supplies its guard expression, exactly as for P2. Avoid decoding
     # protected payloads; never invent a second attachment predicate.
-    query = ('SELECT id,CASE WHEN (' + payload_sql + ')=0 THEN data END,(' + payload_sql + ') FROM requests')
     out = []
-    for ident, raw, verdict in db.execute(query):
+    for ident, raw, verdict in MoveInspectionOperations(db).classified_payloads(payload_sql):
         meta = None
         if verdict == 0 and peer_lifecycle.has_admission(db, ident):
             meta = peer_lifecycle.exact_admission(db, ident)
@@ -180,11 +180,11 @@ with a new class or infer it from foreign_ids.
     names = _tables(db)
     found = set(moving_ids & protected_ids)
     for table, column in namespace.BRIDGE_COLUMNS:
-        found.update(ident for ident, in db.execute('SELECT ' + column + ' FROM ' + table)
+        found.update(ident for ident, in MoveInspectionOperations(db).column_ids(table, column)
                      if ident in protected_ids)
     for table in ('owner_admissions',):
         if table in names:
-            found.update(ident for ident, in db.execute('SELECT id FROM ' + table)
+            found.update(ident for ident, in MoveInspectionOperations(db).owner_admission_ids()
                          if ident in protected_ids)
     return frozenset(found)
 
@@ -224,7 +224,7 @@ def _finished(db, row, meta):
 
 def _scan(db, evidence, payload_sql, host_reader):
     counts, names = Counter(), _tables(db)
-    db.execute('SELECT id,class FROM foreign_ids LIMIT 0')
+    MoveInspectionOperations(db).require_foreign_ids()
     rows = _rows(db, payload_sql)
     facts = _host_facts(host_reader, rows)
     cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids,
@@ -244,7 +244,7 @@ def _scan(db, evidence, payload_sql, host_reader):
                 counts['plugin_open'] += 1
     # Independent authorities remain significant after payload retention.
     retained = {ident: row for ident, kind, row, _ in rows if kind in _MOVED}
-    for ident, in db.execute('SELECT request_id FROM peer_execution'):
+    for ident, in MoveInspectionOperations(db).execution_ids():
         record = _record(db, ident)
         terminal = peer_lifecycle.is_terminal(db, ident)
         # A completed turn's pruned candidate has no remaining capture caller.
@@ -256,17 +256,17 @@ def _scan(db, evidence, payload_sql, host_reader):
     for ident in peer_lifecycle.metadata(db):
         if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
             counts['lifecycle_open'] += 1
-    counts['inbox_open'] += db.execute("SELECT COUNT(*) FROM peer_inbox_requests WHERE state IN ('queued','claimed')").fetchone()[0]
+    counts['inbox_open'] += MoveInspectionOperations(db).inbox_open_count().fetchone()[0]
     native_rows = {ident for ident, kind, row, _ in rows
                    if kind in _MOVED and row.get('transport') == 'antigravity_messages'}
-    for ident, result in db.execute('SELECT id,result FROM antigravity_message_claims'):
+    for ident, result in MoveInspectionOperations(db).native_claim_results():
         if result is None:
             # report() requires a retained row in this adapter's own row view.
             if ident in native_rows:
                 counts['antigravity_open'] += 1
         elif result not in ('accepted', 'failed', 'unknown'):
             raise _Unestablished('Delivery result could not be established.')
-    for state, raw in db.execute('SELECT state,data FROM peer_reply_deliveries'):
+    for state, raw in MoveInspectionOperations(db).notice_payloads():
         record = _json(raw)
         if (state not in ('waiting_reply', 'pending', 'dispatching', 'queued', 'failed', 'unknown')
                 or 'state' in record and record['state'] != state):
@@ -295,7 +295,7 @@ The caller must have no SQL transaction; no caller work is committed.
         return QuietResult(False, (('could_not_establish', 1),))
     started = False
     try:
-        db.execute('BEGIN')  # Deferred read snapshot; no writer reservation.
+        MoveInspectionOperations(db).begin_snapshot()  # Deferred read snapshot; no writer reservation.
         started = True
         result = _scan(db, evidence, payload_sql, host_reader)
     except _Unestablished:
@@ -305,7 +305,7 @@ The caller must have no SQL transaction; no caller work is committed.
     finally:
         if started:
             try:
-                db.rollback()
+                MoveInspectionOperations(db).rollback_snapshot()
             except sqlite3.Error:
                 result = QuietResult(False, (('could_not_read', 1),))
     return result

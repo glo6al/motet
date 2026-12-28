@@ -167,6 +167,7 @@ CLOSED = frozenset({
     ('duplum/src/duplum/peer_lifecycle.py', 'retire'),
     ('duplum/src/duplum/peer_lifecycle.py', 'schema'),
     ('duplum/src/duplum/peer_progress.py', '_write'),
+    ('duplum/src/duplum/peer_recovery.py', 'settle'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery._revoke'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.event_in_transaction'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.put'),
@@ -302,11 +303,12 @@ class CommonWriteContractTests(unittest.TestCase):
         self.assertIn('delivery_reader_opaque_access', {kind for kind, _ in failures})
 
     def test_only_the_two_classified_offline_owners_may_back_up_a_database(self):
-        permitted = (('duplum/src/duplum/peer_recovery.py', 'recover'),
-                     ('duplum/src/duplum/cli/watch_bridge_preflight.py', 'inspect'))
+        permitted = (('duplum/src/duplum/offline_records.py', 'OfflineOperations.recovery_snapshot'),
+                     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.preflight_snapshot'))
         for path, name in permitted:
             with self.subTest(owner=name):
-                source = 'def ' + name + '(db, destination):\n    return db.backup(destination)\n'
+                source = ('class OfflineOperations:\n    def ' + name.split('.')[-1]
+                          + '(self, destination):\n        return self.db.backup(destination)\n')
                 options = dict(remaining={'offline': ((path, name),)}, implementation=set(),
                                closed=set(), allowed_calls={})
                 self.assertEqual(checker.check_storage_access({path: source}, **options), [])

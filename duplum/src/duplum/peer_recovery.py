@@ -20,6 +20,8 @@ from duplum import codex_transcript
 from duplum import peer_bridge
 from duplum import peer_lifecycle
 from duplum import private_storage
+from duplum.delivery_records import DeliveryRecords
+from duplum.offline_records import OfflineOperations
 
 MAX_LINE = codex_transcript.MAX_RECORD
 MAX_SOURCE = 4 * 1024 * 1024 * 1024
@@ -288,11 +290,11 @@ def load_ledger(db, client_id, *, allow_retained=False):
     if not uuid(client_id):
         fail('Selected client request IDs must be canonical UUIDs.')
     fields = ('client_id', 'target', 'target_snapshot', 'payload_hash', 'transport_id', 'created', 'launched')
-    raw = db.execute('SELECT ' + ','.join(fields) + ' FROM shared_bridge_requests WHERE client_id=?', (client_id,)).fetchone()
+    raw = OfflineOperations(db).recovery_ledger(client_id).fetchone()
     if raw is None:
         fail('Selected shared request does not exist.')
     row = dict(zip(fields, raw))
-    if not allow_retained and db.execute('SELECT 1 FROM requests WHERE id=?', (row['transport_id'],)).fetchone():
+    if not allow_retained and OfflineOperations(db).retained_payload(row['transport_id']).fetchone():
         fail('Retained payloads must use the normal tracker, not historical recovery.')
     snap = strict_json(row['target_snapshot'])
     if (not isinstance(snap, dict) or not isinstance(row['target'], str) or row['target'][:2] not in ('x:', 'c:')
@@ -505,7 +507,7 @@ def claude_proof(db, ledger, key, root, store_path, sources):
             if kind == 'answered':
                 if not claude_answer(event['answer'], ledger['transport_id']):
                     fail('Claude receipt answer has invalid correlation.')
-        enrollment = db.execute('SELECT agent,project,token_hash,grant_id FROM claude_mod_enrollments WHERE id=?', (shard['enrollment_id'],)).fetchone()
+        enrollment = OfflineOperations(db).recovery_enrollment(shard['enrollment_id']).fetchone()
         token = shard.get('token')
         if (not enrollment or enrollment[0] != ledger['target'] or enrollment[1] != shard.get('project')
                 or not isinstance(token, str) or not HEX.fullmatch(token) or sha(token) != enrollment[2]
@@ -599,7 +601,7 @@ def claude_proof(db, ledger, key, root, store_path, sources):
 
 def prove(db, client_id, roots, sources):
     ledger = load_ledger(db, client_id)
-    key = db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()
+    key = DeliveryRecords._borrowed(db).shared_envelope_key()
     if not key or not isinstance(key[0], str) or not HEX.fullmatch(key[0]):
         fail('Original ledger authentication key is unavailable.')
     if ledger['target'].startswith('x:'):
@@ -629,8 +631,7 @@ def settle(db, ledger, evidence):
         if any(k in old['evidence'] and old['evidence'][k] != v for k, v in evidence.items()):
             fail('Existing original attempt conflicts with historical proof.')
         evidence = dict(old['evidence'], **evidence)
-    db.execute('INSERT OR REPLACE INTO peer_execution VALUES (?,?,?,?,?,?)',
-               (tid, ledger['target'], ledger['created'], 'completed', 'withheld', canonical(evidence)))
+    OfflineOperations(db).settle_execution(tid, ledger['target'], ledger['created'], 'completed', 'withheld', canonical(evidence))
     peer_lifecycle.record_event(db, tid, 'historical_completion', 'verified_pruned_execution',
                                 old['execution'] if old else 'uncertain', 'completed',
                                 fingerprint=evidence['historical_completion']['proof_sha256'])
@@ -670,18 +671,17 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
         _, dbstat = sources.open(state_dir, dbpath, private=True)
         connection = sqlite3.connect('file:' + quote(dbpath) + '?mode=' + ('rw' if apply else 'ro'), uri=True, timeout=0.2)
         if apply:
-            connection.execute('BEGIN IMMEDIATE')
+            OfflineOperations(connection).begin_apply()
             db = connection
         else:
-            connection.execute('PRAGMA query_only=ON')
+            OfflineOperations(connection).query_only()
             memory = sqlite3.connect(':memory:')
-            connection.backup(memory)
+            OfflineOperations(connection).recovery_snapshot(memory)
             db = memory
         peer_lifecycle.schema(db)
         if not apply:
             peer_lifecycle.migrate(db)
-        ids = selected if selected is not None else [] if retire_selected else [r[0] for r in db.execute('''SELECT s.client_id FROM shared_bridge_requests s
-            LEFT JOIN requests r ON r.id=s.transport_id WHERE r.id IS NULL AND s.launched IS NOT NULL ORDER BY s.client_id LIMIT ?''', (MAX_SELECTED + 1,))]
+        ids = selected if selected is not None else [] if retire_selected else [r[0] for r in OfflineOperations(db).recovery_inventory(MAX_SELECTED + 1)]
         if len(ids) > MAX_SELECTED:
             fail('Recovery inventory exceeds its bound; provide an explicit allowlist.')
         results = []
@@ -726,14 +726,14 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
         finally:
             sources.files = saved
         if apply:
-            connection.commit()
+            OfflineOperations(connection).commit_apply()
         return {'applied': apply, 'requests': results}
     except (sqlite3.Error, OSError, codex_transcript.Unavailable):
         fail('Recovery could not safely read or lock its local evidence; nothing was applied.')
     finally:
         if connection:
-            if connection.in_transaction:
-                connection.rollback()
+            if OfflineOperations(connection).transaction_active():
+                OfflineOperations(connection).rollback_cleanup()
             connection.close()
         if memory:
             memory.close()

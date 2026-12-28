@@ -32,7 +32,7 @@ def _call_name(node):
     return None
 
 
-def source_facts(source):
+def source_facts(source, module_path=None):
     """A captured execute/cursor attribute is raw even when not immediately called."""
     tree = ast.parse(source)
     scopes, raw, calls = {}, {}, {}
@@ -50,7 +50,12 @@ def source_facts(source):
                 and node.args[1].value in access.RAW_OPERATIONS):
             raw.setdefault(owner, []).append(node.lineno)
         if isinstance(node, ast.Call):
-            calls.setdefault(owner, []).append((node.lineno, _call_name(node.func)))
+            call = _call_name(node.func)
+            if call is None and module_path is not None:
+                structural = ast.unparse(node.func)
+                if structural in access.STRUCTURAL_CLOSED_CALLS.get((module_path, owner), ()):
+                    call = structural
+            calls.setdefault(owner, []).append((node.lineno, call))
         for child in ast.iter_child_nodes(node):
             walk(child, prefix, owner)
     walk(tree)
@@ -73,8 +78,8 @@ def isolated_owner_source(scopes, name, statement=None):
 
 _OPAQUE_OPERATIONS = frozenset({'blobopen', 'iterdump', 'backup'})
 _BACKUP_OWNERS = frozenset({
-    ('duplum/src/duplum/peer_recovery.py', 'recover'),
-    ('duplum/src/duplum/cli/watch_bridge_preflight.py', 'inspect'),
+    ('duplum/src/duplum/offline_records.py', 'OfflineOperations.preflight_snapshot'),
+    ('duplum/src/duplum/offline_records.py', 'OfflineOperations.recovery_snapshot'),
 })
 
 
@@ -194,6 +199,45 @@ def _namespace_install_references(source):
     return found
 
 
+def _backup_authority_failures(source, path):
+    """Keep both snapshot operations at their exact original offline call sites."""
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    expected = {key: ast.parse(value, mode='eval').body for key, value in access.OFFLINE_BACKUP_CALLS.items()}
+    methods = {node.func.attr for node in expected.values()}
+    scopes, counts, failures = set(), Counter(), []
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        elif isinstance(node, ast.Lambda):
+            prefix += ('<lambda>',)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        reference = None
+        if isinstance(node, ast.Attribute) and node.attr in methods:
+            parent = parents.get(node)
+            reference = parent if isinstance(parent, ast.Call) and parent.func is node else node
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
+            reference = node
+        if reference is not None:
+            key = (path, owner)
+            counts[key] += 1
+            if (key not in expected or ast.dump(reference, include_attributes=False)
+                    != ast.dump(expected[key], include_attributes=False)):
+                failures.append(('backup_call_authority', (path, owner, node.lineno)))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(tree)
+    for key in expected:
+        if key[0] == path and key[1] in scopes and counts[key] != 1:
+            failures.append(('backup_call_cardinality', key))
+    return failures
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
@@ -201,10 +245,14 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                       | access.STORAGE_IMPLEMENTATION_READERS | access.STORAGE_IMPLEMENTATION_WRITERS
                       | access.PROOF_IMPLEMENTATION_READERS | access.PROOF_IMPLEMENTATION_BOUNDARIES
                       | access.NAMESPACE_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_WRITERS
-                      | access.NAMESPACE_IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
+                      | access.NAMESPACE_IMPLEMENTATION_BOUNDARIES
+                      | access.NATIVE_IMPLEMENTATION_READERS | access.NATIVE_IMPLEMENTATION_WRITERS
+                      | access.INSPECTION_IMPLEMENTATION_READERS | access.INSPECTION_IMPLEMENTATION_BOUNDARIES
+                      | access.OFFLINE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_WRITERS
+                      | access.OFFLINE_IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
     closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
-    facts = {path: source_facts(source) for path, source in sources.items()}
+    facts = {path: source_facts(source, path) for path, source in sources.items()}
     failures, owners = [], Counter()
 
     def in_scope(key):
@@ -234,6 +282,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
+        failures.extend(_backup_authority_failures(sources[path], path))
         for name, line, immediate in _namespace_install_references(sources[path]):
             if (path, name) not in access.NAMESPACE_INSTALL_CALLERS or not immediate:
                 failures.append(('namespace_install_authority', (path, name, line)))

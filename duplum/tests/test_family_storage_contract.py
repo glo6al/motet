@@ -162,12 +162,18 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (15, 130))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
         self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
         self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES | {
+            ('duplum/src/duplum/antigravity.py', '_metadata'),
+            ('duplum/src/duplum/codex_transcript.py', 'index'),
+            ('duplum/src/duplum/cli/watch_bridge_preflight.py', 'inspect'),
+            ('duplum/src/duplum/cli/watch_peer.py', 'main'),
+            ('duplum/src/duplum/move_preflight.py', 'quiet_check'),
+            ('duplum/src/duplum/peer_recovery.py', 'recover'),
             ('duplum/src/duplum/alone.py', 'AloneStore.__init__'),
             ('duplum/src/duplum/alone_driver.py', 'Driver.run'),
             ('duplum/src/duplum/alone_driver.py', 'Driver.tick'),
@@ -265,8 +271,8 @@ class FamilyStorageContractTests(unittest.TestCase):
     def test_provider_record_discovery_remains_external_and_open(self):
         external = {('duplum/src/duplum/antigravity.py', '_metadata'),
                     ('duplum/src/duplum/codex_transcript.py', 'index')}
-        self.assertEqual(set(access.REMAINING_FAMILIES['provider_record_discovery']), external)
-        self.assertFalse(external & (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES))
+        self.assertEqual(access.CLOSED_BOUNDARIES & external, external)
+        self.assertFalse(external & (access.CLOSED_READERS | access.CLOSED_WRITERS))
         self.assertFalse(external & (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS
                                      | access.IMPLEMENTATION_BOUNDARIES))
 

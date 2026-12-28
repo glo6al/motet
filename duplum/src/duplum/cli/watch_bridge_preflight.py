@@ -15,6 +15,7 @@ if not __package__:
 from duplum import peer_bridge
 from duplum import peer_lifecycle
 from duplum import private_storage
+from duplum.offline_records import OfflineOperations
 
 
 def inspect(state_dir):
@@ -41,8 +42,8 @@ def inspect(state_dir):
         # until garbage collection (Windows then refuses to delete or replace the file).
         source = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)
         try:
-            source.execute('PRAGMA query_only=ON')
-            source.backup(snapshot)
+            OfflineOperations(source).query_only()
+            OfflineOperations(source).preflight_snapshot(snapshot)
         finally:
             source.close()
         after = path.stat()
@@ -50,8 +51,8 @@ def inspect(state_dir):
             raise ValueError('The state database changed identity during inspection.')
         # Schema creation and migration operate only on the private memory copy.
         peer_bridge.shared_schema(snapshot)
-        counts = dict(snapshot.execute('SELECT execution,COUNT(*) FROM peer_execution GROUP BY execution'))
-        unresolved = snapshot.execute("SELECT COUNT(DISTINCT agent) FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired')").fetchone()[0]
+        counts = dict(OfflineOperations(snapshot).execution_counts())
+        unresolved = OfflineOperations(snapshot).unresolved_agent_count().fetchone()[0]
         return {'read_only': True, 'execution_counts': counts,
                 'recipients_with_unresolved_execution': unresolved,
                 'server_execution_allows_downgrade': peer_lifecycle.downgrade_ready(snapshot),

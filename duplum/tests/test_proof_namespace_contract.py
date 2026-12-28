@@ -124,7 +124,7 @@ class ProofNamespaceContractTests(unittest.TestCase):
         self.assertNotIn('proof_store_and_driver', access.REMAINING_FAMILIES)
         self.assertNotIn('namespace_mutation_and_mixed_lookup', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (15, 130))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
         closed = set()
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))
@@ -192,7 +192,8 @@ class ProofNamespaceContractTests(unittest.TestCase):
                    NAMESPACE_PATH: Path(namespace_records.__file__).read_text(encoding='utf-8')}
         with patch.multiple(access, IMPLEMENTATION_READERS=frozenset(), IMPLEMENTATION_WRITERS=frozenset(),
                             IMPLEMENTATION_BOUNDARIES=frozenset(), STORAGE_IMPLEMENTATION_READERS=frozenset(),
-                            STORAGE_IMPLEMENTATION_WRITERS=frozenset()):
+                            STORAGE_IMPLEMENTATION_WRITERS=frozenset(),
+                            NATIVE_IMPLEMENTATION_READERS=frozenset(), NATIVE_IMPLEMENTATION_WRITERS=frozenset(), INSPECTION_IMPLEMENTATION_READERS=frozenset(), INSPECTION_IMPLEMENTATION_BOUNDARIES=frozenset(), OFFLINE_IMPLEMENTATION_READERS=frozenset(), OFFLINE_IMPLEMENTATION_WRITERS=frozenset(), OFFLINE_IMPLEMENTATION_BOUNDARIES=frozenset()):
             self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             changed[NAMESPACE_PATH] += '\ndef unrelated(db):\n    return db.execute("SELECT 1")\n'

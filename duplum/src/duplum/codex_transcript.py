@@ -6,6 +6,7 @@ import sqlite3
 from urllib.parse import quote
 
 from duplum import private_storage
+from duplum.native_records import NativeOperations
 
 MAX_HEADER = 1_000_000
 MAX_ENTRIES = 20000
@@ -199,19 +200,18 @@ def index(root, ident=None, limit=MAX_ENTRIES):
         with source:
             db = sqlite3.connect('file:' + quote(path) + '?mode=ro', uri=True, timeout=0.2)
             try:
-                db.execute('PRAGMA query_only=ON')
-                columns = {row[1] for row in db.execute('PRAGMA table_info(threads)')}
+                NativeOperations(db).query_only()
+                columns = {row[1] for row in NativeOperations(db).thread_columns()}
                 required = {'id', 'rollout_path', 'cwd', 'archived', 'source'}
                 if not required <= columns:
                     raise Unavailable('Codex native index schema is unsupported.')
                 extra = [c for c in ('agent_path', 'thread_source', 'originator', 'attached_thread_parent_id') if c in columns]
                 fields = ['id', 'rollout_path', 'cwd', 'archived', 'source'] + extra
-                query = 'SELECT ' + ','.join(fields) + ' FROM threads'
                 params = []
                 if ident is not None:
-                    query += ' WHERE id=?'; params.append(ident)
-                query += ' LIMIT ?'; params.append(limit + 1)
-                rows = db.execute(query, params).fetchall()
+                    params.append(ident)
+                params.append(limit + 1)
+                rows = NativeOperations(db).thread_rows(fields, ident is not None, params).fetchall()
                 if len(rows) > limit:
                     raise Unavailable('Codex native index exceeds its safe lookup bound.')
             finally:
