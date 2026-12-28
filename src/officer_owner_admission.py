@@ -20,9 +20,10 @@ import officer_owner_mirror
 UNCERTAIN = ('Question status could not be confirmed. Check its status before asking again; '
              'nothing was automatically resent.')
 RETRY_GONE = 'That message is no longer available to retry. Nothing was sent.'
+UNAPPLIED = 'The saved delivery record could not be applied. Nothing was resent.'
 _SQL = ('CREATE TABLE IF NOT EXISTS owner_intents (id TEXT PRIMARY KEY, hash TEXT NOT NULL, '
         'phase TEXT NOT NULL, identity TEXT, decision TEXT, context TEXT, source_id TEXT, '
-        'source_before TEXT, source_reserved TEXT, unknown_attempt INTEGER NOT NULL, result TEXT)')
+        'source_before TEXT, source_reserved TEXT, result TEXT)')
 
 
 def _json(value):
@@ -112,11 +113,11 @@ class HostAdmissions:
 
     def _intent(self, ident):
         row = self.store.db.execute('SELECT hash,phase,identity,decision,context,source_id,source_before,'
-                                    'source_reserved,unknown_attempt,result FROM owner_intents WHERE id=?', (ident,)).fetchone()
+                                    'source_reserved,result FROM owner_intents WHERE id=?', (ident,)).fetchone()
         if row is None:
             return None
         return dict(zip(('hash', 'phase', 'identity', 'decision', 'context', 'source_id', 'source_before',
-                         'source_reserved', 'unknown_attempt', 'result'), row))
+                         'source_reserved', 'result'), row))
 
     def _check_id(self, ident):
         self.store._reject_attachment_reservation(ident)
@@ -215,9 +216,9 @@ class HostAdmissions:
             if changed.rowcount != 1:
                 raise MessageNotSubmitted(409, RETRY_GONE)
         self.mirror.stage(identity, identity.row, state='admitting', proof=proof)
-        self._execute('INSERT INTO owner_intents VALUES (?,?,?,?,?,?,?,?,?,?,NULL)',
+        self._execute('INSERT INTO owner_intents VALUES (?,?,?,?,?,?,?,?,?,NULL)',
             (identity.id, identity.digest, 'pending', _json(identity.dump()), _json(decision), _json(self._context()),
-             source_id, before, reserved, 0), proof)
+             source_id, before, reserved), proof)
 
     def _restore(self, ident, meta, proof):
         """Probe the actual base selector, without exposing a tentative restore."""
@@ -308,7 +309,7 @@ class HostAdmissions:
                             (_json(source), current['source_id'], current['source_reserved']), proof)
                     if receipt['outcome'] == 'admitted_but_pruned':
                         saved = self.mirror.raw(ident)
-                        if saved is not None and saved['data']['state'] == 'admitting':
+                        if saved is not None and saved['rev'] == 0 and saved['data']['state'] == 'admitting':
                             self.mirror.mark_unknown(ident, meta['hash'], UNCERTAIN, proof=proof)
                     self.mirror.apply_record(record, now=now, proof=proof)
                     result = dict(receipt)
@@ -328,10 +329,8 @@ class HostAdmissions:
                 raise ProtocolError('The owner intent is unavailable.')
             if meta['phase'] == 'pending':
                 saved = self.mirror.raw(ident)
-                if saved is not None:
+                if saved is not None and saved['rev'] == 0 and saved['data']['state'] == 'admitting':
                     self.mirror.mark_unknown(ident, meta['hash'], UNCERTAIN, proof=proof)
-                self._execute('UPDATE owner_intents SET unknown_attempt=1 WHERE id=? AND hash=?',
-                              (ident, meta['hash']), proof)
         return dict(error=UNCERTAIN)
 
     def recover(self, bridge, *, now=None):
@@ -353,6 +352,11 @@ class HostAdmissions:
                     if bridge.lookup(ident, identity.digest) is None:
                         bridge.admit(identity, now=now)
                 results.append(self.settle(ident, bridge, now=now))
+            except officer_owner_mirror.MirrorError:
+                results.append(dict(request_id=ident, error=UNAPPLIED))
             except (OSError, sqlite3.Error, ProtocolError):
-                results.append(self.transport_failed(ident))
+                try:
+                    results.append(self.transport_failed(ident))
+                except officer_owner_mirror.MirrorError:
+                    results.append(dict(request_id=ident, error=UNAPPLIED))
         return results

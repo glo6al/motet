@@ -272,6 +272,141 @@ class OwnerIntentTests(unittest.TestCase):
                 self.assertIsNone(server.officer_last_unsent(exclude=identity.id))
                 self.assertFalse(f.store.db.in_transaction)
 
+    def test_answered_revision_survives_failed_recovery_and_bridge_pruning(self):
+        with fixture() as f:
+            f.seed_unsent()
+            host, identity, _ = f.prepare(retry=True)
+            reserved = f.source_raw()
+            f.bridge.admit(identity, now=NOW)
+            row = identity.row
+            row.update(launched=True, state='awaiting_reply')
+            f.bridge.save(identity.id, identity.digest, row)
+            row.update(state='answered', reply='The fictional parser is fine.')
+            f.bridge.save(identity.id, identity.digest, row)
+            host.mirror.refresh(f.bridge, NOW + 1)
+            answered = host.mirror.copy(identity.id)
+            revision = host.mirror.raw(identity.id)['rev']
+            self.assertEqual((answered['state'], answered['reply']),
+                             ('answered', 'The fictional parser is fine.'))
+            self.assertGreater(revision, 0)
+            with patch.object(f.bridge, 'lookup', side_effect=sqlite3.OperationalError('Fictional locked receipt.')):
+                self.assertEqual(host.recover(f.bridge, now=NOW + 2), [{'error': host_module.UNCERTAIN}])
+            self.assertEqual(host.mirror.copy(identity.id), answered)
+            self.assertEqual(host.mirror.raw(identity.id)['rev'], revision)
+            self.assertEqual(f.source_raw(), reserved)
+            self.assertEqual(host._intent(identity.id)['phase'], 'pending')
+            host.mirror.refresh(f.bridge, NOW + 3)
+            self.assertEqual(host.mirror.copy(identity.id), answered)
+            f.bridge.prune(identity.id, identity.digest)
+            self.assertEqual([out['outcome'] for out in host.recover(f.bridge, now=NOW + 4)],
+                             ['admitted_but_pruned'])
+            self.assertEqual(host.mirror.copy(identity.id), answered)
+            self.assertGreater(host.mirror.raw(identity.id)['rev'], revision)
+            self.assertEqual(host._intent(identity.id)['phase'], 'admitted_but_pruned')
+            self.assertEqual(json.loads(f.source_raw())['unsent']['state'], 'retried')
+            self.assertEqual(f.bridge_db.execute('SELECT count(*) FROM requests').fetchone()[0], 0)
+            host.mirror.refresh(f.bridge, NOW + 5)
+            self.assertEqual(host.mirror.copy(identity.id), answered)
+            self.assertEqual(host.recover(f.bridge, now=NOW + 6), [])
+
+    def test_recovery_reports_poisoned_intent_and_continues_with_healthy_intent(self):
+        for side in ('bridge', 'host'):
+            with self.subTest(side=side), fixture() as f:
+                f.seed_unsent()
+                host, poisoned, _ = f.prepare(retry=True)
+                reserved = f.source_raw()
+                healthy = Identity(f.row(ident(3), 'A different fictional question.'))
+                host.begin(healthy, {}, now=NOW)
+                for identity in (poisoned, healthy):
+                    f.bridge.admit(identity, now=NOW)
+                answered = healthy.row
+                answered.update(state='answered', launched=True, reply='The healthy fictional answer.')
+                f.bridge.save(healthy.id, healthy.digest, answered)
+                corrupt = poisoned.row
+                corrupt['delivery_warning'] = None
+                # Model already persisted damage, never a new validated save.
+                if side == 'bridge':
+                    with f.bridge.lock, f.bridge_db:
+                        f.bridge_db.execute('UPDATE requests SET data=? WHERE id=?',
+                                            (json.dumps(corrupt), poisoned.id))
+                else:
+                    with f.store.lock, f.store.db:
+                        f.store.db.execute('UPDATE owner_copies SET data=? WHERE id=?',
+                                           (json.dumps(corrupt), poisoned.id))
+                recovered = host.recover(f.bridge, now=NOW + 1)
+                self.assertEqual(len(recovered), 2)
+                self.assertIn('error', recovered[0])
+                self.assertNotIn('outcome', recovered[0])
+                self.assertNotIn('delivery', recovered[0])
+                self.assertEqual(recovered[1]['outcome'], 'accepted')
+                self.assertEqual(host._intent(poisoned.id)['phase'], 'pending')
+                self.assertEqual(host._intent(healthy.id)['phase'], 'accepted')
+                self.assertEqual(f.source_raw(), reserved)
+                self.assertIsNone(server.officer_last_unsent(exclude=poisoned.id))
+                self.assertEqual(host.mirror.copy(healthy.id)['reply'], 'The healthy fictional answer.')
+                self.assertEqual(host.mirror.copy(healthy.id)['state'], 'answered')
+                self.assertEqual(f.bridge_db.execute('SELECT count(*) FROM requests').fetchone()[0], 2)
+                self.assertFalse(f.store.db.in_transaction)
+                repeated = host.recover(f.bridge, now=NOW + 2)
+                self.assertEqual(len(repeated), 1)
+                self.assertIn('error', repeated[0])
+                self.assertNotIn('outcome', repeated[0])
+                self.assertEqual(f.source_raw(), reserved)
+
+    def test_retention_policy_matches_real_submit_for_expired_and_boundary_rows(self):
+        cases = (
+            ('old_pending', 8, 'unknown', 2 * messaging.RETENTION, False, None),
+            ('old_history', messaging.MAX_RECORDS, 'answered', messaging.RETENTION + 1, False, None),
+            ('old_duplicate', 1, 'unknown', messaging.RETENTION + 1, True, None),
+            ('boundary_pending', 8, 'unknown', messaging.RETENTION, False, 429),
+            ('boundary_history', messaging.MAX_RECORDS, 'answered', messaging.RETENTION, False, 429),
+            ('boundary_duplicate', 1, 'unknown', messaging.RETENTION, True, 409),
+        )
+        for label, count, state, age, duplicate, status in cases:
+            with self.subTest(case=label):
+                with fixture() as old:
+                    rows = [old.row(ident(1000 + number), WORDS if duplicate else
+                                    'A prior fictional question ' + str(number),
+                                    state=state, created=NOW - age)
+                            for number in range(count)]
+                    for row in rows:
+                        row['launched'] = True
+                    # Keep each seed group in one commit; submit owns real pruning.
+                    with old.store.lock, old.store.db:
+                        for row in rows:
+                            old.store._save(row, commit=False)
+                    expected = old.call()
+                    expected_payload_ids = {row[0] for row in old.store.db.execute('SELECT id FROM requests')}
+                    if status is None:
+                        self.assertNotIn('error', expected)
+                        self.assertEqual([row['request_id'] for row in expected['messages']], [REQUEST])
+                    else:
+                        self.assertIn('error', expected)
+                        self.assertNotIn('delivery', expected)
+                with fixture() as new:
+                    # Persist the same admitted payloads and immutable bindings as
+                    # one historical group, without one transaction per record.
+                    with new.bridge.lock, new.bridge_db:
+                        for row in rows:
+                            saved = Identity(row)
+                            new.bridge_db.execute('INSERT INTO requests VALUES (?,?)',
+                                                  (saved.id, json.dumps(row)))
+                            new.bridge_db.execute('INSERT INTO owner_admissions VALUES (?,?,?,?,1)',
+                                                  (saved.id, saved.digest, 'accepted', saved.created))
+                            new.bridge_db.execute('INSERT INTO owner_record_identity VALUES (?,?)',
+                                                  (saved.id, json.dumps(saved.dump())))
+                            new.bridge_db.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,1,'update')",
+                                                  (saved.id, saved.digest))
+                    result = new.bridge.admit(Identity(new.row()), now=NOW)
+                    self.assertEqual(result['outcome'], 'accepted' if status is None else 'refused')
+                    if status is not None:
+                        self.assertEqual(result['refusal'], dict(kind='generic', status=status,
+                                                                message=expected['error']))
+                    actual_ids = {row[0] for row in new.bridge_db.execute('SELECT id FROM requests')}
+                    self.assertEqual(actual_ids, expected_payload_ids)
+                    retained = {row['request_id'] for row in rows if age <= messaging.RETENTION}
+                    self.assertEqual(actual_ids, retained | ({REQUEST} if status is None else set()))
+
     def test_transport_exception_class_never_authorizes_not_sent(self):
         with fixture() as f:
             f.seed_unsent()
@@ -553,6 +688,59 @@ class OwnerIntentTests(unittest.TestCase):
                     self.assertEqual(host.recover(f.bridge, now=NOW + 2), [])
                     self.assertEqual(f.bridge_db.execute('SELECT count(*) FROM requests').fetchone()[0], 1)
                     self.assertEqual(json.loads(f.source_raw())['unsent']['state'], 'retried')
+
+    def test_two_fresh_preparations_hold_store_lock_during_duplicate_check(self):
+        with fixture() as f:
+            captured = officer_conversation.read_snapshot(None, {'scope': 'room'})
+            host = host_module.HostAdmissions(server, {'scope': 'room'}, captured)
+            start = threading.Barrier(3)
+            observed, results, errors = [], [], []
+            recording = threading.Lock()
+            original_copies, original_rows = host._copies, f.store._rows
+
+            def checked_rows():
+                self.assertTrue(f.store.lock._is_owned(), 'Prepare must own the store before its first read.')
+                return original_rows()
+
+            def checked_copies(now):
+                with recording:
+                    observed.append(f.store.lock._is_owned())
+                return original_copies(now)
+
+            def prepare(request_id):
+                try:
+                    start.wait(10)
+                    row = f.row(request_id)
+                    # Call prepare directly: begin's outer lock must not mask it.
+                    identity = host.prepare(lambda: row, {}, now=NOW, _hint=row)
+                    with recording:
+                        results.append(identity.id)
+                except BaseException as error:
+                    with recording:
+                        errors.append(error)
+
+            workers = [threading.Thread(target=prepare, args=(request_id,))
+                       for request_id in (REQUEST, ident(3))]
+            with patch.object(f.store, '_rows', side_effect=checked_rows), \
+                    patch.object(host, '_copies', side_effect=checked_copies):
+                for worker in workers:
+                    worker.start()
+                try:
+                    start.wait(10)
+                finally:
+                    for worker in workers:
+                        worker.join(15)
+            self.assertFalse(any(worker.is_alive() for worker in workers))
+            self.assertEqual(observed, [True, True], 'Duplicate scans require the outer store lock.')
+            self.assertEqual(len(results), 1, repr(errors))
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], messaging.MessagingError)
+            self.assertEqual(errors[0].status, 409)
+            with f.store.lock:
+                self.assertEqual(f.store.db.execute('SELECT id FROM owner_intents').fetchall(),
+                                 [(results[0],)])
+                self.assertEqual(f.store.db.execute('SELECT count(*) FROM owner_copies').fetchone()[0], 1)
+            self.assertEqual(f.bridge_db.execute('SELECT count(*) FROM requests').fetchone()[0], 0)
 
     def test_two_same_source_retries_admit_only_one_identity(self):
         with fixture() as f:

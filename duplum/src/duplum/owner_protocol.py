@@ -1,5 +1,6 @@
 """Dormant direct owner admission and revision records; no host callbacks."""
 from contextlib import contextmanager
+import copy
 import hashlib
 import json
 import math
@@ -8,6 +9,9 @@ import uuid
 
 ACTIVE = frozenset(('admitting', 'sending', 'queued', 'awaiting_reply', 'unknown', 'expired'))
 BATCH = 64
+RETENTION = 86400
+ROW_STATES = frozenset(('admitting', 'sending', 'queued', 'awaiting_reply', 'quarantined',
+                        'unknown', 'expired', 'failed', 'answered'))
 IDENTITY_FIELDS = ('request_id', 'agent', 'question', 'author', 'envelope', 'created', 'directory_revision')
 _PIN_FIELDS = ('runtime', 'transport', 'path', 'device', 'inode', 'cursor', 'mod_enrollment',
                'mod_project', 'ag_identity', 'target_project', 'codex_quiet')
@@ -22,6 +26,10 @@ class ProtocolError(ValueError):
 
 class AdmissionUnavailable(ProtocolError):
     """The records cannot prove an admission or a definitive refusal."""
+
+
+class RecordError(ProtocolError):
+    """An individual owner record cannot be read or mirrored safely."""
 
 
 def _json(value):
@@ -65,6 +73,26 @@ def _key(key):
             or any(char not in '0123456789abcdef' for char in key[1])):
         raise ProtocolError('Invalid owner admission key.')
     return tuple(key)
+
+
+def validate_row(value, ident):
+    """The shared bridge-write and mirror-read contract; return a defensive copy."""
+    if (type(value) is not dict or any(type(key) is not str for key in value)
+            or value.get('request_id') != ident or type(value.get('state')) is not str
+            or value['state'] not in ROW_STATES or not _timestamp(value.get('created'))):
+        raise RecordError('Invalid owner mirror record.')
+    if any(type(value.get(field)) is not str for field in ('question', 'agent', 'author', 'envelope')):
+        raise RecordError('Invalid owner mirror record.')
+    if 'delivery_warning' in value and type(value['delivery_warning']) is not str:
+        raise RecordError('Invalid owner mirror warning.')
+    try:
+        encoded = json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        copied = copy.deepcopy(value)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise RecordError('Invalid owner mirror content.') from None
+    if len(encoded) > 1_000_000:
+        raise RecordError('Owner mirror content exceeds its bound.')
+    return copied
 
 
 class Identity:
@@ -288,6 +316,15 @@ class BridgeAdmissions:
 
     def _policy_refusal(self, identity, now):
         rows = self._rows()
+        for row in rows:
+            if now - row['created'] > RETENTION:
+                binding = self._binding(row['request_id'])
+                if binding is not None and binding[1] == 'accepted':
+                    self._prune_record(row['request_id'], binding[0], binding)
+                else:
+                    self.conn.execute('DELETE FROM requests WHERE id=?', (row['request_id'],))
+                    self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (row['request_id'],))
+        rows = [row for row in rows if now - row['created'] <= RETENTION]
         row = identity.row
         if any(item['state'] in ACTIVE and item.get('agent') == row['agent']
                and item.get('question') == row['question'] for item in rows):
@@ -306,7 +343,7 @@ class BridgeAdmissions:
     def admit(self, identity, *, now, refusal=None):
         if type(identity) is not Identity or not _timestamp(now) or refusal is not None and type(refusal) is not Refusal:
             raise ProtocolError('A valid identity, time and confirmed refusal are required.')
-        row = identity.row
+        row = validate_row(identity.row, identity.id)
         if row.get('state') != 'sending' or row.get('launched') is not False:
             raise ProtocolError('Admission requires a prepared, unlaunched owner record.')
         with self._transaction(write=True):
@@ -352,12 +389,30 @@ class BridgeAdmissions:
 
     def _record(self, ident, digest):
         binding = self._binding(ident)
+        if binding is not None:
+            try:
+                _key((ident, binding[0]))
+            except ProtocolError:
+                raise AdmissionUnavailable('The owner admission binding is unavailable.') from None
+            if (binding[1] not in ('accepted', 'refused') or not _timestamp(binding[2]) or type(binding[3]) is not int
+                    or not (1 if binding[1] == 'accepted' else 0) <= binding[3] <= 9223372036854775807
+                    or binding[1] == 'refused' and binding[3] != 0):
+                raise AdmissionUnavailable('The owner admission binding is unavailable.')
         if not binding or binding[0] != digest or binding[1] != 'accepted':
             return None
-        saved = self.conn.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()
-        row = json.loads(saved[0]) if saved else None
-        if row is not None:
-            self._validate_row(ident, digest, row)
+        saved = self.conn.execute('SELECT CAST(data AS BLOB) FROM requests WHERE id=?', (ident,)).fetchone()
+        row = None
+        if saved:
+            try:
+                row = json.loads(saved[0])
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
+                            row=None, reason='invalid_record')
+            try:
+                self._validate_row(ident, digest, row)
+            except RecordError:
+                return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
+                            row=None, reason='invalid_record')
         return dict(request_id=ident, hash=digest, rev=binding[3], kind='update' if saved else 'delete', row=row)
 
     def record(self, ident, digest):
@@ -366,14 +421,18 @@ class BridgeAdmissions:
             return self._record(ident, digest)
 
     def _validate_row(self, ident, digest, row):
-        saved = self.conn.execute('SELECT identity FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
-        if saved is None or type(row) is not dict:
-            raise AdmissionUnavailable('The immutable owner identity is unavailable.')
-        identity = Identity.load(json.loads(saved[0]))
+        saved = self.conn.execute('SELECT CAST(identity AS BLOB) FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
+        if saved is None:
+            raise RecordError('The immutable owner identity is unavailable.')
+        validate_row(row, ident)
+        try:
+            identity = Identity.load(json.loads(saved[0]))
+        except (ProtocolError, ValueError, TypeError, UnicodeError, RecursionError):
+            raise RecordError('The immutable owner identity is unavailable.') from None
         keys = IDENTITY_FIELDS + ('runtime', 'transport')
         if (identity.id != ident or identity.digest != digest or row.get('origin') not in (None, 'owner')
                 or _json({key: row.get(key) for key in keys}) != _json({key: identity.row.get(key) for key in keys})):
-            raise ProtocolError('Delivery updates cannot change the immutable owner identity.')
+            raise RecordError('Delivery updates cannot change the immutable owner identity.')
 
     def save(self, ident, digest, row):
         ident, digest = _key((ident, digest))
@@ -397,15 +456,18 @@ class BridgeAdmissions:
             binding = self._binding(ident)
             if not binding or binding[:2] != (digest, 'accepted'):
                 raise ProtocolError('Only the original accepted owner admission can be pruned.')
-            body = self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone()
-            companion = self.conn.execute('SELECT 1 FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
-            if body or companion:
-                rev = binding[3] + 1
-                self.conn.execute('DELETE FROM requests WHERE id=?', (ident,))
-                self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (ident,))
-                self.conn.execute('UPDATE owner_admissions SET rev=? WHERE id=?', (rev, ident))
-                self.conn.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,?,'delete')", (ident, digest, rev))
-            return self._record(ident, digest)
+            return self._prune_record(ident, digest, binding)
+
+    def _prune_record(self, ident, digest, binding):
+        body = self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone()
+        companion = self.conn.execute('SELECT 1 FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
+        if body or companion:
+            rev = binding[3] + 1
+            self.conn.execute('DELETE FROM requests WHERE id=?', (ident,))
+            self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (ident,))
+            self.conn.execute('UPDATE owner_admissions SET rev=? WHERE id=?', (rev, ident))
+            self.conn.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,?,'delete')", (ident, digest, rev))
+        return self._record(ident, digest)
 
     def records(self, keys):
         if type(keys) not in (tuple, list) or len(keys) > BATCH:

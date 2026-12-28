@@ -15,8 +15,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import officer_owner_mirror as mirror_module
-from officer_owner_mirror import HostMirror, MirrorError
-from duplum.owner_protocol import BridgeAdmissions, Identity, initialize
+from officer_owner_mirror import HostMirror, InvalidMirrorRecord, MirrorError
+from duplum.owner_protocol import BridgeAdmissions, Identity, RecordError, initialize
 from attachments_owner_transport import OrdinaryChanges
 
 NOW = 100000
@@ -132,6 +132,13 @@ class OwnerMirrorTests(unittest.TestCase):
         row = self.bridge.record(identity.id, identity.digest)['row']
         row.update(updates)
         return self.bridge.save(identity.id, identity.digest, row)
+
+    def poison_stored_body(self, identity, **updates):
+        """Represent an already stored legacy/damaged row, bypassing no reader."""
+        row = self.bridge.record(identity.id, identity.digest)['row']
+        row.update(updates)
+        with self.bridge_lock, self.delivery:
+            self.delivery.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), identity.id))
 
     def cursor(self):
         with self.host_lock:
@@ -316,13 +323,22 @@ class OwnerMirrorTests(unittest.TestCase):
     def test_refusal_or_changed_message_is_not_a_delivery_revision(self):
         identity = self.admitted()
         record = self.bridge.record(identity.id, identity.digest)
-        for damaged in (dict(record, kind='refused', row=None), dict(record, kind='refused'),
-                        dict(record, row=dict(record['row'], question='Different fictional words.'))):
+        for damaged in (dict(record, kind='refused', row=None), dict(record, kind='refused')):
             with self.subTest(record=damaged):
                 with self.assertRaises(MirrorError):
                     self.mirror.apply(self.batch(damaged, 1), NOW)
                 self.assertEqual(self.cursor(), 0)
                 self.assertEqual(self.mirror.raw(identity.id)['rev'], 0)
+        damaged = dict(record, row=dict(record['row'], question='Different fictional words.'))
+        with self.writer(), self.assertRaises(InvalidMirrorRecord) as caught:
+            self.mirror.apply_record(damaged, NOW)
+        descriptor = dict(request_id=identity.id, hash=identity.digest, rev=record['rev'], reason='invalid_record')
+        self.assertEqual(caught.exception.descriptor, descriptor)
+        self.assertEqual(self.mirror.apply(self.batch(damaged, 1), NOW), 1)
+        self.assertEqual(self.mirror.bad_records, [descriptor])
+        self.assertEqual(self.cursor(), 1)
+        self.assertEqual(self.mirror.raw(identity.id)['rev'], 0)
+        self.assertEqual(self.mirror.copy(identity.id)['question'], identity.row['question'])
 
     def test_cursor_and_copy_rollback_together_on_sql_or_commit_failure(self):
         identity = self.admitted()
@@ -554,16 +570,150 @@ class OwnerMirrorTests(unittest.TestCase):
     def test_invalid_record_fields_and_nonfinite_json_refuse(self):
         identity = self.admitted()
         record = self.bridge.record(identity.id, identity.digest)
-        invalid = [dict(record, rev=True), dict(record, rev=0), dict(record, hash='invalid'),
-                   dict(record, row=dict(record['row'], request_id='wrong')),
-                   dict(record, row=dict(record['row'], state=[])),
-                   dict(record, row=dict(record['row'], reply=float('nan'))),
-                   dict(record, kind='delete')]
+        invalid = [dict(record, rev=True), dict(record, rev=0), dict(record, hash='invalid')]
         for value in invalid:
             with self.subTest(value=value):
                 with self.assertRaises(MirrorError):
                     self.mirror.apply(self.batch(value, 1), NOW)
                 self.assertEqual(self.cursor(), 0)
+        bodies = [dict(record, row=dict(record['row'], request_id='wrong')),
+                  dict(record, row=dict(record['row'], state=[])),
+                  dict(record, row=dict(record['row'], reply=float('nan'))), dict(record, kind='delete')]
+        for value in bodies:
+            with self.subTest(value=value), self.writer():
+                with self.assertRaises(InvalidMirrorRecord):
+                    self.mirror.apply_record(value, NOW)
+                self.assertEqual(self.cursor(), 0)
+                self.assertEqual(self.mirror.raw(identity.id)['rev'], 0)
+
+    def test_shared_delivery_validation_rejects_new_poison_before_writing(self):
+        identity, healthy = self.admitted(), self.admitted()
+        before = self.bridge.record(identity.id, identity.digest)
+        head = self.bridge.changes(0)['cursor']
+        for changes in (dict(delivery_warning=None), dict(state='unsupported'), dict(question=None)):
+            with self.subTest(fields=tuple(changes)):
+                row = dict(before['row'], **changes)
+                with self.assertRaises(RecordError):
+                    self.bridge.save(identity.id, identity.digest, row)
+                self.assertEqual(self.bridge.record(identity.id, identity.digest), before)
+                self.assertEqual(self.bridge.changes(0)['cursor'], head)
+        self.saved(healthy, state='answered', reply='Fictional healthy answer.')
+        self.mirror.refresh(self.bridge, NOW)
+        self.assertEqual(self.mirror.copy(healthy.id)['reply'], 'Fictional healthy answer.')
+        self.assertEqual(self.mirror.bad_records, [])
+
+    def test_stored_poison_is_reported_while_healthy_delta_and_cursor_advance(self):
+        damaged, healthy = self.admitted(), self.admitted()
+        self.mirror.refresh(self.bridge, NOW)
+        retained = self.mirror.raw(damaged.id)
+        self.saved(damaged, state='queued')
+        self.saved(healthy, state='answered', reply='Fictional healthy answer.')
+        self.poison_stored_body(damaged, delivery_warning=None)
+        bad = self.bridge.record(damaged.id, damaged.digest)
+        head = self.bridge.changes(self.cursor())['cursor']
+        self.assertEqual(self.mirror.refresh(self.bridge, NOW), head)
+        self.assertEqual(self.cursor(), head)
+        self.assertEqual(self.mirror.raw(damaged.id), retained)
+        self.assertEqual(self.mirror.copy(healthy.id)['reply'], 'Fictional healthy answer.')
+        descriptor = dict(request_id=damaged.id, hash=damaged.digest, rev=2, reason='invalid_record')
+        self.assertEqual(self.mirror.bad_records, [descriptor])
+        returned = self.mirror.bad_records
+        returned[0]['reason'] = 'Changed only in the returned object.'
+        self.assertEqual(self.mirror.bad_records, [descriptor])
+        self.assertNotIn(damaged.row['question'], json.dumps(self.mirror.bad_records))
+        self.assertEqual(self.mirror.refresh(self.bridge, NOW), head)
+        self.assertEqual(self.mirror.bad_records, [])
+        repaired = dict(damaged.row, state='answered', reply='Fictional repaired answer.')
+        self.bridge.save(damaged.id, damaged.digest, repaired)
+        self.mirror.refresh(self.bridge, NOW)
+        current = self.mirror.raw(damaged.id)
+        self.mirror.apply(self.batch(bad, self.cursor()), NOW)
+        self.assertEqual(self.mirror.raw(damaged.id), current)
+        self.assertEqual(self.mirror.copy(damaged.id)['reply'], 'Fictional repaired answer.')
+        self.assertEqual(self.mirror.bad_records, [descriptor])
+
+    def test_gap_isolates_poison_and_preserves_healthy_retained_truth(self):
+        damaged, healthy = self.admitted(), self.admitted()
+        self.mirror.refresh(self.bridge, NOW)
+        retained = self.mirror.raw(damaged.id)
+        self.saved(damaged, state='queued')
+        self.saved(healthy, state='answered', reply='Fictional healthy gap answer.')
+        self.poison_stored_body(damaged, state='unsupported')
+        head = self.bridge.changes(self.cursor())['cursor']
+        self.bridge.trim_changes(head)
+        self.assertEqual(self.mirror.refresh(self.bridge, NOW, page_size=1), head)
+        self.assertEqual(self.cursor(), head)
+        self.assertEqual(self.mirror.raw(damaged.id), retained)
+        self.assertEqual(self.mirror.copy(healthy.id)['reply'], 'Fictional healthy gap answer.')
+        self.assertEqual(self.mirror.bad_records,
+                         [dict(request_id=damaged.id, hash=damaged.digest, rev=2, reason='invalid_record')])
+
+    def test_malformed_poison_descriptors_and_local_hash_ambiguity_still_fail_closed(self):
+        first, second = self.admitted(), self.admitted()
+        invalid = dict(request_id=second.id, hash=second.digest, rev=1,
+                       kind='invalid', row=None, reason='invalid_record')
+        missing = dict(invalid)
+        missing.pop('reason')
+        for damaged in (dict(invalid, reason='untrusted'), dict(invalid, row=second.row),
+                        dict(invalid, extra='untrusted'), missing):
+            with self.subTest(fields=tuple(damaged)):
+                with self.assertRaises(MirrorError):
+                    self.mirror.apply(self.batch(damaged, 1), NOW)
+                self.assertEqual(self.cursor(), 0)
+                self.assertEqual(self.mirror.bad_records, [])
+        healthy = self.saved(first, state='answered', reply='Fictional healthy answer.')
+        before = self.mirror.raw(first.id)
+        changes = [dict(healthy, seq=1), dict(invalid, hash='f' * 64, seq=2)]
+        with self.assertRaises(MirrorError):
+            self.mirror.apply(dict(changes=changes, cursor=2, gap=False), NOW)
+        self.assertEqual(self.cursor(), 0)
+        self.assertEqual(self.mirror.raw(first.id), before)
+        self.assertEqual(self.mirror.bad_records, [])
+        self.bridge.trim_changes(3)
+        wrong = dict(invalid, request_id=str(uuid.uuid4()))
+        with patch.object(self.bridge, 'records', return_value=[wrong]):
+            with self.assertRaises(MirrorError):
+                self.mirror.refresh(self.bridge, NOW, page_size=1)
+        self.assertEqual(self.cursor(), 0)
+
+    def test_poison_reporting_does_not_swallow_sql_failure_or_publish_rolled_back_report(self):
+        damaged, healthy = self.admitted(), self.admitted()
+        self.mirror.refresh(self.bridge, NOW)
+        before = [self.mirror.raw(item.id) for item in (damaged, healthy)]
+        cursor = self.cursor()
+        self.saved(damaged, state='queued')
+        self.saved(healthy, state='answered', reply='Fictional healthy answer.')
+        self.poison_stored_body(damaged, delivery_warning=None)
+        error = sqlite3.OperationalError('Fictional cursor write failure.')
+        self.host.fail_sql, self.host.failure = 'UPDATE owner_mirror_cursor', error
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            self.mirror.refresh(self.bridge, NOW)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.cursor(), cursor)
+        self.assertEqual([self.mirror.raw(item.id) for item in (damaged, healthy)], before)
+        self.assertEqual(self.mirror.bad_records, [])
+        self.mirror.refresh(self.bridge, NOW)
+        self.assertEqual(self.mirror.copy(healthy.id)['reply'], 'Fictional healthy answer.')
+        previous_report = self.mirror.bad_records
+        with patch.object(self.bridge, 'changes', side_effect=error):
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                self.mirror.refresh(self.bridge, NOW)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.mirror.bad_records, previous_report)
+
+    def test_direct_poison_descriptor_is_content_free_and_defensive(self):
+        identity = self.admitted()
+        bad = dict(request_id=identity.id, hash=identity.digest, rev=1,
+                   kind='invalid', row=None, reason='invalid_record')
+        before = self.mirror.raw(identity.id)
+        with self.writer(), self.assertRaises(InvalidMirrorRecord) as caught:
+            self.mirror.apply_record(bad, NOW)
+        descriptor = dict(request_id=identity.id, hash=identity.digest, rev=1, reason='invalid_record')
+        self.assertEqual(caught.exception.descriptor, descriptor)
+        returned = caught.exception.descriptor
+        returned['reason'] = 'Changed only in the returned object.'
+        self.assertEqual(caught.exception.descriptor, descriptor)
+        self.assertEqual(self.mirror.raw(identity.id), before)
 
     def test_row_validator_rejects_structural_and_text_contract_damage(self):
         identity = self.identity()

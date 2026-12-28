@@ -337,6 +337,47 @@ class OwnerProtocolTests(unittest.TestCase):
             with self.subTest(damaged=damaged), self.assertRaises(protocol.AdmissionUnavailable):
                 self.bridge.admit(self.identity(5102), now=1001)
 
+    def test_retention_prunes_before_duplicate_pending_and_history_capacity(self):
+        now = 1000.0 + 86400 + 1
+        for group, (count, state, same_words) in enumerate(((8, 'unknown', False),
+                                                         (256, 'answered', False),
+                                                         (1, 'unknown', True)), 1):
+            fresh = self.identity(60000 + group, created=now)
+            for number in range(count):
+                self.seed(prepared(10000 * group + number, created=1000.0, state=state,
+                                   question=fresh.row['question'] if same_words else 'Fictional older ' + str(number)))
+            with self.subTest(group=group):
+                self.assertEqual(self.bridge.admit(fresh, now=now)['outcome'], 'accepted')
+                self.assertEqual(self.conn.execute('SELECT id FROM requests').fetchall(), [(fresh.id,)])
+            self.bridge.prune(fresh.id, fresh.digest)
+
+        old = self.identity(61000)
+        self.bridge.admit(old, now=1001)
+        self.bridge.save(old.id, old.digest, dict(old.row, state='unknown', launched=True))
+        fresh = self.identity(61001, created=now)
+        self.assertEqual(self.bridge.admit(fresh, now=now)['outcome'], 'accepted')
+        self.assertEqual(self.bridge.lookup(old.id, old.digest)['outcome'], 'admitted_but_pruned')
+        self.assertEqual(self.bridge.record(old.id, old.digest),
+                         dict(request_id=old.id, hash=old.digest, rev=3, kind='delete', row=None))
+        self.assertIsNone(self.conn.execute('SELECT 1 FROM owner_record_identity WHERE id=?', (old.id,)).fetchone())
+        self.assertEqual(self.conn.execute('SELECT hash,outcome,rev FROM owner_admissions WHERE id=?',
+                                          (old.id,)).fetchone(), (old.digest, 'accepted', 3))
+
+    def test_retention_keeps_the_exact_boundary_and_future_creation(self):
+        now = 1000.0 + 86400
+        for number in range(8):
+            self.seed(prepared(62000 + number, created=1000.0, state='unknown'))
+        boundary = self.identity(62010, created=now)
+        self.assertEqual(self.bridge.admit(boundary, now=now)['refusal']['status'], 429)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 8)
+        later = self.identity(62011, created=now + 1)
+        self.assertEqual(self.bridge.admit(later, now=now + 1)['outcome'], 'accepted')
+        self.assertEqual(self.conn.execute('SELECT id FROM requests').fetchall(), [(later.id,)])
+        self.bridge.prune(later.id, later.digest)
+        for number in range(8):
+            self.seed(prepared(63000 + number, created=now + 10, state='unknown'))
+        self.assertEqual(self.bridge.admit(self.identity(63010, created=now), now=now)['refusal']['status'], 429)
+
     def test_admitting_duplicate_blocks_but_neither_it_nor_unaccepted_rows_dispatch(self):
         identity = self.identity()
         self.seed(prepared(2, state='admitting', question=identity.row['question']))
@@ -378,8 +419,80 @@ class OwnerProtocolTests(unittest.TestCase):
         self.conn.execute("UPDATE owner_admissions SET outcome='accepted' WHERE id=?", (identity.id,))
         self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (identity.id,))
         self.conn.commit()
-        with self.assertRaises(protocol.AdmissionUnavailable):
+        self.assertEqual(self.bridge.record(identity.id, identity.digest),
+                         dict(request_id=identity.id, hash=identity.digest, rev=2,
+                              kind='invalid', row=None, reason='invalid_record'))
+
+    def test_bridge_and_mirror_row_contract_rejects_bad_initial_and_saved_rows(self):
+        identity = self.identity()
+        for changes in (dict(state='invalid'), dict(delivery_warning=None), dict(question=None),
+                        dict(extra=float('nan')), dict(extra=object()), dict(extra='x' * 1_000_000),
+                        dict(created=True), dict(created=float('inf'))):
+            damaged = dict(identity.row, **changes)
+            with self.subTest(validation=changes), self.assertRaises(protocol.RecordError):
+                protocol.validate_row(damaged, identity.id)
+        for changes in (dict(delivery_warning=None), dict(extra='x' * 1_000_000)):
+            with self.subTest(initial=changes), self.assertRaises(protocol.RecordError):
+                self.bridge.admit(self.identity(**changes), now=1001)
+        self.assertIsNone(self.bridge.lookup(identity.id, identity.digest))
+        self.bridge.admit(identity, now=1001)
+        before = self.bridge.record(identity.id, identity.digest)
+        for changes in (dict(state='invalid'), dict(delivery_warning=None), dict(extra='x' * 1_000_000)):
+            with self.subTest(saved=changes), self.assertRaises(protocol.RecordError):
+                self.bridge.save(identity.id, identity.digest, dict(identity.row, **changes))
+            self.assertEqual(self.bridge.record(identity.id, identity.digest), before)
+        value = identity.row
+        checked = protocol.validate_row(value, identity.id)
+        checked['question'] = 'Changed defensive copy'
+        self.assertEqual(value['question'], 'Fictional question 1')
+
+    def test_damaged_stored_rows_are_isolated_without_losing_healthy_changes(self):
+        bad, healthy = self.identity(), self.identity(2)
+        self.bridge.admit(bad, now=1001)
+        self.bridge.admit(healthy, now=1001)
+        self.bridge.save(healthy.id, healthy.digest, dict(healthy.row, state='answered', reply='Fictional answer'))
+        expected = dict(request_id=bad.id, hash=bad.digest, rev=1, kind='invalid', row=None, reason='invalid_record')
+        deep = json.dumps(bad.row)[:-1] + ', "extra": ' + '[' * 600 + '0' + ']' * 600 + '}'
+        for raw in ('{', 'null', json.dumps(dict(bad.row, delivery_warning=None)),
+                    json.dumps(dict(bad.row, state='invalid')), deep):
+            self.conn.execute('UPDATE requests SET data=? WHERE id=?', (raw, bad.id))
+            self.conn.commit()
+            with self.subTest(raw=raw):
+                self.assertEqual(self.bridge.record(bad.id, bad.digest), expected)
+                records = self.bridge.records([(bad.id, bad.digest), (healthy.id, healthy.digest)])
+                self.assertEqual(records[0], expected)
+                self.assertEqual(records[1]['row']['state'], 'answered')
+                page = self.bridge.changes(0)
+                self.assertEqual(page['cursor'], 3)
+                self.assertEqual(page['changes'][0], dict(expected, seq=1))
+                self.assertEqual(page['changes'][1]['row']['state'], 'answered')
+        self.conn.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(bad.row), bad.id))
+        self.conn.execute('UPDATE owner_record_identity SET identity=? WHERE id=?', ('{', bad.id))
+        self.conn.commit()
+        self.assertEqual(self.bridge.record(bad.id, bad.digest), expected)
+        self.conn.execute('UPDATE owner_record_identity SET identity=? WHERE id=?', (json.dumps(bad.dump()), bad.id))
+        self.conn.execute("UPDATE requests SET data=CAST(X'80' AS TEXT) WHERE id=?", (bad.id,))
+        self.conn.commit()
+        self.assertEqual(self.bridge.changes(0)['changes'][0], dict(expected, seq=1))
+        self.conn.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(bad.row), bad.id))
+        self.conn.execute("UPDATE owner_record_identity SET identity=CAST(X'80' AS TEXT) WHERE id=?", (bad.id,))
+        self.conn.commit()
+        self.assertEqual(self.bridge.changes(0)['changes'][0], dict(expected, seq=1))
+
+    def test_untrustworthy_ledger_headers_and_sql_errors_are_not_record_isolation(self):
+        identity = self.identity()
+        self.bridge.admit(identity, now=1001)
+        for field, value in (('hash', 'wrong'), ('at', 'not a time'), ('rev', 0), ('rev', 1.5)):
+            self.conn.execute('UPDATE owner_admissions SET ' + field + '=? WHERE id=?', (value, identity.id))
+            self.conn.commit()
+            with self.subTest(field=field, value=value), self.assertRaises(protocol.AdmissionUnavailable):
+                self.bridge.record(identity.id, identity.digest)
+            self.conn.execute('UPDATE owner_admissions SET hash=?,at=1001,rev=1 WHERE id=?', (identity.digest, identity.id))
+            self.conn.commit()
+        self.conn.stop_at = 'SELECT CAST(identity AS BLOB) FROM owner_record_identity'
+        with self.assertRaises(sqlite3.OperationalError):
             self.bridge.record(identity.id, identity.digest)
+        self.conn.stop_at = None
 
     def test_pruning_removes_payload_and_identity_text_but_never_readmits(self):
         identity = self.identity()
@@ -441,6 +554,18 @@ class OwnerProtocolTests(unittest.TestCase):
         with self.assertRaises(protocol.AdmissionUnavailable):
             self.bridge.changes(head)
 
+    def test_change_gap_boundary_reports_the_single_missing_event(self):
+        first, second = self.identity(), self.identity(2)
+        self.bridge.admit(first, now=1001)
+        self.bridge.save(first.id, first.digest, dict(first.row, state='answered'))
+        self.bridge.admit(second, now=1001)
+        self.bridge.trim_changes(2)
+        self.assertEqual(self.bridge.changes(1), dict(changes=[], cursor=3, gap=True))
+        following = self.bridge.changes(2)
+        self.assertFalse(following['gap'])
+        self.assertEqual(following['cursor'], 3)
+        self.assertEqual(following['changes'][0]['request_id'], second.id)
+
     def test_record_reads_binding_and_payload_in_one_sqlite_snapshot(self):
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / 'fictional-owner.sqlite3')
@@ -457,7 +582,7 @@ class OwnerProtocolTests(unittest.TestCase):
                 interleaved = []
 
                 def after_binding(sql, parameters):
-                    if sql == 'SELECT data FROM requests WHERE id=?' and not interleaved:
+                    if sql == 'SELECT CAST(data AS BLOB) FROM requests WHERE id=?' and not interleaved:
                         interleaved.append(True)
                         second.save(identity.id, identity.digest, changed)
 

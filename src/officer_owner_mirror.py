@@ -6,7 +6,7 @@ import math
 import re
 
 import _duplum_path
-from duplum.owner_protocol import IDENTITY_FIELDS
+from duplum.owner_protocol import IDENTITY_FIELDS, RecordError, validate_row
 
 MAX_RETAINED, MAX_PAGE, RETENTION = 256, 64, 86400
 _MAX_INT = 9223372036854775807
@@ -23,6 +23,18 @@ _DDL = {
 
 class MirrorError(ValueError):
     """A mirror record, binding or transaction boundary could not be verified."""
+
+
+class InvalidMirrorRecord(MirrorError):
+    """One bound delivery record is unusable; its contents are never reported."""
+    def __init__(self, record):
+        super().__init__('An owner delivery record could not be applied.')
+        self._descriptor = {key: record[key] for key in ('request_id', 'hash', 'rev')}
+        self._descriptor['reason'] = 'invalid_record'
+
+    @property
+    def descriptor(self):
+        return copy.deepcopy(self._descriptor)
 
 
 def _integer(value, minimum=0):
@@ -53,17 +65,10 @@ def _json(value):
 
 
 def _row(value, ident):
-    if (type(value) is not dict or any(type(key) is not str for key in value)
-            or value.get('request_id') != ident or type(value.get('state')) is not str or value['state'] not in _STATES
-            or not _time(value.get('created'))):
-        raise MirrorError('Invalid owner mirror record.')
-    for field in ('question', 'agent', 'author', 'envelope'):
-        if type(value.get(field)) is not str:
-            raise MirrorError('Invalid owner mirror record.')
-    if 'delivery_warning' in value and type(value['delivery_warning']) is not str:
-        raise MirrorError('Invalid owner mirror warning.')
-    _json(value)
-    return copy.deepcopy(value)
+    try:
+        return validate_row(value, ident)
+    except RecordError:
+        raise MirrorError('Invalid owner mirror record.') from None
 
 
 def _same_identity(old, new):
@@ -95,6 +100,13 @@ class HostMirror:
         if writer is not None and not callable(writer):
             raise MirrorError('Invalid owner mirror writer.')
         self.conn, self.lock, self.writer = conn, lock, writer
+        self._bad_records = []
+
+    @property
+    def bad_records(self):
+        """Content-free diagnostics from the last successful apply or refresh."""
+        with self.lock:
+            return copy.deepcopy(self._bad_records)
 
     @contextmanager
     def _writer(self):
@@ -230,17 +242,16 @@ class HostMirror:
     @staticmethod
     def _record(record):
         fields = {'request_id', 'hash', 'rev', 'kind', 'row'}
+        if type(record) is dict and record.get('kind') == 'invalid':
+            fields |= {'reason'}
         if (type(record) is not dict or set(record) not in (fields, fields | {'seq'})
-                or not _integer(record.get('rev'), 1) or record.get('kind') not in ('update', 'delete')):
+                or not _integer(record.get('rev'), 1) or record.get('kind') not in ('update', 'delete', 'invalid')):
             raise MirrorError('Invalid bridge mirror change.')
         _key(record['request_id'], record['hash'])
         if 'seq' in record and not _integer(record['seq'], 1):
             raise MirrorError('Invalid bridge mirror sequence.')
-        if record['kind'] == 'delete':
-            if record['row'] is not None:
-                raise MirrorError('A bridge tombstone must contain no delivery text.')
-        else:
-            _row(record['row'], record['request_id'])
+        if record['kind'] == 'invalid' and (record['row'] is not None or record['reason'] != 'invalid_record'):
+            raise MirrorError('Invalid bridge mirror diagnostic.')
         return record
 
     def apply_record(self, incoming, now, proof=None):
@@ -252,10 +263,20 @@ class HostMirror:
                 raise MirrorError('Applying a record requires the caller\'s host transaction.')
             record = self._record(incoming)
             saved = self._raw(record['request_id'])
+            if saved is not None and saved['hash'] != record['hash']:
+                raise MirrorError('The bridge change belongs to another admission.')
+            if record['kind'] == 'invalid':
+                raise InvalidMirrorRecord(record)
+            if record['kind'] == 'delete':
+                if record['row'] is not None:
+                    raise InvalidMirrorRecord(record)
+            else:
+                try:
+                    record = dict(record, row=_row(record['row'], record['request_id']))
+                except MirrorError:
+                    raise InvalidMirrorRecord(record) from None
             if saved is None:
                 return False  # No remote update may recreate a removed local copy.
-            if saved['hash'] != record['hash']:
-                raise MirrorError('The bridge change belongs to another admission.')
             if saved['expiry'] <= now:
                 self.remove(saved['id'], saved['hash'], proof)
                 return False
@@ -264,7 +285,7 @@ class HostMirror:
                 return False
             if record['kind'] == 'update':
                 if not _same_identity(saved['data'], record['row']):
-                    raise MirrorError('The bridge changed the admitted message identity.')
+                    raise InvalidMirrorRecord(record)
                 data = _json(record['row'])
             else:
                 # Bridge retention does not shorten the owner's local retention.
@@ -275,8 +296,13 @@ class HostMirror:
 
     def _apply_records(self, records, now, proof=None):
         self._prune(now, proof)
+        bad = []
         for incoming in records:
-            self.apply_record(incoming, now, proof)
+            try:
+                self.apply_record(incoming, now, proof)
+            except InvalidMirrorRecord as error:
+                bad.append(error.descriptor)
+        return bad
 
     def mark_unknown(self, ident, digest, reason, proof=None):
         if type(reason) is not str or not reason.strip() or len(reason) > 500:
@@ -312,11 +338,13 @@ class HostMirror:
         batch = self._batch(batch)
         if batch['gap']:
             raise MirrorError('A cursor gap requires a full retained reread.')
-        with self._writer() as proof:
-            if batch['cursor'] < self._cursor():
-                raise MirrorError('A stale mirror cursor was refused.')
-            self._apply_records(batch['changes'], now, proof)
-            self._execute('UPDATE owner_mirror_cursor SET cursor=? WHERE singleton=1', (batch['cursor'],), proof)
+        with self.lock:
+            with self._writer() as proof:
+                if batch['cursor'] < self._cursor():
+                    raise MirrorError('A stale mirror cursor was refused.')
+                bad = self._apply_records(batch['changes'], now, proof)
+                self._execute('UPDATE owner_mirror_cursor SET cursor=? WHERE singleton=1', (batch['cursor'],), proof)
+            self._bad_records = bad
         return batch['cursor']
 
     def refresh(self, bridge, now, page_size=MAX_PAGE):
@@ -355,8 +383,9 @@ class HostMirror:
             with self._writer() as proof:
                 if self._cursor() != cursor:
                     raise MirrorError('The owner mirror changed during its reread.')
-                self._apply_records(records, now, proof)
+                bad = self._apply_records(records, now, proof)
                 self._execute('UPDATE owner_mirror_cursor SET cursor=? WHERE singleton=1', (frontier,), proof)
+            self._bad_records = bad
             return frontier
 
     def add_warning(self, ident, digest, text):
