@@ -20,14 +20,22 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITE = 'tests/test_duplum_downgrade_contract.py'
 
 HELPER = [
-    ('archive-every-binding', 'historical-not-read', "        if _has_historical(conn) else []))", "        if False else []))"),
-    ('cover-every-id', 'admitted-ids-only', "    for ident in ids:\n        body[_try_expiry",
-     "    for ident in [i for i in ids if any(r[0] == i for r in data['admissions'])]:\n        body[_try_expiry"),
+    ('archive-every-binding', 'historical-not-read', "        if _has_historical(conn) else [],", "        if False else [],"),
+    ('cover-every-id', 'admitted-ids-only', "            for ident in ids:\n                if routes[ident] == 'insert':",
+     "            for ident in [i for i in ids if any(r[0] == i for r in data['admissions'])]:\n                if routes[ident] == 'insert':"),
+    ('release-held-not-owned', 'held-counted-as-own', "body['release_held_expiry_ids' if ident in held else 'inserted_expiry_ids']",
+     "body['inserted_expiry_ids']"),
+    ('identities-kept', 'identities-not-archived',
+     "        identities=[list(row) for row in conn.execute(\n            'SELECT id,identity FROM main.owner_record_identity ORDER BY id')]))",
+     "        identities=[]))"),
+    ('fold-back-is-one-transaction', 'entries-committed-before-the-archive', "            anchor = digest(body)\n",
+     "            anchor = digest(body)\n            conn.commit()\n            conn.execute('BEGIN IMMEDIATE')\n"),
+    ('fold-back-is-one-transaction', 'probe-keeps-its-entry', "        return 'preexisting' if existed else 'insert'",
+     "        conn.commit()\n        return 'preexisting' if existed else 'insert'"),
     ('native-only-when-protected', 'predicate-ignored', "    if not callable(predicate) or predicate(conn, ident) is not True:",
      "    if not callable(predicate):"),
-    ('native-only-on-the-guard-message', 'any-integrity-error', "        if str(error) != GUARD_MESSAGE:", "        if False:"),
-    ('owned-entries-only', 'earlier-counted-as-own', "        return 'preexisting_expiry_ids' if existed else 'inserted_expiry_ids'",
-     "        return 'inserted_expiry_ids'"),
+    ('native-only-on-the-guard-message', 'any-integrity-error', "            if str(error) != GUARD_MESSAGE:", "            if False:"),
+    ('owned-entries-only', 'earlier-counted-as-own', "        return 'preexisting' if existed else 'insert'", "        return 'insert'"),
     ('recheck-expiry', 'expiry-not-rechecked', "        if not _expiry(conn, ident):\n            raise ArchiveError('An archived expiry guard is missing.')", "        pass"),
     ('recheck-native', 'native-not-rechecked',
      "            raise ArchiveError('A native exception changed its selected coverage route.')\n        _protected(conn, ident, predicate)",
@@ -39,6 +47,7 @@ HELPER = [
      "    if body['snapshot_digest'] != digest(data):"),
     ('snapshot-digest', 'digest-ignored', "    if body['ids'] != ids or body['snapshot_digest'] != digest(data):", "    if body['ids'] != ids:"),
     ('row-shape', 'admission-shape-ignored', "            raise ArchiveError('Invalid archived admission.')", "            pass"),
+    ('row-shape', 'identity-shape-ignored', "        raise ArchiveError('Invalid archived identity companion.')", "        pass"),
     ('refused-has-its-profile', 'refused-without-profile-allowed', "        if (outcome == 'refused') != ((ident, bound_hash) in profiles):",
      "        if outcome == 'accepted' and (ident, bound_hash) in profiles:"),
     ('accepted-has-no-profile', 'accepted-with-profile-allowed', "        if (outcome == 'refused') != ((ident, bound_hash) in profiles):",
@@ -49,10 +58,10 @@ HELPER = [
      "\n            and record['record_hash'] == hashlib.sha256(\n                (HISTORICAL_HASH_PREFIX + record['stored_text']).encode('utf-8')).hexdigest())",
      ")"),
     ('no-live-ledger-while-back', 'rows-left-in-place',
-     "        conn.execute('DELETE FROM main.owner_record_identity')\n        conn.execute('DELETE FROM main.owner_refusals')\n"
-     "        conn.execute('DELETE FROM main.owner_admissions')\n", ""),
+     "            conn.execute('DELETE FROM main.owner_record_identity')\n            conn.execute('DELETE FROM main.owner_refusals')\n"
+     "            conn.execute('DELETE FROM main.owner_admissions')\n", ""),
     ('no-live-ledger-while-back', 'check-ignores-live-rows',
-     "        if _read_bindings(conn) != {'admissions': [], 'refusals': [], 'historical': []}:\n"
+     "        if _read_bindings(conn) != EMPTY:\n"
      "            raise ArchiveError('While back, bindings live only in the sealed archive.')\n", ""),
     ('restore-exactly', 'result-not-compared',
      "        if _json(_read_bindings(conn)) != _json(data):\n            raise ArchiveError('Forward restoration did not preserve every binding.')", "        pass"),
@@ -75,10 +84,14 @@ HELPER = [
      "    if _json(snapshot(conn)) != _json(data):"),
 ]
 HELPER_EXTRA = {'archive-replaced': [
-    ("        if _json(_read_bindings(conn)) != _json(data) or _archive_exists(conn):", "        if _json(_read_bindings(conn)) != _json(data):"),
-    ("        conn.execute(ARCHIVE_SQL)\n        conn.execute('INSERT INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))",
-     "        conn.execute(ARCHIVE_SQL.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))\n"
-     "        conn.execute('INSERT OR REPLACE INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))")]}
+    ("            if _json(_read_bindings(conn)) != _json(data) or _archive_exists(conn):", "            if _json(_read_bindings(conn)) != _json(data):"),
+    ("            conn.execute(ARCHIVE_SQL)\n            conn.execute('INSERT INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))",
+     "            conn.execute(ARCHIVE_SQL.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))\n"
+     "            conn.execute('INSERT OR REPLACE INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))")],
+    # An earlier entry recorded as the fold-back's own: the probe says insert, and the write tolerates it.
+    'earlier-counted-as-own': [
+    ("'INSERT INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount != 1:",
+     "'INSERT OR IGNORE INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount not in (0, 1):")]}
 
 # New product writers, each in a form a text scan of SQL literals could miss.
 WRITERS = {

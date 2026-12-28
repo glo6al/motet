@@ -8,7 +8,7 @@ import uuid
 
 
 RELEASED_COMMIT = '86e51dd266cd477db656cff76f1ff9d74f27d730'
-VERSION = 1
+VERSION = 2
 TABLE = 'duplum_downgrade_archive'
 ARCHIVE_SQL = ('CREATE TABLE duplum_downgrade_archive (singleton INTEGER PRIMARY KEY CHECK(singleton=1), '
                'body TEXT NOT NULL, seal TEXT NOT NULL)')
@@ -25,8 +25,8 @@ HISTORICAL_PROFILE = 'historical-owner-row-v1'
 HISTORICAL_HASH_PREFIX = 'duplum-historical-owner-row-v1\0'
 HISTORICAL_FIELDS = frozenset(('profile', 'request_id', 'authority', 'stored_text', 'record_hash'))
 BINDING_TABLES = ('owner_admissions', 'owner_refusals', HISTORICAL_TABLE)
-_FIELDS = frozenset(('version', 'released_commit', 'cohort', 'data', 'snapshot_digest', 'ids',
-                     'inserted_expiry_ids', 'preexisting_expiry_ids', 'native_exempt_ids'))
+ROUTES = ('inserted_expiry_ids', 'preexisting_expiry_ids', 'release_held_expiry_ids', 'native_exempt_ids')
+_FIELDS = frozenset(('version', 'released_commit', 'cohort', 'data', 'snapshot_digest', 'ids') + ROUTES)
 
 
 class ArchiveError(ValueError):
@@ -88,12 +88,26 @@ def _historical(row):
                 (HISTORICAL_HASH_PREFIX + record['stored_text']).encode('utf-8')).hexdigest())
 
 
+def _identity(row):
+    """An admission-time identity companion, kept as its exact stored text."""
+    if type(row) is not list or len(row) != 2 or not _uuid(row[0]) or type(row[1]) is not str:
+        return False
+    try:
+        return type(json.loads(row[1], object_pairs_hook=_unique)) is dict
+    except (ValueError, TypeError, UnicodeError, RecursionError, ArchiveError):
+        return False
+
+
 def _data(value):
-    if type(value) is not dict or set(value) != {'admissions', 'refusals', 'historical'}:
+    if type(value) is not dict or set(value) != {'admissions', 'refusals', 'historical', 'identities'}:
         raise ArchiveError('Invalid archive binding tables.')
     admissions, refusals, historical = value['admissions'], value['refusals'], value['historical']
-    if type(admissions) is not list or type(refusals) is not list or type(historical) is not list:
+    identities = value['identities']
+    if any(type(rows) is not list for rows in (admissions, refusals, historical, identities)):
         raise ArchiveError('Invalid archive binding rows.')
+    if (any(not _identity(row) for row in identities) or len({row[0] for row in identities}) != len(identities)
+            or identities != sorted(identities, key=lambda row: row[0])):
+        raise ArchiveError('Invalid archived identity companion.')
     past = set()
     for row in historical:
         if not _historical(row) or row[0] in past:
@@ -154,11 +168,16 @@ def _read_bindings(conn):
             'SELECT id,hash,kind,status,message,at FROM main.owner_refusals ORDER BY id,hash')],
         historical=[list(row) for row in conn.execute(
             'SELECT id,record FROM main.owner_historical_bindings ORDER BY id')]
-        if _has_historical(conn) else []))
+        if _has_historical(conn) else [],
+        identities=[list(row) for row in conn.execute(
+            'SELECT id,identity FROM main.owner_record_identity ORDER BY id')]))
+
+
+EMPTY = dict(admissions=[], refusals=[], historical=[], identities=[])
 
 
 def bound_ids(data):
-    """Every ID in any of the three binding tables: the per-ID coverage domain."""
+    """Every ID in the three binding tables (and their identity companions): the coverage domain."""
     return sorted({row[0] for rows in _data(data).values() for row in rows})
 
 
@@ -177,31 +196,48 @@ def _protected(conn, ident, predicate):
         raise ArchiveError('The released native guard did not prove this exception.')
 
 
-def _try_expiry(conn, ident, predicate):
-    # The released trigger uses RAISE(ROLLBACK); a savepoint cannot contain it.
+def _probe(conn, ident, predicate):
+    """Ask the released guard about one ID and write nothing: the attempt is always undone.
+
+    Each probe is its own transaction because the released guard refuses with
+    RAISE(ROLLBACK), which ends any transaction around it.
+    """
     if conn.in_transaction:
-        raise ArchiveError('An expiry attempt requires its own transaction.')
+        raise ArchiveError('A probe requires its own transaction.')
     conn.execute('BEGIN IMMEDIATE')
     try:
         existed = _expiry(conn, ident)
-        changed = conn.execute('INSERT OR IGNORE INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount
-        if changed not in (0, 1) or bool(changed) == existed or not _expiry(conn, ident):
+        try:
+            changed = conn.execute('INSERT OR IGNORE INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount
+        except sqlite3.IntegrityError as error:
+            if str(error) != GUARD_MESSAGE:
+                raise ArchiveError('An unrelated SQL refusal cannot establish a native exception.') from error
+            if conn.in_transaction:
+                conn.rollback()
+            with _transaction(conn):
+                _protected(conn, ident, predicate)
+                if _expiry(conn, ident) != existed:
+                    raise ArchiveError('The expiry coverage changed during its refusal.')
+            return 'preexisting' if existed else 'native'
+        if changed not in (0, 1) or bool(changed) == existed:
             raise ArchiveError('The expiry insertion did not establish its ownership.')
-        conn.commit()
-        return 'preexisting_expiry_ids' if existed else 'inserted_expiry_ids'
-    except sqlite3.IntegrityError as error:
-        conn.rollback()
-        if str(error) != GUARD_MESSAGE:
-            raise ArchiveError('An unrelated SQL refusal cannot establish a native exception.') from error
-        with _transaction(conn):
-            _protected(conn, ident, predicate)
-            present = _expiry(conn, ident)
-            if present != existed:
-                raise ArchiveError('The expiry coverage changed during its refusal.')
-        return 'preexisting_expiry_ids' if existed else 'native_exempt_ids'
-    except BaseException:
-        conn.rollback()
-        raise
+        return 'preexisting' if existed else 'insert'
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+
+
+def release_held(conn):
+    """IDs from which the released version may write an expired entry itself.
+
+    Its only writer of expired_controls is its control retention, which expires
+    rows of `controls` (86e51dd, officer_messaging.MessagingStore.submit_control).
+    An entry for such an ID may be the release's own after a while, so the
+    fold-back never owns it and going forward never removes it.
+    """
+    if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='controls'").fetchone():
+        return frozenset()
+    return frozenset(row[0] for row in conn.execute('SELECT id FROM main.controls'))
 
 
 def _archive_exists(conn):
@@ -209,32 +245,52 @@ def _archive_exists(conn):
 
 
 def prepare(conn, data, cohort, released_guard_predicate):
-    """Prepare only a disposable shared-layout fixture, then clear its binding rows."""
+    """Fold back a disposable shared-layout fixture: all of it in one transaction, or nothing.
+
+    The guard is first asked about each ID with nothing kept. Then every entry,
+    every ownership mark, the archive and the clearing of the ledger are written
+    in one transaction; a stop anywhere leaves the file as it was.
+    """
     data = _data(data)
     if not _text(cohort):
         raise ArchiveError('A return cohort is required.')
     if _json(snapshot(conn)) != _json(data) or _archive_exists(conn):
         raise ArchiveError('The fixture bindings changed or an archive already exists.')
     ids = bound_ids(data)
+    routes = {ident: _probe(conn, ident, released_guard_predicate) for ident in ids}
     body = dict(version=VERSION, released_commit=RELEASED_COMMIT, cohort=cohort, data=data,
-                snapshot_digest=digest(data), ids=ids, inserted_expiry_ids=[],
-                preexisting_expiry_ids=[], native_exempt_ids=[])
-    for ident in ids:
-        body[_try_expiry(conn, ident, released_guard_predicate)].append(ident)
-    anchor = digest(body)
-    with _transaction(conn, write=True):
-        if _json(_read_bindings(conn)) != _json(data) or _archive_exists(conn):
-            raise ArchiveError('The fixture changed before the archive could be sealed.')
-        conn.execute(ARCHIVE_SQL)
-        conn.execute('INSERT INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))
-        # While back, the bindings live only in the sealed archive. The release
-        # never maintains these tables, so no unmaintained ledger or full-text
-        # identity companion is left beside it.
-        conn.execute('DELETE FROM main.owner_record_identity')
-        conn.execute('DELETE FROM main.owner_refusals')
-        conn.execute('DELETE FROM main.owner_admissions')
-        if _has_historical(conn):
-            conn.execute('DELETE FROM main.owner_historical_bindings')
+                snapshot_digest=digest(data), ids=ids, **{field: [] for field in ROUTES})
+    try:
+        with _transaction(conn, write=True):
+            if _json(_read_bindings(conn)) != _json(data) or _archive_exists(conn):
+                raise ArchiveError('The fixture changed before the archive could be sealed.')
+            held = release_held(conn)
+            for ident in ids:
+                if routes[ident] == 'insert':
+                    if conn.execute('INSERT INTO main.expired_controls(id) VALUES (?)', (ident,)).rowcount != 1:
+                        raise ArchiveError('The expiry insertion did not establish its ownership.')
+                    body['release_held_expiry_ids' if ident in held else 'inserted_expiry_ids'].append(ident)
+                elif routes[ident] == 'preexisting':
+                    if not _expiry(conn, ident):
+                        raise ArchiveError('An earlier expiry entry has gone.')
+                    body['preexisting_expiry_ids'].append(ident)
+                else:
+                    if _expiry(conn, ident):
+                        raise ArchiveError('A native exception changed its coverage route.')
+                    _protected(conn, ident, released_guard_predicate)
+                    body['native_exempt_ids'].append(ident)
+            anchor = digest(body)
+            conn.execute(ARCHIVE_SQL)
+            conn.execute('INSERT INTO main.duplum_downgrade_archive VALUES (1,?,?)', (_json(body), anchor))
+            # While back, the bindings live only in the sealed archive. The release
+            # never maintains these tables.
+            conn.execute('DELETE FROM main.owner_record_identity')
+            conn.execute('DELETE FROM main.owner_refusals')
+            conn.execute('DELETE FROM main.owner_admissions')
+            if _has_historical(conn):
+                conn.execute('DELETE FROM main.owner_historical_bindings')
+    except sqlite3.IntegrityError:
+        raise ArchiveError('The released guard refused an entry during the fold-back; nothing was written.') from None
     return dict(json.loads(_json(body)), anchor=anchor)
 
 
@@ -269,14 +325,14 @@ def _read_archive(conn, expected_anchor, cohort, predicate):
     if body['ids'] != ids or body['snapshot_digest'] != digest(data):
         raise ArchiveError('The fixture archive lost a binding.')
     coverage = []
-    for field in ('inserted_expiry_ids', 'preexisting_expiry_ids', 'native_exempt_ids'):
+    for field in ROUTES:
         selected = body[field]
         if type(selected) is not list or any(not _uuid(ident) for ident in selected) or selected != sorted(set(selected)):
             raise ArchiveError('Invalid expiry coverage ownership.')
         coverage.extend(selected)
     if sorted(coverage) != ids:
         raise ArchiveError('Every bound ID requires exactly one recorded coverage route.')
-    for ident in body['inserted_expiry_ids'] + body['preexisting_expiry_ids']:
+    for ident in body['inserted_expiry_ids'] + body['preexisting_expiry_ids'] + body['release_held_expiry_ids']:
         if not _expiry(conn, ident):
             raise ArchiveError('An archived expiry guard is missing.')
     for ident in body['native_exempt_ids']:
@@ -290,7 +346,7 @@ def check(conn, expected_anchor, cohort, *, released_guard_predicate=None):
     """Read-only verification of a folded-back file; nothing is repaired."""
     with _transaction(conn):
         manifest = _read_archive(conn, expected_anchor, cohort, released_guard_predicate)
-        if _read_bindings(conn) != {'admissions': [], 'refusals': [], 'historical': []}:
+        if _read_bindings(conn) != EMPTY:
             raise ArchiveError('While back, bindings live only in the sealed archive.')
         return manifest
 
@@ -307,6 +363,7 @@ def restore(conn, expected_anchor, cohort, *, released_guard_predicate=None):
                 raise ArchiveError('The historical binding table is missing.')
             # Restored as the same past-only text into its own table, never as an admission.
             conn.executemany('INSERT INTO main.owner_historical_bindings(id,record) VALUES (?,?)', data['historical'])
+        conn.executemany('INSERT INTO main.owner_record_identity(id,identity) VALUES (?,?)', data['identities'])
         # Exactly the archived rows and nothing else: a row written meanwhile refuses the move.
         if _json(_read_bindings(conn)) != _json(data):
             raise ArchiveError('Forward restoration did not preserve every binding.')

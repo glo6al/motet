@@ -667,6 +667,52 @@ def forward_with_fault(env, config):
         return dict(result=result)
 
 
+def expire_controls(env, config):
+    """The release's own control retention while back: a later control, past retention."""
+    if sys.platform != 'darwin':
+        return dict(status='unsupported')
+    config['now'] += env.m.RETENTION + 1
+    with opened(env, config) as store:
+        agent = config['agent']
+        agents = {agent: dict(runtime='Codex', name='Fictional control target')}
+        later = outcome(lambda: store.submit_control('steer', agent, 'A later fictional control.',
+                                                     str(uuid.uuid4()), agents))
+        with store.lock:
+            return dict(status='ran', later=later, now=config['now'],
+                        expired=[row[0] for row in store.db.execute('SELECT id FROM expired_controls ORDER BY id')],
+                        controls=[row[0] for row in store.db.execute('SELECT id FROM controls ORDER BY id')])
+
+
+def open_once(env, config):
+    """Let the release open the file and do its own start-up writes, then close it."""
+    with opened(env, config, bind=False):
+        return {}
+
+
+def stop_at(env, config):
+    """Fold back or go forward, ending the process abruptly before statement number stop_at.
+
+    A run with fewer statements than stop_at finishes and reports its count.
+    """
+    with opened(env, config, bind=False) as store:
+        helper = archive_api(config)
+        count = [0]
+
+        def traced(statement):
+            count[0] += 1
+            if count[0] == config['stop_at']:
+                os._exit(77)  # no rollback, no close: as a crash or a power cut
+        predicate = guard_predicate(env)
+        store.db.set_trace_callback(traced)
+        if config['stage'] == 'prepare':
+            result = helper.prepare(store.db, helper.snapshot(store.db), config['cohort'], predicate)
+        else:
+            result = helper.restore(store.db, config['expected_anchor'], config['cohort'],
+                                    released_guard_predicate=predicate)
+        store.db.set_trace_callback(None)
+        return dict(statements=count[0], manifest=result)
+
+
 def remove_expiry(env, config):
     """Remove one recorded expiry entry, as a later damaged file might."""
     with opened(env, config, bind=False) as store:
@@ -710,7 +756,8 @@ def main():
                     qualify=qualify, control_expiry=control_expiry, blocked_expiry=blocked_expiry,
                     lose_native_protection=lose_native_protection, remove_expiry=remove_expiry,
                     prepare_and_exercise=prepare_and_exercise, retry_same_boot=retry_same_boot,
-                    forward_with_fault=forward_with_fault)
+                    forward_with_fault=forward_with_fault, expire_controls=expire_controls, stop_at=stop_at,
+                    open=open_once)
     if sys.argv[1] not in commands:
         raise ValueError('Unknown released-reader fixture command.')
     result = commands[sys.argv[1]](env, config)

@@ -101,7 +101,7 @@ class ContractHarness(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.release, self.release_manifest, _ = released_tree()
 
-    def child(self, command, config, *, failure=False):
+    def child(self, command, config, *, failure=False, raw=False):
         value = copy.deepcopy(config)
         value['archive_helper'] = str(HELPER)
         env = os.environ.copy()
@@ -114,6 +114,8 @@ class ContractHarness(unittest.TestCase):
         completed = subprocess.run([sys.executable, '-I', '-S', '-B',
             str(ROOT / 'tests' / 'released_downgrade_child.py'), command],
             input=json.dumps(value), text=True, capture_output=True, env=env, timeout=300)
+        if raw:
+            return completed
         if failure:
             self.assertNotEqual(completed.returncode, 0, completed.stdout)
             self.assertIn('ArchiveError', completed.stderr)
@@ -132,6 +134,8 @@ class ContractHarness(unittest.TestCase):
         guarded = self.guarded if guarded is None else guarded
         if (guarded or case in fixtures.NATIVE_CASES) and not fixtures.supported_native():
             self.skipTest('The exact SQLite native guard capability is unavailable.')
+        if fixtures.PLATFORM_CASES.get(case, sys.platform) != sys.platform:
+            self.skipTest('This store can only be written on ' + fixtures.PLATFORM_CASES[case] + '.')
         self.builds = getattr(self, 'builds', 0) + 1  # each build in a folder of its own
         return fixtures.build(self.root / ('%s-%d' % (case, self.builds)), case, guarded=guarded)
 
@@ -146,7 +150,7 @@ class ContractHarness(unittest.TestCase):
         self.assertEqual(manifest['data'], data['expected_data'])
         self.assertEqual(manifest['ids'], data['ids'])
         routes = {}
-        for field in ('inserted_expiry_ids', 'preexisting_expiry_ids', 'native_exempt_ids'):
+        for field in archive.ROUTES:
             for ident in manifest[field]:
                 self.assertNotIn(ident, routes)
                 routes[ident] = field
@@ -225,7 +229,7 @@ class ContractHarness(unittest.TestCase):
         self.assertEqual(manifest['data'], data['expected_data'])
         self.assertEqual(manifest['ids'], data['ids'])
         self.assertTrue(data['ids'])
-        coverage = manifest['inserted_expiry_ids'] + manifest['preexisting_expiry_ids'] + manifest['native_exempt_ids']
+        coverage = [ident for field in archive.ROUTES for ident in manifest[field]]
         self.assertEqual(sorted(coverage), data['ids'])
         self.assertEqual(len(coverage), len(set(coverage)))
         self.assert_repeats(data, manifest, result['exercise'])
@@ -242,13 +246,13 @@ class ContractHarness(unittest.TestCase):
         pruned = {row['request_id'] for row in result['prune']['snapshot']['requests']}
         self.assertTrue(pruned.isdisjoint(set(data['payload_ids']) - protected))
         self.assertEqual(result['prune']['manifest']['data'], data['expected_data'])
-        self.assertTrue(set(manifest['inserted_expiry_ids'] + manifest['preexisting_expiry_ids'])
+        self.assertTrue({ident for field in archive.ROUTES[:3] for ident in manifest[field]}
                         <= set(result['prune']['expiry_ids']))
         # Forward again: every binding back, only the fold-back's own entries gone.
         self.assertEqual(result['forward']['data'], data['expected_data'])
         expiry = {row[0] for row in rows(data['database'], 'SELECT id FROM expired_controls')}
         self.assertTrue(set(manifest['inserted_expiry_ids']).isdisjoint(expiry))
-        self.assertTrue(set(manifest['preexisting_expiry_ids']) <= expiry)
+        self.assertTrue(set(manifest['preexisting_expiry_ids'] + manifest['release_held_expiry_ids']) <= expiry)
         self.assert_not_promoted(data)
         # New sends with new IDs work normally on the release.
         smoke = result['smoke']
@@ -266,6 +270,50 @@ class ContractHarness(unittest.TestCase):
             self.assertIn(smoke['peer']['route'], ('shared', 'legacy'))
             self.assertEqual(smoke['peer']['launches'], 1)
         return data, result
+
+
+def bridge_records(data):
+    """Today's bridge reading every accepted admission's record."""
+    with closing(sqlite3.connect(data['database'])) as db:
+        bridge = owner_protocol.BridgeAdmissions(db, threading.RLock())
+        return {ident: bridge.record(ident, digest) for ident, digest, outcome, _, _ in
+                db.execute('SELECT * FROM owner_admissions').fetchall() if outcome == 'accepted'}
+
+
+def current_repeats(data, ident, agent, question):
+    """Repeat an ID through today's code after going forward: page, retry, direct and control."""
+    import officer_actions
+    import officer_conversation
+    import server
+    from unittest.mock import patch
+    import released_downgrade_child as routes
+    messaging = fixtures.intents.messaging
+    executed = []
+    def execute(*args, **kwargs):
+        executed.append(args)
+        return {'state': 'acknowledged'}
+    agents = {agent: dict(runtime='Codex', name='Fictional control target')}
+    env = SimpleNamespace(server=server, actions=officer_actions, conversation=officer_conversation)
+    store = messaging.MessagingStore(data['state_dir'], data['sessions_dir'])
+    results = []
+    try:
+        store.available, store.codex_available, store.reason = True, True, ''
+        with patch.multiple(server, MESSAGING=store, HISTORY=None, AGENTS=dict(agents)), \
+                patch('time.time', return_value=data['now'] + 10):
+            calls = (('page', lambda: routes.page_call(env, store, agent, question, ident)),
+                     ('retry', lambda: routes.session_call(env, ident, 'retry_unsent', {}, text='try again')),
+                     ('direct', lambda: routes.outcome(lambda: store.submit(agent, question, ident, dict(agents), author='owner'))),
+                     ('control', lambda: routes.outcome(lambda: store.submit_control(
+                         'steer', agent, question, ident, dict(agents), execute=execute))))
+            for route, call in calls:
+                before = every_row(data['database'])
+                result = call()
+                after = every_row(data['database'])
+                results.append((route, result, sorted(name for name in after if after[name] != before.get(name)),
+                                len(executed)))
+    finally:
+        store.close()
+    return results
 
 
 class PlainContractTests(ContractHarness):
@@ -320,6 +368,8 @@ class GeneratorTests(unittest.TestCase):
         try:
             for case in fixtures.CASES:
                 if case in fixtures.NATIVE_CASES and not fixtures.supported_native():
+                    continue
+                if fixtures.PLATFORM_CASES.get(case, sys.platform) != sys.platform:
                     continue
                 cls.built[case] = fixtures.build(Path(cls.temporary.name) / case, case)
         finally:
@@ -534,6 +584,10 @@ class ContractRuleTests(ContractHarness):
 
     def test_rule_wrong_archive_dropped_outcome(self):
         self.corrupt(lambda body: body['data']['admissions'][0].__delitem__(2))
+        def identity(body):
+            body['data']['identities'][0][1] = 5  # not its stored text
+            body['snapshot_digest'] = archive.digest(body['data'])
+        self.corrupt(identity)
 
     def test_rule_wrong_archive_refusal_without_its_outcome(self):
         def change(body):
@@ -614,6 +668,91 @@ class ContractRuleTests(ContractHarness):
                 self.assertEqual(every_row(data['database']), before)
                 # Nothing was lost by the fault: the move then goes through.
                 self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
+
+    def stop_everywhere(self, data, stage):
+        """End the process before each statement in turn; each stop leaves every row as it was."""
+        # The release's own start-up writes happen on opening, before any helper statement.
+        self.child('open', data)
+        before = every_row(data['database'])
+        stop = 1
+        while True:
+            done = self.child('stop_at', dict(data, stage=stage, stop_at=stop), raw=True)
+            if done.returncode == 0:
+                result = json.loads(done.stdout)
+                self.assertEqual(result['statements'], stop - 1)
+                return stop - 1, result['manifest']
+            self.assertEqual(done.returncode, 77, done.stderr[-2000:])
+            with self.subTest(stage=stage, stopped_before_statement=stop):
+                self.assertEqual(every_row(data['database']), before)
+            stop += 1
+
+    def test_rule_fold_back_is_one_transaction(self):
+        data = self.fixture('every_route')
+        statements, manifest = self.stop_everywhere(data, 'prepare')
+        self.assertGreater(statements, 2 * len(data['ids']))
+        # The run that finished after every stop is a correct fold-back.
+        self.assertEqual(manifest['data'], data['expected_data'])
+        routes = self.assert_coverage(data, manifest)
+        self.assertEqual(manifest['preexisting_expiry_ids'], [fixtures.intents.ident(801)])
+        if sys.platform == 'darwin':
+            self.assertEqual(manifest['release_held_expiry_ids'], [fixtures.intents.ident(802)])
+        if fixtures.supported_native():
+            self.assertEqual(manifest['native_exempt_ids'], [fixtures.intents.ident(860)])
+        self.assertIn('inserted_expiry_ids', routes.values())
+
+    def test_rule_forward_stops_anywhere_without_change(self):
+        data, manifest = self.prepared('every_route')
+        statements, restored = self.stop_everywhere(data, 'forward')
+        self.assertGreater(statements, 5)
+        self.assertEqual(restored['data'], data['expected_data'])
+        self.assertEqual([list(row) for row in rows(data['database'], 'SELECT id,identity FROM owner_record_identity ORDER BY id')],
+                         data['expected_data']['identities'])
+
+    def test_rule_release_held_entries_stay(self):
+        """An ID the release may expire itself: its entry outlives the round trip."""
+        data = self.fixture('bound_live_control')
+        ident, = data['ids']
+        self.assertEqual(rows(data['database'], 'SELECT id FROM controls'), [(ident,)])
+        manifest = self.child('prepare', data)['manifest']
+        data['expected_anchor'] = manifest['anchor']
+        self.assertEqual(manifest['release_held_expiry_ids'], [ident])
+        self.assertEqual(manifest['inserted_expiry_ids'], [])
+        # While back, the release's own control retention expires the control.
+        expired = self.child('expire_controls', dict(data, agent=fixtures.CONTROL_AGENT))
+        self.assertIn(ident, expired['expired'])
+        self.assertNotIn(ident, expired['controls'])
+        data['now'] = expired['now']
+        self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
+        self.assertEqual(rows(data['database'], 'SELECT id FROM expired_controls WHERE id=?', (ident,)), [(ident,)])
+        # Today's code, every route: refused, no new row, nothing executed.
+        for route, result, changed, executed in current_repeats(data, ident, fixtures.CONTROL_AGENT, 'A fictional control.'):
+            with self.subTest(route=route):
+                self.assertEqual(result['body'].get('error'), EXPIRED)
+                self.assertEqual(changed, [])
+                self.assertEqual(executed, 0)
+
+    def test_rule_identity_companions_round_trip(self):
+        for case in ('accepted_retained', 'unknown', 'historical_then_admitted', 'accepted_aged_out',
+                     'inflight_launched', 'mixed'):
+            with self.subTest(case=case):
+                data = self.fixture(case)
+                before = bridge_records(data)
+                self.assertTrue(any(record['kind'] == 'update' for record in before.values()))
+                manifest = self.child('prepare', data)['manifest']
+                data['expected_anchor'] = manifest['anchor']
+                self.assertEqual(rows(data['database'], 'SELECT * FROM owner_record_identity'), [])
+                self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
+                after = bridge_records(data)
+                self.assertEqual(sorted(after), sorted(before))
+                for ident, record in after.items():
+                    self.assertNotEqual(record['kind'], 'invalid', ident)
+                    if record['row'] == before[ident]['row']:
+                        self.assertEqual(record, before[ident])
+                    else:
+                        # The release's own opener marked a row still sending as interrupted:
+                        # the record is still valid, under the same kind, binding and identity.
+                        self.assertEqual((record['kind'], record['hash']), (before[ident]['kind'], before[ident]['hash']))
+                        self.assertEqual(before[ident]['row']['state'], 'sending')
 
     def test_rule_remove_only_owned_entries_on_forward(self):
         data = self.fixture('mixed')

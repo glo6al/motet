@@ -24,18 +24,26 @@ Three tables bind IDs:
   refuses them (build 2's rule, tested there), and here a restored historical
   binding never answers as an admission (tested).
 
-A bound ID is any ID in any of the three.
+Beside them, `owner_record_identity` keeps each accepted send's admission-time
+identity, which today's bridge needs to read or update that record. A bound ID
+is any ID in any of these four.
 
 ## What a folded-back file contains
 
 - One sealed archive row, `duplum_downgrade_archive`, holding every row of the
-  three tables exactly, the list of bound IDs, and for each ID the route that
-  covers it. Historical records are kept as their exact stored text.
+  three tables and of `owner_record_identity` exactly, the list of bound IDs,
+  and for each ID the route that covers it. Historical records and identities
+  are kept as their exact stored text.
 - No rows in the three binding tables or in `owner_record_identity`. While the
   file is back, the bindings live only in the archive; the released version
   never maintains those tables.
 - For every bound ID, exactly one of:
   - an `expired_controls` entry the fold-back wrote (it owns it);
+  - an entry the fold-back wrote for an ID from which the released version may
+    write that same entry itself while back: an ID with a `controls` row. The
+    release writes its expired list in one place only, its control retention,
+    which expires `controls` rows (found by reading every write in the released
+    tree, and shown by running it). Such an entry is never owned;
   - an `expired_controls` entry that was already there (relied on, never owned);
   - no entry, because the released attachment guard refused one with its own
     message, `owner request storage protection conflict`, and the released
@@ -45,12 +53,22 @@ A bound ID is any ID in any of the three.
 
 If any ID would be covered by none of these, the fold-back refuses.
 
+Folding back is one transaction. Each ID is first put to the released guard
+with every attempt undone; then every entry, every ownership mark, the archive
+and the clearing of the ledger are written at once. One transaction is
+possible because the probes come first, so the guard never refuses inside it;
+if it did, everything would be undone and the fold-back refused. Ending the
+process before any statement leaves every row as it was, and a re-run then
+finishes correctly (tested by stopping before each statement in turn).
+
 ## What the released version does with it
 
 Shown for every ID in every fixture. Each fixture runs in a plain store and
 again with the attachment guard installed from the start, except the three
 that install the guard themselves part-way through (`attachment`,
-`burned_prefix`, `mixed_late_guard`), which run once:
+`burned_prefix`, `mixed_late_guard`), which run once. `bound_live_control` (an
+accepted, pruned ID that today's host later took as a live control) can only
+be written on macOS, where live controls exist:
 
 - It opens the file with its own start-up checks passing, shows the rows still
   kept, and takes new sends with new IDs, an agents' request with its answer,
@@ -96,12 +114,18 @@ receipt.
   while back refuses the move.
 - Historical bindings come back as the same text in their own table, never as
   admissions.
-- Only the expired entries the fold-back wrote are removed. Earlier entries,
-  and entries the release wrote while back, stay.
-- Going forward is one transaction. A fault forced at a late step (removing
-  an owned entry, or dropping the archive, the very last step) leaves the
-  archive, the bindings and the expired entries as they were, and the move
-  then goes through. Back, forward and back again gives equal bindings and
+- Identity companions come back exactly, so today's bridge reads every kept
+  accepted record again. Where the release's own opener marked a row still
+  sending as interrupted, the record is still valid.
+- Only the expired entries the fold-back owns are removed. Earlier entries,
+  entries for IDs the release could expire itself, and entries the release
+  wrote while back, stay. For an ID that was a live control at fold-back, the
+  release's own retention expires it while back, and after going forward
+  today's code refuses it through every route and executes nothing.
+- Going forward is one transaction. Ending the process before any of its
+  statements, or a fault forced at a late step (removing an owned entry, or
+  dropping the archive, the very last step), leaves the archive, the bindings
+  and the expired entries as they were, and the move then goes through. Back, forward and back again gives equal bindings and
   equal coverage.
 
 ## Rules
@@ -120,7 +144,10 @@ Each rule has one direct test in `ContractRuleTests`.
 | seal-anchor-cohort | A check needs the body to match its seal, the caller's anchor and the caller's cohort. |
 | ids-complete | The archived ID list equals the IDs of the archived rows. |
 | snapshot-digest | The archived rows match their recorded digest. |
-| row-shape | Every archived admission has its five fields, its outcome among them. |
+| release-held-not-owned | An ID with a record from which the release may write its own expired entry (a `controls` row) is never owned by the fold-back. |
+| identities-kept | Identity companions are archived and restored exactly. |
+| fold-back-is-one-transaction | Folding back writes everything in one transaction; a stop before any statement changes nothing. |
+| row-shape | Every archived admission has its five fields, its outcome among them, and every identity companion is an ID with its stored text. |
 | refused-has-its-profile | A refused admission has its refusal profile for the same hash. |
 | accepted-has-no-profile | An accepted admission has no refusal profile for the same hash. |
 | historical-record-valid | A historical record is past-only, names its own row's ID and matches its own stored text's hash. |
@@ -145,12 +172,19 @@ true:
 - The helper is test code, not the fold-back command; nothing here runs in
   daily use. The fold-back command comes later and will be built to this
   contract and tested against the same harness.
-- The helper restores binding metadata only. Rebuilding delivery rows and
-  identity companions, revision reconciliation and crash recovery belong to the
-  offline fold-back and the mover.
-- Each expired entry is written in its own transaction, because the released
-  guard rolls back the whole transaction when it refuses. A fold-back stopped
-  part-way can leave entries it wrote; the fold-back command owns that recovery.
+- The helper restores binding metadata and identity companions only.
+  Rebuilding delivery rows and revision reconciliation belong to the offline
+  fold-back and the mover.
+- The checks catch damage and inconsistency. A wrong archive that is
+  consistent with itself and resealed by whatever wrote it (rows left out, an
+  accepted binding rewritten as refused) passes; only a correct fold-back
+  command prevents that.
+- This helper does not require a quiet store. Rows still in flight at
+  fold-back are fixtures here (`inflight_unlaunched`, `inflight_launched`) and
+  held: the release marks them interrupted when it opens the file and starts
+  nothing. The fold-back command must still run only on a quiet store, judged
+  by the quiet check from the second records-move build (`duplum.move_preflight`),
+  as the records-move proposal requires.
 - A seal beside its body detects damage. It does not stop someone who replaces
   both the archive and the anchor the caller kept.
 - Each rule was shown to matter by taking it out of a copy of the helper and

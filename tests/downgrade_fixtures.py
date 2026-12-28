@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,7 +33,12 @@ CASES = ('accepted_retained', 'accepted_pruned', 'accepted_aged_out', 'unknown',
          'foreign_peer_execution_events', 'foreign_peer_reply_admissions', 'foreign_refuse_missing',
          'attachment', 'burned_prefix', 'held_peer_uncertain',
          'historical_retained', 'historical_pruned', 'historical_then_admitted', 'mixed',
-         'mixed_late_guard')
+         'mixed_late_guard', 'inflight_unlaunched', 'inflight_launched', 'bound_live_control')
+# Built on request only: one store holding every coverage route, for the stop-everywhere proofs.
+EXTRA_CASES = ('every_route',)
+# Live controls exist only on macOS, in both versions: elsewhere this store cannot be written.
+PLATFORM_CASES = {'bound_live_control': 'darwin'}
+CONTROL_AGENT = 'x:' + str(uuid.UUID(int=0xA11CE))
 # These install the attachment guard themselves, after their other writes.
 NATIVE_CASES = ('attachment', 'burned_prefix', 'mixed_late_guard')
 LEDGER_TABLES = ('owner_admissions', 'owner_refusals', row_import.HISTORICAL_TABLE)
@@ -247,7 +253,12 @@ def _owner(f, case, walk, rid=intents.REQUEST):
         _walk(walk, 'refuse_missing_accepted', identity, missing)
     if case in ('accepted_retained', 'accepted_aged_out'):
         _answered(f, identity)
-    elif case == 'accepted_pruned':
+    elif case == 'inflight_launched':
+        # Dispatch started and not finished when the file is folded back.
+        row = identity.row
+        row.update(launched=True)
+        f.bridge.save(identity.id, identity.digest, row)
+    elif case in ('accepted_pruned', 'bound_live_control'):
         _walk(walk, 'prune', identity, f.bridge.prune(identity.id, identity.digest))
         repeated = _walk(walk, 'pruned_replay', identity, f.bridge.admit(identity, now=f.now + 2))
         if repeated['outcome'] != 'admitted_but_pruned' or f.store.db.execute(
@@ -264,6 +275,8 @@ def _owner(f, case, walk, rid=intents.REQUEST):
         if changed_result['outcome'] != 'refused':
             raise AssertionError('A second payload for a bound ID must be refused.')
     host.settle(identity.id, f.bridge, now=f.now)
+    if case == 'bound_live_control':
+        live_control(f, identity.id)
     if case == 'accepted_aged_out':
         # The bridge's own retention removes the payload inside a later admission.
         f.now += protocol.RETENTION + 1
@@ -272,6 +285,42 @@ def _owner(f, case, walk, rid=intents.REQUEST):
             raise AssertionError('Admission-time retention must keep the accepted binding.')
         return [identity.id, later[0]]
     return [identity.id]
+
+
+def live_control(f, ident):
+    """Today's control writer records a control with an ID the ledger already holds.
+
+    It does not consult the dormant ledger. The target chat has no transcript,
+    so the writer records a refused preflight, as a live control that will be
+    expired by retention; no desktop program is called.
+    """
+    if sys.platform != 'darwin':
+        raise ValueError('Live controls exist only on macOS.')
+    agents = {CONTROL_AGENT: dict(runtime='Codex', name='Fictional control target')}
+    def refused(*args, **kwargs):
+        raise AssertionError('A fixture control must not reach the desktop program.')
+    f.store.submit_control('steer', CONTROL_AGENT, 'A fictional control.', ident, agents, execute=refused)
+    if not f.store.db.execute('SELECT 1 FROM controls WHERE id=?', (ident,)).fetchone():
+        raise AssertionError('Today\'s control writer did not keep the control.')
+
+
+def _every_route(f, walk):
+    """Every coverage route in one small store; the guard is installed last."""
+    ids = []
+    steps = [(_owner, 'accepted_retained', intents.ident(800)), (_owner, 'refused_generic', intents.ident(801)),
+             (_historical, 'historical_retained', intents.ident(850))]
+    if sys.platform == 'darwin':
+        steps.append((_owner, 'bound_live_control', intents.ident(802)))
+    for number, (writer, case, rid) in enumerate(steps):
+        with patch.object(intents, 'WORDS', 'Motet: Check fictional route ' + str(number) + '.'):
+            ids += writer(f, case, walk, rid)
+    ids.append(_foreign(f, 'foreign_refuse_missing', walk))
+    # An entry that was already there before the fold-back.
+    with f.store.lock, f.store.db:
+        f.store.db.execute('INSERT INTO expired_controls VALUES (?)', (intents.ident(801),))
+    if supported_native():
+        ids.append(_native(f, 'attachment', True, walk, intents.ident(860)))
+    return ids
 
 
 def _capacity(f, case, walk):
@@ -370,12 +419,12 @@ def _mixed(f, walk, late_guard):
 
 def build(root, case, *, guarded=False):
     """Build, close, and return paths: no live store crosses into the old child."""
-    if case not in CASES:
+    if case not in CASES + EXTRA_CASES:
         raise ValueError('Unknown downgrade fixture.')
     root = Path(root).resolve()
     cohort, nonce = 'fixture-' + uuid.uuid4().hex, uuid.uuid4().hex
     walk = []
-    native_case = case in NATIVE_CASES
+    native_case = case in NATIVE_CASES or case == 'every_route'
     guarded = guarded or native_case
     with _fixture(root, guarded=guarded and not native_case and case != 'held_peer_uncertain') as f:
         _owner_pin(f)
@@ -387,6 +436,8 @@ def build(root, case, *, guarded=False):
                 _install_native_guard(f)
         elif case == 'mixed_late_guard':
             _mixed(f, walk, True)
+        elif case == 'every_route':
+            _every_route(f, walk)
         elif native_case:
             _native(f, case, guarded, walk)
         elif case.startswith('capacity_') or case == 'duplicate':
@@ -409,6 +460,7 @@ def build(root, case, *, guarded=False):
             historical = ([list(row) for row in f.store.db.execute('SELECT * FROM owner_historical_bindings ORDER BY id')]
                           if f.store.db.execute('SELECT 1 FROM sqlite_master WHERE name=?',
                                                 (row_import.HISTORICAL_TABLE,)).fetchone() else [])
+            identities = [list(row) for row in f.store.db.execute('SELECT id,identity FROM owner_record_identity ORDER BY id')]
             retained = {}
             for ident, raw in f.store.db.execute('SELECT id,data FROM requests'):
                 try:
@@ -433,7 +485,7 @@ def build(root, case, *, guarded=False):
             state_dir=str(f.state), sessions_dir=str(f.sessions),
             database=str(f.state / 'officer-messages.sqlite3'), now=f.now, cohort=cohort,
             ids=ids, repeat_rows=repeat_rows,
-            expected_data=dict(admissions=admissions, refusals=refusals, historical=historical),
+            expected_data=dict(admissions=admissions, refusals=refusals, historical=historical, identities=identities),
             payload_ids=payload_ids, walk=walk)
     (root / '.downgrade-fixture.json').write_text(json.dumps(dict(version=1, nonce=nonce,
         cohort=cohort, root=str(root))), encoding='utf-8')
