@@ -93,6 +93,21 @@ def _connection_context_shape(node):
             == ast.dump(ast.parse('self.db', mode='eval').body, include_attributes=False))
 
 
+def _transaction_state_shape(node):
+    if (not isinstance(node, ast.FunctionDef) or node.decorator_list
+            or any(isinstance(part, ast.Call) for part in ast.walk(node))
+            or ast.dump(node.args, include_attributes=False) != ast.dump(
+                ast.parse('def boundary(self): pass').body[0].args, include_attributes=False)):
+        return False
+    body = list(node.body)
+    if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        body = body[1:]
+    return (len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value is not None
+            and ast.dump(body[0].value, include_attributes=False)
+            == ast.dump(ast.parse('self.db.in_transaction', mode='eval').body, include_attributes=False))
+
+
 def _bare_connection_context(node):
     for part in ast.walk(node):
         if isinstance(part, ast.withitem):
@@ -100,6 +115,18 @@ def _bare_connection_context(node):
             if (isinstance(value, ast.Name) and value.id == 'db'
                     or isinstance(value, ast.Attribute) and value.attr == 'db'):
                 return True
+    return False
+
+
+def _bare_transaction_state(node):
+    for part in ast.walk(node):
+        if isinstance(part, ast.Attribute) and part.attr == 'in_transaction':
+            return True
+        if (isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
+                and part.func.id in ('getattr', 'hasattr') and len(part.args) >= 2
+                and isinstance(part.args[1], ast.Constant)
+                and part.args[1].value == 'in_transaction'):
+            return True
     return False
 
 
@@ -152,6 +179,9 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         elif key in access.CONNECTION_CONTEXT_IMPLEMENTATIONS:
             if not _connection_context_shape(facts[path][0][name]):
                 failures.append(('connection_context_shape', key))
+        elif key in access.TRANSACTION_STATE_IMPLEMENTATIONS:
+            if not _transaction_state_shape(facts[path][0][name]):
+                failures.append(('transaction_state_shape', key))
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
@@ -179,6 +209,8 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                 failures.append(('closed_reader_raw_access', key))
             if _bare_connection_context(scopes[name]):
                 failures.append(('closed_connection_context', key))
+            if key in access.TRANSACTION_STATE_CLOSED_OWNERS and _bare_transaction_state(scopes[name]):
+                failures.append(('closed_transaction_state', key))
             if key not in allowed_calls:
                 failures.append(('missing_call_contract', key))
             for line, call in calls.get(name, ()):

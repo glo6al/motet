@@ -533,3 +533,176 @@ class DeliveryRecords:
 
     def claude_startup_commit(self):
         return self.db.commit()
+
+    _PEER_SHARED_PAGES = ('SELECT client_id FROM shared_bridge_requests  ORDER BY created DESC,client_id DESC LIMIT 51', 'SELECT client_id FROM shared_bridge_requests WHERE (created < ? OR (created = ? AND client_id < ?)) ORDER BY created DESC,client_id DESC LIMIT 51')
+
+    def peer_create_payloads(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+
+    def peer_create_principals(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_principals (\n        id TEXT PRIMARY KEY, label TEXT NOT NULL, runtime TEXT NOT NULL,\n        session TEXT NOT NULL, project TEXT NOT NULL, binding TEXT NOT NULL,\n        identity TEXT NOT NULL, secret TEXT NOT NULL, active INTEGER NOT NULL,\n        receive INTEGER NOT NULL, created REAL NOT NULL)')
+
+    def peer_create_ledger(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_requests (\n        sender TEXT NOT NULL, client_id TEXT NOT NULL, target TEXT NOT NULL,\n        payload_hash TEXT NOT NULL, transport_id TEXT NOT NULL UNIQUE,\n        created REAL NOT NULL, launched REAL,\n        PRIMARY KEY(sender,client_id))')
+
+    def peer_create_nonces(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_nonces (sender TEXT NOT NULL, nonce TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(sender,nonce))')
+
+    def peer_create_target_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS peer_requests_target ON peer_requests(target,created)')
+
+    def peer_create_created_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS peer_requests_created ON peer_requests(created)')
+
+    def peer_create_session_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS peer_principals_session ON peer_principals(session,runtime)')
+
+    def shared_create_service(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS shared_bridge_service (\n        singleton INTEGER PRIMARY KEY CHECK(singleton=1), ledger_key TEXT NOT NULL,\n        policy TEXT NOT NULL, created REAL NOT NULL)')
+
+    def shared_create_credentials(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS shared_bridge_credentials (\n        id TEXT PRIMARY KEY, secret TEXT NOT NULL, active INTEGER NOT NULL, created REAL NOT NULL)')
+
+    def shared_create_ledger(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS shared_bridge_requests (\n        client_id TEXT PRIMARY KEY, target TEXT NOT NULL, target_snapshot TEXT NOT NULL,\n        payload_hash TEXT NOT NULL, transport_id TEXT NOT NULL UNIQUE,\n        credential_id TEXT NOT NULL, created REAL NOT NULL, launched REAL, preview TEXT NOT NULL)')
+
+    def peer_create_reply_admissions(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_reply_admissions (request_id TEXT PRIMARY KEY,args_sha256 TEXT NOT NULL)')
+
+    def shared_create_target_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS shared_bridge_requests_target ON shared_bridge_requests(target,created)')
+
+    def shared_create_created_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS shared_bridge_requests_created ON shared_bridge_requests(created)')
+
+    def shared_create_nonces(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS shared_bridge_nonces (\n        credential_id TEXT NOT NULL, nonce TEXT NOT NULL, created REAL NOT NULL,\n        PRIMARY KEY(credential_id,nonce))')
+
+    def shared_insert_credential(self, credential_id, secret, created):
+        return self.db.execute('INSERT INTO shared_bridge_credentials VALUES (?,?,1,?)', (credential_id, secret, created))
+
+    def peer_begin(self):
+        return self.db.execute('BEGIN IMMEDIATE')
+
+    def peer_insert_principal(self, endpoint_id, label, runtime, session, project, binding, identity, secret, active, receive, created):
+        return self.db.execute('INSERT INTO peer_principals VALUES (?,?,?,?,?,?,?,?,?,?,?)', (endpoint_id, label, runtime, session, project, binding, identity, secret, active, receive, created))
+
+    def shared_insert_service(self, ledger_key, policy, created):
+        return self.db.execute('INSERT INTO shared_bridge_service VALUES (1,?,?,?)', (ledger_key, policy, created))
+
+    def shared_set_launched(self, launched, transport_id):
+        return self.db.execute('UPDATE shared_bridge_requests SET launched=? WHERE transport_id=?', (launched, transport_id))
+
+    def peer_principal(self, endpoint_id):
+        return self.db.execute('SELECT * FROM peer_principals WHERE id=?', (endpoint_id,))
+
+    def peer_revoke_endpoint(self, endpoint_id):
+        return self.db.execute('UPDATE peer_principals SET active=0,receive=0 WHERE id=?', (endpoint_id,))
+
+    def peer_expire_nonces(self, before):
+        return self.db.execute('DELETE FROM peer_nonces WHERE created < ?', (before,))
+
+    def peer_insert_admission(self, sender, client_id, target, payload_hash, transport_id, created):
+        return self.db.execute('INSERT INTO peer_requests VALUES (?,?,?,?,?,?,NULL)', (sender, client_id, target, payload_hash, transport_id, created))
+
+    def insert_delivery_request(self, request_id, payload):
+        return self.db.execute('INSERT INTO requests VALUES (?,?)', (request_id, payload))
+
+    def peer_set_launched(self, launched, transport_id):
+        return self.db.execute('UPDATE peer_requests SET launched=? WHERE transport_id=?', (launched, transport_id))
+
+    def update_delivery_request(self, payload, request_id):
+        return self.db.execute('UPDATE requests SET data=? WHERE id=?', (payload, request_id))
+
+    def shared_credential(self, credential_id):
+        return self.db.execute('SELECT secret,active FROM shared_bridge_credentials WHERE id=?', (credential_id,))
+
+    def shared_expire_nonces(self, before):
+        return self.db.execute('DELETE FROM shared_bridge_nonces WHERE created < ?', (before,))
+
+    def shared_insert_admission(self, request_id, target, snapshot, payload_hash, transport_id, credential_id, created, preview):
+        return self.db.execute('INSERT INTO shared_bridge_requests VALUES (?,?,?,?,?,?,?,NULL,?)', (request_id, target, snapshot, payload_hash, transport_id, credential_id, created, preview))
+
+    def peer_active_session(self, session):
+        return self.db.execute('SELECT 1 FROM peer_principals WHERE session=? AND active=1', (session,))
+
+    def peer_set_receiving(self, receive, endpoint_id):
+        return self.db.execute('UPDATE peer_principals SET receive=? WHERE id=?', (receive, endpoint_id))
+
+    def peer_insert_nonce(self, sender, nonce, created):
+        return self.db.execute('INSERT INTO peer_nonces VALUES (?,?,?)', (sender, nonce, created))
+
+    def peer_request_result(self, sender, client_id):
+        return self.db.execute('SELECT target,transport_id,created FROM peer_requests WHERE sender=? AND client_id=?', (sender, client_id))
+
+    def shared_service_present(self):
+        return self.db.execute('SELECT 1 FROM shared_bridge_service WHERE singleton=1')
+
+    def shared_update_policy(self, policy):
+        return self.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1', (policy,))
+
+    def shared_insert_nonce(self, credential_id, nonce, created):
+        return self.db.execute('INSERT INTO shared_bridge_nonces VALUES (?,?,?)', (credential_id, nonce, created))
+
+    def shared_request_hash(self, request_id):
+        return self.db.execute('SELECT payload_hash FROM shared_bridge_requests WHERE client_id=?', (request_id,))
+
+    def shared_request_result(self, request_id):
+        return self.db.execute('SELECT target,target_snapshot,transport_id,created,preview FROM shared_bridge_requests WHERE client_id=?', (request_id,))
+
+    def shared_request_page(self, params):
+        return self.db.execute(self._PEER_SHARED_PAGES[bool(params)], params)
+
+    def shared_mod_claim(self, transport_id):
+        return self.db.execute('SELECT target,credential_id,launched,target_snapshot,created FROM shared_bridge_requests WHERE transport_id=?', (transport_id,))
+
+    def peer_visible_ids(self, project, sender):
+        return self.db.execute('SELECT id FROM peer_principals WHERE active=1 AND project=? AND id<>? ORDER BY label LIMIT 100', (project, sender))
+
+    def peer_request_hash(self, sender, client_id):
+        return self.db.execute('SELECT payload_hash FROM peer_requests WHERE sender=? AND client_id=?', (sender, client_id))
+
+    def peer_recent_requests(self, after):
+        return self.db.execute('SELECT p.sender,p.target,p.created,r.data,p.transport_id FROM peer_requests p LEFT JOIN requests r ON p.transport_id=r.id WHERE p.created>?', (after,))
+
+    def peer_launch_endpoints(self, transport_id):
+        return self.db.execute('SELECT sender,target FROM peer_requests WHERE transport_id=?', (transport_id,))
+
+    def shared_service_policy(self):
+        return self.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1')
+
+    def shared_capacity_request(self, transport_id, target):
+        return self.db.execute('SELECT client_id,target_snapshot,created FROM shared_bridge_requests\n                                             WHERE transport_id=? AND target=?', (transport_id, target))
+
+    def shared_request_created(self, request_id):
+        return self.db.execute('SELECT created FROM shared_bridge_requests WHERE client_id=?', (request_id,))
+
+    def shared_launch_credential(self, transport_id):
+        return self.db.execute('SELECT credential_id FROM shared_bridge_requests WHERE transport_id=?', (transport_id,))
+
+    def peer_principal_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_principals')
+
+    def peer_sent_ids(self, sender):
+        return self.db.execute('SELECT client_id FROM peer_requests WHERE sender=? ORDER BY created DESC LIMIT 100', (sender,))
+
+    def peer_nonce_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_nonces')
+
+    def peer_ledger_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_requests')
+
+    def shared_nonce_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM shared_bridge_nonces')
+
+    def shared_ledger_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM shared_bridge_requests')
+
+    def peer_transaction_active(self):
+        return self.db.in_transaction
+
+    def peer_commit(self):
+        return self.db.commit()
+
+    def peer_rollback(self):
+        return self.db.rollback()

@@ -77,21 +77,13 @@ def digest(raw):
 
 def schema(db):
     # Shared with the offline CLI: no separate daemon, migration, or payload DB.
-    db.execute('CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_principals (
-        id TEXT PRIMARY KEY, label TEXT NOT NULL, runtime TEXT NOT NULL,
-        session TEXT NOT NULL, project TEXT NOT NULL, binding TEXT NOT NULL,
-        identity TEXT NOT NULL, secret TEXT NOT NULL, active INTEGER NOT NULL,
-        receive INTEGER NOT NULL, created REAL NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_requests (
-        sender TEXT NOT NULL, client_id TEXT NOT NULL, target TEXT NOT NULL,
-        payload_hash TEXT NOT NULL, transport_id TEXT NOT NULL UNIQUE,
-        created REAL NOT NULL, launched REAL,
-        PRIMARY KEY(sender,client_id))''')
-    db.execute('CREATE TABLE IF NOT EXISTS peer_nonces (sender TEXT NOT NULL, nonce TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(sender,nonce))')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_requests_target ON peer_requests(target,created)')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_requests_created ON peer_requests(created)')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_principals_session ON peer_principals(session,runtime)')
+    DeliveryRecords._borrowed(db).peer_create_payloads()
+    DeliveryRecords._borrowed(db).peer_create_principals()
+    DeliveryRecords._borrowed(db).peer_create_ledger()
+    DeliveryRecords._borrowed(db).peer_create_nonces()
+    DeliveryRecords._borrowed(db).peer_create_target_index()
+    DeliveryRecords._borrowed(db).peer_create_created_index()
+    DeliveryRecords._borrowed(db).peer_create_session_index()
 
 
 @contextmanager
@@ -100,14 +92,14 @@ def transaction(db, lock=None):
     if lock is not None:
         lock.acquire()
     try:
-        if db.in_transaction:
+        if DeliveryRecords._borrowed(db).peer_transaction_active():
             raise RuntimeError('Unexpected existing peer transaction')
-        db.execute('BEGIN IMMEDIATE')
+        DeliveryRecords._borrowed(db).peer_begin()
         try:
             yield
-            db.commit()
+            DeliveryRecords._borrowed(db).peer_commit()
         except BaseException:
-            db.rollback()
+            DeliveryRecords._borrowed(db).peer_rollback()
             raise
     finally:
         if lock is not None:
@@ -197,7 +189,7 @@ def _with_schema(db):
 
 
 def principal(db, endpoint_id, active=True):
-    row = db.execute('SELECT * FROM peer_principals WHERE id=?', (endpoint_id,)).fetchone()
+    row = DeliveryRecords._borrowed(db).peer_principal(endpoint_id).fetchone()
     if not row or (active and row[8] != 1):
         raise PeerError(403, 'Peer endpoint unavailable.')
     keys = ('id', 'label', 'runtime', 'session', 'project', 'binding', 'identity', 'secret', 'active', 'receive', 'created')
@@ -221,12 +213,11 @@ def enroll(db, label, runtime, session, project, identity, binding='declared', r
     endpoint_id, secret = str(uuid.uuid4()), secrets.token_hex(32)
     encoded_identity = json.dumps(identity, sort_keys=True)
     with transaction(db):
-        if db.execute('SELECT 1 FROM peer_principals WHERE session=? AND active=1', (session,)).fetchone():
+        if DeliveryRecords._borrowed(db).peer_active_session(session).fetchone():
             raise PeerError(409, 'This session already has an active endpoint.')
-        if db.execute('SELECT COUNT(*) FROM peer_principals').fetchone()[0] >= 1000:
+        if DeliveryRecords._borrowed(db).peer_principal_count().fetchone()[0] >= 1000:
             raise PeerError(429, 'Peer enrollment storage is full.')
-        db.execute('INSERT INTO peer_principals VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                   (endpoint_id, label, runtime, session, project, binding, encoded_identity, secret, 1, int(receive), time.time()))
+        DeliveryRecords._borrowed(db).peer_insert_principal(endpoint_id, label, runtime, session, project, binding, encoded_identity, secret, 1, int(receive), time.time())
     return {'version': 1, 'endpoint_id': endpoint_id, 'secret': secret, 'project': project}
 
 
@@ -234,9 +225,9 @@ def update_endpoint(db, endpoint_id, *, revoke=False, receive=None):
     with transaction(db):
         principal(db, endpoint_id)
         if revoke:
-            db.execute('UPDATE peer_principals SET active=0,receive=0 WHERE id=?', (endpoint_id,))
+            DeliveryRecords._borrowed(db).peer_revoke_endpoint(endpoint_id)
         elif receive is not None:
-            db.execute('UPDATE peer_principals SET receive=? WHERE id=?', (int(receive), endpoint_id))
+            DeliveryRecords._borrowed(db).peer_set_receiving(int(receive), endpoint_id)
 
 
 def quoted(value, *, ensure_ascii=True):
@@ -344,11 +335,11 @@ class PeerBridge:
             if not hmac.compare_digest(signature, expected):
                 raise PeerError(403, 'Invalid peer authentication.')
             db = self.store.db
-            db.execute('DELETE FROM peer_nonces WHERE created < ?', (time.time() - 120,))
-            if db.execute('SELECT COUNT(*) FROM peer_nonces').fetchone()[0] >= 4096:
+            DeliveryRecords._borrowed(db).peer_expire_nonces(time.time() - 120)
+            if DeliveryRecords._borrowed(db).peer_nonce_count().fetchone()[0] >= 4096:
                 raise PeerError(429, 'Peer authentication rate limit exceeded.')
             try:
-                db.execute('INSERT INTO peer_nonces VALUES (?,?,?)', (endpoint_id, nonce, time.time()))
+                DeliveryRecords._borrowed(db).peer_insert_nonce(endpoint_id, nonce, time.time())
             except sqlite3.IntegrityError:
                 raise PeerError(403, 'Peer request nonce already used.') from None
         return p, nonce
@@ -370,7 +361,7 @@ class PeerBridge:
         if method == 'list_sent' and not args:
             with self.store.lock:
                 self._endpoint(endpoint_id)
-                ids = self.store.db.execute('SELECT client_id FROM peer_requests WHERE sender=? ORDER BY created DESC LIMIT 100', (endpoint_id,)).fetchall()
+                ids = DeliveryRecords._borrowed(self.store.db).peer_sent_ids(endpoint_id).fetchall()
                 return [self.result(endpoint_id, rid, include_reply=False) for (rid,) in ids]
         if method == 'list_peers' and not args:
             return self.list_peers(sender)
@@ -378,7 +369,7 @@ class PeerBridge:
 
     def list_peers(self, sender):
         with self.store.lock:
-            ids = [r[0] for r in self.store.db.execute('SELECT id FROM peer_principals WHERE active=1 AND project=? AND id<>? ORDER BY label LIMIT 100', (sender['project'], sender['id']))]
+            ids = [r[0] for r in DeliveryRecords._borrowed(self.store.db).peer_visible_ids(sender['project'], sender['id'])]
             peers = [self._endpoint(i) for i in ids]
         result = []
         for p in peers:
@@ -400,7 +391,7 @@ class PeerBridge:
         return result
 
     def result(self, sender_id, client_id, include_reply=True):
-        item = self.store.db.execute('SELECT target,transport_id,created FROM peer_requests WHERE sender=? AND client_id=?', (sender_id, client_id)).fetchone()
+        item = DeliveryRecords._borrowed(self.store.db).peer_request_result(sender_id, client_id).fetchone()
         if not item:
             raise PeerError(404, 'Peer request not found.')
         payload_state, raw = self.store.reservation.payload(item[1])
@@ -436,7 +427,7 @@ class PeerBridge:
         except (ValueError, UnicodeError):
             raise PeerError(400, 'Invalid peer message.') from None
         with self.store.lock:
-            old = self.store.db.execute('SELECT payload_hash FROM peer_requests WHERE sender=? AND client_id=?', (sender['id'], client_id)).fetchone()
+            old = DeliveryRecords._borrowed(self.store.db).peer_request_hash(sender['id'], client_id).fetchone()
             self._endpoint(sender['id'])
             if old:
                 if old[0] != payload_hash:
@@ -462,14 +453,14 @@ class PeerBridge:
             current_sender, current_target = self._endpoint(sender['id']), self._endpoint(target_id)
             if current_sender != sender or current_target != target or not current_target['receive']:
                 raise PeerError(403, 'Peer enrollment changed or receiving is disabled.')
-            old = db.execute('SELECT payload_hash FROM peer_requests WHERE sender=? AND client_id=?', (sender['id'], client_id)).fetchone()
+            old = DeliveryRecords._borrowed(db).peer_request_hash(sender['id'], client_id).fetchone()
             if old:
                 if old[0] != payload_hash:
                     raise PeerError(409, 'Peer request identifier already used for different content.')
                 return self.result(sender['id'], client_id)
-            if db.execute('SELECT COUNT(*) FROM peer_requests').fetchone()[0] >= MAX_TOMBSTONES:
+            if DeliveryRecords._borrowed(db).peer_ledger_count().fetchone()[0] >= MAX_TOMBSTONES:
                 raise PeerError(429, 'Peer request tombstone storage is full; owner maintenance is required.')
-            rows = db.execute('SELECT p.sender,p.target,p.created,r.data,p.transport_id FROM peer_requests p LEFT JOIN requests r ON p.transport_id=r.id WHERE p.created>?', (now - RETENTION,)).fetchall()
+            rows = DeliveryRecords._borrowed(db).peer_recent_requests(now - RETENTION).fetchall()
             pending = []
             for source, dest, created, raw, tid in rows:
                 if raw and not peer_lifecycle.is_terminal(db, tid):
@@ -491,8 +482,8 @@ class PeerBridge:
             if (sum(source == sender['id'] and created > now - 3600 for source, _, created, _, _ in rows) >= 10
                     or sum({source, dest} == {sender['id'], target_id} for source, dest, _, _, _ in rows) >= 30 or len(rows) >= 100):
                 raise PeerError(429, 'Peer message rate limit exceeded.')
-            db.execute('INSERT INTO peer_requests VALUES (?,?,?,?,?,?,NULL)', (sender['id'], client_id, target_id, payload_hash, transport_id, now))
-            db.execute('INSERT INTO requests VALUES (?,?)', (transport_id, json.dumps(row)))
+            DeliveryRecords._borrowed(db).peer_insert_admission(sender['id'], client_id, target_id, payload_hash, transport_id, now)
+            DeliveryRecords._borrowed(db).insert_delivery_request(transport_id, json.dumps(row))
             peer_lifecycle.reconcile(db, row)
         with self.store.lock:
             return self.result(sender['id'], client_id)
@@ -503,7 +494,7 @@ class PeerBridge:
             transport = transport_metadata(self.store.db, transport_ids=(row['request_id'],)).get(row['request_id'])
             if not transport or transport['version'] != 1:
                 raise PeerError(409, 'Legacy transport metadata is unavailable.')
-            meta = self.store.db.execute('SELECT sender,target FROM peer_requests WHERE transport_id=?', (row['request_id'],)).fetchone()
+            meta = DeliveryRecords._borrowed(self.store.db).peer_launch_endpoints(row['request_id']).fetchone()
             if not meta:
                 raise PeerError(409, 'Peer transport has no enrollment metadata.')
             sender, target = self._endpoint(meta[0]), self._endpoint(meta[1])
@@ -522,8 +513,8 @@ class PeerBridge:
             if not fresh or launched_at >= fresh['created'] + TTL:
                 raise PeerError(409, 'Peer delivery expired before launch.')
             row['launched'] = True
-            self.store.db.execute('UPDATE peer_requests SET launched=? WHERE transport_id=?', (launched_at, row['request_id']))
-            self.store.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), row['request_id']))
+            DeliveryRecords._borrowed(self.store.db).peer_set_launched(launched_at, row['request_id'])
+            DeliveryRecords._borrowed(self.store.db).update_delivery_request(json.dumps(row), row['request_id'])
         return True
 
     def owner_warning(self, row):
@@ -627,30 +618,22 @@ def handle_http(handler, bridge):
 # Shared service namespace. Legacy endpoint rows remain immutable migration data.
 def shared_schema(db, *, peer_payload_readable=None):
     schema(db)
-    db.execute('''CREATE TABLE IF NOT EXISTS shared_bridge_service (
-        singleton INTEGER PRIMARY KEY CHECK(singleton=1), ledger_key TEXT NOT NULL,
-        policy TEXT NOT NULL, created REAL NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS shared_bridge_credentials (
-        id TEXT PRIMARY KEY, secret TEXT NOT NULL, active INTEGER NOT NULL, created REAL NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS shared_bridge_requests (
-        client_id TEXT PRIMARY KEY, target TEXT NOT NULL, target_snapshot TEXT NOT NULL,
-        payload_hash TEXT NOT NULL, transport_id TEXT NOT NULL UNIQUE,
-        credential_id TEXT NOT NULL, created REAL NOT NULL, launched REAL, preview TEXT NOT NULL)''')
+    DeliveryRecords._borrowed(db).shared_create_service()
+    DeliveryRecords._borrowed(db).shared_create_credentials()
+    DeliveryRecords._borrowed(db).shared_create_ledger()
     peer_lifecycle.schema(db)
     if peer_payload_readable is None:
         peer_lifecycle.migrate(db)
     else:
         peer_lifecycle.migrate(db, peer_payload_readable=peer_payload_readable)
-    db.execute('CREATE TABLE IF NOT EXISTS peer_reply_admissions (request_id TEXT PRIMARY KEY,args_sha256 TEXT NOT NULL)')
-    db.execute('CREATE INDEX IF NOT EXISTS shared_bridge_requests_target ON shared_bridge_requests(target,created)')
-    db.execute('CREATE INDEX IF NOT EXISTS shared_bridge_requests_created ON shared_bridge_requests(created)')
-    db.execute('''CREATE TABLE IF NOT EXISTS shared_bridge_nonces (
-        credential_id TEXT NOT NULL, nonce TEXT NOT NULL, created REAL NOT NULL,
-        PRIMARY KEY(credential_id,nonce))''')
+    DeliveryRecords._borrowed(db).peer_create_reply_admissions()
+    DeliveryRecords._borrowed(db).shared_create_target_index()
+    DeliveryRecords._borrowed(db).shared_create_created_index()
+    DeliveryRecords._borrowed(db).shared_create_nonces()
 
 
 def shared_enabled(db):
-    return bool(db.execute('SELECT 1 FROM shared_bridge_service WHERE singleton=1').fetchone())
+    return bool(DeliveryRecords._borrowed(db).shared_service_present().fetchone())
 
 
 def transport_metadata(db, *, transport_ids=None, since=None, agent_id=None, launched_since=None):
@@ -677,8 +660,7 @@ def initialize_service(db, policy):
         shared_schema(db)
         if shared_enabled(db):
             raise PeerError(409, 'Shared Motet service is already initialized.')
-        db.execute('INSERT INTO shared_bridge_service VALUES (1,?,?,?)',
-                   (secrets.token_hex(32), json.dumps(policy, sort_keys=True), time.time()))
+        DeliveryRecords._borrowed(db).shared_insert_service(secrets.token_hex(32), json.dumps(policy, sort_keys=True), time.time())
         return issue_service_credential(db)
 
 
@@ -706,12 +688,12 @@ def update_service_policy(state, changes):
         try:
             with transaction(db):
                 shared_schema(db)
-                row = db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
+                row = DeliveryRecords._borrowed(db).shared_service_policy().fetchone()
                 if not row:
                     raise PeerError(409, 'Initialize shared Motet access before updating policy.')
                 current = json.loads(row[0])
                 policy = chat_directory.validate_policy(dict(current, **changes))
-                db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1', (json.dumps(policy, sort_keys=True),))
+                DeliveryRecords._borrowed(db).shared_update_policy(json.dumps(policy, sort_keys=True))
             return policy
         finally:
             db.close()
@@ -722,12 +704,12 @@ def update_service_policy(state, changes):
 def issue_service_credential(db):
     """Caller owns transaction; credential possession grants shared inbox access."""
     ident, secret = str(uuid.uuid4()), secrets.token_hex(32)
-    db.execute('INSERT INTO shared_bridge_credentials VALUES (?,?,1,?)', (ident, secret, time.time()))
+    DeliveryRecords._borrowed(db).shared_insert_credential(ident, secret, time.time())
     return {'version': 2, 'credential_id': ident, 'secret': secret}
 
 
 def service_credential(db, ident):
-    row = db.execute('SELECT secret,active FROM shared_bridge_credentials WHERE id=?', (ident,)).fetchone()
+    row = DeliveryRecords._borrowed(db).shared_credential(ident).fetchone()
     if not is_uuid(ident) or not row or row[1] != 1 or not isinstance(row[0], str) or not HEX.fullmatch(row[0]):
         raise PeerError(403, 'Shared Motet access is unavailable.')
     return {'id': ident, 'secret': row[0]}
@@ -807,7 +789,7 @@ class SharedBridge:
 
     def policy(self):
         with self.store.lock:
-            row = self.store.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
+            row = DeliveryRecords._borrowed(self.store.db).shared_service_policy().fetchone()
         if not row:
             raise PeerError(503, 'Shared Motet service has not been initialized.')
         return json.loads(row[0])
@@ -850,11 +832,11 @@ class SharedBridge:
             if not hmac.compare_digest(signature, expected):
                 raise PeerError(403, 'Invalid shared Motet authentication.')
             db = self.store.db
-            db.execute('DELETE FROM shared_bridge_nonces WHERE created < ?', (time.time() - 120,))
-            if db.execute('SELECT COUNT(*) FROM shared_bridge_nonces').fetchone()[0] >= 4096:
+            DeliveryRecords._borrowed(db).shared_expire_nonces(time.time() - 120)
+            if DeliveryRecords._borrowed(db).shared_nonce_count().fetchone()[0] >= 4096:
                 raise PeerError(429, 'Shared Motet authentication rate limit exceeded.')
             try:
-                db.execute('INSERT INTO shared_bridge_nonces VALUES (?,?,?)', (ident, nonce, time.time()))
+                DeliveryRecords._borrowed(db).shared_insert_nonce(ident, nonce, time.time())
             except sqlite3.IntegrityError:
                 raise PeerError(403, 'Shared Motet nonce already used.') from None
         return credential, nonce
@@ -1146,13 +1128,13 @@ class SharedBridge:
         return self.peers._preflight(endpoint)
 
     def _hash(self, agent_id, identity_revision, text, declared_sender):
-        row = self.store.db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()
+        row = DeliveryRecords._borrowed(self.store.db).shared_envelope_key()
         if not row or not HEX.fullmatch(row[0]):
             raise PeerError(503, 'Shared Motet service key is unavailable.')
         return mac(row[0], 'watch-bridge-dedupe-v2', json.dumps([agent_id, identity_revision, text, declared_sender], ensure_ascii=True))
 
     def _duplicate(self, request_id, payload_hash):
-        old = self.store.db.execute('SELECT payload_hash FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()
+        old = DeliveryRecords._borrowed(self.store.db).shared_request_hash(request_id).fetchone()
         if not old:
             return None
         if not hmac.compare_digest(old[0], payload_hash):
@@ -1250,7 +1232,7 @@ class SharedBridge:
                         or current['generation'] != transport['mod_capacity_generation']
                         or current['peer_envelope_limit'] != transport['mod_peer_envelope_limit']):
                     raise PeerError(409, 'Claude plugin capacity changed before reservation. Nothing was sent; list agents again.')
-            if db.execute('SELECT COUNT(*) FROM shared_bridge_requests').fetchone()[0] >= MAX_TOMBSTONES:
+            if DeliveryRecords._borrowed(db).shared_ledger_count().fetchone()[0] >= MAX_TOMBSTONES:
                 raise PeerError(429, 'Shared request history is full; owner maintenance is required.')
             metadata = transport_metadata(db, since=now - RETENTION)
             recent = [meta for meta in metadata.values() if meta['created'] > now - RETENTION]
@@ -1262,9 +1244,8 @@ class SharedBridge:
             if (len(recent) + recent_count(db, int(now * 1000)) >= 100
                     or sum(meta['agent_id'] == target['agent_id'] and meta['created'] > now - 3600 for meta in recent) >= 10):
                 raise PeerError(429, 'Shared message rate limit exceeded.')
-            db.execute('INSERT INTO shared_bridge_requests VALUES (?,?,?,?,?,?,?,NULL,?)',
-                       (request_id, agent_id, json.dumps(snapshot), payload_hash, tid, credential['id'], now, text[:160]))
-            db.execute('INSERT INTO requests VALUES (?,?)', (tid, json.dumps(row)))
+            DeliveryRecords._borrowed(db).shared_insert_admission(request_id, agent_id, json.dumps(snapshot), payload_hash, tid, credential['id'], now, text[:160])
+            DeliveryRecords._borrowed(db).insert_delivery_request(tid, json.dumps(row))
             peer_lifecycle.reconcile(db, row)
             return self.result(request_id)
 
@@ -1283,8 +1264,7 @@ class SharedBridge:
         public, detail = None, ''
         now = time.time()
         try:
-            item = self.store.db.execute('''SELECT client_id,target_snapshot,created FROM shared_bridge_requests
-                                             WHERE transport_id=? AND target=?''', (transport_id, target)).fetchone()
+            item = DeliveryRecords._borrowed(self.store.db).shared_capacity_request(transport_id, target).fetchone()
             classification, raw = self.store.reservation.payload(transport_id)
             if item and valid_request_id(item[0]) and classification == 'clear':
                 admission = peer_lifecycle.exact_admission(self.store.db, transport_id)
@@ -1305,7 +1285,7 @@ class SharedBridge:
                                                public_id=public, detail=detail, releasable=releasable, held_accepted_at=held_at)
 
     def result(self, request_id, *, duplicate=False, include_reply=True):
-        item = self.store.db.execute('SELECT target,target_snapshot,transport_id,created,preview FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()
+        item = DeliveryRecords._borrowed(self.store.db).shared_request_result(request_id).fetchone()
         if not item:
             raise PeerError(404, 'Shared request not found.')
         now = time.time()
@@ -1371,11 +1351,11 @@ class SharedBridge:
         if cursor is not None:
             if not valid_request_id(cursor):
                 raise PeerError(400, 'Invalid shared request cursor.')
-            old = self.store.db.execute('SELECT created FROM shared_bridge_requests WHERE client_id=?', (cursor,)).fetchone()
+            old = DeliveryRecords._borrowed(self.store.db).shared_request_created(cursor).fetchone()
             if not old:
                 raise PeerError(400, 'Unknown shared request cursor.')
             where, params = 'WHERE (created < ? OR (created = ? AND client_id < ?))', (old[0], old[0], cursor)
-        ids = self.store.db.execute('SELECT client_id FROM shared_bridge_requests ' + where + ' ORDER BY created DESC,client_id DESC LIMIT 51', params).fetchall()
+        ids = DeliveryRecords._borrowed(self.store.db).shared_request_page(params).fetchall()
         requests = []
         for (rid,) in ids[:50]:
             candidate = self.result(rid, include_reply=False)
@@ -1402,7 +1382,7 @@ class SharedBridge:
         """
         db = self.store.db
         target = prepared['target']
-        if (not db.in_transaction or row != prepared['row'] or not self.mods.peer_row(row)
+        if (not DeliveryRecords._borrowed(db).peer_transaction_active() or row != prepared['row'] or not self.mods.peer_row(row)
                 or row.get('launched') or row['state'] != 'sending' or row.get('mod_attempt_id')
                 or row['created'] + TTL <= time.time() or self.store.worker_failed
                 or row['agent'] != entry['agent'] or row['mod_enrollment'] != entry['id']
@@ -1415,8 +1395,7 @@ class SharedBridge:
                 or len(row['envelope'].encode('utf-8')) > MAX_PEER_ENVELOPE
                 or not self.mods.peer_ready(entry, item)):
             raise PeerError(409, 'Claude peer claim authorization changed.')
-        ledger = db.execute('SELECT target,credential_id,launched,target_snapshot,created FROM shared_bridge_requests WHERE transport_id=?',
-                            (row['request_id'],)).fetchone()
+        ledger = DeliveryRecords._borrowed(db).shared_mod_claim(row['request_id']).fetchone()
         snapshot = {key: target[key] for key in ('agent_id', 'name', 'provider', 'project_id', 'project_label', 'identity_revision')}
         if (not ledger or ledger[0] != entry['agent'] or ledger[2] is not None
                 or ledger[4] != row['created'] or json.loads(ledger[3]) != snapshot):
@@ -1429,15 +1408,14 @@ class SharedBridge:
         launched_at = time.time()
         if launched_at >= ledger[4] + TTL:
             raise PeerError(409, 'Claude peer claim authorization changed.')
-        db.execute('UPDATE shared_bridge_requests SET launched=? WHERE transport_id=?',
-                   (launched_at, row['request_id']))
+        DeliveryRecords._borrowed(db).shared_set_launched(launched_at, row['request_id'])
 
     def authorize(self, row):
         if row.get('runtime') == 'claude':
             raise PeerError(409, channel_checks.PEER_IDENTITY_REASON)
         with self.store.lock:
             meta = transport_metadata(self.store.db, transport_ids=(row['request_id'],)).get(row['request_id'])
-            item = self.store.db.execute('SELECT credential_id FROM shared_bridge_requests WHERE transport_id=?', (row['request_id'],)).fetchone()
+            item = DeliveryRecords._borrowed(self.store.db).shared_launch_credential(row['request_id']).fetchone()
             if not meta or meta['version'] != 2 or not item or meta['launched_at'] is not None:
                 raise PeerError(409, 'Shared transport authorization metadata is unavailable.')
             credential = service_credential(self.store.db, item[0])
@@ -1468,8 +1446,8 @@ class SharedBridge:
             if launched_at >= meta['created'] + TTL:
                 raise PeerError(409, 'Shared request expired before launch.')
             row['launched'] = True
-            self.store.db.execute('UPDATE shared_bridge_requests SET launched=? WHERE transport_id=?', (launched_at, row['request_id']))
-            self.store.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), row['request_id']))
+            DeliveryRecords._borrowed(self.store.db).shared_set_launched(launched_at, row['request_id'])
+            DeliveryRecords._borrowed(self.store.db).update_delivery_request(json.dumps(row), row['request_id'])
         return True
 
 

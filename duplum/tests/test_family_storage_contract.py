@@ -89,13 +89,40 @@ PRIVILEGED = frozenset({
     'inbox_request_exists',
     'inbox_shared_client_exists',
     'inbox_target_count',
+    'peer_active_session',
+    'peer_launch_endpoints',
+    'peer_ledger_count',
+    'peer_nonce_count',
+    'peer_principal',
+    'peer_principal_count',
+    'peer_recent_requests',
+    'peer_request_hash',
+    'peer_request_result',
+    'peer_sent_ids',
+    'peer_transaction_active',
+    'peer_visible_ids',
     'progress_execution',
+    'shared_capacity_request',
+    'shared_credential',
     'shared_envelope_key',
+    'shared_launch_credential',
+    'shared_ledger_count',
+    'shared_mod_claim',
+    'shared_nonce_count',
+    'shared_request_created',
+    'shared_request_hash',
+    'shared_request_page',
+    'shared_request_result',
+    'shared_service_policy',
+    'shared_service_present',
 })
 WRITES = frozenset('create_antigravity_claims antigravity_launch antigravity_insert_claim antigravity_record_result inbox_schema cleanup_inbox inbox_insert_request inbox_insert_payload inbox_claim_update inbox_answer_payload inbox_reply_update'.split())
 BOUNDARY_METHODS = frozenset({
     'claude_connection_context',
     'claude_startup_commit',
+    'peer_begin',
+    'peer_commit',
+    'peer_rollback',
     'progress_release',
     'progress_rollback',
     'progress_savepoint',
@@ -111,12 +138,23 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (21, 197))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (20, 170))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
         self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
         self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES | {
+            ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authenticate'),
+            ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authorize'),
+            ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send'),
+            ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authenticate'),
+            ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authorize'),
+            ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send'),
+            ('duplum/src/duplum/peer_bridge.py', 'enroll'),
+            ('duplum/src/duplum/peer_bridge.py', 'initialize_service'),
+            ('duplum/src/duplum/peer_bridge.py', 'transaction'),
+            ('duplum/src/duplum/peer_bridge.py', 'update_endpoint'),
+            ('duplum/src/duplum/peer_bridge.py', 'update_service_policy'),
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'),
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.any_ready'),
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.call'),
@@ -137,7 +175,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (54, 58, 5))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (78, 88, 8))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)
