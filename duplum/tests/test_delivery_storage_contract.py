@@ -158,7 +158,8 @@ def _escaped_connection_context(source):
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
-    implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
+    implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES
+                      | access.STORAGE_IMPLEMENTATION_READERS | access.STORAGE_IMPLEMENTATION_WRITERS) if implementation is None else implementation
     closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
     facts = {path: source_facts(source) for path, source in sources.items()}

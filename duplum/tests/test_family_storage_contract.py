@@ -162,12 +162,16 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (18, 148))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (17, 141))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
         self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
         self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES | {
+            ('duplum/src/duplum/storage.py', '_full_sync'),
+            ('duplum/src/duplum/storage.py', 'initialize_proof'),
+            ('duplum/src/duplum/storage.py', 'open_checked'),
+            ('duplum/src/duplum/storage.py', 'recover'),
             ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.authenticate'),
             ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'),
             ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authenticate'),

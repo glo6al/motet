@@ -153,6 +153,59 @@ class StorageError(OSError):
         self.kind = kind
 
 
+class StorageOperations:
+    """Fixed gate and recovery statements on the caller's original connection."""
+    __slots__ = ('db',)
+
+    def __init__(self, db):
+        self.db = db
+
+    def set_full_sync(self, schema):
+        return self.db.execute('PRAGMA ' + schema + '.synchronous=FULL')
+
+    def attach_recovery_scope(self):
+        return self.db.execute("ATTACH DATABASE ':memory:' AS recovery_scope")
+
+    def metadata(self, schema):
+        return self.db.execute('SELECT id,version,origin,min_reader,state FROM ' + schema + '.duplum_meta')
+
+    def tables(self):
+        return self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+
+    def secure_delete_on(self):
+        return self.db.execute('PRAGMA secure_delete = ON')
+
+    def attach_partner(self, uri):
+        return self.db.execute('ATTACH DATABASE ? AS duplum', (uri,))
+
+    def synchronous(self, schema):
+        return self.db.execute('PRAGMA ' + schema + '.synchronous')
+
+    def journal_mode(self, schema):
+        return self.db.execute('PRAGMA ' + schema + '.journal_mode')
+
+    def host_application_id(self):
+        return self.db.execute('PRAGMA main.application_id')
+
+    def host_user_version(self):
+        return self.db.execute('PRAGMA main.user_version')
+
+    def set_proof_origin(self, origin):
+        return self.db.execute('PRAGMA application_id = %d' % origin)
+
+    def host_schema_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM main.sqlite_schema')
+
+    def partner_schema_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM duplum.sqlite_schema')
+
+    def partner_application_id(self):
+        return self.db.execute('PRAGMA duplum.application_id')
+
+    def application_id(self):
+        return self.db.execute('PRAGMA application_id')
+
+
 def _canonical(state_dir, layout=PRODUCTION_LAYOUT):
     path = os.fspath(state_dir)
     if (not isinstance(path, str) or not os.path.isabs(path) or os.path.abspath(path) != path
@@ -203,14 +256,14 @@ def _connect(path, readonly=False, immutable=False):
 
 def _full_sync(db, schemas=('main',)):
     for schema in schemas:
-        db.execute('PRAGMA ' + schema + '.synchronous=FULL')
-        if db.execute('PRAGMA ' + schema + '.synchronous').fetchone() != (2,):
+        StorageOperations(db).set_full_sync(schema)
+        if StorageOperations(db).synchronous(schema).fetchone() != (2,):
             raise StorageError('synchronous', 'Duplum storage requires full synchronisation.')
 
 
 def _delete_mode(db, schemas=('main',)):
     for schema in schemas:
-        if db.execute('PRAGMA ' + schema + '.journal_mode').fetchone() != ('delete',):
+        if StorageOperations(db).journal_mode(schema).fetchone() != ('delete',):
             raise StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
 
 
@@ -396,13 +449,13 @@ def _attachment_marker(fd):
 
 
 def read_host_marker(db, reader=CURRENT_READER):
-    return _decode_host(db.execute('PRAGMA main.application_id').fetchone()[0],
-                        db.execute('PRAGMA main.user_version').fetchone()[0], reader)
+    return _decode_host(StorageOperations(db).host_application_id().fetchone()[0],
+                        StorageOperations(db).host_user_version().fetchone()[0], reader)
 
 
 def _read_meta(db, reader=CURRENT_READER, schema='main'):
     try:
-        rows = db.execute('SELECT id,version,origin,min_reader,state FROM ' + schema + '.duplum_meta').fetchmany(2)
+        rows = StorageOperations(db).metadata(schema).fetchmany(2)
         if len(rows) != 1:
             raise ValueError()
         return _marker(dict(zip(('id', 'version', 'origin', 'min_reader', 'state'), rows[0])), reader)
@@ -448,11 +501,11 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
             os.close(fd)
         _delete_mode(opened.db)
         _full_sync(opened.db)
-        tables = {name for name, in opened.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {name for name, in StorageOperations(opened.db).tables()}
         if tables - layout.tables:
             raise StorageError('records', 'The records contain tables outside the Duplum proof.' if layout.proof else
                                'The records contain tables outside Duplum storage.')
-        if layout.tables - tables or opened.db.execute('PRAGMA application_id').fetchone()[0] != opened.origin:
+        if layout.tables - tables or StorageOperations(opened.db).application_id().fetchone()[0] != opened.origin:
             raise StorageError('schema', 'Duplum proof tables or origin do not match.' if layout.proof else
                                'Duplum tables or origin do not match.')
         if not layout.proof:
@@ -485,14 +538,14 @@ def initialize_proof(state_dir):
             fd = private_storage.open_private_rw(os.path.join(state_dir, PROOF_LAYOUT.database))
             try:
                 db = _connect(os.path.join(state_dir, PROOF_LAYOUT.database))
-                db.execute('PRAGMA secure_delete = ON')
+                StorageOperations(db).secure_delete_on()
                 origin = secrets.randbelow(2 ** 31 - 1) + 1
                 with peer_bridge.transaction(db):
-                    db.execute('PRAGMA application_id = %d' % origin)
+                    StorageOperations(db).set_proof_origin(origin)
                     peer_bridge.schema(db)
                     peer_bridge.shared_schema(db)
                     peer_inbox.schema(db)
-                if {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} != PROOF_TABLES:
+                if {name for name, in StorageOperations(db).tables()} != PROOF_TABLES:
                     raise StorageError('schema', 'Duplum proof tables do not match.')
                 os.fsync(fd)
             finally:
@@ -601,27 +654,27 @@ def recover(host_state_dir, reader=CURRENT_READER):
         _require_paths(pins)
         db = _connect(os.path.join(directory, HOST_DATABASE))
         try:
-            db.execute("ATTACH DATABASE ':memory:' AS recovery_scope")
+            StorageOperations(db).attach_recovery_scope()
             schemas = ['main']
             if target is not None:
-                db.execute('ATTACH DATABASE ? AS duplum', (Path(target).as_uri() + '?mode=rw',))
+                StorageOperations(db).attach_partner(Path(target).as_uri() + '?mode=rw')
                 schemas.append('duplum')
             _require_paths(pins)
             _delete_mode(db, schemas)
             _full_sync(db, schemas)
-            db.execute('SELECT COUNT(*) FROM main.sqlite_schema').fetchone()
+            StorageOperations(db).host_schema_count().fetchone()
             recovered_host = read_host_marker(db, reader)
             if target is None:
                 if recovered_host is not None:
                     raise StorageError('marker', 'Duplum storage markers changed during recovery.')
                 _require_paths(pins)
                 return _report(None, reader=reader)
-            db.execute('SELECT COUNT(*) FROM duplum.sqlite_schema').fetchone()
+            StorageOperations(db).partner_schema_count().fetchone()
             recovered_partner = _read_meta(db, reader, 'duplum')
             _same_markers(recovered_host, recovered_partner)
             if recovered_host is None or recovered_host['origin'] != host['origin']:
                 raise StorageError('origin', 'Duplum records do not match their origin.')
-            if db.execute('PRAGMA duplum.application_id').fetchone() != (host['origin'],):
+            if StorageOperations(db).partner_application_id().fetchone() != (host['origin'],):
                 raise StorageError('origin', 'Duplum records do not match their origin.')
             _require_paths(pins)
             return _report(recovered_host, recovered_partner, reader)
