@@ -109,8 +109,7 @@ def _snapshot(db, transport_id):
     if admission is None or admission[3] != 2:
         raise ProgressError('Progress requires one exact shared v2 peer admission.')
     agent, created, launched, _ = admission
-    row = db.execute('SELECT agent,created,execution,capture,evidence FROM peer_execution WHERE request_id=?',
-                     (transport_id,)).fetchone()
+    row = DeliveryRecords._borrowed(db).progress_execution(transport_id)
     if (row is None or row[:2] != (agent, created) or not isinstance(agent, str)
             or agent[:2] not in ('c:', 'x:') or not _uuid(agent[2:]) or not _timestamp(created)
             or (launched is not None and not _timestamp(launched))):
@@ -387,7 +386,7 @@ def _store_observation(store, row, observation=None):
             return False  # Optional metadata cannot weaken an unavailable fence.
         point = 'peer_progress_' + uuid.uuid4().hex
         try:
-            db.execute('SAVEPOINT ' + point)
+            DeliveryRecords._borrowed(db).progress_savepoint(point)
         except sqlite3.Error:
             if outer and not db.in_transaction:
                 raise
@@ -405,20 +404,20 @@ def _store_observation(store, row, observation=None):
                 record(db, row['request_id'], observation, agent=row['agent'], created=row['created'],
                        binding=binding, fresh=True,
                        clock=getattr(store, '_peer_progress_clock', None) or time.time)
-            db.execute('RELEASE SAVEPOINT ' + point)
+            DeliveryRecords._borrowed(db).progress_release(point)
             return True
         except (ProgressError, sqlite3.Error):
             if not db.in_transaction:
                 if outer:
                     raise  # The surrounding lifecycle commit must not claim success.
                 return False
-            db.execute('ROLLBACK TO SAVEPOINT ' + point)
-            db.execute('RELEASE SAVEPOINT ' + point)
+            DeliveryRecords._borrowed(db).progress_rollback(point)
+            DeliveryRecords._borrowed(db).progress_release(point)
             return False
         except BaseException:
             if db.in_transaction:
-                db.execute('ROLLBACK TO SAVEPOINT ' + point)
-                db.execute('RELEASE SAVEPOINT ' + point)
+                DeliveryRecords._borrowed(db).progress_rollback(point)
+                DeliveryRecords._borrowed(db).progress_release(point)
             raise
 
 

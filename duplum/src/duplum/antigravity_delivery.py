@@ -10,6 +10,7 @@ import sqlite3
 import time
 
 from duplum import antigravity
+from duplum.delivery_records import DeliveryRecords
 from duplum import peer_bridge
 from duplum import private_storage
 
@@ -20,10 +21,10 @@ TABLE = 'antigravity_message_claims'
 SCHEMA = 'CREATE TABLE antigravity_message_claims (id TEXT PRIMARY KEY, token TEXT NOT NULL, result TEXT)'
 
 def schema(store):
-    old = store.db.execute('SELECT type,sql FROM main.sqlite_master WHERE name=? COLLATE NOCASE', (TABLE,)).fetchone()
+    old = DeliveryRecords._borrowed(store.db).antigravity_claim_definition(TABLE)
     if (old is not None and old != ('table', SCHEMA)
-            or store.db.execute('SELECT 1 FROM temp.sqlite_master WHERE name=? COLLATE NOCASE OR tbl_name=? COLLATE NOCASE', (TABLE, TABLE)).fetchone()
-            or store.db.execute("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE", (TABLE,)).fetchone()):
+            or DeliveryRecords._borrowed(store.db).antigravity_claim_shadow(TABLE)
+            or DeliveryRecords._borrowed(store.db).antigravity_claim_triggers(TABLE)):
         raise ValueError('Antigravity claim storage is unavailable.')
     return old is not None
 
@@ -43,7 +44,7 @@ class Messages:
         self._configured_key = None
         with writer(store) as proof:
             if not schema(store):
-                store.db.execute(SCHEMA)
+                DeliveryRecords._borrowed(store.db).create_antigravity_claims()
                 if proof is not None:
                     proof.eligible = False
         self.configuration()
@@ -165,17 +166,15 @@ class Messages:
                         row.update(state='failed', error='The message expired before delivery.', execution_outcome='dropped')
                         self.store.requests.save(row, commit=False, ordinary_proof=proof); continue
                     if row.get('origin') == 'peer':
-                        ledger = self.store.db.execute('SELECT credential_id,launched FROM shared_bridge_requests '
-                            'WHERE transport_id=?', (row['request_id'],)).fetchone()
+                        ledger = DeliveryRecords._borrowed(self.store.db).antigravity_peer_claim(row['request_id'])
                         if not ledger or ledger[1] is not None:
                             continue
                         peer_bridge.service_credential(self.store.db, ledger[0])
-                        self.store.db.execute('UPDATE shared_bridge_requests SET launched=? WHERE transport_id=?',
-                                              (time.time(), row['request_id']))
+                        DeliveryRecords._borrowed(self.store.db).antigravity_launch(time.time(), row['request_id'])
                     token = secrets.token_hex(32)
                     row.update(launched=True, state='queued', cursor=stamp[2],
                                ag_bound=None, ag_answer=None, bound_turn='')
-                    self.store.db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,NULL)', (row['request_id'], token))
+                    DeliveryRecords._borrowed(self.store.db).antigravity_insert_claim(row['request_id'], token)
                     for older in self._rows():
                         if (older['agent'] == row['agent'] and older['request_id'] != row['request_id']
                                 and older['created'] <= row['created'] and older['state'] == 'expired'
@@ -195,7 +194,7 @@ class Messages:
         if result not in ('accepted', 'failed', 'unknown'):
             raise peer_bridge.PeerError(400, 'Invalid Antigravity delivery result.')
         with writer(self.store) as proof:
-            saved = self.store.db.execute('SELECT token,result FROM antigravity_message_claims WHERE id=?', (request_id,)).fetchone()
+            saved = DeliveryRecords._borrowed(self.store.db).antigravity_claim_result(request_id)
             if not saved or not isinstance(token, str) or not hmac.compare_digest(saved[0], token):
                 raise peer_bridge.PeerError(403, 'Unknown Antigravity delivery claim.')
             if saved[1] is not None:
@@ -205,7 +204,7 @@ class Messages:
             row = next((r for r in self._rows() if r['request_id'] == request_id), None)
             if row is None:
                 raise peer_bridge.PeerError(409, 'The delivery is no longer retained.')
-            self.store.db.execute('UPDATE antigravity_message_claims SET result=? WHERE id=?', (result, request_id))
+            DeliveryRecords._borrowed(self.store.db).antigravity_record_result(result, request_id)
             if not row.get('settled') and not row.get('tracking_stopped'):
                 if result == 'failed':
                     row.update(state='failed', execution_outcome='dropped', settled=True,

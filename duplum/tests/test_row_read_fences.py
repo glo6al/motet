@@ -48,7 +48,6 @@ class RowReadRegistryTests(unittest.TestCase):
         # Persistence and the progress recorder remain outside this read cut.
         for item in (('src/officer_messaging.py', 'MessagingStore._write_request'),
                      ('src/officer_messaging.py', 'MessagingStore._prune_rows'),
-                     ('duplum/src/duplum/peer_progress.py', '_store_observation'),
                      ('duplum/src/duplum/namespace.py', 'Namespace._reserve')):
             self.assertIn(item, remaining)
 
@@ -60,7 +59,7 @@ class RowReadRegistryTests(unittest.TestCase):
                       access.DELIVERY_IMPLEMENTATION_READERS)
         self.assertFalse(access.DELIVERY_IMPLEMENTATION_READERS & access.JOINT_IMPLEMENTATION_READERS)
         self.assertEqual(access.IMPLEMENTATION_READERS,
-                         access.DELIVERY_IMPLEMENTATION_READERS | access.JOINT_IMPLEMENTATION_READERS)
+                         access.DELIVERY_IMPLEMENTATION_READERS | access.JOINT_IMPLEMENTATION_READERS | access.PRIVILEGED_IMPLEMENTATION_READERS)
 
 
 class DeliveryColumnFenceTests(unittest.TestCase):

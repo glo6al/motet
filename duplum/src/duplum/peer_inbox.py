@@ -11,6 +11,7 @@ import uuid
 from duplum import channel_checks
 from duplum import peer_bridge as bridge
 from duplum import private_storage
+from duplum.delivery_records import DeliveryRecords
 
 
 CONFIG_NAME = 'antigravity-inbox.json'
@@ -110,20 +111,7 @@ def load_config(state_dir):
 
 
 def schema(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_inbox_requests (
-        request_id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL, inbox_revision TEXT NOT NULL,
-        payload_hash TEXT NOT NULL, credential_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('queued','claimed','replied','expired')),
-        claimed_at INTEGER, claim_hash TEXT, answer_hash TEXT)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_inbox_payloads (
-        request_id TEXT PRIMARY KEY REFERENCES peer_inbox_requests(request_id), expires_at INTEGER NOT NULL,
-        text TEXT NOT NULL, text_preview TEXT NOT NULL, declared_sender TEXT, answer TEXT)''')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_history ON peer_inbox_requests(created_at,request_id)')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_target ON peer_inbox_requests(inbox_id,created_at,request_id)')
-    db.execute('''CREATE INDEX IF NOT EXISTS peer_inbox_open ON peer_inbox_requests(inbox_id,inbox_revision,created_at,request_id)
-                  WHERE state IN ('queued','claimed')''')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_expiry ON peer_inbox_payloads(expires_at,request_id)')
+    DeliveryRecords._borrowed(db).inbox_schema()
 
 
 def now_ms():
@@ -131,20 +119,16 @@ def now_ms():
 
 
 def cleanup(db, now=None):
-    ids = db.execute('''SELECT request_id FROM peer_inbox_payloads WHERE expires_at<=?
-                        ORDER BY expires_at,request_id LIMIT ?''', (now_ms() if now is None else now, CLEANUP_ROWS)).fetchall()
-    db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', ids)
-    db.executemany("UPDATE peer_inbox_requests SET state='expired' WHERE request_id=?", ids)
-    return len(ids)
+    return DeliveryRecords._borrowed(db).cleanup_inbox(now_ms() if now is None else now, CLEANUP_ROWS)
 
 
 def excludes_native_id(db, request_id):
-    if db.execute('SELECT 1 FROM peer_inbox_requests WHERE request_id=?', (request_id,)).fetchone():
+    if DeliveryRecords._borrowed(db).inbox_request_exists(request_id):
         raise bridge.PeerError(409, 'This request identifier belongs to another Motet transport.')
 
 
 def recent_count(db, now):
-    return db.execute('SELECT COUNT(*) FROM peer_inbox_requests WHERE created_at>?', (now - RETENTION_MS,)).fetchone()[0]
+    return DeliveryRecords._borrowed(db).inbox_recent_count(now - RETENTION_MS)
 
 
 def receiver_proof(key, credential_id, run_id, nonce, method, args):
@@ -267,7 +251,7 @@ class PeerInbox:
             return self.receive(method, args, row, now)
 
     def load(self, request_id, now, required=True):
-        row = self.db.execute(_SELECT + ',p.text,p.answer' + _JOIN + ' WHERE r.request_id=?', (now, request_id)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).inbox_load(request_id, now)
         if row is not None:
             return dict(zip(_FIELDS + ('text', 'answer'), row))
         if required:
@@ -278,9 +262,9 @@ class PeerInbox:
         self.require_target(args)
         inbox_id, inbox_revision, request_id = (args[key] for key in ('inbox_id', 'inbox_revision', 'request_id'))
         text, sender = args['text'], args.get('declared_sender')
-        if self.db.execute('SELECT 1 FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone():
+        if DeliveryRecords._borrowed(self.db).inbox_shared_client_exists(request_id):
             raise bridge.PeerError(409, 'This request identifier belongs to another Motet transport.')
-        ledger = self.db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()
+        ledger = DeliveryRecords._borrowed(self.db).shared_envelope_key()
         if not ledger or not hex_string(ledger[0]):
             raise bridge.PeerError(503, 'Shared Motet service key is unavailable.')
         payload_hash = bridge.mac(ledger[0], 'watch-inbox-dedupe-v1', canonical(
@@ -295,21 +279,17 @@ class PeerInbox:
                       created_at=now, expires_at=expires_at, text_preview=text[:160], declared_sender=sender)
         if not fits(dict(record, state='claimed', text=text, claimed_at=expires_at)):
             raise bridge.PeerError(400, 'Inbox message exceeds the safe claim response size.')
-        if self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests').fetchone()[0] >= MAX_TOMBSTONES:
+        if DeliveryRecords._borrowed(self.db).inbox_history_count() >= MAX_TOMBSTONES:
             raise bridge.PeerError(429, 'Inbox request history is full; owner maintenance is required.')
-        open_count = self.db.execute('''SELECT COUNT(*) FROM peer_inbox_requests
-                    WHERE inbox_id=? AND expires_at>? AND state IN ('queued','claimed')''', (inbox_id, now)).fetchone()[0]
+        open_count = DeliveryRecords._borrowed(self.db).inbox_open_count(inbox_id, now)
         if open_count >= MAX_OPEN:
             raise bridge.PeerError(429, 'This inbox already has the maximum number of unexpired open requests.')
         native = bridge.transport_metadata(self.db, since=(now - RETENTION_MS) / 1000)
-        target = self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests WHERE inbox_id=? AND created_at>?',
-                                 (inbox_id, now - HOUR_MS)).fetchone()[0]
+        target = DeliveryRecords._borrowed(self.db).inbox_target_count(inbox_id, now - HOUR_MS)
         if len(native) + recent_count(self.db, now) >= 100 or target >= 10:
             raise bridge.PeerError(429, 'Shared message rate limit exceeded.')
-        self.db.execute('''INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,'queued',NULL,NULL,NULL)''',
-                        (request_id, inbox_id, inbox_revision, payload_hash, credential_id, now, expires_at))
-        self.db.execute('INSERT INTO peer_inbox_payloads VALUES (?,?,?,?,?,NULL)',
-                        (request_id, expires_at, text, record['text_preview'], sender))
+        DeliveryRecords._borrowed(self.db).inbox_insert_request(request_id, inbox_id, inbox_revision, payload_hash, credential_id, now, expires_at)
+        DeliveryRecords._borrowed(self.db).inbox_insert_payload(request_id, expires_at, text, record['text_preview'], sender)
         return dict(record, duplicate=False)
 
     def receive(self, method, args, row, now):
@@ -333,8 +313,7 @@ class PeerInbox:
             if not fits(receipt):
                 raise bridge.PeerError(503, 'Inbox claim response exceeds safe size.')
             if first:
-                self.db.execute("UPDATE peer_inbox_requests SET state='claimed',claimed_at=?,claim_hash=? WHERE request_id=?",
-                                (claimed_at, claim_hash, request_id))
+                DeliveryRecords._borrowed(self.db).inbox_claim_update(claimed_at, claim_hash, request_id)
             return receipt
         if not matches:
             raise bridge.PeerError(409, 'The original inbox claim token is required to answer.')
@@ -347,26 +326,20 @@ class PeerInbox:
             return dict(result, duplicate=True)
         if not fits(dict(result, answer=answer)):
             raise bridge.PeerError(400, 'Inbox answer exceeds the safe reply response size.')
-        self.db.execute('UPDATE peer_inbox_payloads SET answer=? WHERE request_id=?', (answer, request_id))
-        self.db.execute("UPDATE peer_inbox_requests SET state='replied',answer_hash=? WHERE request_id=?", (answer_hash, request_id))
+        DeliveryRecords._borrowed(self.db).inbox_answer_payload(answer, request_id)
+        DeliveryRecords._borrowed(self.db).inbox_reply_update(answer_hash, request_id)
         return dict(result, duplicate=False)
 
     def page(self, now, cursor=None, *, receiver=False):
-        clauses, params = [], []
+        receiver_scope, prior = None, None
         if receiver:
             inbox_id, inbox_revision = self.config['inbox_id'], self.config['inbox_revision']
-            clauses.extend(("r.state IN ('queued','claimed')", 'r.inbox_id=?', 'r.inbox_revision=?', 'r.expires_at>?'))
-            params.extend((inbox_id, inbox_revision, now))
+            receiver_scope = (inbox_id, inbox_revision)
         if cursor is not None:
-            prior = self.db.execute('SELECT created_at,inbox_id,inbox_revision FROM peer_inbox_requests WHERE request_id=?',
-                                    (cursor,)).fetchone()
+            prior = DeliveryRecords._borrowed(self.db).inbox_cursor(cursor)
             if prior is None or (receiver and prior[1:] != (inbox_id, inbox_revision)):
                 raise bridge.PeerError(400, 'Unknown inbox request cursor.')
-            clauses.append('(r.created_at < ? OR (r.created_at=? AND r.request_id<?))')
-            params.extend((prior[0], prior[0], cursor))
-        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
-        rows = self.db.execute(_SELECT + _JOIN + where + ' ORDER BY r.created_at DESC,r.request_id DESC LIMIT ?',
-                               (now, *params, PAGE_ROWS + 1)).fetchall()
+        rows = DeliveryRecords._borrowed(self.db).inbox_page_rows(now, receiver_scope, cursor, prior, PAGE_ROWS + 1)
         requests = []
         for values in rows[:PAGE_ROWS]:
             item = summary(dict(zip(_FIELDS, values)), now)

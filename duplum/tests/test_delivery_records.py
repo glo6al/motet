@@ -35,7 +35,7 @@ class ReadCases(unittest.TestCase):
     def test_public_surface_is_named_reads_and_construction_has_no_io(self):
         kind = delivery_records.DeliveryRecords
         self.assertEqual({name for name in vars(kind) if not name.startswith('_') and callable(getattr(kind, name))},
-            {'admission_metadata', 'other_admission', 'transport_metadata', 'require_admission_reads', 'foreign_class', 'delivery_membership', 'replace_request', 'replace_changed_request', 'replace_progress_evidence'})
+            {'admission_metadata', 'other_admission', 'transport_metadata', 'require_admission_reads', 'foreign_class', 'delivery_membership', 'replace_request', 'replace_changed_request', 'replace_progress_evidence', 'progress_execution', 'progress_savepoint', 'progress_release', 'progress_rollback', 'codex_shared_client', 'shared_envelope_key', 'codex_legacy_envelope', 'antigravity_claim_definition', 'antigravity_claim_shadow', 'antigravity_claim_triggers', 'create_antigravity_claims', 'antigravity_peer_claim', 'antigravity_launch', 'antigravity_insert_claim', 'antigravity_claim_result', 'antigravity_record_result', 'inbox_schema', 'cleanup_inbox', 'inbox_request_exists', 'inbox_recent_count', 'inbox_load', 'inbox_shared_client_exists', 'inbox_history_count', 'inbox_open_count', 'inbox_target_count', 'inbox_insert_request', 'inbox_insert_payload', 'inbox_claim_update', 'inbox_answer_payload', 'inbox_reply_update', 'inbox_cursor', 'inbox_page_rows'})
         marker = object()
         with patch.object(threading, 'RLock', side_effect=AssertionError('No replacement lock.')), \
                 patch.object(sqlite3, 'connect', side_effect=AssertionError('No database open.')), \

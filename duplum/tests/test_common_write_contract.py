@@ -19,13 +19,31 @@ def _load_checker():
 
 checker = _load_checker()
 WRITERS = frozenset({
-    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_insert_claim'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_launch'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_record_result'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.cleanup_inbox'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.create_antigravity_claims'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_answer_payload'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_claim_update'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_insert_payload'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_insert_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_reply_update'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_schema'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_changed_request'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_progress_evidence'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_request'),
 })
 CLOSED = frozenset({
-    ('src/officer_messaging.py', '_Requests.put'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.receive'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.send'),
+    ('duplum/src/duplum/peer_inbox.py', 'cleanup'),
+    ('duplum/src/duplum/peer_inbox.py', 'schema'),
     ('duplum/src/duplum/peer_progress.py', '_write'),
+    ('src/officer_messaging.py', '_Requests.put'),
 })
 
 
@@ -72,7 +90,6 @@ class CommonWriteContractTests(unittest.TestCase):
         self.assertFalse(CLOSED & remaining)
         for item in (('src/officer_messaging.py', 'MessagingStore._write_request'),
                      ('duplum/src/duplum/alone.py', 'AloneStore._write_request'),
-                     ('duplum/src/duplum/peer_progress.py', '_store_observation'),
                      ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.event')):
             self.assertIn(item, remaining)
         self.assertTrue(CLOSED <= set(access.CLOSED_CALLS))
@@ -99,7 +116,7 @@ class CommonWriteContractTests(unittest.TestCase):
     def test_joint_reservation_is_a_named_closed_callback_not_a_raw_implementation(self):
         key = ('duplum/src/duplum/joint_records.py', 'JointRecords.reserved')
         self.assertIn(key, access.CLOSED_READERS)
-        self.assertNotIn(key, access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS)
+        self.assertNotIn(key, access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES)
         self.assertEqual(access.CLOSED_CALLS[key], {'host_check'})
 
     def test_joint_reservation_preserves_the_exact_callback_result_and_exception_without_storage_access(self):

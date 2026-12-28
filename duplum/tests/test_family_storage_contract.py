@@ -1,0 +1,131 @@
+"""Provider closures preserve typed storage operations and host ownership."""
+import ast
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+from duplum import storage_access as access
+
+
+def _checker_module():
+    path = Path(__file__).with_name('test_delivery_storage_contract.py')
+    spec = importlib.util.spec_from_file_location('_family_storage_contract_checker', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+checker = _checker_module()
+READERS = frozenset({
+    ('duplum/src/duplum/peer_progress.py', '_snapshot'),
+    ('duplum/src/duplum/codex_delivery.py', 'CodexDelivery._previous_codex_envelope'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'schema'),
+    ('duplum/src/duplum/peer_inbox.py', 'excludes_native_id'),
+    ('duplum/src/duplum/peer_inbox.py', 'recent_count'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.load'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.page'),
+})
+WRITERS = frozenset({
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'),
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'),
+    ('duplum/src/duplum/peer_inbox.py', 'schema'),
+    ('duplum/src/duplum/peer_inbox.py', 'cleanup'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.send'),
+    ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.receive'),
+})
+BOUNDARIES = frozenset({('duplum/src/duplum/peer_progress.py', '_store_observation')})
+PRIVILEGED = frozenset('progress_execution codex_shared_client shared_envelope_key codex_legacy_envelope antigravity_claim_definition antigravity_claim_shadow antigravity_claim_triggers antigravity_peer_claim antigravity_claim_result inbox_request_exists inbox_recent_count inbox_load inbox_shared_client_exists inbox_history_count inbox_open_count inbox_target_count inbox_cursor inbox_page_rows'.split())
+WRITES = frozenset('create_antigravity_claims antigravity_launch antigravity_insert_claim antigravity_record_result inbox_schema cleanup_inbox inbox_insert_request inbox_insert_payload inbox_claim_update inbox_answer_payload inbox_reply_update'.split())
+BOUNDARY_METHODS = frozenset('progress_savepoint progress_release progress_rollback'.split())
+
+
+def keys(names):
+    return {('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.' + name) for name in names}
+
+
+class FamilyStorageContractTests(unittest.TestCase):
+    def test_four_complete_families_and_exactly_fifteen_owners_close(self):
+        for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
+            self.assertNotIn(family, access.REMAINING_FAMILIES)
+        remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (22, 230))
+        owners = READERS | WRITERS | BOUNDARIES
+        self.assertEqual(len(owners), 15)
+        self.assertTrue(READERS <= access.CLOSED_READERS)
+        self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
+        self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES)
+        self.assertFalse(owners & remaining)
+        self.assertTrue(owners <= set(access.CLOSED_CALLS))
+        self.assertTrue(all(None not in access.CLOSED_CALLS[key] for key in owners))
+
+    def test_named_implementations_keep_exact_read_write_and_boundary_roles(self):
+        self.assertEqual(access.PRIVILEGED_IMPLEMENTATION_READERS, keys(PRIVILEGED))
+        self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
+        self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
+        self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (18, 14, 3))
+        self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
+        self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
+        self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)
+
+    def test_privileged_queries_do_not_widen_the_original_metadata_firewall(self):
+        original = keys({'admission_metadata', 'other_admission', 'transport_metadata',
+                         'require_admission_reads', 'foreign_class', 'delivery_membership'})
+        self.assertEqual(access.DELIVERY_IMPLEMENTATION_READERS, original)
+        self.assertFalse(original & access.PRIVILEGED_IMPLEMENTATION_READERS)
+        self.assertEqual(access.IMPLEMENTATION_READERS, original | access.JOINT_IMPLEMENTATION_READERS
+                         | access.PRIVILEGED_IMPLEMENTATION_READERS)
+        self.assertTrue(keys({'shared_envelope_key', 'inbox_load', 'inbox_page_rows'})
+                        <= access.PRIVILEGED_IMPLEMENTATION_READERS)
+
+    def test_opaque_operations_are_forbidden_in_privileged_delivery_readers_too(self):
+        path = 'duplum/src/duplum/delivery_records.py'
+        key = (path, 'DeliveryRecords.shared_envelope_key')
+        for expression in ('db.blobopen', 'db.iterdump', 'getattr(db, "backup")'):
+            with self.subTest(expression=expression):
+                source = 'class DeliveryRecords:\n    def shared_envelope_key(self, db):\n        return ' + expression + '\n'
+                failures = checker.check_storage_access({path: source}, remaining={},
+                    implementation={key}, closed=set(), allowed_calls={})
+                self.assertIn('delivery_reader_opaque_access', {kind for kind, _ in failures})
+
+    def test_callee_names_support_only_literal_string_subscripts(self):
+        self.assertEqual(checker._call_name(ast.parse("record['evidence'].get", mode='eval').body),
+                         "record['evidence'].get")
+        for value in ('record[key].get', 'record[0].get', 'record[None].get'):
+            with self.subTest(value=value):
+                self.assertIsNone(checker._call_name(ast.parse(value, mode='eval').body))
+
+    def test_dynamic_subscript_forwarding_is_not_a_literal_callee_permission(self):
+        path = 'duplum/src/duplum/fictional.py'
+        key = (path, 'reader')
+        allowed = {key: {"record['evidence'].get"}}
+        options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls=allowed)
+        source = "def reader(record):\n    return record['evidence'].get('key')\n"
+        self.assertEqual(checker.check_storage_access({path: source}, **options), [])
+        failures = checker.check_storage_access({path: source.replace("['evidence']", '[key]')}, **options)
+        self.assertIn('unlisted_closed_call', {kind for kind, _ in failures})
+
+    def test_each_host_family_says_which_direct_access_stays_host_owned(self):
+        host = {name for name in access.REMAINING_FAMILIES if name.startswith('host_remaining_')}
+        self.assertEqual(set(access.HOST_FAMILY_SCOPE), host)
+        self.assertEqual(len(host), 11)
+        for family, (kind, description) in access.HOST_FAMILY_SCOPE.items():
+            with self.subTest(family=family):
+                self.assertIn(kind, ('host', 'mixed'))
+                self.assertTrue(description.strip())
+        for family in ('host_remaining_officer_actions', 'host_remaining_officer_wake'):
+            self.assertEqual(access.HOST_FAMILY_SCOPE[family][0], 'host')
+
+    def test_provider_record_discovery_remains_external_and_open(self):
+        external = {('duplum/src/duplum/antigravity.py', '_metadata'),
+                    ('duplum/src/duplum/codex_transcript.py', 'index')}
+        self.assertEqual(set(access.REMAINING_FAMILIES['provider_record_discovery']), external)
+        self.assertFalse(external & (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES))
+        self.assertFalse(external & (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS
+                                     | access.IMPLEMENTATION_BOUNDARIES))
+
+
+if __name__ == '__main__':
+    unittest.main()

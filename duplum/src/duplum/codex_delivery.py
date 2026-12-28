@@ -1,4 +1,5 @@
 """Codex queue dispatch and bounded transcript capture, independent of its host app."""
+from duplum.delivery_records import DeliveryRecords
 import copy
 import hmac
 import json
@@ -119,14 +120,13 @@ class CodexDelivery:
                 raise ValueError()
             envelope = row['envelope']
             if meta[3] == 2:
-                client_id, = self.store.db.execute('SELECT client_id FROM shared_bridge_requests WHERE transport_id=?', (tid,)).fetchone()
-                key, = self.store.db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()
+                client_id, = DeliveryRecords._borrowed(self.store.db).codex_shared_client(tid)
+                key, = DeliveryRecords._borrowed(self.store.db).shared_envelope_key()
                 ledger = peer_recovery.load_ledger(self.store.db, client_id, allow_retained=True)
                 if not peer_recovery.original_identity(ledger, path, st, project):
                     raise ValueError()
                 return peer_recovery.envelope_proof(ledger, key, envelope)
-            sender_id, target_id, digest = self.store.db.execute(
-                'SELECT sender,target,payload_hash FROM peer_requests WHERE transport_id=?', (tid,)).fetchone()
+            sender_id, target_id, digest = DeliveryRecords._borrowed(self.store.db).codex_legacy_envelope(tid)
             sender = peer_bridge.principal(self.store.db, sender_id, active=False)
             target = peer_bridge.principal(self.store.db, target_id, active=False)
             question = row['question']

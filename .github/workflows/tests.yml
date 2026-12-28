@@ -568,6 +568,11 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: python tests/test_common_record_writes.py
+      - name: Check provider storage family routes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: python tests/test_provider_storage_routes.py
       - name: Check dormant records move layout and quiet checks
         if: ${{ !cancelled() }}
         timeout-minutes: 5

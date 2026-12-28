@@ -19,6 +19,10 @@ def _call_name(node):
     if isinstance(node, ast.Call):
         prefix = _call_name(node.func)
         return prefix + '()' if prefix else None
+    if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)):
+        prefix = _call_name(node.value)
+        return prefix + '[' + repr(node.slice.value) + ']' if prefix else None
     return None
 
 
@@ -77,8 +81,8 @@ def _opaque_operations(source):
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
-    implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS) if implementation is None else implementation
-    closed = (access.CLOSED_READERS | access.CLOSED_WRITERS) if closed is None else closed
+    implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
+    closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
     facts = {path: source_facts(source) for path, source in sources.items()}
     failures, owners = [], Counter()
@@ -107,7 +111,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         for name, operation, line in _opaque_operations(sources[path]):
             key = (path, name)
             if any(path == reader_path and (name == reader or name.startswith(reader + '.'))
-                   for reader_path, reader in access.DELIVERY_IMPLEMENTATION_READERS):
+                   for reader_path, reader in access.DELIVERY_IMPLEMENTATION_READERS | access.PRIVILEGED_IMPLEMENTATION_READERS):
                 failures.append(('delivery_reader_opaque_access', (path, name, line, operation)))
             if operation == 'backup' and key not in _BACKUP_OWNERS:
                 failures.append(('unlisted_backup_access', (path, name, line)))

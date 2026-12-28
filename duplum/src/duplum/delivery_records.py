@@ -1,6 +1,7 @@
-"""Named delivery reads and terminal writes on the caller's existing connection and lock.
+"""Named delivery operations on the caller's existing connection and lock.
 
-No opener, schema, commit or implicit snapshot lives here. Operations
+No opener, lock acquisition or independent commit is introduced. Schema statements
+and savepoint boundaries run only where the caller already invoked them. Operations
 borrow the caller's current serialization. Compatibility functions that only
 receive a connection use a private borrowed view; they do not invent a lock.
 Namespace keeps its existing lock region around its one indexed read.
@@ -121,3 +122,136 @@ class DeliveryRecords:
         return self.db.execute('''UPDATE peer_execution SET evidence=? WHERE request_id=? AND agent=?
                            AND created=? AND execution=? AND capture=? AND evidence=?''',
                                (updated, transport_id, agent, created, execution, capture, previous))
+
+    def progress_execution(self, transport_id):
+        return self.db.execute('SELECT agent,created,execution,capture,evidence FROM peer_execution WHERE request_id=?',
+                     (transport_id,)).fetchone()
+
+    def progress_savepoint(self, point):
+        return self.db.execute('SAVEPOINT ' + point)
+
+    def progress_release(self, point):
+        return self.db.execute('RELEASE SAVEPOINT ' + point)
+
+    def progress_rollback(self, point):
+        return self.db.execute('ROLLBACK TO SAVEPOINT ' + point)
+
+    def codex_shared_client(self, tid):
+        return self.db.execute('SELECT client_id FROM shared_bridge_requests WHERE transport_id=?', (tid,)).fetchone()
+
+    def shared_envelope_key(self):
+        return self.db.execute('SELECT ledger_key FROM shared_bridge_service WHERE singleton=1').fetchone()
+
+    def codex_legacy_envelope(self, tid):
+        return self.db.execute('SELECT sender,target,payload_hash FROM peer_requests WHERE transport_id=?', (tid,)).fetchone()
+
+    def antigravity_claim_definition(self, table):
+        return self.db.execute('SELECT type,sql FROM main.sqlite_master WHERE name=? COLLATE NOCASE', (table,)).fetchone()
+
+    def antigravity_claim_shadow(self, table):
+        return self.db.execute('SELECT 1 FROM temp.sqlite_master WHERE name=? COLLATE NOCASE OR tbl_name=? COLLATE NOCASE', (table, table)).fetchone()
+
+    def antigravity_claim_triggers(self, table):
+        return self.db.execute("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE", (table,)).fetchone()
+
+    def create_antigravity_claims(self):
+        from duplum import antigravity_delivery
+        return self.db.execute(antigravity_delivery.SCHEMA)
+
+    def antigravity_peer_claim(self, request_id):
+        return self.db.execute('SELECT credential_id,launched FROM shared_bridge_requests '
+                            'WHERE transport_id=?', (request_id,)).fetchone()
+
+    def antigravity_launch(self, now, request_id):
+        return self.db.execute('UPDATE shared_bridge_requests SET launched=? WHERE transport_id=?', (now, request_id))
+
+    def antigravity_insert_claim(self, request_id, token):
+        return self.db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,NULL)', (request_id, token))
+
+    def antigravity_claim_result(self, request_id):
+        return self.db.execute('SELECT token,result FROM antigravity_message_claims WHERE id=?', (request_id,)).fetchone()
+
+    def antigravity_record_result(self, result, request_id):
+        return self.db.execute('UPDATE antigravity_message_claims SET result=? WHERE id=?', (result, request_id))
+
+    def inbox_schema(self):
+        self.db.execute('''CREATE TABLE IF NOT EXISTS peer_inbox_requests (
+        request_id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL, inbox_revision TEXT NOT NULL,
+        payload_hash TEXT NOT NULL, credential_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('queued','claimed','replied','expired')),
+        claimed_at INTEGER, claim_hash TEXT, answer_hash TEXT)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS peer_inbox_payloads (
+        request_id TEXT PRIMARY KEY REFERENCES peer_inbox_requests(request_id), expires_at INTEGER NOT NULL,
+        text TEXT NOT NULL, text_preview TEXT NOT NULL, declared_sender TEXT, answer TEXT)''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_history ON peer_inbox_requests(created_at,request_id)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_target ON peer_inbox_requests(inbox_id,created_at,request_id)')
+        self.db.execute('''CREATE INDEX IF NOT EXISTS peer_inbox_open ON peer_inbox_requests(inbox_id,inbox_revision,created_at,request_id)
+                  WHERE state IN ('queued','claimed')''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_expiry ON peer_inbox_payloads(expires_at,request_id)')
+
+    def cleanup_inbox(self, now, limit):
+        ids = self.db.execute('''SELECT request_id FROM peer_inbox_payloads WHERE expires_at<=?
+                        ORDER BY expires_at,request_id LIMIT ?''', (now, limit)).fetchall()
+        self.db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', ids)
+        self.db.executemany("UPDATE peer_inbox_requests SET state='expired' WHERE request_id=?", ids)
+        return len(ids)
+
+    def inbox_request_exists(self, request_id):
+        return self.db.execute('SELECT 1 FROM peer_inbox_requests WHERE request_id=?', (request_id,)).fetchone()
+
+    def inbox_recent_count(self, after):
+        return self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests WHERE created_at>?', (after,)).fetchone()[0]
+
+    def inbox_load(self, request_id, now):
+        from duplum import peer_inbox
+        return self.db.execute(peer_inbox._SELECT + ',p.text,p.answer' + peer_inbox._JOIN + ' WHERE r.request_id=?', (now, request_id)).fetchone()
+
+    def inbox_shared_client_exists(self, request_id):
+        return self.db.execute('SELECT 1 FROM shared_bridge_requests WHERE client_id=?', (request_id,)).fetchone()
+
+    def inbox_history_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests').fetchone()[0]
+
+    def inbox_open_count(self, inbox_id, now):
+        return self.db.execute('''SELECT COUNT(*) FROM peer_inbox_requests
+                    WHERE inbox_id=? AND expires_at>? AND state IN ('queued','claimed')''', (inbox_id, now)).fetchone()[0]
+
+    def inbox_target_count(self, inbox_id, after):
+        return self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests WHERE inbox_id=? AND created_at>?', (inbox_id, after)).fetchone()[0]
+
+    def inbox_insert_request(self, request_id, inbox_id, revision, payload_hash, credential_id, now, expires_at):
+        return self.db.execute('''INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,'queued',NULL,NULL,NULL)''',
+                        (request_id, inbox_id, revision, payload_hash, credential_id, now, expires_at))
+
+    def inbox_insert_payload(self, request_id, expires_at, text, preview, sender):
+        return self.db.execute('INSERT INTO peer_inbox_payloads VALUES (?,?,?,?,?,NULL)',
+                        (request_id, expires_at, text, preview, sender))
+
+    def inbox_claim_update(self, claimed_at, claim_hash, request_id):
+        return self.db.execute("UPDATE peer_inbox_requests SET state='claimed',claimed_at=?,claim_hash=? WHERE request_id=?",
+                                (claimed_at, claim_hash, request_id))
+
+    def inbox_answer_payload(self, answer, request_id):
+        return self.db.execute('UPDATE peer_inbox_payloads SET answer=? WHERE request_id=?', (answer, request_id))
+
+    def inbox_reply_update(self, answer_hash, request_id):
+        return self.db.execute("UPDATE peer_inbox_requests SET state='replied',answer_hash=? WHERE request_id=?", (answer_hash, request_id))
+
+    def inbox_cursor(self, request_id):
+        return self.db.execute('SELECT created_at,inbox_id,inbox_revision FROM peer_inbox_requests WHERE request_id=?',
+                                    (request_id,)).fetchone()
+
+    def inbox_page_rows(self, now, receiver_scope, cursor, prior, limit):
+        from duplum import peer_inbox
+        clauses, params = [], []
+        if receiver_scope is not None:
+            inbox_id, inbox_revision = receiver_scope
+            clauses.extend(("r.state IN ('queued','claimed')", 'r.inbox_id=?', 'r.inbox_revision=?', 'r.expires_at>?'))
+            params.extend((inbox_id, inbox_revision, now))
+        if cursor is not None:
+            clauses.append('(r.created_at < ? OR (r.created_at=? AND r.request_id<?))')
+            params.extend((prior[0], prior[0], cursor))
+        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+        return self.db.execute(peer_inbox._SELECT + peer_inbox._JOIN + where + ' ORDER BY r.created_at DESC,r.request_id DESC LIMIT ?',
+                               (now, *params, limit)).fetchall()
