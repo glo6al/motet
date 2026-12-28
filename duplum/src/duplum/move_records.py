@@ -5,6 +5,15 @@ producer exclusion or classification is introduced by these raw operations.
 """
 
 
+_COLUMN_ID_QUERIES = {
+    ('peer_requests', 'transport_id'): 'SELECT transport_id FROM peer_requests',
+    ('shared_bridge_requests', 'transport_id'): 'SELECT transport_id FROM shared_bridge_requests',
+    ('peer_execution', 'request_id'): 'SELECT request_id FROM peer_execution',
+    ('peer_execution_events', 'request_id'): 'SELECT request_id FROM peer_execution_events',
+    ('peer_reply_admissions', 'request_id'): 'SELECT request_id FROM peer_reply_admissions',
+}
+
+
 class MoveInspectionOperations:
     __slots__ = ('db',)
 
@@ -19,7 +28,13 @@ class MoveInspectionOperations:
         return self.db.execute(query)
 
     def column_ids(self, table, column):
-        return self.db.execute('SELECT ' + column + ' FROM ' + table)
+        if type(table) is not str or type(column) is not str:
+            raise ValueError('Unsupported move inspection column.')
+        try:
+            query = _COLUMN_ID_QUERIES[(table, column)]
+        except KeyError:
+            raise ValueError('Unsupported move inspection column.') from None
+        return self.db.execute(query)
 
     def owner_admission_ids(self):
         return self.db.execute('SELECT id FROM owner_admissions')

@@ -1,11 +1,23 @@
 """Permanent-ID statements on the caller's existing connection.
 
 The schema planner remains the authority for its precomputed trigger changes.
-Statement methods do not validate, recompute or generalize that policy.
+Statement methods do not recompute or generalize that policy.
+Conflict lookups accept only the reservation namespace's fixed column pairs.
 Boundary methods express only the caller's original begin, commit and rollback;
 there is no independent transaction owner.
 The conflict query deliberately spans host and delivery memberships until split.
 """
+
+
+_CONFLICT_QUERIES = {
+    ('requests', 'id'): 'SELECT 1 FROM main.requests WHERE id=?',
+    ('peer_requests', 'transport_id'): 'SELECT 1 FROM main.peer_requests WHERE transport_id=?',
+    ('shared_bridge_requests', 'transport_id'): 'SELECT 1 FROM main.shared_bridge_requests WHERE transport_id=?',
+    ('peer_execution', 'request_id'): 'SELECT 1 FROM main.peer_execution WHERE request_id=?',
+    ('peer_execution_events', 'request_id'): 'SELECT 1 FROM main.peer_execution_events WHERE request_id=?',
+    ('peer_reply_admissions', 'request_id'): 'SELECT 1 FROM main.peer_reply_admissions WHERE request_id=?',
+    ('owner_admissions', 'id'): 'SELECT 1 FROM main.owner_admissions WHERE id=?',
+}
 
 
 class NamespaceOperations:
@@ -40,8 +52,17 @@ class NamespaceOperations:
         return self.db.execute('SELECT class FROM main.foreign_ids WHERE id=?', (ident,))
 
     def conflict(self, ident, columns):
-        conflict = ' UNION ALL '.join(f'SELECT 1 FROM main.{table} WHERE {column}=?'
-                                      for table, column in columns)
+        if type(columns) not in (tuple, list) or not columns:
+            raise ValueError('Unsupported namespace conflict columns.')
+        queries = []
+        for pair in columns:
+            if type(pair) is not tuple or any(type(name) is not str for name in pair):
+                raise ValueError('Unsupported namespace conflict columns.')
+            try:
+                queries.append(_CONFLICT_QUERIES[pair])
+            except KeyError:
+                raise ValueError('Unsupported namespace conflict columns.') from None
+        conflict = ' UNION ALL '.join(queries)
         return self.db.execute(conflict + ' LIMIT 1', (ident,) * len(columns))
 
     def insert_foreign(self, ident, category):

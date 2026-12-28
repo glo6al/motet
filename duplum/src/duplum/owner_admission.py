@@ -5,6 +5,9 @@ Owner requests stay in their own ledger, outside agent-visible requests.
 """
 
 
+from duplum.owner_records import OwnerOperations
+
+
 class OwnerAdmissionError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -24,7 +27,7 @@ def admit(db, row, counts, *, check_slots, write, before_write=(), guarded=False
     """Check the owner class and admission order; the host owns commit and rollback."""
     if row.get('origin') == 'peer':
         raise OwnerAdmissionError(400, 'Only owner requests use owner admission.')
-    if guarded and db.execute('SELECT 1 FROM requests WHERE id=?', (row['request_id'],)).fetchone():
+    if guarded and OwnerOperations(db).request_exists(row['request_id']).fetchone():
         raise OwnerAdmissionError(409, 'That identifier is reserved for a different operation.')
     check_slots(*counts)
     for hook in before_write:

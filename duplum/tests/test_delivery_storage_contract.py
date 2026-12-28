@@ -133,14 +133,47 @@ def _transaction_state_shape(node):
             == ast.dump(ast.parse('self.db.in_transaction', mode='eval').body, include_attributes=False))
 
 
-def _bare_connection_context(node):
+def _bare_connection_context(node, key=None):
+    names = {'db', 'conn', 'connection'} | set(access.CONNECTION_LOCAL_NAMES.get(key, ()))
+    def bare(value):
+        if isinstance(value, ast.Name):
+            return value.id in names
+        if isinstance(value, ast.Attribute):
+            return value.attr in {'db', 'conn', 'connection'}
+        if isinstance(value, ast.IfExp):
+            return bare(value.body) or bare(value.orelse)
+        if isinstance(value, ast.BoolOp):
+            return any(bare(part) for part in value.values)
+        return False
     for part in ast.walk(node):
         if isinstance(part, ast.withitem):
-            value = part.context_expr
-            if (isinstance(value, ast.Name) and value.id == 'db'
-                    or isinstance(value, ast.Attribute) and value.attr == 'db'):
+            if bare(part.context_expr):
                 return True
     return False
+
+
+def _raw_call_contract_failures(allowed_calls):
+    """Check every callee, including modules absent from a small trial."""
+    failures, parsed = [], {}
+    for key, callees in allowed_calls.items():
+        for callee in callees:
+            blocked = True
+            if isinstance(callee, str):
+                if callee not in parsed:
+                    try:
+                        tree = ast.parse(callee, mode='eval')
+                        parsed[callee] = any(
+                            isinstance(node, ast.Name) and node.id in access.RAW_OPERATIONS
+                            or isinstance(node, ast.Attribute) and node.attr in access.RAW_OPERATIONS
+                            or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                               and node.slice.value in access.RAW_OPERATIONS
+                            for node in ast.walk(tree))
+                    except (SyntaxError, TypeError, ValueError):
+                        parsed[callee] = True
+                blocked = parsed[callee]
+            if blocked:
+                failures.append(('raw_call_permission', (key, callee)))
+    return failures
 
 
 def _bare_transaction_state(node):
@@ -238,6 +271,50 @@ def _backup_authority_failures(source, path):
     return failures
 
 
+def _inspection_joint_authority_failures(source, path):
+    """Keep the host safeguard projection at its sole original joint caller."""
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    expected = {key: ast.parse(value, mode='eval').body for key, value in access.INSPECTION_JOINT_CALLS.items()}
+    methods = {name.rsplit('.', 1)[-1] for _, name in access.INSPECTION_JOINT_READERS}
+    scopes, counts, failures = set(), Counter(), []
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        elif isinstance(node, ast.Lambda):
+            prefix += ('<lambda>',)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            prefix += ('<comprehension>',)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        reference = None
+        if (isinstance(node, ast.Attribute) and node.attr in methods
+                or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in methods):
+            parent = parents.get(node)
+            reference = parent if isinstance(parent, ast.Call) and parent.func is node else node
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
+            reference = node
+        if reference is not None:
+            key = (path, owner)
+            counts[key] += 1
+            if (key not in expected or ast.dump(reference, include_attributes=False)
+                    != ast.dump(expected[key], include_attributes=False)):
+                failures.append(('inspection_joint_authority', (path, owner, node.lineno)))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(tree)
+    for key in expected:
+        if key[0] == path and key[1] in scopes and counts[key] != 1:
+            failures.append(('inspection_joint_cardinality', key))
+    return failures
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
@@ -249,11 +326,16 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                       | access.NATIVE_IMPLEMENTATION_READERS | access.NATIVE_IMPLEMENTATION_WRITERS
                       | access.INSPECTION_IMPLEMENTATION_READERS | access.INSPECTION_IMPLEMENTATION_BOUNDARIES
                       | access.OFFLINE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_WRITERS
-                      | access.OFFLINE_IMPLEMENTATION_BOUNDARIES) if implementation is None else implementation
+                      | access.OFFLINE_IMPLEMENTATION_BOUNDARIES
+                      | access.OWNER_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_WRITERS
+                      | access.OWNER_IMPLEMENTATION_BOUNDARIES
+                      | access.OWNER_ADMIN_IMPLEMENTATION_READERS | access.OWNER_ADMIN_IMPLEMENTATION_WRITERS
+                      ) if implementation is None else implementation
     closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
     facts = {path: source_facts(source, path) for path, source in sources.items()}
     failures, owners = [], Counter()
+    failures.extend(_raw_call_contract_failures(allowed_calls))
 
     def in_scope(key):
         return include_host or key[0] not in access.HOST_MODULES
@@ -283,6 +365,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
         failures.extend(_backup_authority_failures(sources[path], path))
+        failures.extend(_inspection_joint_authority_failures(sources[path], path))
         for name, line, immediate in _namespace_install_references(sources[path]):
             if (path, name) not in access.NAMESPACE_INSTALL_CALLERS or not immediate:
                 failures.append(('namespace_install_authority', (path, name, line)))
@@ -308,7 +391,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                 continue
             if name in raw:
                 failures.append(('closed_reader_raw_access', key))
-            if _bare_connection_context(scopes[name]):
+            if _bare_connection_context(scopes[name], key):
                 failures.append(('closed_connection_context', key))
             if key in access.TRANSACTION_STATE_CLOSED_OWNERS and _bare_transaction_state(scopes[name]):
                 failures.append(('closed_transaction_state', key))

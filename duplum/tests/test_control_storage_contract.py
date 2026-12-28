@@ -153,7 +153,7 @@ class ControlStorageContractTests(unittest.TestCase):
         self.assertNotIn('claude_startup', access.REMAINING_FAMILIES)
         self.assertNotIn('claude_claims_and_receipts', access.REMAINING_FAMILIES)
         remaining = {key for entries in access.REMAINING_FAMILIES.values() for key in entries}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
         self.assertEqual(len(CLOSED), 35)
         self.assertFalse(CLOSED & remaining)
         self.assertEqual(CLOSED, {key for key in access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES if key[0] == path})

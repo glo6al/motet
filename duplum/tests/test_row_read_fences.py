@@ -32,7 +32,7 @@ class RowReadRegistryTests(unittest.TestCase):
                         remaining={}, implementation=set(), closed=set(), allowed_calls={})
                     self.assertIn('unclassified_raw_access', {kind for kind, _ in failures})
 
-    def test_the_two_existing_backup_owners_remain_in_their_open_family(self):
+    def test_the_two_named_offline_backup_boundaries_remain_declared(self):
         members = set(access.OFFLINE_IMPLEMENTATION_BOUNDARIES)
         self.assertIn(('duplum/src/duplum/offline_records.py', 'OfflineOperations.recovery_snapshot'), members)
         self.assertIn(('duplum/src/duplum/offline_records.py', 'OfflineOperations.preflight_snapshot'), members)

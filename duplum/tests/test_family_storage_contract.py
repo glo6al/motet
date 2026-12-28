@@ -162,7 +162,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
@@ -205,6 +205,15 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.revoke'),
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_code'),
             ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_status'),
+            ('duplum/src/duplum/owner_api.py', 'enable_antigravity'),
+            ('duplum/src/duplum/owner_api.py', 'release_due'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._transaction'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.admit'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.changes'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.refuse_missing'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.save'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'),
+            ('duplum/src/duplum/owner_protocol.py', 'initialize'),
         })
         self.assertFalse(owners & remaining)
         self.assertTrue(owners <= set(access.CLOSED_CALLS))
@@ -268,7 +277,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('host_remaining_officer_actions', 'host_remaining_officer_wake'):
             self.assertEqual(access.HOST_FAMILY_SCOPE[family][0], 'host')
 
-    def test_provider_record_discovery_remains_external_and_open(self):
+    def test_native_provider_readers_are_closed_external_connection_boundaries(self):
         external = {('duplum/src/duplum/antigravity.py', '_metadata'),
                     ('duplum/src/duplum/codex_transcript.py', 'index')}
         self.assertEqual(access.CLOSED_BOUNDARIES & external, external)

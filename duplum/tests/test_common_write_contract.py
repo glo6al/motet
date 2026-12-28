@@ -174,6 +174,9 @@ CLOSED = frozenset({
     ('duplum/src/duplum/peer_reply_delivery.py', 'create_schema'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'revoke_offline.revoke'),
     ('src/officer_messaging.py', '_Requests.put'),
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._policy_refusal'),
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._prune_record'),
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse'),
 })
 
 

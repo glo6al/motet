@@ -1,6 +1,7 @@
 """Owner metadata and exact retirement for native peer requests."""
 
 from duplum.delivery_records import DeliveryRecords
+from duplum.owner_admin_records import OwnerAdminOperations
 from copy import deepcopy
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -54,8 +55,7 @@ def _shared_admission(db, request_id):
 
     if not peer_bridge.valid_request_id(request_id):
         raise peer_bridge.PeerError(400, 'Use an exact shared Bridge request UUID.')
-    item = db.execute('''SELECT transport_id,target,created,launched,target_snapshot
-                        FROM shared_bridge_requests WHERE client_id=?''', (request_id,)).fetchone()
+    item = OwnerAdminOperations(db).shared_admission(request_id).fetchone()
     if not item:
         raise peer_bridge.PeerError(404, 'Shared Bridge request not found.')
     excludes_native_id(db, request_id)
@@ -84,8 +84,7 @@ def _selection(store, selector, identifier):
         transport_id = identifier
         if not peer_bridge.is_uuid(transport_id):
             raise peer_bridge.PeerError(400, 'Use an exact canonical transport UUID.')
-    count = sum(db.execute('SELECT COUNT(*) FROM ' + table + ' WHERE transport_id=?',
-                           (transport_id,)).fetchone()[0]
+    count = sum(OwnerAdminOperations(db).transport_count(table, transport_id).fetchone()[0]
                 for table in ('shared_bridge_requests', 'peer_requests'))
     if not count:
         raise peer_bridge.PeerError(404, 'Transport request not found.')
@@ -170,41 +169,14 @@ def _held_cursor(db, cursor):
         if str(rowid) == match[2] and -(2**63) <= rowid < 2**63:
             table, key, transport = _HELD_CURSOR_SOURCES[version]
             # Resolve the anchor in its native ledger even after it leaves the current list.
-            row = db.execute(f'SELECT {key},{transport},created FROM {table} WHERE rowid=?', (rowid,)).fetchone()
+            row = OwnerAdminOperations(db).held_anchor(table, key, transport, rowid).fetchone()
             if row and _held_id(version, row[0], row[1]) == identity:
                 return _time(row[2]) or 0, version, rowid
     raise peer_bridge.PeerError(400, 'Invalid Bridge held cursor.')
 
 
 def _held_candidates(db, after):
-    return db.execute('''WITH native AS (
-        SELECT 2 AS version, r.rowid AS row_number, r.client_id AS identifier, r.transport_id AS transport,
-               r.target AS agent, r.created, r.launched, r.target_snapshot AS shared_snapshot, NULL AS legacy_label
-        FROM shared_bridge_requests AS r
-        WHERE NOT EXISTS (SELECT 1 FROM peer_inbox_requests AS i WHERE i.request_id=r.client_id)
-        UNION ALL
-        SELECT 1, r.rowid, r.transport_id, r.transport_id,
-               CASE p.runtime WHEN 'codex' THEN 'x:'||p.session WHEN 'claude' THEN 'c:'||p.session END,
-               r.created, r.launched, NULL, p.label
-        FROM peer_requests AS r LEFT JOIN peer_principals AS p ON p.id=r.target
-        UNION ALL
-        SELECT 0, e.rowid, e.request_id, e.request_id, e.agent, e.created, NULL, NULL, NULL
-        FROM peer_execution AS e
-        WHERE e.execution NOT IN ('completed','dropped','retired')
-          AND NOT EXISTS (SELECT 1 FROM shared_bridge_requests AS r WHERE r.transport_id=e.request_id)
-          AND NOT EXISTS (SELECT 1 FROM peer_requests AS r WHERE r.transport_id=e.request_id)
-          AND NOT EXISTS (SELECT 1 FROM peer_inbox_requests AS i WHERE i.request_id=e.request_id)
-        ), candidates AS (
-        SELECT a.*, CASE WHEN typeof(a.created) IN ('integer','real') AND a.created > 0 AND a.created <= ?
-                        THEN a.created ELSE 0 END AS sort_time
-        FROM native AS a LEFT JOIN peer_execution AS e ON e.request_id=a.transport
-        WHERE (a.version=0 OR a.launched IS NOT NULL OR e.execution IN ('uncertain','submitted','running'))
-          AND NOT CASE WHEN e.execution IN ('completed','dropped','retired') AND e.agent=a.agent
-                           AND e.created=a.created AND json_valid(e.evidence)
-                       THEN json_type(e.evidence)='object' ELSE 0 END
-        ) SELECT version,row_number,identifier,transport,agent,created,launched,shared_snapshot,legacy_label
-          FROM candidates WHERE (sort_time,version,row_number) < (?,?,?)
-          ORDER BY sort_time DESC,version DESC,row_number DESC''', (MAX_TIME, *after))
+    return OwnerAdminOperations(db).held_candidates(MAX_TIME, after)
 
 
 def _display_name(value, provider):
@@ -304,13 +276,11 @@ def _released_items(db, now):
         provider = {'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get(agent[:2], 'unknown') if isinstance(agent, str) else 'unknown'
         name = None
         try:
-            shared = db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
-                                (item['transport_id'],)).fetchone()
+            shared = OwnerAdminOperations(db).target_snapshot(item['transport_id']).fetchone()
             if shared:
                 name = json.loads(shared[0]).get('name')
             else:
-                legacy = db.execute('''SELECT p.label FROM peer_requests AS r LEFT JOIN peer_principals AS p
-                                       ON p.id=r.target WHERE r.transport_id=?''', (item['transport_id'],)).fetchone()
+                legacy = OwnerAdminOperations(db).legacy_label(item['transport_id']).fetchone()
                 name = legacy[0] if legacy else None
         except (sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
             name = None
@@ -400,19 +370,16 @@ def _waiting(store, now, after=None, limit=None):
     """Waiting Codex messages that the owner may open or dismiss, oldest first, from `after` (a
     (created, transport ID) pair). Returns (items, next cursor). Caller holds store.lock."""
     out, more = [], None
-    query = ("SELECT request_id,created FROM peer_execution WHERE execution IN ('submitted','uncertain') "
-             "AND agent GLOB 'x:*'" + (" AND (created>? OR created=? AND request_id>?)" if after else '')
-             + " ORDER BY created,request_id")
+    anchored = bool(after)
     params = (after[0], after[0], after[1]) if after else ()
-    for tid, created in store.db.execute(query, params).fetchall():
+    for tid, created in OwnerAdminOperations(store.db).waiting_candidates(anchored, params).fetchall():
         try:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             row = _payload(tid, raw, meta, revision) if raw else None     # None once the payload is pruned
             execution, capture, evidence = record['execution'], record['capture'], record['evidence']
             if not lifecycle.waiting_for_owner(meta, row, execution, capture, evidence, now):
                 continue
-            snapshot = store.db.execute('SELECT target_snapshot FROM shared_bridge_requests WHERE transport_id=?',
-                                        (tid,)).fetchone()
+            snapshot = OwnerAdminOperations(store.db).target_snapshot(tid).fetchone()
             name = json.loads(snapshot[0]).get('name') if snapshot else None
         except (peer_bridge.PeerError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             continue
@@ -602,8 +569,7 @@ RELEASE_SCAN_INTERVAL = 10
 
 
 def _release_candidates(db):
-    return db.execute("SELECT request_id,execution,evidence FROM peer_execution "
-                      "WHERE execution IN ('submitted','running','uncertain') ORDER BY created").fetchall()
+    return OwnerAdminOperations(db).release_candidates().fetchall()
 
 
 def release_due(store, clock, now=None):
@@ -635,8 +601,7 @@ def release_due(store, clock, now=None):
                     if record and record['execution'] in lifecycle.OPEN:
                         current = dict(record['evidence'])
                         if lifecycle.advance_release(current, record['execution'], now):
-                            store.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?',
-                                             (json.dumps(current, sort_keys=True), tid))
+                            OwnerAdminOperations(store.db).update_release_evidence(json.dumps(current, sort_keys=True), tid)
             except (sqlite3.Error, ValueError, TypeError, RuntimeError):
                 pass
             continue
@@ -779,11 +744,10 @@ def claude_setup_present(mods):
 
 def enable_antigravity(store, shared, writer):
     with writer(store):
-        row = store.db.execute('SELECT policy FROM shared_bridge_service WHERE singleton=1').fetchone()
+        row = DeliveryRecords._borrowed(store.db).shared_service_policy().fetchone()
         if row:
             policy = json.loads(row[0])
             if 'antigravity' not in policy['providers']:
                 policy['providers'].append('antigravity')
-                store.db.execute('UPDATE shared_bridge_service SET policy=? WHERE singleton=1',
-                                 (json.dumps(policy),))
+                DeliveryRecords._borrowed(store.db).shared_update_policy(json.dumps(policy))
                 shared.directory = None

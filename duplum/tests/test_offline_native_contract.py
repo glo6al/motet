@@ -101,7 +101,13 @@ EXPECTED_OPERATIONS = {'MoveInspectionOperations': {'begin_snapshot': ('self', "
                                                       "THEN data END,(' + payload_sql + ') FROM requests'\n"
                                                       'return self.db.execute(query)'),
                               'column_ids': ('self, table, column',
-                                             "return self.db.execute('SELECT ' + column + ' FROM ' + table)"),
+                                             'if type(table) is not str or type(column) is not str:\n'
+                                             "    raise ValueError('Unsupported move inspection column.')\n"
+                                             'try:\n'
+                                             '    query = _COLUMN_ID_QUERIES[table, column]\n'
+                                             'except KeyError:\n'
+                                             "    raise ValueError('Unsupported move inspection column.') from None\n"
+                                             'return self.db.execute(query)'),
                               'execution_ids': ('self',
                                                 "return self.db.execute('SELECT request_id FROM "
                                                 "peer_execution')"),
@@ -136,7 +142,17 @@ EXPECTED_OPERATIONS = {'MoveInspectionOperations': {'begin_snapshot': ('self', "
                                   "conversation_id=? LIMIT 2', (ident,))"),
                       'thread_columns': ('self', "return self.db.execute('PRAGMA table_info(threads)')"),
                       'thread_rows': ('self, fields, selected, params',
-                                      "query = 'SELECT ' + ','.join(fields) + ' FROM threads'\n"
+                                      'if type(fields) not in (list, tuple) or not fields:\n'
+                                      "    raise ValueError('Unsupported native thread fields.')\n"
+                                      'selected_fields = []\n'
+                                      'for field in fields:\n'
+                                      '    if type(field) is not str:\n'
+                                      "        raise ValueError('Unsupported native thread fields.')\n"
+                                      '    try:\n'
+                                      '        selected_fields.append(_THREAD_FIELD_SQL[field])\n'
+                                      '    except KeyError:\n'
+                                      "        raise ValueError('Unsupported native thread fields.') from None\n"
+                                      "query = 'SELECT ' + ','.join(selected_fields) + ' FROM threads'\n"
                                       'if selected:\n'
                                       "    query += ' WHERE id=?'\n"
                                       "query += ' LIMIT ?'\n"
@@ -209,7 +225,7 @@ class OfflineNativeContractTests(unittest.TestCase):
         self.assertNotIn('preflight_tools_and_offline_recovery', access.REMAINING_FAMILIES)
         self.assertNotIn('provider_record_discovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (13, 115))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
         self.assertEqual([len(EXPECTED_CLOSED[role]) for role in ('CLOSED_READERS', 'CLOSED_WRITERS', 'CLOSED_BOUNDARIES')], [8, 1, 6])
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))
@@ -228,7 +244,10 @@ class OfflineNativeContractTests(unittest.TestCase):
             ('duplum/src/duplum/offline_records.py', 'OfflineOperations.preflight_snapshot'),
             ('duplum/src/duplum/offline_records.py', 'OfflineOperations.recovery_snapshot')})
         self.assertEqual(access.STRUCTURAL_CLOSED_CALLS, {
-            ('duplum/src/duplum/peer_recovery.py', 'claude_proof'): frozenset({'nodes[current].values'})})
+            ('duplum/src/duplum/peer_recovery.py', 'claude_proof'): frozenset({'nodes[current].values'}),
+            ('duplum/src/duplum/owner_api.py', '_shared_admission'): frozenset({"{'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get"}),
+            ('duplum/src/duplum/owner_api.py', '_released_items'): frozenset({"{'x:': 'codex', 'c:': 'claude', 'a:': 'antigravity'}.get"}),
+        })
 
     def test_three_passive_backends_keep_only_the_exact_supplied_connection(self):
         for module, kind in ((native_records, native_records.NativeOperations),
@@ -303,7 +322,7 @@ class OfflineNativeContractTests(unittest.TestCase):
                             IMPLEMENTATION_BOUNDARIES=frozenset(), STORAGE_IMPLEMENTATION_READERS=frozenset(),
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(), PROOF_IMPLEMENTATION_READERS=frozenset(),
                             PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(), NAMESPACE_IMPLEMENTATION_READERS=frozenset(),
-                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset()):
+                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset()):
             self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             path = 'duplum/src/duplum/offline_records.py'

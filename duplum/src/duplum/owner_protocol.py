@@ -7,6 +7,8 @@ import math
 import time
 import uuid
 
+from duplum.owner_records import OwnerOperations
+
 ACTIVE = frozenset(('admitting', 'sending', 'queued', 'awaiting_reply', 'unknown', 'expired'))
 BATCH = 64
 RETENTION = 86400
@@ -212,15 +214,15 @@ _SCHEMA = (
 
 def initialize(conn):
     """Create only explicitly requested fixture schemas, in one own transaction."""
-    if conn.in_transaction:
+    if OwnerOperations(conn).transaction_active():
         raise ProtocolError('Owner protocol initialization requires its own transaction.')
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        OwnerOperations(conn).begin_initialization()
         for statement in _SCHEMA:
-            conn.execute(statement)
-        conn.commit()
+            OwnerOperations(conn).schema_statement(statement)
+        OwnerOperations(conn).commit_transaction()
     except BaseException:
-        conn.rollback()
+        OwnerOperations(conn).rollback_transaction()
         raise
 
 
@@ -236,27 +238,26 @@ class BridgeAdmissions:
     @contextmanager
     def _transaction(self, *, write=False):
         with self.lock:
-            if self.conn.in_transaction:
+            if OwnerOperations(self.conn).transaction_active():
                 raise ProtocolError('Owner protocol requires its own transaction.')
             try:
-                self.conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+                OwnerOperations(self.conn).begin_transaction(write)
                 yield
-                self.conn.commit()
+                OwnerOperations(self.conn).commit_transaction()
             except BaseException:
-                self.conn.rollback()
+                OwnerOperations(self.conn).rollback_transaction()
                 raise
 
     def _binding(self, ident):
-        return self.conn.execute('SELECT hash,outcome,at,rev FROM owner_admissions WHERE id=?', (ident,)).fetchone()
+        return OwnerOperations(self.conn).binding(ident).fetchone()
 
     def _receipt(self, ident, digest):
         binding = self._binding(ident)
         if binding and binding[0] == digest and binding[1] == 'accepted':
-            retained = self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone()
+            retained = OwnerOperations(self.conn).request_exists(ident).fetchone()
             return dict(request_id=ident, hash=digest, outcome='accepted' if retained else 'admitted_but_pruned',
                         at=binding[2], rev=binding[3])
-        refused = self.conn.execute('SELECT kind,status,message,at FROM owner_refusals WHERE id=? AND hash=?',
-                                    (ident, digest)).fetchone()
+        refused = OwnerOperations(self.conn).refusal(ident, digest).fetchone()
         if refused:
             return dict(request_id=ident, hash=digest, outcome='refused', rev=0, at=refused[3],
                         refusal=dict(kind=refused[0], status=refused[1], message=refused[2]))
@@ -270,37 +271,32 @@ class BridgeAdmissions:
             return self._receipt(ident, digest)
 
     def _tables(self):
-        return {row[0] for row in self.conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+        return {row[0] for row in OwnerOperations(self.conn).tables()}
 
     def _other_class(self, ident):
         tables = self._tables()
-        if 'foreign_ids' in tables and self.conn.execute('SELECT 1 FROM foreign_ids WHERE id=?', (ident,)).fetchone():
+        if 'foreign_ids' in tables and OwnerOperations(self.conn).foreign_exists(ident).fetchone():
             return True
-        return any(table in tables and self.conn.execute(f'SELECT 1 FROM {table} WHERE {column}=? LIMIT 1',
-                   (ident,)).fetchone() for table, column in _BRIDGE_COLUMNS)
+        return any(table in tables and OwnerOperations(self.conn).column_exists(table, column, ident).fetchone() for table, column in _BRIDGE_COLUMNS)
 
     def _outstanding(self, ident):
-        return ('peer_execution' in self._tables() and self.conn.execute(
-            "SELECT 1 FROM peer_execution WHERE request_id=? AND execution NOT IN ('completed','dropped','retired')",
-            (ident,)).fetchone() is not None)
+        return ('peer_execution' in self._tables() and OwnerOperations(self.conn).outstanding(ident).fetchone() is not None)
 
     def _proven_foreign(self, ident):
         tables = self._tables()
-        return any(table in tables and self.conn.execute(f'SELECT 1 FROM {table} WHERE {column}=? LIMIT 1',
-            (ident,)).fetchone() for table, column in (('foreign_ids', 'id'),) + _BRIDGE_COLUMNS[:2])
+        return any(table in tables and OwnerOperations(self.conn).column_exists(table, column, ident).fetchone() for table, column in (('foreign_ids', 'id'),) + _BRIDGE_COLUMNS[:2])
 
     def _refuse(self, ident, digest, refusal, now, *, foreign=False):
         binding = self._binding(ident)
         if binding is None and not foreign:
-            self.conn.execute('INSERT INTO owner_admissions VALUES (?,?,?,?,0)', (ident, digest, 'refused', now))
+            OwnerOperations(self.conn).insert_refused_admission(ident, digest, 'refused', now)
         profile = refusal.dump()
-        self.conn.execute('INSERT INTO owner_refusals VALUES (?,?,?,?,?,?)',
-                          (ident, digest, profile['kind'], profile['status'], profile['message'], now))
+        OwnerOperations(self.conn).insert_refusal(ident, digest, profile['kind'], profile['status'], profile['message'], now)
         return self._receipt(ident, digest)
 
     def _rows(self):
         result = []
-        for ident, raw in self.conn.execute('SELECT id,data FROM requests'):
+        for ident, raw in OwnerOperations(self.conn).rows():
             if self._proven_foreign(ident):
                 continue
             try:
@@ -322,8 +318,8 @@ class BridgeAdmissions:
                 if binding is not None and binding[1] == 'accepted':
                     self._prune_record(row['request_id'], binding[0], binding)
                 else:
-                    self.conn.execute('DELETE FROM requests WHERE id=?', (row['request_id'],))
-                    self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (row['request_id'],))
+                    OwnerOperations(self.conn).delete_request(row['request_id'])
+                    OwnerOperations(self.conn).delete_identity(row['request_id'])
         rows = [row for row in rows if now - row['created'] <= RETENTION]
         row = identity.row
         if any(item['state'] in ACTIVE and item.get('agent') == row['agent']
@@ -353,7 +349,7 @@ class BridgeAdmissions:
             binding = self._binding(identity.id)
             foreign = self._other_class(identity.id)
             if (binding is None or binding[1] != 'accepted') and not self._proven_foreign(identity.id) and (
-                    self.conn.execute('SELECT 1 FROM requests WHERE id=?', (identity.id,)).fetchone()
+                    OwnerOperations(self.conn).request_exists(identity.id).fetchone()
                     or self._outstanding(identity.id)):
                 raise AdmissionUnavailable('An earlier owner execution cannot be ruled out.')
             if binding is not None or foreign:
@@ -364,12 +360,10 @@ class BridgeAdmissions:
             refusal = refusal or self._policy_refusal(identity, now)
             if refusal is not None:
                 return self._refuse(identity.id, identity.digest, refusal, now)
-            self.conn.execute('INSERT INTO owner_admissions VALUES (?,?,?,?,1)',
-                              (identity.id, identity.digest, 'accepted', now))
-            self.conn.execute('INSERT INTO requests VALUES (?,?)', (identity.id, _json(row)))
-            self.conn.execute('INSERT INTO owner_record_identity VALUES (?,?)', (identity.id, _json(identity.dump())))
-            self.conn.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,1,'update')",
-                              (identity.id, identity.digest))
+            OwnerOperations(self.conn).insert_accepted_admission(identity.id, identity.digest, 'accepted', now)
+            OwnerOperations(self.conn).insert_request(identity.id, _json(row))
+            OwnerOperations(self.conn).insert_identity(identity.id, _json(identity.dump()))
+            OwnerOperations(self.conn).insert_first_change(identity.id, identity.digest)
             return self._receipt(identity.id, identity.digest)
 
     def refuse_missing(self, key, refusal, *, now=None):
@@ -383,7 +377,7 @@ class BridgeAdmissions:
                 return existing
             binding = self._binding(ident)
             if self._outstanding(ident) or ((binding is None or binding[1] != 'accepted') and
-                    self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone()):
+                    OwnerOperations(self.conn).request_exists(ident).fetchone()):
                 raise AdmissionUnavailable('An earlier owner execution cannot be ruled out.')
             return self._refuse(ident, digest, refusal, now, foreign=self._other_class(ident))
 
@@ -400,7 +394,7 @@ class BridgeAdmissions:
                 raise AdmissionUnavailable('The owner admission binding is unavailable.')
         if not binding or binding[0] != digest or binding[1] != 'accepted':
             return None
-        saved = self.conn.execute('SELECT CAST(data AS BLOB) FROM requests WHERE id=?', (ident,)).fetchone()
+        saved = OwnerOperations(self.conn).payload_blob(ident).fetchone()
         row = None
         if saved:
             try:
@@ -421,7 +415,7 @@ class BridgeAdmissions:
             return self._record(ident, digest)
 
     def _validate_row(self, ident, digest, row):
-        saved = self.conn.execute('SELECT CAST(identity AS BLOB) FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
+        saved = OwnerOperations(self.conn).identity_blob(ident).fetchone()
         if saved is None:
             raise RecordError('The immutable owner identity is unavailable.')
         validate_row(row, ident)
@@ -441,13 +435,13 @@ class BridgeAdmissions:
             binding = self._binding(ident)
             if not binding or binding[:2] != (digest, 'accepted'):
                 raise ProtocolError('Only the original accepted owner admission can be saved.')
-            if self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone() is None:
+            if OwnerOperations(self.conn).request_exists(ident).fetchone() is None:
                 raise ProtocolError('A pruned owner record cannot be recreated.')
             self._validate_row(ident, digest, value)
             rev = binding[3] + 1
-            self.conn.execute('UPDATE requests SET data=? WHERE id=?', (_json(value), ident))
-            self.conn.execute('UPDATE owner_admissions SET rev=? WHERE id=?', (rev, ident))
-            self.conn.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,?,'update')", (ident, digest, rev))
+            OwnerOperations(self.conn).update_request(_json(value), ident)
+            OwnerOperations(self.conn).update_revision(rev, ident)
+            OwnerOperations(self.conn).insert_update_change(ident, digest, rev)
             return self._record(ident, digest)
 
     def prune(self, ident, digest):
@@ -459,14 +453,14 @@ class BridgeAdmissions:
             return self._prune_record(ident, digest, binding)
 
     def _prune_record(self, ident, digest, binding):
-        body = self.conn.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone()
-        companion = self.conn.execute('SELECT 1 FROM owner_record_identity WHERE id=?', (ident,)).fetchone()
+        body = OwnerOperations(self.conn).request_exists(ident).fetchone()
+        companion = OwnerOperations(self.conn).identity_exists(ident).fetchone()
         if body or companion:
             rev = binding[3] + 1
-            self.conn.execute('DELETE FROM requests WHERE id=?', (ident,))
-            self.conn.execute('DELETE FROM owner_record_identity WHERE id=?', (ident,))
-            self.conn.execute('UPDATE owner_admissions SET rev=? WHERE id=?', (rev, ident))
-            self.conn.execute("INSERT INTO owner_changes(id,hash,rev,kind) VALUES (?,?,?,'delete')", (ident, digest, rev))
+            OwnerOperations(self.conn).delete_request(ident)
+            OwnerOperations(self.conn).delete_identity(ident)
+            OwnerOperations(self.conn).update_revision(rev, ident)
+            OwnerOperations(self.conn).insert_delete_change(ident, digest, rev)
         return self._record(ident, digest)
 
     def records(self, keys):
@@ -477,7 +471,7 @@ class BridgeAdmissions:
             return [self._record(*key) for key in keys]
 
     def _head(self):
-        row = self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone()
+        row = OwnerOperations(self.conn).change_head().fetchone()
         return row[0] if row else 0
 
     def changes(self, cursor, limit=BATCH):
@@ -487,11 +481,10 @@ class BridgeAdmissions:
             head = self._head()
             if cursor > head:
                 raise ProtocolError('The owner change cursor is ahead of this ledger.')
-            first = self.conn.execute('SELECT MIN(seq) FROM owner_changes').fetchone()[0]
+            first = OwnerOperations(self.conn).first_change().fetchone()[0]
             if cursor < (head if first is None else first - 1):
                 return dict(changes=[], cursor=head, gap=True)
-            events = self.conn.execute('SELECT seq,id,hash FROM owner_changes WHERE seq>? ORDER BY seq LIMIT ?',
-                                       (cursor, limit)).fetchall()
+            events = OwnerOperations(self.conn).change_page(cursor, limit).fetchall()
             changes = []
             for seq, ident, digest in events:
                 record = self._record(ident, digest)
@@ -506,7 +499,7 @@ class BridgeAdmissions:
         with self._transaction(write=True):
             if through_seq > self._head():
                 raise ProtocolError('Cannot trim changes that have not been recorded.')
-            self.conn.execute('DELETE FROM owner_changes WHERE seq<=?', (through_seq,))
+            OwnerOperations(self.conn).trim_changes(through_seq)
 
     def dispatchable(self):
         with self._transaction():

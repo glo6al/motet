@@ -1,6 +1,19 @@
 """Bounded native metadata statements on each caller's already-open connection."""
 
 
+_THREAD_FIELD_SQL = {
+    'id': 'id',
+    'rollout_path': 'rollout_path',
+    'cwd': 'cwd',
+    'archived': 'archived',
+    'source': 'source',
+    'agent_path': 'agent_path',
+    'thread_source': 'thread_source',
+    'originator': 'originator',
+    'attached_thread_parent_id': 'attached_thread_parent_id',
+}
+
+
 class NativeOperations:
     __slots__ = ('db',)
 
@@ -21,7 +34,17 @@ class NativeOperations:
         return self.db.execute('PRAGMA table_info(threads)')
 
     def thread_rows(self, fields, selected, params):
-        query = 'SELECT ' + ','.join(fields) + ' FROM threads'
+        if type(fields) not in (list, tuple) or not fields:
+            raise ValueError('Unsupported native thread fields.')
+        selected_fields = []
+        for field in fields:
+            if type(field) is not str:
+                raise ValueError('Unsupported native thread fields.')
+            try:
+                selected_fields.append(_THREAD_FIELD_SQL[field])
+            except KeyError:
+                raise ValueError('Unsupported native thread fields.') from None
+        query = 'SELECT ' + ','.join(selected_fields) + ' FROM threads'
         if selected:
             query += ' WHERE id=?'
         query += ' LIMIT ?'
