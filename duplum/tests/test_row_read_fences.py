@@ -53,6 +53,7 @@ class RowReadRegistryTests(unittest.TestCase):
 
     def test_joint_implementations_are_declared_separately_from_delivery_only_reads(self):
         self.assertEqual(access.JOINT_IMPLEMENTATION_READERS, {
+            ('duplum/src/duplum/joint_records.py', 'JointRecords.lifecycle_protocol_payloads'),
             ('duplum/src/duplum/joint_records.py', 'JointRecords.protected_payload'),
             ('duplum/src/duplum/joint_records.py', 'JointRecords.namespace_membership')})
         self.assertIn(('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.delivery_membership'),

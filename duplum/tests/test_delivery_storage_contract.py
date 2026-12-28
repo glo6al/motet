@@ -19,6 +19,11 @@ def _call_name(node):
     if isinstance(node, ast.Call):
         prefix = _call_name(node.func)
         return prefix + '()' if prefix else None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return repr(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _call_name(node.left), _call_name(node.right)
+        return '(' + left + ' + ' + right + ')' if left and right else None
     if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
             and isinstance(node.slice.value, str)):
         prefix = _call_name(node.value)
@@ -131,11 +136,12 @@ def _bare_transaction_state(node):
 
 
 def _escaped_connection_context(source):
+    names = {name.rsplit('.', 1)[-1] for _, name in access.CONNECTION_CONTEXT_IMPLEMENTATIONS}
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == 'claude_connection_context':
+        if isinstance(node, ast.Attribute) and node.attr in names:
             call = parents.get(node)
             item = parents.get(call)
             if not (isinstance(call, ast.Call) and call.func is node
@@ -144,7 +150,7 @@ def _escaped_connection_context(source):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
                 and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value == 'claude_connection_context'):
+                and node.args[1].value in names):
             found.append(node.lineno)
     return found
 

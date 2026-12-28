@@ -706,3 +706,141 @@ class DeliveryRecords:
 
     def peer_rollback(self):
         return self.db.rollback()
+
+    def execution_create(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_execution (\n        request_id TEXT PRIMARY KEY, agent TEXT NOT NULL, created REAL NOT NULL,\n        execution TEXT NOT NULL, capture TEXT NOT NULL, evidence TEXT NOT NULL)')
+
+    def execution_agent_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS peer_execution_agent ON peer_execution(agent,execution)')
+
+    def execution_active_index(self):
+        return self.db.execute("CREATE INDEX IF NOT EXISTS peer_execution_active_created ON peer_execution(created) WHERE execution NOT IN ('completed','dropped','retired')")
+
+    def execution_events_create(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_execution_events (\n        event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, kind TEXT NOT NULL,\n        reason TEXT NOT NULL, received REAL NOT NULL, occurred REAL,\n        before_state TEXT NOT NULL, after_state TEXT NOT NULL, fingerprint TEXT NOT NULL)')
+
+    def execution_recent_releases(self):
+        return self.db.execute("SELECT request_id,agent,evidence FROM peer_execution WHERE execution='retired' ORDER BY created DESC LIMIT 512")
+
+    def execution_retire(self, evidence, request_id):
+        return self.db.execute("UPDATE peer_execution SET execution='retired',capture='withheld',evidence=? WHERE request_id=?", (evidence, request_id))
+
+    def execution_update_payload(self, payload, request_id, previous):
+        return self.db.execute('UPDATE requests SET data=? WHERE id=? AND data IS NOT ?', (payload, request_id, previous))
+
+    def execution_replace(self, params):
+        return self.db.execute('INSERT OR REPLACE INTO peer_execution SELECT ?,?,?,?,?,?\n        WHERE NOT EXISTS (SELECT 1 FROM peer_execution\n            WHERE request_id=? AND agent=? AND created=? AND execution=? AND capture=? AND evidence=?)', params)
+
+    def execution_prune_events(self, before):
+        return self.db.execute('DELETE FROM peer_execution_events WHERE received<?', (before,))
+
+    def execution_insert_event(self, event_id, request_id, kind, reason, received, occurred, before, after, fingerprint):
+        return self.db.execute('INSERT OR IGNORE INTO peer_execution_events VALUES (?,?,?,?,?,?,?,?,?)', (event_id, request_id, kind, reason, received, occurred, before, after, fingerprint))
+
+    def execution_trim_events(self, limit):
+        return self.db.execute('DELETE FROM peer_execution_events WHERE event_id IN\n        (SELECT event_id FROM peer_execution_events ORDER BY received DESC LIMIT -1 OFFSET ?)', (limit,))
+
+    def execution_drop_active_index(self):
+        return self.db.execute('DROP INDEX peer_execution_active_created')
+
+    def execution_active_index_definition(self):
+        return self.db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='peer_execution_active_created'")
+
+    def execution_record(self, request_id):
+        return self.db.execute('SELECT agent,created,execution,capture,evidence FROM peer_execution WHERE request_id=?', (request_id,))
+
+    def execution_shared_identity(self, transport_id):
+        return self.db.execute('SELECT target,created,launched FROM shared_bridge_requests WHERE transport_id=?', (transport_id,))
+
+    def execution_legacy_identity(self, transport_id):
+        return self.db.execute('SELECT transport_id FROM peer_requests WHERE transport_id=?', (transport_id,))
+
+    def execution_payload(self, request_id):
+        return self.db.execute('SELECT data FROM requests WHERE id=?', (request_id,))
+
+    def execution_withhold(self, request_id):
+        return self.db.execute("UPDATE peer_execution SET capture='withheld' WHERE request_id=?", (request_id,))
+
+    def execution_blockers(self, agent):
+        return self.db.execute("SELECT request_id,execution,created FROM peer_execution WHERE agent=? AND execution NOT IN ('completed','dropped','retired')", (agent,))
+
+    def execution_first_blocker(self, agent):
+        return self.db.execute("SELECT request_id,execution FROM peer_execution WHERE agent=? AND execution NOT IN ('completed','dropped','retired') ORDER BY created LIMIT 1", (agent,))
+
+    def execution_retired_exists(self):
+        return self.db.execute("SELECT 1 FROM peer_execution WHERE execution='retired' LIMIT 1")
+
+    def execution_recent_open_count(self, after):
+        return self.db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired') AND created>? LIMIT 4)", (after,))
+
+    def execution_open_evidence(self):
+        return self.db.execute("SELECT evidence FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired')")
+
+    def execution_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_execution')
+
+    def reply_create_credentials(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_reply_hook_credentials (\n                id TEXT PRIMARY KEY,secret TEXT NOT NULL,active INTEGER NOT NULL,providers TEXT NOT NULL,created REAL NOT NULL)')
+
+    def reply_create_nonces(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_reply_nonces (\n                credential_id TEXT NOT NULL,nonce TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(credential_id,nonce))')
+
+    def reply_create_deliveries(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS peer_reply_deliveries (\n                request_id TEXT PRIMARY KEY,notice_id TEXT NOT NULL UNIQUE,state TEXT NOT NULL,\n                created REAL NOT NULL,checked REAL NOT NULL,data TEXT NOT NULL,pruned INTEGER NOT NULL DEFAULT 0)')
+
+    def reply_create_live_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS peer_reply_live ON peer_reply_deliveries(state,checked,created)')
+
+    def reply_update(self, state, payload, request_id):
+        return self.db.execute('UPDATE peer_reply_deliveries SET state=?,data=? WHERE request_id=?', (state, payload, request_id))
+
+    def reply_status_payloads(self):
+        return self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state IN ('dispatching','queued','unknown','failed') ORDER BY created DESC LIMIT 256")
+
+    def reply_revoke_active_credentials(self):
+        return self.db.execute('UPDATE peer_reply_hook_credentials SET active=0 WHERE active<>0')
+
+    def reply_expire_nonces(self, before):
+        return self.db.execute('DELETE FROM peer_reply_nonces WHERE created<?', (before,))
+
+    def reply_revoke_credential(self, credential_id):
+        return self.db.execute('UPDATE peer_reply_hook_credentials SET active=0 WHERE id=?', (credential_id,))
+
+    def reply_active_credential_exists(self):
+        return self.db.execute('SELECT 1 FROM peer_reply_hook_credentials WHERE active<>0 LIMIT 1')
+
+    def reply_pending_payloads(self):
+        return self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state IN ('waiting_reply','pending')")
+
+    def reply_dispatching_payloads(self):
+        return self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state='dispatching'")
+
+    def reply_state_counts(self):
+        return self.db.execute('SELECT state,COUNT(*) FROM peer_reply_deliveries GROUP BY state')
+
+    def reply_payload(self, request_id):
+        return self.db.execute('SELECT data FROM peer_reply_deliveries WHERE request_id=?', (request_id,))
+
+    def reply_insert_nonce(self, credential_id, nonce, created):
+        return self.db.execute('INSERT INTO peer_reply_nonces VALUES (?,?,?)', (credential_id, nonce, created))
+
+    def reply_original_admission(self, request_id):
+        return self.db.execute('SELECT r.target,r.target_snapshot,r.created,r.credential_id,a.args_sha256\n            FROM shared_bridge_requests r JOIN peer_reply_admissions a ON a.request_id=r.client_id WHERE r.client_id=?', (request_id,))
+
+    def reply_notice_request(self, notice_id):
+        return self.db.execute('SELECT request_id FROM peer_reply_deliveries WHERE notice_id=?', (notice_id,))
+
+    def reply_mark_pruned(self, request_id):
+        return self.db.execute('UPDATE peer_reply_deliveries SET pruned=1 WHERE request_id=?', (request_id,))
+
+    def reply_nonce_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_reply_nonces')
+
+    def reply_expired_payloads(self, before):
+        return self.db.execute('SELECT request_id,data FROM peer_reply_deliveries WHERE created<? AND pruned=0 LIMIT 32', (before,))
+
+    def reply_tick_context(self):
+        return self.db
+
+    def reply_tick_rollback(self):
+        return self.db.rollback()

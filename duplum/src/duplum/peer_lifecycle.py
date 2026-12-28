@@ -11,6 +11,7 @@ import uuid
 import time
 
 from duplum.delivery_records import DeliveryRecords
+from duplum.joint_records import JointRecords
 
 TERMINAL = ('completed', 'dropped', 'retired')
 OPEN = ('submitted', 'running', 'uncertain')
@@ -42,18 +43,13 @@ MAX_EVENTS, EVENT_RETENTION = 2048, 86400
 
 
 def schema(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_execution (
-        request_id TEXT PRIMARY KEY, agent TEXT NOT NULL, created REAL NOT NULL,
-        execution TEXT NOT NULL, capture TEXT NOT NULL, evidence TEXT NOT NULL)''')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_execution_agent ON peer_execution(agent,execution)')
-    index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='peer_execution_active_created'").fetchone()
+    DeliveryRecords._borrowed(db).execution_create()
+    DeliveryRecords._borrowed(db).execution_agent_index()
+    index = DeliveryRecords._borrowed(db).execution_active_index_definition().fetchone()
     if index and "'retired'" not in index[0]:
-        db.execute('DROP INDEX peer_execution_active_created')
-    db.execute("CREATE INDEX IF NOT EXISTS peer_execution_active_created ON peer_execution(created) WHERE execution NOT IN ('completed','dropped','retired')")
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_execution_events (
-        event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, kind TEXT NOT NULL,
-        reason TEXT NOT NULL, received REAL NOT NULL, occurred REAL,
-        before_state TEXT NOT NULL, after_state TEXT NOT NULL, fingerprint TEXT NOT NULL)''')
+        DeliveryRecords._borrowed(db).execution_drop_active_index()
+    DeliveryRecords._borrowed(db).execution_active_index()
+    DeliveryRecords._borrowed(db).execution_events_create()
 
 
 def metadata(db, request_id=None):
@@ -75,7 +71,7 @@ def exact_admission(db, request_id):
 
 
 def get(db, request_id):
-    r = db.execute('SELECT agent,created,execution,capture,evidence FROM peer_execution WHERE request_id=?', (request_id,)).fetchone()
+    r = DeliveryRecords._borrowed(db).execution_record(request_id).fetchone()
     return dict(request_id=request_id, agent=r[0], created=r[1], execution=r[2], capture=r[3], evidence=json.loads(r[4])) if r else None
 
 
@@ -225,8 +221,7 @@ def waiting_for_owner(admission, row, execution, capture, evidence, now):
 def recent_releases(db, now, *, enrollment=None, automatic_only=False, limit=32):
     """Released attempts from the last day, newest first, as metadata only (no message content)."""
     out = []
-    for tid, agent, raw in db.execute("SELECT request_id,agent,evidence FROM peer_execution "
-                                      "WHERE execution='retired' ORDER BY created DESC LIMIT 512"):
+    for tid, agent, raw in DeliveryRecords._borrowed(db).execution_recent_releases():
         try:
             evidence = json.loads(raw)
         except (ValueError, TypeError, RecursionError):
@@ -318,9 +313,8 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
         raise ValueError('Retirement requires a fixed decision source.')
     if automatic and not _hold_timestamp(deadline):
         raise ValueError('Automatic release requires its stored deadline.')
-    identities = db.execute('SELECT target,created,launched FROM shared_bridge_requests WHERE transport_id=?',
-                            (transport_id,)).fetchall()
-    legacy = db.execute('SELECT transport_id FROM peer_requests WHERE transport_id=?', (transport_id,)).fetchall()
+    identities = DeliveryRecords._borrowed(db).execution_shared_identity(transport_id).fetchall()
+    legacy = DeliveryRecords._borrowed(db).execution_legacy_identity(transport_id).fetchall()
     if len(identities) + len(legacy) != 1:
         raise ValueError('Retirement requires one exact immutable admission.')
     meta = metadata(db, transport_id).get(transport_id)
@@ -339,7 +333,7 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
         return old
     if old and old['execution'] in TERMINAL:
         raise ValueError('A verified terminal attempt cannot be retired.')
-    raw = db.execute('SELECT data FROM requests WHERE id=?', (transport_id,)).fetchone()
+    raw = DeliveryRecords._borrowed(db).execution_payload(transport_id).fetchone()
     try:
         row = json.loads(raw[0]) if raw else None
     except (ValueError, TypeError):
@@ -362,11 +356,10 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
     else:
         evidence['owner_retirement'] = dict(reason=owner_reason, decided_at=time.time(),
                                             source=source, provider_outcome='unknown')
-    db.execute("UPDATE peer_execution SET execution='retired',capture='withheld',evidence=? WHERE request_id=?",
-               (json.dumps(evidence, sort_keys=True), transport_id))
+    DeliveryRecords._borrowed(db).execution_retire(json.dumps(evidence, sort_keys=True), transport_id)
     if raw:
         project_retired(db, transport_id, row)
-        db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(row), transport_id))
+        DeliveryRecords._borrowed(db).update_delivery_request(json.dumps(row), transport_id)
     record_event(db, transport_id, 'automatic_release' if automatic else 'owner_retirement', owner_reason,
                  old['execution'], 'retired')
     return get(db, transport_id)
@@ -374,7 +367,7 @@ def retire(db, transport_id, owner_reason, *, expected_agent=None, source='offli
 
 def _update_payload(db, request_id, row):
     data = json.dumps(row)
-    db.execute('UPDATE requests SET data=? WHERE id=? AND data IS NOT ?', (data, request_id, data))
+    DeliveryRecords._borrowed(db).execution_update_payload(data, request_id, data)
 
 
 def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, hold_observed=False):
@@ -405,7 +398,7 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
         # copy too. Never recreate an expired payload merely to project retirement.
         _update_payload(db, tid, row)
         if old['execution'] == 'dropped' and old['capture'] != 'withheld':
-            db.execute("UPDATE peer_execution SET capture='withheld' WHERE request_id=?", (tid,))
+            DeliveryRecords._borrowed(db).execution_withhold(tid)
         return
     if old and old['execution'] == 'uncertain' and old['evidence'].get('codex_retention_hold') == CODEX_RETENTION_HOLD:
         return  # A detached tracker cannot revise a retention hold. The owner can still retire it.
@@ -417,7 +410,7 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
             or old['evidence'].get('mod_turn') or old['evidence'].get('bound_turn')):
         raise ValueError('A dropped submission contradicts recorded execution evidence.')
 
-    if not old and db.execute('SELECT COUNT(*) FROM peer_execution').fetchone()[0] >= MAX_RESERVATIONS:
+    if not old and DeliveryRecords._borrowed(db).execution_count().fetchone()[0] >= MAX_RESERVATIONS:
         raise ValueError('Peer execution history is full; owner maintenance is required.')
     evidence = dict(old['evidence']) if old else {}
     if row.get('runtime') == 'codex' and (row.get('codex_gap_seen') is True or row.get('codex_gap_needs_envelope') is True):
@@ -474,10 +467,7 @@ def reconcile(db, row, meta=None, *, missing_payload=False, write_payload=True, 
           and _canonical_uuid(tid) and exact_admission(db, tid) == meta):
         begin_hold_episode(evidence, created=created, launched=launched, now=time.time())
     values = (tid, target, created, execution, capture, json.dumps(evidence, sort_keys=True))
-    db.execute('''INSERT OR REPLACE INTO peer_execution SELECT ?,?,?,?,?,?
-        WHERE NOT EXISTS (SELECT 1 FROM peer_execution
-            WHERE request_id=? AND agent=? AND created=? AND execution=? AND capture=? AND evidence=?)''',
-               values + values)
+    DeliveryRecords._borrowed(db).execution_replace(values + values)
     if write_payload and execution == 'completed' and capture == 'withheld':
         # Merge and validate later protocol receipts above before suppressing the
         # public payload. Unlike retirement, completion can gain native receipts.
@@ -563,7 +553,7 @@ def migrate(db, *, peer_payload_readable=None):
         if peer_payload_readable is not None and not peer_payload_readable(tid):
             reconcile(db, dict(request_id=tid, agent=meta[0], state='unknown'), meta, write_payload=False)
             continue
-        raw = db.execute('SELECT data FROM requests WHERE id=?', (tid,)).fetchone()
+        raw = DeliveryRecords._borrowed(db).execution_payload(tid).fetchone()
         try:
             row = json.loads(raw[0]) if raw else None
         except (ValueError, TypeError):
@@ -578,7 +568,7 @@ def migrate(db, *, peer_payload_readable=None):
 
 
 def blockers(db, agent, *, excluding=None):
-    rows = db.execute("SELECT request_id,execution,created FROM peer_execution WHERE agent=? AND execution NOT IN ('completed','dropped','retired')", (agent,)).fetchall()
+    rows = DeliveryRecords._borrowed(db).execution_blockers(agent).fetchall()
     return [r for r in rows if r[0] != excluding]
 
 
@@ -619,14 +609,14 @@ def capacity_error(db, agent, now, ttl, *, describe_recipient=None):
     # Dispatch deadlines are applied by the worker. Capacity comes only from
     # durable reservations and their verified terminal states for this recipient.
     # Only recent admissions consume the shared four-slot dispatch window.
-    blocked = db.execute("SELECT request_id,execution FROM peer_execution WHERE agent=? AND execution NOT IN ('completed','dropped','retired') ORDER BY created LIMIT 1", (agent,)).fetchone()
+    blocked = DeliveryRecords._borrowed(db).execution_first_blocker(agent).fetchone()
     if blocked:
         tid, state = blocked
         if describe_recipient is not None:
             return describe_recipient(tid, state)
         # The transport ID is internal: get_reply cannot read it, so the sentence names no ID here.
         return capacity_message(db, tid, state, now)
-    count = db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired') AND created>? LIMIT 4)", (now - ttl,)).fetchone()[0]
+    count = DeliveryRecords._borrowed(db).execution_recent_open_count(now - ttl).fetchone()[0]
     if count >= 4:
         return 'Four peer deliveries from the last 15 minutes are still open. Try again shortly. The new request was not accepted.'
     return None
@@ -634,26 +624,23 @@ def capacity_error(db, agent, now, ttl, *, describe_recipient=None):
 
 def record_event(db, request_id, kind, reason, before, after, *, event_id=None, occurred=None, fingerprint=''):
     now = time.time()
-    db.execute('DELETE FROM peer_execution_events WHERE received<?', (now - EVENT_RETENTION,))
+    DeliveryRecords._borrowed(db).execution_prune_events(now - EVENT_RETENTION)
     if event_id is None:
         # Duplicate legacy reports do not fill the local metadata journal.
         event_id = hashlib.sha256(json.dumps([request_id, kind, reason, before, after]).encode()).hexdigest()
-    db.execute('INSERT OR IGNORE INTO peer_execution_events VALUES (?,?,?,?,?,?,?,?,?)',
-               (event_id, request_id, kind, reason, now, occurred, before, after, fingerprint))
-    db.execute('''DELETE FROM peer_execution_events WHERE event_id IN
-        (SELECT event_id FROM peer_execution_events ORDER BY received DESC LIMIT -1 OFFSET ?)''', (MAX_EVENTS,))
+    DeliveryRecords._borrowed(db).execution_insert_event(event_id, request_id, kind, reason, now, occurred, before, after, fingerprint)
+    DeliveryRecords._borrowed(db).execution_trim_events(MAX_EVENTS)
 
 
 def downgrade_ready(db):
     """Administrative preflight: preserve unresolved v2 and owner policy evidence."""
     # Earlier lifecycle implementations do not recognize this terminal policy and
     # can resurrect its reservation or publish a late answer on migration.
-    if db.execute("SELECT 1 FROM peer_execution WHERE execution='retired' LIMIT 1").fetchone():
+    if DeliveryRecords._borrowed(db).execution_retired_exists().fetchone():
         return False
-    if any(json.loads(evidence).get('lifecycle_protocol') == 2 for (evidence,) in db.execute(
-            "SELECT evidence FROM peer_execution WHERE execution NOT IN ('completed','dropped','retired')")):
+    if any(json.loads(evidence).get('lifecycle_protocol') == 2 for (evidence,) in DeliveryRecords._borrowed(db).execution_open_evidence()):
         return False
-    for (raw,) in db.execute('SELECT data FROM requests'):
+    for (raw,) in JointRecords(db).lifecycle_protocol_payloads():
         try:
             row = json.loads(raw)
         except (ValueError, TypeError):

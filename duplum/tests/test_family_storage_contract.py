@@ -80,6 +80,18 @@ PRIVILEGED = frozenset({
     'claude_setup_presence',
     'codex_legacy_envelope',
     'codex_shared_client',
+    'execution_active_index_definition',
+    'execution_blockers',
+    'execution_count',
+    'execution_first_blocker',
+    'execution_legacy_identity',
+    'execution_open_evidence',
+    'execution_payload',
+    'execution_recent_open_count',
+    'execution_recent_releases',
+    'execution_record',
+    'execution_retired_exists',
+    'execution_shared_identity',
     'inbox_cursor',
     'inbox_history_count',
     'inbox_load',
@@ -102,6 +114,16 @@ PRIVILEGED = frozenset({
     'peer_transaction_active',
     'peer_visible_ids',
     'progress_execution',
+    'reply_active_credential_exists',
+    'reply_dispatching_payloads',
+    'reply_expired_payloads',
+    'reply_nonce_count',
+    'reply_notice_request',
+    'reply_original_admission',
+    'reply_payload',
+    'reply_pending_payloads',
+    'reply_state_counts',
+    'reply_status_payloads',
     'shared_capacity_request',
     'shared_credential',
     'shared_envelope_key',
@@ -126,6 +148,8 @@ BOUNDARY_METHODS = frozenset({
     'progress_release',
     'progress_rollback',
     'progress_savepoint',
+    'reply_tick_context',
+    'reply_tick_rollback',
 })
 
 
@@ -138,12 +162,14 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (20, 170))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (18, 148))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
         self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
         self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES | {
+            ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.authenticate'),
+            ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'),
             ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authenticate'),
             ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authorize'),
             ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send'),
@@ -175,7 +201,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (78, 88, 8))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (100, 110, 10))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)

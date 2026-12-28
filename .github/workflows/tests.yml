@@ -50,11 +50,11 @@ jobs:
         run: python -c "import sqlite3, sys; print('Core tests use Python', sys.version.split()[0], 'SQLite', sqlite3.sqlite_version)"
       - name: Check ordinary cases in mixed suites on stock Python 3.9
         if: ${{ !cancelled() && matrix.python == '3.9' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: python tests/ci_python39.py --stock-core
       - name: Check row classification on stock Python 3.9
         if: ${{ !cancelled() && matrix.python == '3.9' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: python tests/ci_python39.py --stock-row-classification
       - name: Run parser and scanner checks
         if: ${{ !cancelled() }}

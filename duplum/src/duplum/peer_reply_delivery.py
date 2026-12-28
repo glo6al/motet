@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 
+from duplum.delivery_records import DeliveryRecords
 from duplum import peer_bridge as p
 from duplum import private_storage
 
@@ -26,14 +27,10 @@ def printable(v):
 
 
 def create_schema(db):
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_reply_hook_credentials (
-                id TEXT PRIMARY KEY,secret TEXT NOT NULL,active INTEGER NOT NULL,providers TEXT NOT NULL,created REAL NOT NULL)''')
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_reply_nonces (
-                credential_id TEXT NOT NULL,nonce TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(credential_id,nonce))''')
-    db.execute('''CREATE TABLE IF NOT EXISTS peer_reply_deliveries (
-                request_id TEXT PRIMARY KEY,notice_id TEXT NOT NULL UNIQUE,state TEXT NOT NULL,
-                created REAL NOT NULL,checked REAL NOT NULL,data TEXT NOT NULL,pruned INTEGER NOT NULL DEFAULT 0)''')
-    db.execute('CREATE INDEX IF NOT EXISTS peer_reply_live ON peer_reply_deliveries(state,checked,created)')
+    DeliveryRecords._borrowed(db).reply_create_credentials()
+    DeliveryRecords._borrowed(db).reply_create_nonces()
+    DeliveryRecords._borrowed(db).reply_create_deliveries()
+    DeliveryRecords._borrowed(db).reply_create_live_index()
 
 
 class ReplyDelivery:
@@ -52,11 +49,11 @@ class ReplyDelivery:
         raise p.PeerError(410, RETIRED)
 
     def _revoke(self):
-        if self.db.execute('SELECT 1 FROM peer_reply_hook_credentials WHERE active<>0 LIMIT 1').fetchone():
-            self.db.execute('UPDATE peer_reply_hook_credentials SET active=0 WHERE active<>0')
-        for raw, in self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state IN ('waiting_reply','pending')").fetchall():
+        if DeliveryRecords._borrowed(self.db).reply_active_credential_exists().fetchone():
+            DeliveryRecords._borrowed(self.db).reply_revoke_active_credentials()
+        for raw, in DeliveryRecords._borrowed(self.db).reply_pending_payloads().fetchall():
             row = json.loads(raw); row.update(state='failed', error=RETIRED); self.put(row)
-        for raw, in self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state='dispatching'").fetchall():
+        for raw, in DeliveryRecords._borrowed(self.db).reply_dispatching_payloads().fetchall():
             row = json.loads(raw)
             row.update(state='unknown', error='Reply notices were removed after admission; native delivery is unknown and will not be retried.')
             self.put(row)
@@ -68,16 +65,15 @@ class ReplyDelivery:
 
     def status(self):
         with self.store.lock:
-            counts = dict(self.db.execute('SELECT state,COUNT(*) FROM peer_reply_deliveries GROUP BY state'))
+            counts = dict(DeliveryRecords._borrowed(self.db).reply_state_counts())
         return dict(enabled=False, retired=True, providers=[], source_scope='native_parent', consent_version=1, notices=counts)
 
     def get(self, request_id):
-        row = self.db.execute('SELECT data FROM peer_reply_deliveries WHERE request_id=?', (request_id,)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).reply_payload(request_id).fetchone()
         return json.loads(row[0]) if row else None
 
     def put(self, row):
-        self.db.execute('UPDATE peer_reply_deliveries SET state=?,data=? WHERE request_id=?',
-                        (row['state'], json.dumps(row), row['request_id']))
+        DeliveryRecords._borrowed(self.db).reply_update(row['state'], json.dumps(row), row['request_id'])
 
     def challenge(self, data, port):
         if (not isinstance(data, dict) or set(data) != {'credential_id', 'nonce'}
@@ -103,11 +99,11 @@ class ReplyDelivery:
             expected = p.mac(key['secret'], 'watch-peer-reply-request-v1', port, 'POST', '/peer-reply/v1/receipt', at, nonce, run, p.digest(raw))
             if not hmac.compare_digest(expected, signature):
                 raise p.PeerError(403, 'Invalid reply-hook authentication.')
-            self.db.execute('DELETE FROM peer_reply_nonces WHERE created<?', (time.time() - 120,))
-            if self.db.execute('SELECT COUNT(*) FROM peer_reply_nonces').fetchone()[0] >= 4096:
+            DeliveryRecords._borrowed(self.db).reply_expire_nonces(time.time() - 120)
+            if DeliveryRecords._borrowed(self.db).reply_nonce_count().fetchone()[0] >= 4096:
                 raise p.PeerError(429, 'Reply-hook authentication limit reached.')
             try:
-                self.db.execute('INSERT INTO peer_reply_nonces VALUES (?,?,?)', (ident, nonce, time.time()))
+                DeliveryRecords._borrowed(self.db).reply_insert_nonce(ident, nonce, time.time())
             except sqlite3.IntegrityError:
                 raise p.PeerError(403, 'Reply-hook authentication was already used.') from None
         return key, nonce
@@ -125,8 +121,7 @@ class ReplyDelivery:
 
     def ledger(self, key, receipt):
         key = self.credential(key['id'])
-        row = self.db.execute('''SELECT r.target,r.target_snapshot,r.created,r.credential_id,a.args_sha256
-            FROM shared_bridge_requests r JOIN peer_reply_admissions a ON a.request_id=r.client_id WHERE r.client_id=?''', (receipt['request_id'],)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).reply_original_admission(receipt['request_id']).fetchone()
         if (not row or receipt['provider'] not in key['providers'] or row[2] < key['created']
                 or row[0] != receipt['target_agent_id'] or row[2] != receipt['created_at']
                 or row[4] != receipt['args_sha256'] or json.loads(row[1])['identity_revision'] != receipt['target_identity_revision']):
@@ -154,7 +149,7 @@ class ReplyDelivery:
         return None
 
     def event_in_transaction(self, entry, data):
-        raw = self.db.execute('SELECT request_id FROM peer_reply_deliveries WHERE notice_id=?', (data.get('request_id'),)).fetchone()
+        raw = DeliveryRecords._borrowed(self.db).reply_notice_request(data.get('request_id')).fetchone()
         if not raw:
             return None
         row = self.get(raw[0]); kind = data.get('kind')
@@ -178,7 +173,7 @@ class ReplyDelivery:
 
     def statuses(self, entry):
         values = []
-        for raw, in self.db.execute("SELECT data FROM peer_reply_deliveries WHERE state IN ('dispatching','queued','unknown','failed') ORDER BY created DESC LIMIT 256"):
+        for raw, in DeliveryRecords._borrowed(self.db).reply_status_payloads():
             row = json.loads(raw)
             if row.get('mod_enrollment') == entry['id'] and row.get('attempt_id'):
                 values.append(dict(request_id=row['notice_id'], attempt_id=row['attempt_id'], state=row['state'], turn_id='', error=row.get('error', '')))
@@ -188,10 +183,10 @@ class ReplyDelivery:
         # Retirement and pruning are maintenance only; contention cannot block requests.
         with self.store.lock:
             try:
-                with self.db:
+                with DeliveryRecords._borrowed(self.db).reply_tick_context():
                     self._revoke()
                     # Payload privacy expires in every state; durable IDs prevent reopening.
-                    expired = self.db.execute('SELECT request_id,data FROM peer_reply_deliveries WHERE created<? AND pruned=0 LIMIT 32', (time.time() - p.RETENTION,)).fetchall()
+                    expired = DeliveryRecords._borrowed(self.db).reply_expired_payloads(time.time() - p.RETENTION).fetchall()
                     for rid, raw in expired:
                         old = json.loads(raw)
                         tombstone = {k: old.get(k) for k in ('request_id','notice_id','hook_id','receipt_hash','attempt_id','attempted_at')}
@@ -199,9 +194,9 @@ class ReplyDelivery:
                             tombstone['ack_binding'] = p.digest((old['mod_enrollment'] + '\0' + old['attempt_id']).encode())
                         tombstone['state'] = 'failed' if old['state'] in LIVE else 'unknown' if old['state'] == 'dispatching' else old['state']
                         self.put(tombstone)
-                        self.db.execute('UPDATE peer_reply_deliveries SET pruned=1 WHERE request_id=?', (rid,))
+                        DeliveryRecords._borrowed(self.db).reply_mark_pruned(rid)
             except sqlite3.OperationalError:
-                self.db.rollback()
+                DeliveryRecords._borrowed(self.db).reply_tick_rollback()
 
 
 def handle_http(handler, delivery):
@@ -310,8 +305,8 @@ def revoke_offline(state_dir, credential_id=None, install=None):
         if credential_id is None:
             manager._revoke()
         else:
-            db.execute('UPDATE peer_reply_hook_credentials SET active=0 WHERE id=?', (credential_id,))
-            for raw, in db.execute("SELECT data FROM peer_reply_deliveries WHERE state IN ('waiting_reply','pending')").fetchall():
+            DeliveryRecords._borrowed(db).reply_revoke_credential(credential_id)
+            for raw, in DeliveryRecords._borrowed(db).reply_pending_payloads().fetchall():
                 row = json.loads(raw)
                 if row['hook_id'] == credential_id:
                     row.update(state='failed', error='Automatic reply consent was revoked before admission.'); manager.put(row)

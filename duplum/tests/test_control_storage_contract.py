@@ -153,7 +153,7 @@ class ControlStorageContractTests(unittest.TestCase):
         self.assertNotIn('claude_startup', access.REMAINING_FAMILIES)
         self.assertNotIn('claude_claims_and_receipts', access.REMAINING_FAMILIES)
         remaining = {key for entries in access.REMAINING_FAMILIES.values() for key in entries}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (20, 170))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (18, 148))
         self.assertEqual(len(CLOSED), 35)
         self.assertFalse(CLOSED & remaining)
         self.assertEqual(CLOSED, {key for key in access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES if key[0] == path})
@@ -164,7 +164,8 @@ class ControlStorageContractTests(unittest.TestCase):
         self.assertEqual(len(WRITES), 44)
         self.assertEqual({key for key in access.PRIVILEGED_IMPLEMENTATION_READERS if key[1].startswith('DeliveryRecords.claude_')}, READS)
         self.assertEqual({key for key in access.IMPLEMENTATION_WRITERS if key[1].startswith('DeliveryRecords.claude_')}, WRITES)
-        self.assertEqual(access.CONNECTION_CONTEXT_IMPLEMENTATIONS, {CONTEXT})
+        self.assertEqual(access.CONNECTION_CONTEXT_IMPLEMENTATIONS, {CONTEXT,
+            (PATH, 'DeliveryRecords.reply_tick_context')})
         self.assertTrue(access.CONNECTION_CONTEXT_IMPLEMENTATIONS <= access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse((READS | WRITES | {CONTEXT}) & access.DELIVERY_IMPLEMENTATION_READERS)
         self.assertFalse(READS & WRITES)

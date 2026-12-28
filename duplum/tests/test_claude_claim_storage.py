@@ -213,8 +213,14 @@ class AdapterCases(unittest.TestCase):
         self.order.clear()
         real_reconcile, real_ensure = adapter.peer_lifecycle.reconcile, adapter.peer_progress.ensure
         real_commit = delivery_records.DeliveryRecords.claude_startup_commit
+        real_reset = delivery_records.DeliveryRecords.claude_reset_connections
+        def reset(view):
+            self.order.append('reset')
+            return real_reset(view)
         def reconcile(*args,**kwargs):
             self.order.append('reconcile')
+            self.assertIsNone(self.db.execute('SELECT generation FROM claude_mod_enrollments WHERE id=?',
+                                             (self.eid,)).fetchone()[0])
             self.assertFalse(kwargs['hold_observed'])
             return real_reconcile(*args,**kwargs)
         def ensure(*args,**kwargs):
@@ -228,16 +234,60 @@ class AdapterCases(unittest.TestCase):
             return real_commit(view)
         with patch.object(adapter.peer_lifecycle,'reconcile',reconcile), \
                 patch.object(adapter.peer_progress,'ensure',ensure), \
-                patch.object(delivery_records.DeliveryRecords,'claude_startup_commit',commit):
+                patch.object(delivery_records.DeliveryRecords,'claude_startup_commit',commit), \
+                patch.object(delivery_records.DeliveryRecords,'claude_reset_connections',reset):
             self.mod = adapter.ClaudeMod(self.host)
         saved = {row['request_id']:row for row in self.requests.rows()}
-        self.assertEqual(self.order,['reconcile','put','progress','commit'])
+        self.assertEqual(self.order,['reset','reconcile','put','progress','commit'])
         self.assertEqual(saved['pending']['state'],'unknown')
         self.assertEqual(saved['pending']['mod_attempt_id'],pending['mod_attempt_id'])
         self.assertEqual(saved['answered'],answered)
         self.assertEqual(saved['waiting'],waiting)
         self.assertFalse(self.db.in_transaction)
         self.assertEqual(self.mod.get(self.eid)['last_seen'],0)
+
+    def test_startup_creates_indexes_in_order_after_all_enrollment_additions(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        peer_bridge.shared_schema(db)
+        # These are the real original schemas; the adapter adds the later columns.
+        view = delivery_records.DeliveryRecords._borrowed(db)
+        view.claude_create_pairs()
+        view.claude_create_enrollments()
+        db.commit()
+        trace = []
+        db.set_trace_callback(trace.append)
+        host = SimpleNamespace(**dict(vars(self.host), db=db, requests=Requests(db, [])))
+        adapter.ClaudeMod(host)
+        first = trace.index('CREATE INDEX IF NOT EXISTS claude_mod_agents ON claude_mod_enrollments(agent,active)')
+        second = trace.index('CREATE UNIQUE INDEX IF NOT EXISTS claude_mod_active_agent ON claude_mod_enrollments(agent) WHERE active=1')
+        additions = [i for i, sql in enumerate(trace)
+                     if sql.startswith('ALTER TABLE claude_mod_enrollments ADD COLUMN ')]
+        self.assertEqual(len(additions), 10)
+        self.assertLess(max(additions), first)
+        self.assertLess(first, second)
+
+    def test_poll_heartbeat_precedes_noting_pending_receipts(self):
+        entry = dict(self.entry, release_protocol=1)
+        self.db.execute('UPDATE claude_mod_enrollments SET last_seen=0 WHERE id=?', (self.eid,))
+        self.db.commit()
+        order = []
+        original_heartbeat = delivery_records.DeliveryRecords.claude_heartbeat
+        original_note = self.mod.note_pending_receipts
+        def heartbeat(view, *values):
+            order.append('heartbeat')
+            return original_heartbeat(view, *values)
+        def note(current, pending):
+            order.append('pending')
+            self.assertEqual(self.db.execute('SELECT last_seen FROM claude_mod_enrollments WHERE id=?',
+                                            (self.eid,)).fetchone(), (self.now,))
+            return original_note(current, pending)
+        data = dict(generation=self.generation, native_id=self.sid, project=self.project,
+                    accept=False, pending_receipts=[])
+        with patch.object(delivery_records.DeliveryRecords, 'claude_heartbeat', heartbeat), \
+                patch.object(self.mod, 'note_pending_receipts', note), self.host.lock, self.db:
+            self.mod.poll(entry, data, {}, {})
+        self.assertEqual(order, ['heartbeat', 'pending'])
 
     def test_startup_commit_failure_propagates_without_rolling_back_or_hiding_the_write(self):
         self.owner('pending',launched=True,state='queued')

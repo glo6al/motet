@@ -42,3 +42,7 @@ class JointRecords:
                 out[batch[row[0]]] = {'class': row[1], 'tables': frozenset(
                     table for (table, _), present in zip(columns, row[2:]) if present)}
         return out
+
+    def lifecycle_protocol_payloads(self):
+        """Keep the original downgrade preflight across host and delivery payloads."""
+        return self.db.execute('SELECT data FROM requests')
