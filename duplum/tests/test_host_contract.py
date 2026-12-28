@@ -88,9 +88,9 @@ def _storage_data_sql(tree):
     return permitted
 
 
-def _claude_owned_sql(tree, parents):
+def _claude_owned_sql(tree, parents, class_name='ClaudeMod'):
     """Permit the adapter class's exact tables, never a module-wide SQL exception."""
-    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'ClaudeMod']
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
     if len(owners) != 1:
         return set()
     permitted = set()
@@ -211,6 +211,8 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
         failures.extend(pin_failures)
     if forbid_host_sql and module_path == 'claude_delivery.py':
         permitted_sql.update(_claude_owned_sql(tree, parents))
+    if forbid_host_sql and module_path == 'delivery_records.py':
+        permitted_sql.update(_claude_owned_sql(tree, parents, 'DeliveryRecords'))
     if forbid_host_sql and module_path == 'storage.py':
         permitted_sql.update(_storage_data_sql(tree))
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)

@@ -78,6 +78,50 @@ def _opaque_operations(source):
     return found
 
 
+def _connection_context_shape(node):
+    if (not isinstance(node, ast.FunctionDef) or node.decorator_list
+            or any(isinstance(part, ast.Call) for part in ast.walk(node))
+            or ast.dump(node.args, include_attributes=False) != ast.dump(
+                ast.parse('def boundary(self): pass').body[0].args, include_attributes=False)):
+        return False
+    body = list(node.body)
+    if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        body = body[1:]
+    return (len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value is not None
+            and ast.dump(body[0].value, include_attributes=False)
+            == ast.dump(ast.parse('self.db', mode='eval').body, include_attributes=False))
+
+
+def _bare_connection_context(node):
+    for part in ast.walk(node):
+        if isinstance(part, ast.withitem):
+            value = part.context_expr
+            if (isinstance(value, ast.Name) and value.id == 'db'
+                    or isinstance(value, ast.Attribute) and value.attr == 'db'):
+                return True
+    return False
+
+
+def _escaped_connection_context(source):
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == 'claude_connection_context':
+            call = parents.get(node)
+            item = parents.get(call)
+            if not (isinstance(call, ast.Call) and call.func is node
+                    and isinstance(item, ast.withitem) and item.context_expr is call):
+                found.append(node.lineno)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == 'claude_connection_context'):
+            found.append(node.lineno)
+    return found
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
@@ -105,9 +149,14 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
             failures.append(('duplicate_owner', key))
         if path not in facts or name not in facts[path][0]:
             failures.append(('missing_member', key))
+        elif key in access.CONNECTION_CONTEXT_IMPLEMENTATIONS:
+            if not _connection_context_shape(facts[path][0][name]):
+                failures.append(('connection_context_shape', key))
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
+        for line in _escaped_connection_context(sources[path]):
+            failures.append(('connection_context_escapes_with', (path, line)))
         for name, operation, line in _opaque_operations(sources[path]):
             key = (path, name)
             if any(path == reader_path and (name == reader or name.startswith(reader + '.'))
@@ -128,6 +177,8 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                 continue
             if name in raw:
                 failures.append(('closed_reader_raw_access', key))
+            if _bare_connection_context(scopes[name]):
+                failures.append(('closed_connection_context', key))
             if key not in allowed_calls:
                 failures.append(('missing_call_contract', key))
             for line, call in calls.get(name, ()):

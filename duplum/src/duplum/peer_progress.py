@@ -41,6 +41,8 @@ def _report_unavailable():
     with _unavailable_count_lock:
         _unavailable_count = min(_unavailable_count + 1, UNAVAILABLE_COUNT_LIMIT)
         count = _unavailable_count
+    if count & (count - 1):
+        return
     try:
         sys.stderr.write(UNAVAILABLE_LINE % count + '\n')
     except Exception:

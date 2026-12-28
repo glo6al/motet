@@ -36,9 +36,60 @@ WRITERS = frozenset({
     ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.receive'),
 })
 BOUNDARIES = frozenset({('duplum/src/duplum/peer_progress.py', '_store_observation')})
-PRIVILEGED = frozenset('progress_execution codex_shared_client shared_envelope_key codex_legacy_envelope antigravity_claim_definition antigravity_claim_shadow antigravity_claim_triggers antigravity_peer_claim antigravity_claim_result inbox_request_exists inbox_recent_count inbox_load inbox_shared_client_exists inbox_history_count inbox_open_count inbox_target_count inbox_cursor inbox_page_rows'.split())
+PRIVILEGED = frozenset({
+    'antigravity_claim_definition',
+    'antigravity_claim_result',
+    'antigravity_claim_shadow',
+    'antigravity_claim_triggers',
+    'antigravity_peer_claim',
+    'claude_active_agent_enrollments',
+    'claude_active_derived_ids',
+    'claude_active_enrollment_count',
+    'claude_active_grant_receive',
+    'claude_agent_by_token',
+    'claude_any_active_grant',
+    'claude_command_reservation',
+    'claude_connected_derived_ids',
+    'claude_decision',
+    'claude_derived_project',
+    'claude_enrollment',
+    'claude_enrollment_by_token',
+    'claude_expired_connections',
+    'claude_grant_active',
+    'claude_grant_by_token',
+    'claude_grant_peer_receive',
+    'claude_issued',
+    'claude_main_enrollment_id',
+    'claude_main_grant_active',
+    'claude_pair',
+    'claude_pair_count',
+    'claude_peer_target',
+    'claude_recent_connected',
+    'claude_registration_grant',
+    'claude_setup_code',
+    'claude_setup_code_count',
+    'claude_setup_presence',
+    'codex_legacy_envelope',
+    'codex_shared_client',
+    'inbox_cursor',
+    'inbox_history_count',
+    'inbox_load',
+    'inbox_open_count',
+    'inbox_page_rows',
+    'inbox_recent_count',
+    'inbox_request_exists',
+    'inbox_shared_client_exists',
+    'inbox_target_count',
+    'progress_execution',
+    'shared_envelope_key',
+})
 WRITES = frozenset('create_antigravity_claims antigravity_launch antigravity_insert_claim antigravity_record_result inbox_schema cleanup_inbox inbox_insert_request inbox_insert_payload inbox_claim_update inbox_answer_payload inbox_reply_update'.split())
-BOUNDARY_METHODS = frozenset('progress_savepoint progress_release progress_rollback'.split())
+BOUNDARY_METHODS = frozenset({
+    'claude_connection_context',
+    'progress_release',
+    'progress_rollback',
+    'progress_savepoint',
+})
 
 
 def keys(names):
@@ -50,12 +101,22 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (22, 230))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (23, 201))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
         self.assertTrue(WRITERS <= access.CLOSED_WRITERS)
-        self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES)
+        self.assertEqual(access.CLOSED_BOUNDARIES, BOUNDARIES | {
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.any_ready'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.call'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.capability'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.pair'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.peer_capability'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll_call'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.revoke'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_code'),
+            ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_status'),
+        })
         self.assertFalse(owners & remaining)
         self.assertTrue(owners <= set(access.CLOSED_CALLS))
         self.assertTrue(all(None not in access.CLOSED_CALLS[key] for key in owners))
@@ -65,7 +126,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (18, 14, 3))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (45, 40, 4))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)

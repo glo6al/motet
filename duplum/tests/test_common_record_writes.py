@@ -238,12 +238,50 @@ class DiagnosticCases(unittest.TestCase):
     def test_counter_saturates_and_reading_it_does_not_advance_it(self):
         limit = peer_progress.UNAVAILABLE_COUNT_LIMIT
         self.assertEqual(limit, (1 << 63) - 1)
-        with patch.object(peer_progress, '_unavailable_count', limit - 1), redirect_stderr(io.StringIO()):
+        output = io.StringIO()
+        with patch.object(peer_progress, '_unavailable_count', limit - 1), redirect_stderr(output):
             self.assertEqual(peer_progress.unavailable_count(), limit - 1)
             self.assertFalse(self.failed_check())
             self.assertEqual(peer_progress.unavailable_count(), limit)
             self.assertFalse(self.failed_check())
             self.assertEqual(peer_progress.unavailable_count(), limit)
+            self.assertEqual(output.getvalue(), '')
+
+    def test_only_power_of_two_counts_write_and_every_failure_advances_the_count(self):
+        output = io.StringIO()
+        with patch.object(peer_progress, '_unavailable_count', 0), redirect_stderr(output):
+            for count in range(1, 66):
+                self.assertFalse(self.failed_check())
+                self.assertEqual(peer_progress.unavailable_count(), count)
+        self.assertEqual(output.getvalue().splitlines(),
+                         [peer_progress.UNAVAILABLE_LINE % count for count in (1, 2, 4, 8, 16, 32, 64)])
+
+    def test_all_counter_doublings_and_the_saturated_tail_have_at_most_64_lines(self):
+        output = io.StringIO()
+        expected = []
+        with redirect_stderr(output):
+            for exponent in range(63):
+                count = 1 << exponent
+                with patch.object(peer_progress, '_unavailable_count', count - 1):
+                    self.assertFalse(self.failed_check())
+                    self.assertEqual(peer_progress.unavailable_count(), count)
+                expected.append(peer_progress.UNAVAILABLE_LINE % count)
+            with patch.object(peer_progress, '_unavailable_count', peer_progress.UNAVAILABLE_COUNT_LIMIT):
+                for _ in range(3):
+                    self.assertFalse(self.failed_check())
+                    self.assertEqual(peer_progress.unavailable_count(), peer_progress.UNAVAILABLE_COUNT_LIMIT)
+        self.assertEqual(output.getvalue().splitlines(), expected)
+        self.assertLessEqual(len(expected), 64)
+
+    def test_reserved_is_not_an_unavailable_check_and_does_not_write_or_advance(self):
+        output = io.StringIO()
+        store = SimpleNamespace(db=SimpleNamespace(in_transaction=False), lock=threading.RLock(),
+                                reservation=SimpleNamespace(reserved=lambda ident: True))
+        row = dict(origin='peer', bridge_version=2, request_id='fictional-reserved-id')
+        with patch.object(peer_progress, '_unavailable_count', 0), redirect_stderr(output):
+            self.assertFalse(peer_progress.ensure(store, row))
+            self.assertEqual(peer_progress.unavailable_count(), 0)
+        self.assertEqual(output.getvalue(), '')
 
     def test_counter_update_holds_the_counter_lock(self):
         owner = self
@@ -279,9 +317,9 @@ class DiagnosticCases(unittest.TestCase):
                 answers = list(pool.map(lambda ignored: fail(), range(8)))
             self.assertEqual(answers, [[False] * 4] * 8)
             self.assertEqual(peer_progress.unavailable_count(), 32)
-            self.assertEqual(write.call_count, 32)
+            self.assertEqual(write.call_count, 6)
             self.assertEqual(sorted(int(call.args[0].split('count=')[1].split('.')[0])
-                                    for call in write.call_args_list), list(range(1, 33)))
+                                    for call in write.call_args_list), [1, 2, 4, 8, 16, 32])
 
     def test_output_failure_does_not_replace_the_existing_false_outcome(self):
         with patch.object(peer_progress, '_unavailable_count', 0), \

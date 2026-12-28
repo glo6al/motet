@@ -255,3 +255,166 @@ class DeliveryRecords:
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
         return self.db.execute(peer_inbox._SELECT + peer_inbox._JOIN + where + ' ORDER BY r.created_at DESC,r.request_id DESC LIMIT ?',
                                (now, *params, limit)).fetchall()
+
+    def claude_connection_context(self):
+        """Return the original connection context, with its exact enter/exit rules."""
+        return self.db
+
+    def claude_delete_expired_pairs(self, now):
+        return self.db.execute('DELETE FROM claude_mod_pairs WHERE expires<=?', (now,))
+
+    def claude_delete_expired_setup_codes(self, now):
+        return self.db.execute('DELETE FROM claude_mod_setup_codes WHERE expires<=?', (now,))
+
+    def claude_delete_expired_reservations(self, before):
+        return self.db.execute('DELETE FROM claude_mod_reservations WHERE created<=?', (before,))
+
+    def claude_set_receipt_only(self, receipt_only, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET receipt_only=? WHERE id=?', (receipt_only, enrollment_id))
+
+    def claude_revoke_grants(self):
+        return self.db.execute('UPDATE claude_mod_grants SET active=0')
+
+    def claude_revoke_derived_enrollments(self):
+        return self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL,last_seen=0 WHERE grant_id IS NOT NULL')
+
+    def claude_delete_setup_codes(self):
+        return self.db.execute('DELETE FROM claude_mod_setup_codes')
+
+    def claude_insert_grant(self, grant_id, token_hash, created, peer_receive):
+        return self.db.execute('INSERT INTO claude_mod_grants (id,token_hash,created,active,peer_receive) VALUES (?,?,?,1,?)', (grant_id, token_hash, created, peer_receive))
+
+    def claude_store_decision(self, agent, latest_seq, opted_out, opted_out_seq):
+        return self.db.execute('INSERT OR REPLACE INTO claude_mod_decisions (agent,latest_seq,opted_out,opted_out_seq) VALUES (?,?,?,?)', (agent, latest_seq, opted_out, opted_out_seq))
+
+    def claude_set_issued(self, issued):
+        return self.db.execute('UPDATE claude_mod_decision_counter SET issued=? WHERE id=1', (issued,))
+
+    def claude_set_decision_seq(self, decision_seq, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET decision_seq=? WHERE id=?', (decision_seq, enrollment_id))
+
+    def claude_deactivate_agent(self, agent):
+        return self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL WHERE agent=?', (agent,))
+
+    def claude_insert_manual_enrollment(self, enrollment_id, token_hash, agent, project, generation, last_seen, decision_seq):
+        return self.db.execute('INSERT INTO claude_mod_enrollments (id,token_hash,agent,project,generation,last_seen,active,decision_seq) VALUES (?,?,?,?,?,?,1,?)', (enrollment_id, token_hash, agent, project, generation, last_seen, decision_seq))
+
+    def claude_delete_pair(self, code_hash):
+        return self.db.execute('DELETE FROM claude_mod_pairs WHERE code_hash=?', (code_hash,))
+
+    def claude_expire_generation(self, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL WHERE id=?', (enrollment_id,))
+
+    def claude_delete_agent_pairs(self, agent):
+        return self.db.execute('DELETE FROM claude_mod_pairs WHERE agent=?', (agent,))
+
+    def claude_insert_pair(self, code_hash, agent, project, expires, decision_seq):
+        return self.db.execute('INSERT INTO claude_mod_pairs (code_hash,agent,project,expires,decision_seq) VALUES (?,?,?,?,?)', (code_hash, agent, project, expires, decision_seq))
+
+    def claude_insert_setup_code(self, code_hash, expires, peer_receive):
+        return self.db.execute('INSERT INTO claude_mod_setup_codes (code_hash,expires,peer_receive) VALUES (?,?,?)', (code_hash, expires, peer_receive))
+
+    def claude_insert_reservation(self, command_id, seq, created):
+        return self.db.execute('INSERT INTO claude_mod_reservations (command_id,seq,created) VALUES (?,?,?)', (command_id, seq, created))
+
+    def claude_trim_reservations(self, limit):
+        return self.db.execute('DELETE FROM claude_mod_reservations WHERE command_id IN (SELECT command_id FROM claude_mod_reservations ORDER BY created DESC, seq DESC LIMIT -1 OFFSET ?)', (limit,))
+
+    def claude_clear_connection(self, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0 WHERE id=?', (enrollment_id,))
+
+    def claude_deactivate_enrollment(self, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL WHERE id=?', (enrollment_id,))
+
+    def claude_insert_derived_enrollment(self, enrollment_id, token_hash, agent, project, generation, last_seen, grant_id, client_id, connection_seq, peer_protocol, reply_notice_protocol, lifecycle_protocol, peer_envelope_limit, release_protocol):
+        return self.db.execute('INSERT INTO claude_mod_enrollments\n                (id,token_hash,agent,project,generation,last_seen,active,grant_id,client_id,connection_seq,peer_protocol,reply_notice_protocol,lifecycle_protocol,peer_envelope_limit,release_protocol)\n                VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)', (enrollment_id, token_hash, agent, project, generation, last_seen, grant_id, client_id, connection_seq, peer_protocol, reply_notice_protocol, lifecycle_protocol, peer_envelope_limit, release_protocol))
+
+    def claude_peer_target(self, request_id):
+        return self.db.execute('SELECT target FROM shared_bridge_requests WHERE transport_id=?', (request_id,))
+
+    def claude_expired_connections(self, before):
+        return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE generation IS NOT NULL AND last_seen<?', (before,))
+
+    def claude_enrollment(self, enrollment_id):
+        return self.db.execute('SELECT id,agent,project,generation,last_seen,active,grant_id,client_id,connection_seq,peer_protocol,reply_notice_protocol,lifecycle_protocol,peer_envelope_limit,receipt_only,decision_seq,release_protocol FROM claude_mod_enrollments WHERE id=?', (enrollment_id,))
+
+    def claude_active_derived_ids(self):
+        return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1 AND grant_id IS NOT NULL')
+
+    def claude_setup_code(self, code_hash):
+        return self.db.execute('SELECT expires,peer_receive FROM claude_mod_setup_codes WHERE code_hash=?', (code_hash,))
+
+    def claude_decision(self, agent):
+        return self.db.execute('SELECT latest_seq,opted_out,opted_out_seq FROM claude_mod_decisions WHERE agent=?', (agent,))
+
+    def claude_active_agent_enrollments(self, agent):
+        return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,))
+
+    def claude_agent_by_token(self, token_hash):
+        return self.db.execute('SELECT agent FROM claude_mod_enrollments WHERE active=1 AND token_hash=?', (token_hash,))
+
+    def claude_registration_grant(self, token_hash):
+        return self.db.execute('SELECT id,token_hash FROM claude_mod_grants WHERE active=1 AND token_hash=?', (token_hash,))
+
+    def claude_update_registration(self, generation, client_id, connection_seq, last_seen, peer_protocol, reply_notice_protocol, lifecycle_protocol, peer_envelope_limit, release_protocol, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET generation=?,client_id=?,connection_seq=?,last_seen=?,peer_protocol=?,reply_notice_protocol=?,lifecycle_protocol=?,peer_envelope_limit=?,release_protocol=? WHERE id=?', (generation, client_id, connection_seq, last_seen, peer_protocol, reply_notice_protocol, lifecycle_protocol, peer_envelope_limit, release_protocol, enrollment_id))
+
+    def claude_enrollment_by_token(self, token_hash):
+        return self.db.execute('SELECT id,token_hash FROM claude_mod_enrollments WHERE active=1 AND token_hash=?', (token_hash,))
+
+    def claude_pair(self, code_hash):
+        return self.db.execute('SELECT agent,project,expires,decision_seq FROM claude_mod_pairs WHERE code_hash=?', (code_hash,))
+
+    def claude_main_enrollment_id(self, agent):
+        return self.db.execute('SELECT id FROM main.claude_mod_enrollments WHERE agent=? AND active=1', (agent,))
+
+    def claude_main_grant_active(self, grant_id):
+        return self.db.execute('SELECT 1 FROM main.claude_mod_grants WHERE id=? AND active=1', (grant_id,))
+
+    def claude_reconnect(self, generation, last_seen, decision_seq, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET generation=?,last_seen=?,decision_seq=? WHERE id=?', (generation, last_seen, decision_seq, enrollment_id))
+
+    def claude_setup_presence(self):
+        return self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 UNION ALL SELECT 1 FROM claude_mod_enrollments WHERE active=1 LIMIT 1')
+
+    def claude_active_grant_receive(self):
+        return self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE active=1')
+
+    def claude_connected_derived_ids(self):
+        return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1 AND grant_id IS NOT NULL AND generation IS NOT NULL')
+
+    def claude_issued(self):
+        return self.db.execute('SELECT issued FROM claude_mod_decision_counter WHERE id=1')
+
+    def claude_command_reservation(self, command_id):
+        return self.db.execute('SELECT seq FROM claude_mod_reservations WHERE command_id=?', (command_id,))
+
+    def claude_grant_by_token(self, token_hash):
+        return self.db.execute('SELECT id FROM claude_mod_grants WHERE active=1 AND token_hash=?', (token_hash,))
+
+    def claude_set_project(self, project, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET project=? WHERE id=?', (project, enrollment_id))
+
+    def claude_grant_peer_receive(self, grant_id):
+        return self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1', (grant_id,))
+
+    def claude_active_enrollment_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM claude_mod_enrollments WHERE active=1')
+
+    def claude_derived_project(self, agent):
+        return self.db.execute('SELECT project FROM claude_mod_enrollments WHERE agent=? AND active=1 AND grant_id IS NOT NULL', (agent,))
+
+    def claude_pair_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM claude_mod_pairs')
+
+    def claude_setup_code_count(self):
+        return self.db.execute('SELECT COUNT(*) FROM claude_mod_setup_codes')
+
+    def claude_any_active_grant(self):
+        return self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 LIMIT 1')
+
+    def claude_recent_connected(self, before):
+        return self.db.execute('SELECT 1 FROM claude_mod_enrollments WHERE active=1 AND generation IS NOT NULL AND receipt_only=0 AND last_seen>?', (before,))
+
+    def claude_grant_active(self, grant_id):
+        return self.db.execute('SELECT 1 FROM claude_mod_grants WHERE id=? AND active=1', (grant_id,))

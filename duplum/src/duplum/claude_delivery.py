@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from duplum.delivery_records import DeliveryRecords
 from duplum.host import RequestStorageError
 from duplum.readiness import readiness_reason, readiness_refusal
 from duplum.claude_receipts import EmptyReplyError, ModError, ReceiptError, reply_text, turn_id
@@ -356,8 +357,7 @@ class ClaudeMod:
                 or row.get('runtime') != 'claude' or row.get('transport') != TRANSPORT
                 or row.get('mod_project') != row.get('target_project')):
             return False
-        ledger = self.db.execute('SELECT target FROM shared_bridge_requests WHERE transport_id=?',
-                                 (row['request_id'],)).fetchone()
+        ledger = DeliveryRecords._borrowed(self.db).claude_peer_target(row['request_id']).fetchone()
         return bool(ledger and ledger[0] == row.get('agent') and ident(row.get('mod_enrollment')))
 
     def put(self, row, *, hold_observed=False):
@@ -384,12 +384,12 @@ class ClaudeMod:
 
     def maintain(self):
         now = time.time()
-        self.db.execute('DELETE FROM claude_mod_pairs WHERE expires<=?', (now,))
-        self.db.execute('DELETE FROM claude_mod_setup_codes WHERE expires<=?', (now,))
-        self.db.execute('DELETE FROM claude_mod_reservations WHERE created<=?', (now - RESERVATION_TTL,))
-        for eid, in self.db.execute('SELECT id FROM claude_mod_enrollments WHERE generation IS NOT NULL AND last_seen<?', (now - LEASE,)).fetchall():
+        DeliveryRecords._borrowed(self.db).claude_delete_expired_pairs(now)
+        DeliveryRecords._borrowed(self.db).claude_delete_expired_setup_codes(now)
+        DeliveryRecords._borrowed(self.db).claude_delete_expired_reservations(now - RESERVATION_TTL)
+        for eid, in DeliveryRecords._borrowed(self.db).claude_expired_connections(now - LEASE).fetchall():
             self.uncertain(eid, 'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
-            self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL WHERE id=?', (eid,))
+            DeliveryRecords._borrowed(self.db).claude_expire_generation(eid)
         for row in self.rows():
             if row.get('settled') or row['state'] in ('answered', 'failed'):
                 continue
@@ -407,13 +407,12 @@ class ClaudeMod:
         if not eligible(agent, item) or not project(item['cwd']):
             raise ModError(400, 'Choose an existing local parent Claude chat with a known project.')
         code, expiry = secrets.token_urlsafe(24), time.time() + PAIR_TTL
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            if self.db.execute('SELECT COUNT(*) FROM claude_mod_pairs').fetchone()[0] >= 32:
+            if DeliveryRecords._borrowed(self.db).claude_pair_count().fetchone()[0] >= 32:
                 raise ModError(429, 'Too many pending Claude pairing codes.')
-            self.db.execute('DELETE FROM claude_mod_pairs WHERE agent=?', (agent,))
-            self.db.execute('INSERT INTO claude_mod_pairs (code_hash,agent,project,expires,decision_seq) VALUES (?,?,?,?,?)',
-                            (digest(code), agent, item['cwd'], expiry, self.reserve()))
+            DeliveryRecords._borrowed(self.db).claude_delete_agent_pairs(agent)
+            DeliveryRecords._borrowed(self.db).claude_insert_pair(digest(code), agent, item['cwd'], expiry, self.reserve())
         return dict(agent=agent, port=port, pair_code=code, expires_at=expiry, command=f'/watch-connect {port}:{code}')
 
     def session(self, entry):
@@ -431,36 +430,34 @@ class ClaudeMod:
 
     def get(self, eid):
         fields = ('id', 'agent', 'project', 'generation', 'last_seen', 'active', 'grant_id', 'client_id', 'connection_seq', 'peer_protocol', 'reply_notice_protocol', 'lifecycle_protocol', 'peer_envelope_limit', 'receipt_only', 'decision_seq', 'release_protocol')
-        row = self.db.execute('SELECT '+','.join(fields)+' FROM claude_mod_enrollments WHERE id=?', (eid,)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_enrollment(eid).fetchone()
         return dict(zip(fields, row)) if row else None
 
     def setup_code(self, port, peer_receive=False):
         if type(peer_receive) is not bool:
             raise ModError(400, 'Invalid Claude peer receiving consent.')
         code, expiry = secrets.token_urlsafe(24), time.time() + PAIR_TTL
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            if self.db.execute('SELECT COUNT(*) FROM claude_mod_setup_codes').fetchone()[0] >= 32:
+            if DeliveryRecords._borrowed(self.db).claude_setup_code_count().fetchone()[0] >= 32:
                 raise ModError(429, 'Too many pending Claude setup codes.')
-            self.db.execute('INSERT INTO claude_mod_setup_codes (code_hash,expires,peer_receive) VALUES (?,?,?)',
-                            (digest(code), expiry, int(peer_receive)))
+            DeliveryRecords._borrowed(self.db).claude_insert_setup_code(digest(code), expiry, int(peer_receive))
         return dict(version=1, port=port, pair_code=code, expires_at=expiry, command=f'/watch-setup {port}:{code}', peer_receive=peer_receive)
 
     def setup_present(self):
         """Read the existing connection hint without maintenance or a commit."""
-        return bool(self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 UNION ALL '
-                                    'SELECT 1 FROM claude_mod_enrollments WHERE active=1 LIMIT 1').fetchone())
+        return bool(DeliveryRecords._borrowed(self.db).claude_setup_presence().fetchone())
 
     def setup_status(self, agents=None):
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            grant = self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE active=1').fetchone()
+            grant = DeliveryRecords._borrowed(self.db).claude_active_grant_receive().fetchone()
             authorized = bool(grant)
-            entries = [self.get(r[0]) for r in self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1 AND grant_id IS NOT NULL AND generation IS NOT NULL')]
+            entries = [self.get(r[0]) for r in DeliveryRecords._borrowed(self.db).claude_connected_derived_ids()]
             # A receipt-only connection reports earlier outcomes; it does not count as a receiving chat.
             connected = sum(1 for e in entries if not self.store.worker_failed and e['last_seen'] > time.time() - LEASE
                             and not e['receipt_only']
-                            and self.db.execute('SELECT 1 FROM claude_mod_grants WHERE id=? AND active=1', (e['grant_id'],)).fetchone()
+                            and DeliveryRecords._borrowed(self.db).claude_grant_active(e['grant_id']).fetchone()
                             and not self.room_veto(e['agent'], e['project']) and
                             (agents is None or e['agent'] not in agents or eligible(e['agent'], agents[e['agent']])
                              and within_project(agents[e['agent']]['cwd'], e['project'])))
@@ -485,7 +482,7 @@ class ClaudeMod:
 
     def _receipt_only(self, eid, on):
         """Record, on the enrollment itself, whether its current connection is for receipts only."""
-        self.db.execute('UPDATE claude_mod_enrollments SET receipt_only=? WHERE id=?', (1 if on else 0, eid))
+        DeliveryRecords._borrowed(self.db).claude_set_receipt_only(1 if on else 0, eid)
 
     def _move_ready(self, entry):
         """A chat moves to its project folder only with nothing in flight; requests not yet handed over fail."""
@@ -497,16 +494,16 @@ class ClaudeMod:
                                             'Nothing was submitted.')
 
     def _revoke(self):
-        entries = [r[0] for r in self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1 AND grant_id IS NOT NULL')]
+        entries = [r[0] for r in DeliveryRecords._borrowed(self.db).claude_active_derived_ids()]
         for eid in entries:
             self.uncertain(eid, 'Automatic Claude access was revoked. Earlier input may still run; nothing was resubmitted.')
         self._fail_unclaimed(set(entries), 'Automatic Claude access was revoked before claim. Nothing was submitted.')
-        self.db.execute('UPDATE claude_mod_grants SET active=0')
-        self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL,last_seen=0 WHERE grant_id IS NOT NULL')
-        self.db.execute('DELETE FROM claude_mod_setup_codes')
+        DeliveryRecords._borrowed(self.db).claude_revoke_grants()
+        DeliveryRecords._borrowed(self.db).claude_revoke_derived_enrollments()
+        DeliveryRecords._borrowed(self.db).claude_delete_setup_codes()
 
     def revoke(self):
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self._revoke()
         return dict(version=1, revoked=True)
 
@@ -515,14 +512,13 @@ class ClaudeMod:
         code = data['code']
         if not isinstance(code, str) or not 16 <= len(code) <= 100:
             raise ModError(403, 'Claude setup code is expired or used.', 'access_denied')
-        row = self.db.execute('SELECT expires,peer_receive FROM claude_mod_setup_codes WHERE code_hash=?', (digest(code),)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_setup_code(digest(code)).fetchone()
         if not row or row[0] <= time.time():
             raise ModError(403, 'Claude setup code is expired or used.', 'access_denied')
         # Issuing a code is harmless; only its explicit consumption replaces access.
         self._revoke()
         gid, grant = str(uuid.uuid4()), secrets.token_hex(32)
-        self.db.execute('INSERT INTO claude_mod_grants (id,token_hash,created,active,peer_receive) VALUES (?,?,?,1,?)',
-                        (gid, digest(grant), time.time(), row[1]))
+        DeliveryRecords._borrowed(self.db).claude_insert_grant(gid, digest(grant), time.time(), row[1])
         return dict(version=1, grant_id=gid, grant=grant, port=port)
 
     # --- Owner decisions -------------------------------------------------------------------------------------
@@ -534,30 +530,26 @@ class ClaudeMod:
     # refused, ticketed or not, before any membership or lease exists; a later committed reconnect lifts it.
 
     def _decision(self, agent):
-        row = self.db.execute('SELECT latest_seq,opted_out,opted_out_seq FROM claude_mod_decisions WHERE agent=?',
-                              (agent,)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_decision(agent).fetchone()
         return (row[0], bool(row[1]), row[2]) if row else (0, False, 0)
 
     def _store_decision(self, agent, latest, opted_out, opted_out_seq):
-        self.db.execute('INSERT OR REPLACE INTO claude_mod_decisions (agent,latest_seq,opted_out,opted_out_seq) '
-                        'VALUES (?,?,?,?)', (agent, latest, int(opted_out), opted_out_seq))
+        DeliveryRecords._borrowed(self.db).claude_store_decision(agent, latest, int(opted_out), opted_out_seq)
 
     def _issued(self):
-        return self.db.execute('SELECT issued FROM claude_mod_decision_counter WHERE id=1').fetchone()[0]
+        return DeliveryRecords._borrowed(self.db).claude_issued().fetchone()[0]
 
     def reserve(self, command_id=None):
         if command_id is not None:
-            row = self.db.execute('SELECT seq FROM claude_mod_reservations WHERE command_id=?', (command_id,)).fetchone()
+            row = DeliveryRecords._borrowed(self.db).claude_command_reservation(command_id).fetchone()
             if row:
                 return row[0]
         issued = self._issued() + 1
-        self.db.execute('UPDATE claude_mod_decision_counter SET issued=? WHERE id=1', (issued,))
+        DeliveryRecords._borrowed(self.db).claude_set_issued(issued)
         if command_id is not None:
-            self.db.execute('INSERT INTO claude_mod_reservations (command_id,seq,created) VALUES (?,?,?)',
-                            (command_id, issued, time.time()))
+            DeliveryRecords._borrowed(self.db).claude_insert_reservation(command_id, issued, time.time())
             # Bounded: past the limit the oldest are forgotten (a forgotten command can then only be placed afresh).
-            self.db.execute('DELETE FROM claude_mod_reservations WHERE command_id IN (SELECT command_id FROM '
-                            'claude_mod_reservations ORDER BY created DESC, seq DESC LIMIT -1 OFFSET ?)', (RESERVATION_LIMIT,))
+            DeliveryRecords._borrowed(self.db).claude_trim_reservations(RESERVATION_LIMIT)
         return issued
 
     def _valid_ticket(self, seq):
@@ -580,10 +572,10 @@ class ClaudeMod:
         return latest
 
     def _end_connections(self, agent, reason):
-        rows = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchall()
+        rows = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchall()
         for eid, in rows:
             self.uncertain(eid, reason)
-            self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0 WHERE id=?', (eid,))
+            DeliveryRecords._borrowed(self.db).claude_clear_connection(eid)
         self._fail_unclaimed({eid for eid, in rows}, 'Its owner disconnected this Claude chat before the message was '
                                                      'claimed. Nothing was submitted.')
 
@@ -613,12 +605,10 @@ class ClaudeMod:
             raise ModError(400, 'Invalid Claude owner decision.')
         agent = 'c:' + data['native_id'] if named else None
         if isinstance(token, str) and len(token) == 64:
-            grant = self.db.execute('SELECT id FROM claude_mod_grants WHERE active=1 AND token_hash=?',
-                                    (digest(token),)).fetchone()
+            grant = DeliveryRecords._borrowed(self.db).claude_grant_by_token(digest(token)).fetchone()
             if grant:
                 return agent
-        row = self.db.execute('SELECT agent FROM claude_mod_enrollments WHERE active=1 AND token_hash=?',
-                              (digest(token if isinstance(token, str) else ''),)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_agent_by_token(digest(token if isinstance(token, str) else '')).fetchone()
         if not row or agent is not None and row[0] != agent:
             raise ModError(403, 'Claude owner decision access is invalid.', 'access_denied')
         return agent
@@ -644,7 +634,7 @@ class ClaudeMod:
             if data.get('recover') is True:
                 # Only the ticket this command already holds: a command whose first request never arrived is not
                 # given a new, later place under the same identity.
-                row = self.db.execute('SELECT seq FROM claude_mod_reservations WHERE command_id=?', (data['command_id'],)).fetchone()
+                row = DeliveryRecords._borrowed(self.db).claude_command_reservation(data['command_id']).fetchone()
                 if not row:
                     raise ModError(409, 'Motet holds no reservation for this command.', 'not_reserved')
                 return dict(version=1, decision_protocol=1, decision_seq=row[0], reserved=True)
@@ -673,7 +663,7 @@ class ClaudeMod:
             raise ModError(400, 'Unsupported Claude peer protocol.')
         if not isinstance(token, str) or len(token) != 64:
             raise ModError(403, 'Claude registration access is invalid.', 'access_denied')
-        grant = self.db.execute('SELECT id,token_hash FROM claude_mod_grants WHERE active=1 AND token_hash=?', (digest(token),)).fetchone()
+        grant = DeliveryRecords._borrowed(self.db).claude_registration_grant(digest(token)).fetchone()
         if not grant or not hmac.compare_digest(grant[1], digest(token)):
             raise ModError(403, 'Claude registration access is invalid.', 'access_denied')
         seq = data['connection_seq']
@@ -703,7 +693,7 @@ class ClaudeMod:
             elif not (proof and proof['agent'] == aid and self.shared.metadata_current(proof)
                       and (proof['project'] == data['project'] or _textually_inside(data['project'], proof['project']))):
                 raise ModError(409, 'Waiting for verified local Claude parent metadata.', 'not_observed')
-            current = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (aid,)).fetchone()
+            current = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(aid).fetchone()
             current = self.get(current[0]) if current else None
             if not current or current['grant_id'] != gid or current['project'] != data['project']:
                 raise ModError(409, 'No earlier Motet connection of this chat holds that folder.', 'receipt_context_missing')
@@ -727,7 +717,7 @@ class ClaudeMod:
         elif (not proof or proof['agent'] != aid or proof['project'] != data['project']
               or not self.shared.metadata_current(proof)):
             raise ModError(409, 'Waiting for verified local Claude parent metadata.', 'not_observed')
-        active = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (aid,)).fetchone()
+        active = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(aid).fetchone()
         entry = self.get(active[0]) if active else None
         if entry and not entry['grant_id']:
             raise ModError(409, 'This chat retains its manual Motet connection.', 'manual_conflict')
@@ -746,7 +736,7 @@ class ClaudeMod:
                 raise ModError(409, 'This registration episode is stale.', 'stale_connection')
             self._move_ready(entry)
             self.uncertain(entry['id'], 'This Claude enrollment moved to its project folder. Earlier input may still run; nothing was resubmitted.')
-            self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL WHERE id=?', (entry['id'],))
+            DeliveryRecords._borrowed(self.db).claude_deactivate_enrollment(entry['id'])
             entry = None
         if entry and (entry['grant_id'] != gid or entry['project'] != data['project']):
             raise ModError(409, 'This chat retains a different Motet enrollment.', 'identity_rejected')
@@ -762,19 +752,15 @@ class ClaudeMod:
                 raise ModError(409, 'This registration episode has a different peer protocol.', 'stale_connection')
             if not (same_client and seq == entry['connection_seq'] and entry['generation']):
                 self.uncertain(entry['id'], 'Claude reconnected after an earlier claim. Delivery remains unknown; it will not resubmit.')
-                self.db.execute('UPDATE claude_mod_enrollments SET generation=?,client_id=?,connection_seq=?,last_seen=?,peer_protocol=?,reply_notice_protocol=?,lifecycle_protocol=?,peer_envelope_limit=?,release_protocol=? WHERE id=?',
-                                (str(uuid.uuid4()), data['client_id'], seq, time.time(), protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0), entry['id']))
+                DeliveryRecords._borrowed(self.db).claude_update_registration(str(uuid.uuid4()), data['client_id'], seq, time.time(), protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0), entry['id'])
         else:
-            if self.db.execute('SELECT COUNT(*) FROM claude_mod_enrollments WHERE active=1').fetchone()[0] >= MAX_ENROLLMENTS:
+            if DeliveryRecords._borrowed(self.db).claude_active_enrollment_count().fetchone()[0] >= MAX_ENROLLMENTS:
                 raise ModError(429, 'Too many active Claude connections.', 'connection_limit')
             eid = str(uuid.uuid4())
-            self.db.execute('''INSERT INTO claude_mod_enrollments
-                (id,token_hash,agent,project,generation,last_seen,active,grant_id,client_id,connection_seq,peer_protocol,reply_notice_protocol,lifecycle_protocol,peer_envelope_limit,release_protocol)
-                VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)''', (eid, digest(service_token), aid, data['project'], str(uuid.uuid4()),
-                                               time.time(), gid, data['client_id'], seq, protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0)))
+            DeliveryRecords._borrowed(self.db).claude_insert_derived_enrollment(eid, digest(service_token), aid, data['project'], str(uuid.uuid4()), time.time(), gid, data['client_id'], seq, protocol, data.get('reply_notice_protocol', 0), data.get('lifecycle_protocol', 0), data.get('peer_envelope_limit', 4000), data.get('release_protocol', 0))
             entry = self.get(eid)
         self._receipt_only(entry['id'], receipts)
-        self.db.execute('UPDATE claude_mod_enrollments SET decision_seq=? WHERE id=?', (decision, entry['id']))
+        DeliveryRecords._borrowed(self.db).claude_set_decision_seq(decision, entry['id'])
         entry = self.get(entry['id'])
         peer_lifecycle.record_event(self.db, 'enrollment:' + entry['id'], 'registered', 'connection_episode', '', entry['generation'],
                                     event_id='register:' + entry['id'] + ':' + entry['generation'])
@@ -783,7 +769,7 @@ class ClaudeMod:
     def authenticate(self, token):
         if not isinstance(token, str) or len(token) != 64:
             raise ModError(403, 'Claude mod service access is invalid.')
-        row = self.db.execute('SELECT id,token_hash FROM claude_mod_enrollments WHERE active=1 AND token_hash=?', (digest(token),)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_enrollment_by_token(digest(token)).fetchone()
         if not row or not hmac.compare_digest(row[1], digest(token)):
             raise ModError(403, 'Claude mod service access is invalid.')
         return self.get(row[0])
@@ -810,12 +796,11 @@ class ClaudeMod:
         if self._decision(agent)[1]:
             return 'owner_disconnected'
         if not entry or not entry['active']:
-            if not peer and not self.db.execute('SELECT 1 FROM claude_mod_grants WHERE active=1 LIMIT 1').fetchone():
+            if not peer and not DeliveryRecords._borrowed(self.db).claude_any_active_grant().fetchone():
                 return 'not_set_up'
             return 'unverified'
         if peer:
-            grant = (self.db.execute('SELECT peer_receive FROM claude_mod_grants WHERE id=? AND active=1',
-                                    (entry['grant_id'],)).fetchone() if entry['grant_id'] else None)
+            grant = (DeliveryRecords._borrowed(self.db).claude_grant_peer_receive(entry['grant_id']).fetchone() if entry['grant_id'] else None)
             if not grant or grant[0] != 1:
                 return 'receiving_off'
         if entry['receipt_only']:
@@ -833,9 +818,9 @@ class ClaudeMod:
         return ''
 
     def capability(self, agent, item=None, *, preview=False):
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
+            row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
             cause = self.readiness_cause(agent, entry, item)
             if preview and cause == 'not_set_up':
@@ -848,21 +833,21 @@ class ClaudeMod:
         return bool(entry and not self.readiness_cause(entry['agent'], entry, item, peer=True))
 
     def active_entry(self, agent):
-        row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
         return self.get(row[0]) if row else None
 
     def peer_capability(self, agent, item):
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            row = self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
+            row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
             cause = self.readiness_cause(agent, entry, item, peer=True)
             return not cause, entry, readiness_refusal(cause)
 
     def any_ready(self):
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
-            return not self.store.worker_failed and bool(self.db.execute('SELECT 1 FROM claude_mod_enrollments WHERE active=1 AND generation IS NOT NULL AND receipt_only=0 AND last_seen>?', (time.time()-LEASE,)).fetchone())
+            return not self.store.worker_failed and bool(DeliveryRecords._borrowed(self.db).claude_recent_connected(time.time()-LEASE).fetchone())
 
     @staticmethod
     def _claim_folder(entry, item, reported, observed):
@@ -894,7 +879,7 @@ class ClaudeMod:
         if (not isinstance(data['code'], str) or len(data['code']) > 100 or not ident(data['native_id'])
                 or not project_text(data['project'])):
             raise ModError(400, 'Invalid Claude enrollment identity.')
-        pair = self.db.execute('SELECT agent,project,expires,decision_seq FROM claude_mod_pairs WHERE code_hash=?', (digest(data['code']),)).fetchone()
+        pair = DeliveryRecords._borrowed(self.db).claude_pair(digest(data['code'])).fetchone()
         if not pair or pair[2] <= time.time() or pair[0] != 'c:'+data['native_id']:
             raise ModError(403, 'Claude pairing code is expired, used, or does not match this chat.')
         return pair
@@ -917,15 +902,15 @@ class ClaudeMod:
         latest, opted_out, opted_out_seq = self._decision(pair[0])
         if opted_out and place < opted_out_seq:
             raise ModError(409, 'This chat was disconnected by its owner after this pairing code was made.', 'decision_superseded')
-        for eid, in self.db.execute('SELECT id FROM claude_mod_enrollments WHERE agent=? AND active=1', (pair[0],)).fetchall():
+        for eid, in DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(pair[0]).fetchall():
             self.uncertain(eid, 'This Claude enrollment was replaced. Earlier input may still run; nothing was resubmitted.')
-        self.db.execute('UPDATE claude_mod_enrollments SET active=0,generation=NULL WHERE agent=?', (pair[0],))
-        if self.db.execute('SELECT COUNT(*) FROM claude_mod_enrollments WHERE active=1').fetchone()[0] >= MAX_ENROLLMENTS:
+        DeliveryRecords._borrowed(self.db).claude_deactivate_agent(pair[0])
+        if DeliveryRecords._borrowed(self.db).claude_active_enrollment_count().fetchone()[0] >= MAX_ENROLLMENTS:
             raise ModError(429, 'Too many active Claude connections.', 'connection_limit')
         eid, token, generation = str(uuid.uuid4()), secrets.token_hex(32), str(uuid.uuid4())
         decision = self.decide(pair[0], False, place)['decision_seq'] if place > latest else latest
-        self.db.execute('INSERT INTO claude_mod_enrollments (id,token_hash,agent,project,generation,last_seen,active,decision_seq) VALUES (?,?,?,?,?,?,1,?)', (eid, digest(token), pair[0], data['project'], generation, time.time(), decision))
-        self.db.execute('DELETE FROM claude_mod_pairs WHERE code_hash=?', (digest(data['code']),))
+        DeliveryRecords._borrowed(self.db).claude_insert_manual_enrollment(eid, digest(token), pair[0], data['project'], generation, time.time(), decision)
+        DeliveryRecords._borrowed(self.db).claude_delete_pair(digest(data['code']))
         result = self.session(self.get(eid))
         return dict(result, enrollment_id=eid, token=token)
 
@@ -980,7 +965,7 @@ class ClaudeMod:
         """Current derived owner enrollment, without maintenance or discovery."""
         if not eligible(agent, item) or self.store.worker_failed:
             return None
-        row = self.db.execute('SELECT id FROM main.claude_mod_enrollments WHERE agent=? AND active=1', (agent,)).fetchone()
+        row = DeliveryRecords._borrowed(self.db).claude_main_enrollment_id(agent).fetchone()
         entry = self.get(row[0]) if row else None
         # Attachments are placed in the chat's current folder, so they keep the exact project match.
         if (not entry or entry['project'] != item['cwd'] or not ident(entry['grant_id'])
@@ -988,8 +973,7 @@ class ClaudeMod:
                 or entry['lifecycle_protocol'] != 2 or entry['last_seen'] <= time.time() - LEASE
                 or entry['receipt_only'] or self.room_veto(agent, entry['project'])):
             return None
-        grant = self.db.execute('SELECT 1 FROM main.claude_mod_grants WHERE id=? AND active=1',
-                                (entry['grant_id'],)).fetchone()
+        grant = DeliveryRecords._borrowed(self.db).claude_main_grant_active(entry['grant_id']).fetchone()
         return entry if grant else None
 
     def attachment_claim_entry(self, mount, token, data, agents):
@@ -1036,7 +1020,7 @@ class ClaudeMod:
     def poll_call(self, data, token, agents):
         # Preparation can read files/directory, so it cannot run under our SQLite
         # lock or transaction. It conveys evidence, never permission to dispatch.
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
             entry = self.authenticate(token)
             self.connection_decision(entry)
@@ -1077,7 +1061,7 @@ class ClaudeMod:
         if (new_rows and project_text(reported) and reported != entry['project']
                 and _textually_inside(reported, entry['project']) and not _network(reported)):
             observed = (reported, entry['project'], RESOLVER.revalidate(reported, entry['project']))
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             snapshot = agents() if callable(agents) else agents  # pure current room vetoes
             snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
             if entry['agent'] not in snapshot and proof and self.shared.metadata_current(proof):
@@ -1346,16 +1330,15 @@ class ClaudeMod:
         if method == 'poll':
             return self.poll_call(data, token, agents)
         if method == 'decision':
-            with self.store.lock, self.db:
+            with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
                 self.maintain()
                 return self.decision_call(data, token)
         if method == 'register':
-            with self.store.lock, self.db:
+            with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
                 self.maintain()
                 self.registration_access(data, token)
                 aid = 'c:' + data['native_id']
-                stored = self.db.execute('SELECT project FROM claude_mod_enrollments WHERE agent=? AND active=1 '
-                                         'AND grant_id IS NOT NULL', (aid,)).fetchone()
+                stored = DeliveryRecords._borrowed(self.db).claude_derived_project(aid).fetchone()
             # Receipts only, for exactly the folder this chat's existing enrollment names: that is historical
             # evidence, so today's filesystem need not still spell it canonically (the folder may have been renamed
             # or replaced). It still receives no claim. Every other registration names a canonical folder now.
@@ -1385,7 +1368,7 @@ class ClaudeMod:
                 # An enrollment made from a subfolder by an earlier plugin names that subfolder; the plugin now
                 # names the chat's project root. Prove the root is the launch folder before moving the enrollment.
                 proof = proof or self._launch_proof(aid, data['project'])
-            with self.store.lock, self.db:
+            with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
                 self.maintain()
                 current = agents() if callable(agents) else agents  # pure room snapshot only
                 return self.register(data, token, current, proof)
@@ -1399,7 +1382,7 @@ class ClaudeMod:
         if method == 'connect':
             # Authenticate before any discovery. Only a genuine move of this manual pairing to a folder holding its
             # own is proved, off the lock; the pinned enrollment is checked again before anything changes.
-            with self.store.lock, self.db:
+            with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
                 self.maintain()
                 pinned = self.authenticate(token)
             if (not pinned['grant_id'] and isinstance(data, dict) and isinstance(data.get('project'), str)
@@ -1409,13 +1392,13 @@ class ClaudeMod:
         proof, canonical = None, False
         if method == 'enroll':
             # Check the one-time code first; prove a wider project only when the pairing folder differs from it.
-            with self.store.lock, self.db:
+            with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
                 self.maintain()
                 pair = self._pair(data)
             canonical = project(data['project'])
             if canonical and pair[1] != data['project'] and _textually_inside(pair[1], data['project']):
                 proof = self._launch_proof(pair[0], data['project'])
-        with self.store.lock, self.db:
+        with self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
             self.maintain()
             if method == 'enroll':
                 return self.enroll(data, proof, canonical)
@@ -1446,9 +1429,9 @@ class ClaudeMod:
                     self._move_ready(entry)
                 self.uncertain(entry['id'], 'Claude reconnected after an earlier claim. Delivery remains unknown; it will not resubmit.')
                 generation = str(uuid.uuid4())
-                self.db.execute('UPDATE claude_mod_enrollments SET generation=?,last_seen=?,decision_seq=? WHERE id=?', (generation, time.time(), decision, entry['id']))
+                DeliveryRecords._borrowed(self.db).claude_reconnect(generation, time.time(), decision, entry['id'])
                 if moved:
-                    self.db.execute('UPDATE claude_mod_enrollments SET project=? WHERE id=?', (data['project'], entry['id']))
+                    DeliveryRecords._borrowed(self.db).claude_set_project(data['project'], entry['id'])
                 self._receipt_only(entry['id'], receipts)
                 return self.session(self.get(entry['id']))
             if method == 'event':
@@ -1457,7 +1440,7 @@ class ClaudeMod:
                 schema(data, self.fields(entry, ('generation', 'native_id')))
                 self.native(entry, data)
                 self.uncertain(entry['id'], 'The Claude mod disconnected. Delivery remains unknown; nothing was resubmitted.')
-                self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0 WHERE id=?', (entry['id'],))
+                DeliveryRecords._borrowed(self.db).claude_clear_connection(entry['id'])
                 return {'disconnected': True}
             raise ModError(404, 'Unknown Claude mod operation.')
 
