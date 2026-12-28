@@ -78,7 +78,8 @@ def module_origins(env):
         if filename:
             origin = Path(filename).resolve()
             try:
-                origins[name] = str(origin.relative_to(env.released))
+                # One form on every system: relative to the export, forward slashes.
+                origins[name] = origin.relative_to(env.released).as_posix()
             except ValueError:
                 raise AssertionError('A project module came from outside the released export.') from None
     return origins

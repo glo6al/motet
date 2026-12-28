@@ -505,6 +505,18 @@ class GeneratorTests(unittest.TestCase):
 
 
 class HarnessSanityTests(ContractHarness):
+    def test_export_holds_the_committed_bytes_whatever_the_line_ending_setting(self):
+        """Git for Windows turns core.autocrlf on; the export and its manifest must not follow it."""
+        from unittest.mock import patch
+        crlf = dict(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.autocrlf', GIT_CONFIG_VALUE_0='true')
+        with patch.dict(os.environ, crlf):
+            manifest = export_released_tree.export(self.root / 'crlf-setting')
+            self.assertEqual(manifest['files'], self.release_manifest['files'])
+            # Without the override the same setting changes text files, and the export refuses.
+            with patch.object(export_released_tree, 'COMMITTED_BYTES', ()), \
+                    self.assertRaisesRegex(ValueError, 'differs from the committed bytes'):
+                export_released_tree.export(self.root / 'converted')
+
     def test_without_coverage_the_release_would_admit_a_bound_id_again(self):
         """The harness sees a second admission when the ledger is simply discarded."""
         data = self.fixture('mixed')
