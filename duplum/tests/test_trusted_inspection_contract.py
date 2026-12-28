@@ -25,7 +25,7 @@ class TrustedInspectionContractTests(unittest.TestCase):
     def test_joint_read_and_sole_original_caller_are_explicit(self):
         self.assertEqual(access.INSPECTION_JOINT_READERS, {TERMINAL})
         self.assertEqual(access.INSPECTION_JOINT_CALLS, {CALLER: CALL})
-        self.assertTrue(access.INSPECTION_JOINT_READERS <= access.INSPECTION_IMPLEMENTATION_READERS)
+        self.assertTrue(access.INSPECTION_JOINT_READERS <= access.CLOSED_READERS)
         self.assertFalse(access.INSPECTION_JOINT_READERS & access.DELIVERY_IMPLEMENTATION_READERS)
         self.assertIn(CALLER, access.CLOSED_READERS)
 

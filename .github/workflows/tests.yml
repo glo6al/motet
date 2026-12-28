@@ -564,6 +564,7 @@ jobs:
         run: |
           python tests/test_delivery_records.py
           python tests/test_joint_record_reads.py
+          python tests/test_host_protection.py
       - name: Check common delivery storage writes
         if: ${{ !cancelled() }}
         timeout-minutes: 5

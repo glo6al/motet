@@ -24,8 +24,6 @@ EXPECTED_ROLES = {'INSPECTION_IMPLEMENTATION_BOUNDARIES': {('duplum/src/duplum/m
                                           ('duplum/src/duplum/move_records.py',
                                            'MoveInspectionOperations.rollback_snapshot')},
  'INSPECTION_IMPLEMENTATION_READERS': {('duplum/src/duplum/move_records.py',
-                                        'MoveInspectionOperations.classified_payloads'),
-                                       ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.column_ids'),
                                        ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.execution_ids'),
@@ -86,7 +84,8 @@ EXPECTED_CLOSED = {'CLOSED_BOUNDARIES': {('duplum/src/duplum/antigravity.py', '_
                        ('duplum/src/duplum/codex_transcript.py', 'index'),
                        ('duplum/src/duplum/move_preflight.py', 'quiet_check'),
                        ('duplum/src/duplum/peer_recovery.py', 'recover')},
- 'CLOSED_READERS': {('duplum/src/duplum/cli/watch_peer.py', 'status'),
+ 'CLOSED_READERS': {('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'),
+                    ('duplum/src/duplum/cli/watch_peer.py', 'status'),
                     ('duplum/src/duplum/move_preflight.py', '_rows'),
                     ('duplum/src/duplum/move_preflight.py', '_scan'),
                     ('duplum/src/duplum/move_preflight.py', '_tables'),
@@ -96,10 +95,7 @@ EXPECTED_CLOSED = {'CLOSED_BOUNDARIES': {('duplum/src/duplum/antigravity.py', '_
                     ('duplum/src/duplum/peer_recovery.py', 'prove')},
  'CLOSED_WRITERS': {('duplum/src/duplum/peer_recovery.py', 'settle')}}
 EXPECTED_OPERATIONS = {'MoveInspectionOperations': {'begin_snapshot': ('self', "return self.db.execute('BEGIN')"),
-                              'classified_payloads': ('self, payload_sql',
-                                                      "query = 'SELECT id,CASE WHEN (' + payload_sql + ')=0 "
-                                                      "THEN data END,(' + payload_sql + ') FROM requests'\n"
-                                                      'return self.db.execute(query)'),
+                              'classified_payloads': ('self, protection', "if not isinstance(protection, HostProtectionOperation):\n    raise TypeError('A typed host protection operation is required.')\nreturn protection.classified_rows(self.db)"),
                               'column_ids': ('self, table, column',
                                              'if type(table) is not str or type(column) is not str:\n'
                                              "    raise ValueError('Unsupported move inspection column.')\n"
@@ -225,8 +221,8 @@ class OfflineNativeContractTests(unittest.TestCase):
         self.assertNotIn('preflight_tools_and_offline_recovery', access.REMAINING_FAMILIES)
         self.assertNotIn('provider_record_discovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
-        self.assertEqual([len(EXPECTED_CLOSED[role]) for role in ('CLOSED_READERS', 'CLOSED_WRITERS', 'CLOSED_BOUNDARIES')], [8, 1, 6])
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
+        self.assertEqual([len(EXPECTED_CLOSED[role]) for role in ('CLOSED_READERS', 'CLOSED_WRITERS', 'CLOSED_BOUNDARIES')], [9, 1, 6])
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))
             self.assertFalse(keys & remaining)
@@ -322,7 +318,7 @@ class OfflineNativeContractTests(unittest.TestCase):
                             IMPLEMENTATION_BOUNDARIES=frozenset(), STORAGE_IMPLEMENTATION_READERS=frozenset(),
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(), PROOF_IMPLEMENTATION_READERS=frozenset(),
                             PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(), NAMESPACE_IMPLEMENTATION_READERS=frozenset(),
-                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset()):
+                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset()):
             self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             path = 'duplum/src/duplum/offline_records.py'

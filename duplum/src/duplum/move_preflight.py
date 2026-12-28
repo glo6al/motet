@@ -115,8 +115,8 @@ def _json(raw):
 
 
 def _rows(db, payload_sql):
-    # The host supplies its guard expression, exactly as for P2. Avoid decoding
-    # protected payloads; never invent a second attachment predicate.
+    # The host supplies a typed, masked projection. Avoid decoding protected
+    # payloads; never invent a second attachment predicate.
     out = []
     for ident, raw, verdict in MoveInspectionOperations(db).classified_payloads(payload_sql):
         meta = None

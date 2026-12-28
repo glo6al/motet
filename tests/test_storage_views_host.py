@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -145,6 +145,43 @@ class StorageViewHostTests(unittest.TestCase):
             self.assertIs(host.db, store.db)
             with self.assertRaises(AttributeError):
                 host.lock
+
+    def test_default_binding_samples_each_value_once_during_close_interleaving(self):
+        store = self.store
+        original_db, original_lock = store.db, store.lock
+        state, reads = {'db': original_db, 'lock': original_lock}, []
+
+        def read_db():
+            reads.append('db')
+            return state['db']
+
+        def read_lock():
+            reads.append('lock')
+            value = state['lock']
+            state.update(db=None, lock=None)
+            return value
+
+        with patch.object(type(store), 'db', PropertyMock(side_effect=read_db), create=True) as db_read, \
+                patch.object(type(store), 'lock', PropertyMock(side_effect=read_lock), create=True) as lock_read:
+            views = store._storage_views
+            self.assertIs(views.host.db, original_db)
+            self.assertIs(views.bridge.lock, original_lock)
+            self.assertEqual((db_read.call_count, lock_read.call_count), (1, 1))
+        self.assertEqual(reads, ['db', 'lock'])
+        self.assertEqual(state, {'db': None, 'lock': None})
+
+    def test_proxy_does_not_treat_other_binding_failures_as_absence(self):
+        failure = RuntimeError('Fictional binding unavailable.')
+
+        def unavailable(instance):
+            raise failure
+
+        with patch.object(type(self.store), '_storage_views', property(unavailable)):
+            for name in ('db', 'lock'):
+                with self.subTest(name=name):
+                    with self.assertRaises(RuntimeError) as refused:
+                        getattr(self.store.bridge_host, name)
+                    self.assertIs(refused.exception, failure)
 
     def test_explicit_passive_binding_selects_proxy_without_rebinding_host(self):
         store, host = self.store, self.store.bridge_host

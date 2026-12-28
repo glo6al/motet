@@ -1,6 +1,5 @@
 """Passive ownership bindings use fixture objects and two disposable files."""
 from dataclasses import FrozenInstanceError
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -8,7 +7,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from duplum import alone, row_classifier, storage, storage_views
 from duplum.delivery_records import DeliveryRecords
@@ -120,6 +119,15 @@ class StorageViewTests(unittest.TestCase):
                     storage_views.StorageViews('split', invalid if role == 'host' else good,
                                                invalid if role == 'bridge' else good)
 
+    def test_view_subclass_is_not_an_exact_declared_binding(self):
+        class DerivedView(storage_views.StorageView):
+            pass
+        good = storage_views.StorageView(NoWork(), NoWork())
+        derived = DerivedView(NoWork(), NoWork())
+        for host, bridge in ((derived, good), (good, derived)):
+            with self.subTest(derived_host=host is derived), self.assertRaises(ValueError):
+                storage_views.StorageViews('split', host, bridge)
+
     def test_bindings_and_ownership_maps_cannot_be_reassigned(self):
         views = storage_views.StorageViews.shared(NoWork(), NoWork())
         for target, name, value in ((views, 'mode', 'split'), (views, 'host', object()),
@@ -155,11 +163,6 @@ class StorageViewTests(unittest.TestCase):
                     'fulfilment_evidence': 'host', 'open_journal': 'host', 'public_projection': 'host'}
         self.assertEqual(dict(storage_views.CONTAINER_OWNERS), expected)
         self.assertNotIn('delivery_warning', storage_views.CONTAINER_OWNERS)
-        stored = json.dumps({'delivery_warning': 'Stored delivery warning.'})
-        copied = json.loads(stored)
-        display = dict(copied, delivery_warning=copied['delivery_warning'] + '\nLocal display warning.')
-        self.assertEqual(json.loads(stored), {'delivery_warning': 'Stored delivery warning.'})
-        self.assertNotEqual(display, copied)
         self.assertEqual(storage_views.CONTAINER_OWNERS['authoritative_delivery_payload'], 'bridge')
         self.assertEqual(storage_views.CONTAINER_OWNERS['public_projection'], 'host')
 
@@ -186,6 +189,30 @@ class StorageViewTests(unittest.TestCase):
         ledger.db = None
         with self.assertRaises(AttributeError):
             _ = ledger._storage_views
+
+    def test_alone_binding_samples_each_value_once_during_close_interleaving(self):
+        ledger = object.__new__(alone.AloneStore)
+        original_db, original_lock = NoWork(), NoWork()
+        state, reads = {'db': original_db, 'lock': original_lock}, []
+
+        def read_db():
+            reads.append('db')
+            return state['db']
+
+        def read_lock():
+            reads.append('lock')
+            value = state['lock']
+            state.update(db=None, lock=None)
+            return value
+
+        with patch.object(alone.AloneStore, 'db', PropertyMock(side_effect=read_db), create=True) as db_read, \
+                patch.object(alone.AloneStore, 'lock', PropertyMock(side_effect=read_lock), create=True) as lock_read:
+            views = ledger._storage_views
+            self.assertIs(views.host.db, original_db)
+            self.assertIs(views.bridge.lock, original_lock)
+            self.assertEqual((db_read.call_count, lock_read.call_count), (1, 1))
+        self.assertEqual(reads, ['db', 'lock'])
+        self.assertEqual(state, {'db': None, 'lock': None})
 
     def test_proof_host_keeps_default_forwarding_absence_and_surface(self):
         db, lock, marker = NoWork(), NoWork(), object()

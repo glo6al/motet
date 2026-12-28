@@ -119,7 +119,7 @@ class OwnerStorageContractTests(unittest.TestCase):
         self.assertNotIn('dormant_owner_admission_and_revisions', access.REMAINING_FAMILIES)
         self.assertNotIn('owner_admin_mixed_reads_and_actions', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
         self.assertTrue(all(name.startswith('host_remaining_') for name in access.REMAINING_FAMILIES))
         self.assertEqual([len(EXPECTED_CLOSED[k]) for k in ('CLOSED_READERS','CLOSED_WRITERS','CLOSED_BOUNDARIES')], [18,3,9])
         for role, keys in EXPECTED_CLOSED.items():

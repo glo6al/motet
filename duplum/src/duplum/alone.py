@@ -186,9 +186,10 @@ class AloneStore:
     @property
     def _storage_views(self):
         """The proof uses its existing opened connection and live lock only."""
-        if self.db is None or self.lock is None:
+        db, lock = self.db, self.lock
+        if db is None or lock is None:
             raise AttributeError('Storage is not open.')
-        return StorageViews.shared(self.db, self.lock)
+        return StorageViews.shared(db, lock)
 
     def __init__(self, state_dir, sessions_dir):
         self.state_dir = _canonical(state_dir)

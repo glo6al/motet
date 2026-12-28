@@ -59,7 +59,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
     def test_complete_opener_family_closes_without_delivery_permissions(self):
         self.assertNotIn('opener_gates_and_recovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
         reads = {(PATH, 'StorageOperations.' + name) for name in READ_NAMES}
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
@@ -128,7 +128,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
                             PROOF_IMPLEMENTATION_READERS=frozenset(), PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(),
                             NAMESPACE_IMPLEMENTATION_READERS=frozenset(), NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(),
                             NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(),
-                            NATIVE_IMPLEMENTATION_READERS=frozenset(), NATIVE_IMPLEMENTATION_WRITERS=frozenset(), INSPECTION_IMPLEMENTATION_READERS=frozenset(), INSPECTION_IMPLEMENTATION_BOUNDARIES=frozenset(), OFFLINE_IMPLEMENTATION_READERS=frozenset(), OFFLINE_IMPLEMENTATION_WRITERS=frozenset(), OFFLINE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset()):
+                            NATIVE_IMPLEMENTATION_READERS=frozenset(), NATIVE_IMPLEMENTATION_WRITERS=frozenset(), INSPECTION_IMPLEMENTATION_READERS=frozenset(), INSPECTION_IMPLEMENTATION_BOUNDARIES=frozenset(), OFFLINE_IMPLEMENTATION_READERS=frozenset(), OFFLINE_IMPLEMENTATION_WRITERS=frozenset(), OFFLINE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset()):
             self.assertEqual(checker.check_storage_access({PATH: snippet}, remaining={}, closed=set(), allowed_calls={}), [])
             changed = snippet + '\ndef unrelated(db):\n    return db.execute("SELECT 1")\n'
             self.assertIn('unclassified_raw_access', {kind for kind, _ in checker.check_storage_access({PATH: changed}, remaining={}, closed=set(), allowed_calls={})})

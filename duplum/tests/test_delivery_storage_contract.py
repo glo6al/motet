@@ -315,6 +315,70 @@ def _inspection_joint_authority_failures(source, path):
     return failures
 
 
+def _payload_read_authority_failures(source, path):
+    """Pin each payload-reader construction to its canonical host operation."""
+    if ('PayloadRecords' not in source
+            and not any(key[0] == path for key in access.PAYLOAD_READ_CALLS)):
+        return []
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    expected = {key: tuple(ast.dump(ast.parse(value, mode='eval').body, include_attributes=False)
+                           for value in values) for key, values in access.PAYLOAD_READ_CALLS.items()}
+    scopes, counts, failures = set(), Counter(), []
+
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        elif isinstance(node, ast.Lambda):
+            prefix += ('<lambda>',)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            prefix += ('<comprehension>',)
+            owner = '.'.join(prefix)
+            scopes.add(owner)
+        reference = None
+        if ((isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == 'PayloadRecords')
+                or isinstance(node, ast.Attribute) and node.attr == 'PayloadRecords'
+                or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value == 'PayloadRecords'):
+            reference = node
+            parent = parents.get(node)
+            if isinstance(parent, ast.Call) and parent.func is node:
+                reference = parent
+                method = parents.get(parent)
+                if isinstance(method, ast.Attribute):
+                    invoked = parents.get(method)
+                    reference = invoked if isinstance(invoked, ast.Call) and invoked.func is method else method
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'hasattr'):
+            if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == 'PayloadRecords':
+                reference = node
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value == 'PayloadRecords'):
+            reference = node
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == 'PayloadRecords' and alias.asname not in (None, 'PayloadRecords'):
+                    failures.append(('payload_read_alias', (path, owner, node.lineno)))
+        if reference is not None:
+            key = (path, owner)
+            shape = ast.dump(reference, include_attributes=False)
+            counts[key, shape] += 1
+            if shape not in expected.get(key, ()):
+                failures.append(('payload_read_authority', (path, owner, node.lineno)))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(tree)
+    for key, shapes in expected.items():
+        if key[0] == path and key[1] in scopes:
+            for shape in shapes:
+                if counts[key, shape] != 1:
+                    failures.append(('payload_read_cardinality', key))
+    return failures
+
+
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
@@ -330,6 +394,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                       | access.OWNER_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_WRITERS
                       | access.OWNER_IMPLEMENTATION_BOUNDARIES
                       | access.OWNER_ADMIN_IMPLEMENTATION_READERS | access.OWNER_ADMIN_IMPLEMENTATION_WRITERS
+                      | access.PROTECTION_IMPLEMENTATION_READERS
                       ) if implementation is None else implementation
     closed = (access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES) if closed is None else closed
     allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
@@ -366,6 +431,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
     for path, (scopes, raw, calls) in facts.items():
         failures.extend(_backup_authority_failures(sources[path], path))
         failures.extend(_inspection_joint_authority_failures(sources[path], path))
+        failures.extend(_payload_read_authority_failures(sources[path], path))
         for name, line, immediate in _namespace_install_references(sources[path]):
             if (path, name) not in access.NAMESPACE_INSTALL_CALLERS or not immediate:
                 failures.append(('namespace_install_authority', (path, name, line)))
@@ -374,7 +440,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         for name, operation, line in _opaque_operations(sources[path]):
             key = (path, name)
             if any(path == reader_path and (name == reader or name.startswith(reader + '.'))
-                   for reader_path, reader in access.DELIVERY_IMPLEMENTATION_READERS | access.PRIVILEGED_IMPLEMENTATION_READERS):
+                   for reader_path, reader in access.DELIVERY_IMPLEMENTATION_READERS | access.PRIVILEGED_IMPLEMENTATION_READERS | access.PROTECTION_IMPLEMENTATION_READERS):
                 failures.append(('delivery_reader_opaque_access', (path, name, line, operation)))
             if operation == 'backup' and key not in _BACKUP_OWNERS:
                 failures.append(('unlisted_backup_access', (path, name, line)))

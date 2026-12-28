@@ -1,7 +1,7 @@
 """Explicit remaining raw-storage families for the first delivery-read cut.
 
 These are regression-check data, not permissions or runtime isolation. The package
-and eleven named host modules are in scope. Other host stores are outside this
+and twelve named host modules are in scope. Other host stores are outside this
 census. Families close by routing their named functions, never by removing their
 entry while a raw reference remains. Host entries include mixed and host-only SQL
 in the selected modules; they do not claim every host storage user is listed.
@@ -26,6 +26,7 @@ HOST_MODULES = (
     'src/server.py',
     'src/managed_claude_http.py',
     'src/officer_wake.py',
+    'src/host_protection.py',
 )
 
 REMAINING_FAMILIES = {
@@ -64,6 +65,9 @@ REMAINING_FAMILIES = {
         ('src/attachments_bridge_namespace.py', 'reserve'),
     ),
     'host_remaining_attachments_owner_guards': (
+        ('src/host_protection.py', 'HostProtection._facts'),
+        ('src/host_protection.py', 'HostProtection._captured'),
+        ('src/host_protection.py', 'HostProtection.classified_rows'),
         ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.check_startup'),
         ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.install'),
         ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.legacy_rows'),
@@ -488,6 +492,7 @@ CLOSED_WRITERS = frozenset({
 
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'),
     ('duplum/src/duplum/antigravity_delivery.py', 'schema'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._decision'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._issued'),
@@ -577,6 +582,9 @@ CLOSED_READERS = frozenset({
 # These compatibility wrappers may only compose named reads/writes and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'): {
+        'isinstance', 'TypeError', 'protection.classified_rows',
+    },
     ('src/officer_messaging.py', '_Requests.put'): frozenset({
         'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().replace_request',
         'json.dumps', 'str', 'RequestStorageError'}),
@@ -587,7 +595,8 @@ CLOSED_CALLS = {
     ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'): frozenset({
         'DeliveryRecords', 'DeliveryRecords().delivery_membership'}),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload'): frozenset({
-        'self._attachment_reservation_sql', 'JointRecords', 'JointRecords().protected_payload'}),
+        'self._attachment_reservation_sql', 'JointRecords', 'JointRecords().protected_payload',
+        'self.host_protection.point'}),
     ('duplum/src/duplum/namespace.py', 'Namespace.lookup'): frozenset({
         'JointRecords', 'JointRecords().namespace_membership'}),
     ('duplum/src/duplum/peer_lifecycle.py', 'metadata'): frozenset({
@@ -3184,7 +3193,7 @@ NATIVE_IMPLEMENTATION_WRITERS = frozenset({
     ('duplum/src/duplum/native_records.py', 'NativeOperations.query_only'),
 })
 
-# The mixed projection receives the host's complete safeguard expression.
+# The mixed projection delegates to the typed host operation at one original caller.
 INSPECTION_JOINT_READERS = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'),
 })
@@ -3193,7 +3202,7 @@ INSPECTION_JOINT_CALLS = {
         'MoveInspectionOperations(db).classified_payloads(payload_sql)',
 }
 
-INSPECTION_IMPLEMENTATION_READERS = INSPECTION_JOINT_READERS | frozenset({
+INSPECTION_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.column_ids'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.execution_ids'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.inbox_open_count'),
@@ -3202,6 +3211,26 @@ INSPECTION_IMPLEMENTATION_READERS = INSPECTION_JOINT_READERS | frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.owner_admission_ids'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.require_foreign_ids'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.tables'),
+})
+
+# These reads capture physical body cells; only the host classifies or masks them.
+PAYLOAD_READ_CALLS = {
+    ('src/host_protection.py', 'HostProtection.__init__'): (
+        'PayloadRecords(self.views.host.db).encoding()',
+        'PayloadRecords(self.views.bridge.db).encoding()',
+    ),
+    ('src/host_protection.py', 'HostProtection.point'): (
+        'PayloadRecords(self.views.bridge.db).cell(key)',
+    ),
+    ('src/host_protection.py', 'HostProtection.classified_rows'): (
+        'PayloadRecords(self.views.bridge.db).cells()',
+    ),
+}
+
+PROTECTION_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/protection.py', 'PayloadRecords.cell'),
+    ('duplum/src/duplum/protection.py', 'PayloadRecords.cells'),
+    ('duplum/src/duplum/protection.py', 'PayloadRecords.encoding'),
 })
 
 INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({

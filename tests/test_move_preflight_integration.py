@@ -38,9 +38,7 @@ def fixture(test, kind):
 
 
 def payload_sql(store):
-    predicate = (store._uninstalled_payload_state if store._attachment_guard is None
-                 else attachments_owner_marker.sqlite_payload_state)
-    return predicate('requests.data')
+    return store.host_protection
 
 
 def inspect(store):
@@ -391,7 +389,7 @@ class GuardedPreflightTests(unittest.TestCase):
                             with officer_move_preflight.inspection_window(f.store, nullcontext()):
                                 self.fail('Changing the startup pair must not authorize another pair.')
                         self.assertEqual(move_preflight.quiet_check(pair[0], evidence,
-                            payload_sql='0').reasons, (('could_not_establish', 1),))
+                            payload_sql=payload_sql(f.store)).reasons, (('could_not_establish', 1),))
                 finally:
                     setattr(f.store, field, original)
             self.assertTrue(move_preflight._valid(pair[0], evidence))

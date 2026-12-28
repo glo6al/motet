@@ -134,7 +134,7 @@ class PeerStorageContractTests(unittest.TestCase):
     def test_whole_agents_admission_family_closes_with_exact_roles(self):
         self.assertNotIn('peer_admission_and_rpc', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 85))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
         closed = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
         self.assertEqual((len(CLOSED_READS), len(CLOSED_WRITES), len(CLOSED_BOUNDARIES)), (11, 5, 11))
         self.assertEqual(len(closed), 27)

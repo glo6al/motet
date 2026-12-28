@@ -1,8 +1,9 @@
 """Read-only move inspection on the caller's existing mixed host/delivery snapshot.
 
-The host supplies its existing safeguard expression. No ownership policy, writer,
+The host supplies its typed protection operation. No ownership policy, writer,
 producer exclusion or classification is introduced by these raw operations.
 """
+from duplum.protection import HostProtectionOperation
 
 
 _COLUMN_ID_QUERIES = {
@@ -23,9 +24,10 @@ class MoveInspectionOperations:
     def tables(self):
         return self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
 
-    def classified_payloads(self, payload_sql):
-        query = ('SELECT id,CASE WHEN (' + payload_sql + ')=0 THEN data END,(' + payload_sql + ') FROM requests')
-        return self.db.execute(query)
+    def classified_payloads(self, protection):
+        if not isinstance(protection, HostProtectionOperation):
+            raise TypeError('A typed host protection operation is required.')
+        return protection.classified_rows(self.db)
 
     def column_ids(self, table, column):
         if type(table) is not str or type(column) is not str:

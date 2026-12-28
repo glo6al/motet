@@ -11,13 +11,25 @@ from unittest.mock import patch
 from duplum import move_preflight, peer_bridge, peer_recovery, private_storage
 from duplum.move_records import MoveInspectionOperations
 from duplum.offline_records import OfflineOperations
+from duplum.protection import HostProtectionOperation
+
+
+class FixtureProtection(HostProtectionOperation):
+    """A test-owned expression preserves the original statement fixture."""
+    def __init__(self, expression='0'):
+        self.expression = expression
+
+    def classified_rows(self, db):
+        query = ('SELECT id,CASE WHEN (' + self.expression + ')=0 THEN data END,('
+                 + self.expression + ') FROM requests')
+        return db.execute(query)
 
 
 OPAQUE = b'opaque\x00-id'
 GUARD = '(CASE WHEN data IS NULL THEN 2 ELSE 0 END)'
 MOVE_CASES = (
  ('tables', (), ("SELECT name FROM sqlite_master WHERE type='table'",)),
- ('classified_payloads', (GUARD,), ('SELECT id,CASE WHEN (' + GUARD + ')=0 THEN data END,(' + GUARD + ') FROM requests',)),
+ ('classified_payloads', (FixtureProtection(GUARD),), ('SELECT id,CASE WHEN (' + GUARD + ')=0 THEN data END,(' + GUARD + ') FROM requests',)),
  ('column_ids', ('peer_execution', 'request_id'), ('SELECT request_id FROM peer_execution',)),
  ('owner_admission_ids', (), ('SELECT id FROM owner_admissions',)),
  ('require_foreign_ids', (), ('SELECT id,class FROM foreign_ids LIMIT 0',)),
@@ -189,7 +201,7 @@ class StatementCases(unittest.TestCase):
                 seen.append(ident)
                 return 0 if ident == 'clear' else 1
             db.create_function('fixture_state', 1, protected)
-            rows = MoveInspectionOperations(db).classified_payloads('fixture_state(id)').fetchall()
+            rows = MoveInspectionOperations(db).classified_payloads(FixtureProtection('fixture_state(id)')).fetchall()
             self.assertEqual(rows, [('clear', 'kept', 0), ('protected', None, 1)])
             self.assertEqual(seen, ['clear', 'clear', 'protected', 'protected'])
 
@@ -285,7 +297,7 @@ class DurableBoundaryCases(unittest.TestCase):
                     return move_preflight.QuietResult(True, ())
                 with patch.object(move_preflight, '_valid', return_value=True), \
                         patch.object(move_preflight, '_scan', side_effect=scan):
-                    result = move_preflight.quiet_check(self.db, object(), payload_sql='0')
+                    result = move_preflight.quiet_check(self.db, object(), payload_sql=FixtureProtection())
                 self.assertEqual(result, move_preflight.QuietResult(True, ()) if failure is None else
                                  move_preflight.QuietResult(False, (('could_not_read', 1),)))
                 self.assertFalse(self.db.in_transaction)

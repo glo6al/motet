@@ -10,6 +10,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import officer_move_preflight
+from duplum.protection import HostProtectionOperation
+
+
+class FixtureProtection(HostProtectionOperation):
+    """Only these fabricated records use the constant clear classification."""
+    def classified_rows(self, db):
+        return db.execute('SELECT id,CASE WHEN (0)=0 THEN data END,(0) FROM requests')
 
 spec = importlib.util.spec_from_file_location('isolated_move_cases', ROOT / 'duplum/tests/test_move_preflight.py')
 cases = importlib.util.module_from_spec(spec)
@@ -75,7 +82,7 @@ class HostFactsTests(cases.QuietTests):
             db.execute('INSERT INTO owner_copies VALUES (?,?)', (copy_id, '{"state":"answered"}'))
             db.commit()
             with move.inspection_window(db, lock, nullcontext()) as token:
-                found = move.host_kept_ids(db, token, payload_sql='0', host_reader=self.reader(db))
+                found = move.host_kept_ids(db, token, payload_sql=FixtureProtection(), host_reader=self.reader(db))
             self.assertEqual(found, {control: frozenset({'controls.id'}), ended: frozenset({'expired_controls.id'}),
                 row['request_id']: frozenset({'asks.id', 'request_fulfillments.request_id'}),
                 other: frozenset({'request_fulfillments.control_request_id'}), intent: frozenset({'owner_intents.id'}),

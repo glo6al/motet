@@ -423,9 +423,10 @@ class MessagingStore:
     @property
     def _storage_views(self):
         """Bind after open, borrowing live values rather than caching replacements."""
-        if self.db is None or self.lock is None:
+        db, lock = self.db, self.lock
+        if db is None or lock is None:
             raise AttributeError('Storage is not open.')
-        return StorageViews.shared(self.db, self.lock)
+        return StorageViews.shared(db, lock)
 
     @property
     def _release_scanned_at(self):
@@ -807,11 +808,18 @@ class MessagingStore:
     def _peer_payload(self, transport_id):
         """Get classification and legacy body from one exact SQLite snapshot."""
         with self.lock:
+            if self._storage_views.mode == 'split':
+                return self.host_protection.point(transport_id)
             state = self._attachment_reservation_sql('candidate.id')
             reservation, data = JointRecords(self.db).protected_payload(transport_id, state, clear=CLEAR)
         if reservation == CLEAR:
             return 'clear', (data,) if data is not None else None
         return ('uncertain' if reservation == UNCERTAIN else 'conflict'), None
+
+    @property
+    def host_protection(self):
+        from host_protection import HostProtection
+        return HostProtection(self)
 
     def _attachment_reserved(self, request_id):
         from duplum.namespace import Namespace

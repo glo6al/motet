@@ -10,6 +10,13 @@ from unittest.mock import patch
 
 from duplum import move_preflight as move, namespace, peer_bridge, peer_inbox, peer_lifecycle, peer_reply_delivery
 from duplum import storage
+from duplum.protection import HostProtectionOperation
+
+
+class FixtureProtection(HostProtectionOperation):
+    """Only these fabricated records use the constant clear classification."""
+    def classified_rows(self, db):
+        return db.execute('SELECT id,CASE WHEN (0)=0 THEN data END,(0) FROM requests')
 def prepared(**changes):
     row = dict(request_id='11111111-1111-4111-8111-111111111111',
         agent='x:22222222-2222-4222-8222-222222222222', name='Fictional', question='Fictional question',
@@ -54,7 +61,7 @@ class QuietTests(unittest.TestCase):
 
     def check(self, db, lock):
         with move.inspection_window(db, lock, nullcontext()) as token:
-            result = move.quiet_check(db, token, payload_sql='0', host_reader=self.reader(db))
+            result = move.quiet_check(db, token, payload_sql=FixtureProtection(), host_reader=self.reader(db))
         self.assertTrue(set(dict(result.reasons)) <= move.REASONS)
         return dict(result.reasons)
 
@@ -86,7 +93,7 @@ class QuietTests(unittest.TestCase):
                                 {'id': frozenset({None})}, {'id': frozenset({''})}):
                 invalid.append(valid._replace(memberships=memberships))
             for reader in (None, *(lambda kinds, value=value: value for value in invalid)):
-                self.assertEqual(move.quiet_check(db, token, payload_sql='0', host_reader=reader).reasons,
+                self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection(), host_reader=reader).reasons,
                                  (('could_not_read', 1),))
 
     def peer(self, db, *, state='queued', launched=True):
@@ -112,29 +119,29 @@ class QuietTests(unittest.TestCase):
         with records() as (db, lock), records() as (other, _):
             expected = move.QuietResult(False, (('could_not_establish', 1),))
             for invalid in (None, True, object(), move._Window()):
-                self.assertEqual(move.quiet_check(db, invalid, payload_sql='0'), expected)
+                self.assertEqual(move.quiet_check(db, invalid, payload_sql=FixtureProtection()), expected)
             with move.inspection_window(db, lock, nullcontext()) as token:
                 self.assertTrue(lock._is_owned())
-                self.assertEqual(move.quiet_check(other, token, payload_sql='0'), expected)
+                self.assertEqual(move.quiet_check(other, token, payload_sql=FixtureProtection()), expected)
                 result = []
-                thread = threading.Thread(target=lambda: result.append(move.quiet_check(db, token, payload_sql='0')))
+                thread = threading.Thread(target=lambda: result.append(move.quiet_check(db, token, payload_sql=FixtureProtection())))
                 thread.start(); thread.join(5)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(result, [expected])
                 lock.release()
                 try:
-                    self.assertEqual(move.quiet_check(db, token, payload_sql='0'), expected)
+                    self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection()), expected)
                 finally:
                     lock.acquire()
-            self.assertEqual(move.quiet_check(db, token, payload_sql='0'), expected)
+            self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection()), expected)
             with lock:
-                self.assertEqual(move.quiet_check(db, token, payload_sql='0'), expected)
+                self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection()), expected)
 
     def test_caller_transaction_is_refused_without_rollback_of_caller_work(self):
         with records() as (db, lock):
             with move.inspection_window(db, lock, nullcontext()) as token:
                 db.execute('INSERT INTO expired_controls VALUES (?)', (uid(),))
-                self.assertEqual(move.quiet_check(db, token, payload_sql='0').reasons, (('could_not_read', 1),))
+                self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection()).reasons, (('could_not_read', 1),))
                 self.assertTrue(db.in_transaction)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM expired_controls').fetchone()[0], 1)
                 db.rollback()
@@ -142,7 +149,7 @@ class QuietTests(unittest.TestCase):
     def test_closed_connection_is_unreadable_instead_of_quiet_or_an_exception(self):
         with records() as (db, lock), move.inspection_window(db, lock, nullcontext()) as token:
             db.close()
-            self.assertEqual(move.quiet_check(db, token, payload_sql='0', host_reader=self.reader(db)).reasons,
+            self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection(), host_reader=self.reader(db)).reasons,
                              (('could_not_read', 1),))
 
     def test_each_open_owner_state_and_unpublished_candidate_refuses(self):
@@ -286,12 +293,12 @@ class QuietTests(unittest.TestCase):
     def test_host_membership_requires_live_evidence_and_classifiable_rows(self):
         with records() as (db, lock):
             with self.assertRaises(move.PreflightUnavailable):
-                move.host_kept_ids(db, None, payload_sql='0')
+                move.host_kept_ids(db, None, payload_sql=FixtureProtection())
             with self.assertRaises(move.PreflightUnavailable):
                 move.cross_column_ids(db, None)
             db.execute('INSERT INTO requests VALUES (?,?)', (uid(), '{}')); db.commit()
             with move.inspection_window(db, lock, nullcontext()) as token, self.assertRaises(move.PreflightUnavailable):
-                move.host_kept_ids(db, token, payload_sql='0')
+                move.host_kept_ids(db, token, payload_sql=FixtureProtection())
 
 
     def test_cross_column_guard_membership_without_payload_is_a_distinct_reason(self):
@@ -358,7 +365,7 @@ class QuietTests(unittest.TestCase):
                     original = getattr(store, field)
                     try:
                         setattr(store, field, object())
-                        self.assertEqual(move.quiet_check(db, token, payload_sql='0').reasons,
+                        self.assertEqual(move.quiet_check(db, token, payload_sql=FixtureProtection()).reasons,
                                          (('could_not_establish', 1),))
                     finally:
                         setattr(store, field, original)
@@ -380,7 +387,7 @@ class QuietTests(unittest.TestCase):
                     raise kind('Fictional private content must not appear.')
                 with self.subTest(kind=kind.__name__):
                     try:
-                        result = move.quiet_check(db, token, payload_sql='0', host_reader=reader)
+                        result = move.quiet_check(db, token, payload_sql=FixtureProtection(), host_reader=reader)
                     except BaseException:
                         self.fail('A host reader exception escaped the check.')
                     self.assertEqual(result, move.QuietResult(False, (('could_not_read', 1),)))
@@ -501,7 +508,7 @@ class QuietTests(unittest.TestCase):
             proxy = Connection(db)
             with move._registered_store(proxy, lock, lambda: (proxy, lock)):
                 with move.inspection_window(proxy, lock, nullcontext()) as token:
-                    self.assertEqual(move.quiet_check(proxy, token, payload_sql='0', host_reader=self.reader(db)).reasons,
+                    self.assertEqual(move.quiet_check(proxy, token, payload_sql=FixtureProtection(), host_reader=self.reader(db)).reasons,
                                      (('could_not_read', 1),))
             db.rollback()
 
