@@ -11,6 +11,7 @@ import threading
 from duplum import codex_delivery, codex_transcript, peer_bridge, peer_inbox, peer_lifecycle, peer_progress, private_storage, storage
 from duplum.host import HOST_MEMBERS
 from duplum.delivery_records import DeliveryRecords
+from duplum.storage_views import StorageViews
 from duplum.proof_records import ProofOperations
 from duplum.codex_readiness import WORKER_STOPPED
 
@@ -166,6 +167,13 @@ class _Host:
     def __getattr__(self, name):
         if name not in HOST_MEMBERS:
             raise AttributeError(name)
+        if name in ('db', 'lock'):
+            try:
+                views = self.__store._storage_views
+            except AttributeError:
+                pass
+            else:
+                return getattr(views.bridge, name)
         return getattr(self.__store, name)
 
     def __setattr__(self, name, value):
@@ -175,6 +183,13 @@ class _Host:
         return ()
 
 class AloneStore:
+    @property
+    def _storage_views(self):
+        """The proof uses its existing opened connection and live lock only."""
+        if self.db is None or self.lock is None:
+            raise AttributeError('Storage is not open.')
+        return StorageViews.shared(self.db, self.lock)
+
     def __init__(self, state_dir, sessions_dir):
         self.state_dir = _canonical(state_dir)
         self.sessions_dir = os.path.realpath(os.fspath(sessions_dir))

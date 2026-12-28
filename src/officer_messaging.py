@@ -11,6 +11,7 @@ from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL
 
 from duplum.joint_records import JointRecords
 from duplum.delivery_records import DeliveryRecords
+from duplum.storage_views import StorageViews
 
 import copy
 import errno
@@ -401,6 +402,13 @@ class BridgeHost:
     def __getattr__(self, name):
         if name not in HOST_MEMBERS:
             raise AttributeError(name)
+        if name in ('db', 'lock'):
+            try:
+                views = self.__store._storage_views
+            except AttributeError:
+                pass  # Preserve absent/early and compatibility-store forwarding.
+            else:
+                return getattr(views.bridge, name)
         return getattr(self.__store, name)
 
     def __setattr__(self, name, value):
@@ -412,6 +420,13 @@ class BridgeHost:
                               if isinstance(control, dict) else control for control in controls])
 
 class MessagingStore:
+    @property
+    def _storage_views(self):
+        """Bind after open, borrowing live values rather than caching replacements."""
+        if self.db is None or self.lock is None:
+            raise AttributeError('Storage is not open.')
+        return StorageViews.shared(self.db, self.lock)
+
     @property
     def _release_scanned_at(self):
         return self._owner_release_clock.scanned_at
