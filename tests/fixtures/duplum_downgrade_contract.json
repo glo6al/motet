@@ -1,0 +1,95 @@
+{
+  "version": 2,
+  "released_commit": "86e51dd266cd477db656cff76f1ff9d74f27d730",
+  "scope": "Qualification only: fixture folders and the exact released code. No mover, no fold-back command, no change to a default store's schema.",
+  "binding_tables": {
+    "owner_admissions": ["id", "hash", "outcome", "at", "rev"],
+    "owner_refusals": ["id", "hash", "kind", "status", "message", "at"],
+    "owner_historical_bindings": ["id", "record"]
+  },
+  "bound_ids": "The union of the IDs in all three binding tables: accepted and refused admissions, every refusal profile (including refusals of another operation's ID that have no admission row), and every historical import binding.",
+  "archive": {
+    "table": "duplum_downgrade_archive",
+    "sql": "CREATE TABLE duplum_downgrade_archive (singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL, seal TEXT NOT NULL)",
+    "body_fields": ["version", "released_commit", "cohort", "data", "snapshot_digest", "ids",
+                    "inserted_expiry_ids", "preexisting_expiry_ids", "native_exempt_ids"],
+    "data": "All rows of the three binding tables, exactly, in order: admissions by id, refusals by (id, hash), historical bindings by id. Historical records are kept as their exact stored text.",
+    "seal": "SHA-256 of the canonical body. The caller keeps this anchor and the return cohort independently; a check needs both."
+  },
+  "coverage": {
+    "routes": {
+      "inserted_expiry_ids": "The fold-back created this expired_controls entry (absent before, insert changed one row). It owns it and removes it going forward.",
+      "preexisting_expiry_ids": "An expired_controls entry was already there. It is relied on, never owned, never removed going forward.",
+      "native_exempt_ids": "The released guard refused the entry with its exact message and its own predicate is true for this ID: the release's attachment protection covers it. No entry exists."
+    },
+    "released_guard_message": "owner request storage protection conflict",
+    "released_predicate": "attachments_owner_guards._protected('expired_controls', ('id',), 'candidate'), evaluated by the released code: an owner_attachment_links or owner_attachment_outcomes row names the ID.",
+    "neither": "Any other outcome for any ID stops the fold-back. No ID is left uncovered."
+  },
+  "released_answers_to_a_repeat": {
+    "routes": ["page: POST /agent-message", "retry: a Motet request carrying the old ID", "direct: MessagingStore.submit as owner", "control: MessagingStore.submit_control"],
+    "expiry_covered": {"status": 409, "message": "This control request has expired and cannot be replayed. Issue a new explicit request; nothing was sent."},
+    "expiry_covered_payload_held_uncertain": {"status": 503, "message": "The stored owner request could not be safely classified. Owner messaging recovery is required.",
+                                             "note": "The release checks its attachment reservation before its expired list; the entry is still there if the payload later clears."},
+    "native_covered": {"status": 409, "message": "That identifier is protected by owner attachment storage."},
+    "retry_route_status": "The retry route answers with the same message and no HTTP status.",
+    "effect": "No route changes any row of any table and no provider program is started."
+  },
+  "promises": [
+    {"id": "opens", "sentence": "The release opens the folded-back file with its own start-up validation, schema and guard checks passing, and takes new sends with new IDs, an agents' request and an attachment admission.",
+     "test": "PlainContractTests and GuardedContractTests, every case"},
+    {"id": "history-shown", "sentence": "Rows still kept are still shown.", "test": "PlainContractTests and GuardedContractTests, every case"},
+    {"id": "no-second-delivery", "sentence": "Repeating any bound ID through any of the four routes gets the answer above and changes nothing.",
+     "test": "PlainContractTests and GuardedContractTests, every case; ContractRuleTests.test_rule_cover_every_id"},
+    {"id": "pruning-safe", "sentence": "The release's own retention removes old rows but never the archive or an expired entry, and a forward move afterwards loses no binding.",
+     "test": "ReleasedBehaviourTests.test_released_pruning_then_forward_loses_no_binding"},
+    {"id": "release-entries-kept", "sentence": "Expired entries the release writes itself, before or after the fold-back, survive the forward move.",
+     "test": "ReleasedBehaviourTests.test_released_control_writer_expiry_survives_forward_restoration"}
+  ],
+  "rules": [
+    {"id": "archive-every-binding", "sentence": "The archive holds every row of all three binding tables exactly.",
+     "test": "ContractRuleTests.test_rule_archive_every_binding"},
+    {"id": "cover-every-id", "sentence": "Every bound ID gets exactly one coverage route.",
+     "test": "ContractRuleTests.test_rule_cover_every_id"},
+    {"id": "native-only-when-protected", "sentence": "The native route is taken only when the released predicate is true for that ID.",
+     "test": "ContractRuleTests.test_rule_native_route_needs_the_guard_and_its_predicate"},
+    {"id": "native-only-on-the-guard-message", "sentence": "Any refusal other than the released guard's own stops the fold-back, even for a protected ID.",
+     "test": "ContractRuleTests.test_rule_other_refusals_stop_the_fold_back"},
+    {"id": "owned-entries-only", "sentence": "An entry that was already there is recorded as earlier, never as the fold-back's own.",
+     "test": "ContractRuleTests.test_rule_owned_entries_only"},
+    {"id": "recheck-expiry", "sentence": "A check refuses when a recorded expired entry has gone.",
+     "test": "ContractRuleTests.test_rule_routes_rechecked_expiry"},
+    {"id": "recheck-native", "sentence": "A check refuses when a native-covered ID has lost the release's protection.",
+     "test": "ContractRuleTests.test_rule_routes_rechecked_native"},
+    {"id": "seal-anchor-cohort", "sentence": "A check needs the body to match its seal, the caller's anchor and the caller's cohort.",
+     "test": "ContractRuleTests.test_rule_seal_and_anchor"},
+    {"id": "ids-complete", "sentence": "The archived ID list equals the IDs of the archived rows.",
+     "test": "ContractRuleTests.test_rule_wrong_archive_missing_id"},
+    {"id": "snapshot-digest", "sentence": "The archived rows match their recorded digest.",
+     "test": "ContractRuleTests.test_rule_wrong_archive_changed_hash"},
+    {"id": "row-shape", "sentence": "Every archived admission has its five fields, its outcome among them.",
+     "test": "ContractRuleTests.test_rule_wrong_archive_dropped_outcome"},
+    {"id": "outcome-matches-profile", "sentence": "A refused admission has its refusal profile for the same hash, and an accepted one has none.",
+     "test": "ContractRuleTests.test_rule_wrong_archive_refusal_without_its_outcome"},
+    {"id": "historical-record-valid", "sentence": "A historical record is past-only, names its own ID and matches its own hash.",
+     "test": "ContractRuleTests.test_rule_wrong_archive_changed_historical_text"},
+    {"id": "no-live-ledger-while-back", "sentence": "While back, the binding tables and identity companions hold no rows; the bindings live only in the sealed archive.",
+     "test": "ContractRuleTests.test_rule_no_live_ledger_while_back"},
+    {"id": "restore-exactly", "sentence": "Going forward, the binding tables end with exactly the archived rows; anything else refuses the move.",
+     "test": "ContractRuleTests.test_rule_restore_into_empty_tables_only"},
+    {"id": "remove-only-owned", "sentence": "Going forward removes only the entries the fold-back created.",
+     "test": "ContractRuleTests.test_rule_remove_only_owned_entries_on_forward"},
+    {"id": "historical-stays-historical", "sentence": "Historical bindings come back as the same text in their own table, never as admissions.",
+     "test": "ContractRuleTests.test_rule_historical_stays_historical"},
+    {"id": "retire-on-forward", "sentence": "Going forward drops the archive in the same transaction, so back, forward, back gives equal bindings and equal coverage.",
+     "test": "ContractRuleTests.test_rule_back_forward_back"},
+    {"id": "one-archive-at-a-time", "sentence": "A fold-back is refused while an archive is already there.",
+     "test": "ContractRuleTests.test_rule_one_archive_at_a_time"}
+  ],
+  "limits": {
+    "not_a_mover": "The helper restores binding metadata only. Rebuilding delivery rows and identity companions, revision reconciliation and crash recovery are the offline fold-back's and mover's (builds 6 and 7).",
+    "replay_limit": "While back, repeating an action on a message from before the fold-back gets the release's expired answer, not a receipt. This is the limit the owner is asked about before activation.",
+    "per_id_transactions": "Each expired entry is written in its own transaction, because the released guard rolls back the whole transaction; a fold-back stopped part-way can leave entries it wrote. Build 7 owns that recovery.",
+    "seal_is_not_authentication": "A seal beside its body detects damage; it does not stop someone who replaces both the archive and the caller's kept anchor."
+  }
+}

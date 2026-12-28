@@ -583,6 +583,16 @@ jobs:
           python tests/test_move_preflight.py
           python tests/test_move_preflight_integration.py
           python tests/test_move_dormancy.py
+      - name: Qualify the way back to the released version
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        shell: bash
+        env:
+          DUPLUM_RELEASED_TREE: ${{ runner.temp }}/duplum-released-86e51dd
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin 86e51dd266cd477db656cff76f1ff9d74f27d730
+          python tests/export_released_tree.py "$DUPLUM_RELEASED_TREE"
+          python tests/test_duplum_downgrade_contract.py
       - run: python tests/test_officer_documents.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_document_ledger.py
