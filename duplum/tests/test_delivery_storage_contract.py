@@ -1,6 +1,7 @@
 """Bounded storage regression fence, not runtime isolation or Python flow analysis."""
 import ast
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import unittest
 
@@ -54,6 +55,20 @@ def source_facts(source):
             walk(child, prefix, owner)
     walk(tree)
     return scopes, raw, calls
+
+
+def isolated_owner_source(scopes, name, statement=None):
+    """Copy one exact owner and its original function/class ancestor headers."""
+    node = deepcopy(scopes[name])
+    if statement is not None:
+        node.body.insert(0, ast.parse(statement).body[0])
+    parts = name.split('.')
+    for end in range(len(parts) - 1, 0, -1):
+        parent = deepcopy(scopes['.'.join(parts[:end])])
+        parent.body = [node]
+        node = parent
+    module = ast.Module(body=[node], type_ignores=[])
+    return ast.unparse(ast.fix_missing_locations(module)) + '\n'
 
 
 _OPAQUE_OPERATIONS = frozenset({'blobopen', 'iterdump', 'backup'})
@@ -296,6 +311,32 @@ class StorageAccessContractTests(unittest.TestCase):
     def closed_options(self):
         key = (self.PATH, 'routed')
         return dict(remaining={}, closed={key}, allowed_calls={key: {'records.read'}})
+
+    def test_isolated_owner_projection_copies_target_and_ancestor_nodes(self):
+        source = ("class Outer:\n"
+                  "    def middle(self):\n"
+                  "        marker = 'outer statement'\n"
+                  "        def inner():\n"
+                  "            return 'kept'\n"
+                  "        return inner\n")
+        scopes, _, _ = source_facts(source)
+        before = {name: ast.dump(node, include_attributes=False) for name, node in scopes.items()}
+        target = 'Outer.middle.inner'
+        clean = isolated_owner_source(scopes, target)
+        changed = isolated_owner_source(scopes, target, 'db.execute("SELECT 1")')
+        compile(clean, '<clean owner>', 'exec')
+        compile(changed, '<injected owner>', 'exec')
+        clean_scopes, _, _ = source_facts(clean)
+        changed_scopes, _, _ = source_facts(changed)
+        self.assertEqual(ast.dump(clean_scopes[target], include_attributes=False), before[target])
+        self.assertEqual([(name, type(node).__name__) for name, node in clean_scopes.items()],
+                         [('Outer', 'ClassDef'), ('Outer.middle', 'FunctionDef'),
+                          ('Outer.middle.inner', 'FunctionDef')])
+        self.assertEqual(ast.dump(changed_scopes[target].body[0], include_attributes=False),
+                         ast.dump(ast.parse('db.execute("SELECT 1")').body[0], include_attributes=False))
+        changed_scopes[target].body.pop(0)
+        self.assertEqual(ast.dump(changed_scopes[target], include_attributes=False), before[target])
+        self.assertEqual({name: ast.dump(node, include_attributes=False) for name, node in scopes.items()}, before)
 
     def test_current_source_has_only_the_explicit_remaining_families_and_named_read_object(self):
         sources, host = current_sources()

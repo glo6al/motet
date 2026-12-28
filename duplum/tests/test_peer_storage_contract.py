@@ -166,20 +166,20 @@ class PeerStorageContractTests(unittest.TestCase):
     def test_every_closed_family_owner_rejects_new_direct_sql(self):
         sources, host = checker.current_sources()
         self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
-        source = sources[ADAPTER]
-        scopes, _, _ = checker.source_facts(source)
+        scopes, _, _ = checker.source_facts(sources[ADAPTER])
         for _, name in sorted(CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES):
             with self.subTest(owner=name):
-                body = scopes[name].body[0]
-                lines = source.splitlines(True)
-                changed = (''.join(lines[:body.lineno - 1]) + ' ' * body.col_offset
-                           + 'connection.execute("SELECT 1")\n'
-                           + ''.join(lines[body.lineno - 1:]))
+                key = (ADAPTER, name)
+                options = dict(remaining={}, implementation=set(), closed={key},
+                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=host)
+                clean = checker.isolated_owner_source(scopes, name)
+                self.assertEqual(ast.dump(checker.source_facts(clean)[0][name], include_attributes=False),
+                                 ast.dump(scopes[name], include_attributes=False))
+                self.assertEqual(checker.check_storage_access({ADAPTER: clean}, **options), [])
+                changed = checker.isolated_owner_source(scopes, name, 'connection.execute("SELECT 1")')
                 compile(changed, ADAPTER, 'exec')
-                amended = dict(sources)
-                amended[ADAPTER] = changed
                 self.assertIn(('closed_reader_raw_access', (ADAPTER, name)),
-                              checker.check_storage_access(amended, include_host=host))
+                              checker.check_storage_access({ADAPTER: changed}, **options))
 
     def test_transaction_state_is_only_one_exact_named_property_return(self):
         self.assertEqual(access.TRANSACTION_STATE_IMPLEMENTATIONS, {STATE,

@@ -143,17 +143,22 @@ class ExecutionNoticeStorageContractTests(unittest.TestCase):
     def test_every_closed_owner_rejects_restored_direct_sql(self):
         sources, host = checker.current_sources()
         self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
-        for path, name in sorted(CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES):
+        owners = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
+        facts = {path: checker.source_facts(sources[path])[0] for path in {path for path, _ in owners}}
+        for path, name in sorted(owners):
             with self.subTest(owner=name):
-                source = sources[path]
-                scopes, _, _ = checker.source_facts(source)
-                body = scopes[name].body[0]
-                lines = source.splitlines(True)
-                changed = ''.join(lines[:body.lineno - 1]) + ' ' * body.col_offset + 'connection.execute("SELECT 1")\n' + ''.join(lines[body.lineno - 1:])
+                key = (path, name)
+                scopes = facts[path]
+                options = dict(remaining={}, implementation=set(), closed={key},
+                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=host)
+                clean = checker.isolated_owner_source(scopes, name)
+                self.assertEqual(ast.dump(checker.source_facts(clean)[0][name], include_attributes=False),
+                                 ast.dump(scopes[name], include_attributes=False))
+                self.assertEqual(checker.check_storage_access({path: clean}, **options), [])
+                changed = checker.isolated_owner_source(scopes, name, 'connection.execute("SELECT 1")')
                 compile(changed, path, 'exec')
-                amended = dict(sources)
-                amended[path] = changed
-                self.assertIn(('closed_reader_raw_access', (path, name)), checker.check_storage_access(amended, include_host=host))
+                self.assertIn(('closed_reader_raw_access', (path, name)),
+                              checker.check_storage_access({path: changed}, **options))
 
     def test_reply_tick_keeps_original_connection_context_and_rollback_primitives(self):
         self.assertEqual(access.CONNECTION_CONTEXT_IMPLEMENTATIONS, {
