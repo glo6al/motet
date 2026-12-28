@@ -1,6 +1,7 @@
 """Startup, claim and receipt storage on disposable in-memory records."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -172,7 +173,7 @@ class AdapterCases(unittest.TestCase):
         self.mod = adapter.ClaudeMod(self.host)
         self.sid, self.eid, self.generation = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         self.agent = 'c:' + self.sid
-        self.project = str(Path('fictional-project').resolve())
+        self.project = os.path.abspath('fictional-project')
         self.now = 1_700_000_000.25
         self.db.execute('INSERT INTO claude_mod_enrollments (id,token_hash,agent,project,generation,last_seen,active,lifecycle_protocol,release_protocol) VALUES (?,?,?,?,?,?,1,2,0)',
                         (self.eid,'fictional-token-hash',self.agent,self.project,self.generation,self.now))
