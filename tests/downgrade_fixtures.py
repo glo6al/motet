@@ -33,7 +33,8 @@ CASES = ('accepted_retained', 'accepted_pruned', 'accepted_aged_out', 'unknown',
          'foreign_peer_execution_events', 'foreign_peer_reply_admissions', 'foreign_refuse_missing',
          'attachment', 'burned_prefix', 'held_peer_uncertain',
          'historical_retained', 'historical_pruned', 'historical_then_admitted', 'mixed',
-         'mixed_late_guard', 'inflight_unlaunched', 'inflight_launched', 'bound_live_control')
+         'mixed_late_guard', 'inflight_unlaunched', 'inflight_launched', 'bound_live_control',
+         'legacy_aged_out')
 # Built on request only: one store holding every coverage route, for the stop-everywhere proofs.
 EXTRA_CASES = ('every_route',)
 # Live controls exist only on macOS, in both versions: elsewhere this store cannot be written.
@@ -357,6 +358,25 @@ def _capacity(f, case, walk):
     return [identity.id for identity in accepted] + [fresh.id]
 
 
+def _legacy_aged_out(f, walk):
+    """An unbound host send is still kept when the bridge admits a later one past retention.
+
+    The bridge's own retention then removes the unbound row and its identity
+    companion, a writer of owner_record_identity no other way reaches.
+    """
+    legacy = intents.ident(720)
+    sent = f.call(legacy)
+    if sent.get('error') or not f.store.db.execute('SELECT 1 FROM requests WHERE id=?', (legacy,)).fetchone():
+        raise AssertionError('The unbound host send must be kept.')
+    f.now += protocol.RETENTION + 1
+    identity = protocol.Identity(f.row(intents.ident(721), 'Motet: A later fictional question.'))
+    result = _walk(walk, 'admit_after_unbound_retention', identity, f.bridge.admit(identity, now=f.now))
+    if result['outcome'] != 'accepted' or f.store.db.execute('SELECT 1 FROM requests WHERE id=?', (legacy,)).fetchone():
+        raise AssertionError('The bridge\'s retention must remove the aged unbound row.')
+    _answered(f, identity)
+    return [identity.id]
+
+
 def _payload_facts(f, rid):
     with f.store.lock:
         state = guards.bind_uninstalled_payload_state(f.store.db)('data')
@@ -438,6 +458,8 @@ def build(root, case, *, guarded=False):
             _mixed(f, walk, True)
         elif case == 'every_route':
             _every_route(f, walk)
+        elif case == 'legacy_aged_out':
+            _legacy_aged_out(f, walk)
         elif native_case:
             _native(f, case, guarded, walk)
         elif case.startswith('capacity_') or case == 'duplicate':

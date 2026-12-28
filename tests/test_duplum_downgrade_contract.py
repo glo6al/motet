@@ -348,10 +348,14 @@ class GeneratorTests(unittest.TestCase):
     the product's own test files for these modules.
     """
     # Product functions that name a binding table only to read it or declare it.
+    # A writer moved into a named storage operation needs no entry here: the
+    # recorder follows it to its new function. A new function that only reads
+    # one of these tables (a named read operation, say) must be added.
     READ_SITES = frozenset({
         ('duplum/src/duplum/owner_protocol.py', '<module>'),      # table declarations
         ('duplum/src/duplum/owner_protocol.py', '_binding'),
         ('duplum/src/duplum/owner_protocol.py', '_receipt'),
+        ('duplum/src/duplum/owner_protocol.py', '_validate_row'),         # reads the identity companion
         ('duplum/src/duplum/move_preflight.py', '<module>'),
         ('duplum/src/duplum/move_preflight.py', 'cross_column_ids'),
         ('duplum/src/duplum/namespace.py', '<module>'),           # the ID-space guard on admissions

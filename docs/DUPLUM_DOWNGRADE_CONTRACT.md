@@ -160,9 +160,12 @@ Each rule has one direct test in `ContractRuleTests`.
 | one-archive-at-a-time | A fold-back is refused while an archive is already there. |
 
 The fixture walk is checked for completeness by running the product: every
-write to the three tables made by product code while its own test files for
-these modules run, however the SQL is written, and every refusal it builds,
-must also be made by the walk (`GeneratorTests`).
+write to the three tables and to `owner_record_identity` made by product code
+while its own test files for these modules run, however the SQL is written,
+and every refusal it builds, must also be made by the walk (`GeneratorTests`).
+A write is known by the product function and line that make it, so a writer
+moved into a named storage operation is followed without change; a product
+function that only reads one of these tables must be listed as a read site.
 
 ## Not tested here
 

@@ -2,14 +2,17 @@
 
 Part 1 takes each contract rule out of a copy of tests/downgrade_archive.py and
 runs that rule's direct test, which must fail. Part 2 adds one new product
-writer of the binding tables (or one new refusal) in each form a text scan
-could miss, in a copy of the tree with a product test that exercises it; the
-completeness tests must fail.
+writer of the binding tables or identity companions (or one new refusal) in
+each form a text scan could miss, in a copy of the tree with a product test
+that exercises it; the completeness tests must fail. Part 3 moves an existing
+writer into a named operation in delivery_records.py, as later storage cuts
+will; the completeness tests must still pass.
 
     python tests/downgrade_removal_proofs.py <released export> <result.json>
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -108,7 +111,15 @@ WRITERS = {
     'same-text-second-site': ("    conn.execute('INSERT INTO owner_refusals VALUES (?,?,?,?,?,?)', "
                               "(ident, 'd' * 64, 'generic', 409, 'A fictional copy.', 1.0))"),
     'new-refusal-keyword-form': "    return Refusal(kind='generic', status=410, message='A fictional extra refusal.')",
+    'identity-companion': '    conn.execute("DELETE FROM owner_record_identity WHERE id=?", (ident,))',
 }
+# Part 3: an existing writer moved into a named operation, as later storage cuts
+# will do. Nothing new is written, so the completeness tests must keep passing.
+MOVE_FROM = ("        self.conn.execute('INSERT INTO owner_refusals VALUES (?,?,?,?,?,?)',\n",
+             "        DeliveryRecords(self.conn, self.lock).owner_refusal(\n")
+MOVE_IMPORT = ("import uuid\n", "import uuid\n\nfrom duplum.delivery_records import DeliveryRecords\n")
+MOVE_OPERATION = ('\n    def owner_refusal(self, values):\n'
+                  "        return self.db.execute('INSERT INTO owner_refusals VALUES (?,?,?,?,?,?)', values)\n")
 EXTRA_MODULE = ('"""A fictional extra writer, for a removal proof only."""\n\n\ndef forget(conn, ident):\n'
                 "    conn.execute(' '.join(('DELETE FROM', 'owner' + '_refusals', 'WHERE id=?')), (ident,))\n")
 EXTRA_TEST = '''import sqlite3
@@ -146,7 +157,8 @@ def run(tree, test, released, helper=None):
 
 
 def copy_tree(target):
-    listed = subprocess.check_output(['git', 'ls-files', '-z', 'duplum', 'src', 'tests'], cwd=str(ROOT)).split(b'\0')
+    # The whole tracked tree: product test files import from scripts/ and elsewhere.
+    listed = subprocess.check_output(['git', 'ls-files', '-z'], cwd=str(ROOT)).split(b'\0')
     for name in filter(None, listed):
         source = ROOT / name.decode('utf-8')
         if source.is_file():
@@ -193,11 +205,29 @@ def main():
             (tree / 'duplum' / 'tests' / 'test_owner_protocol_extra.py').write_text(EXTRA_TEST, encoding='utf-8')
             code, err = run(tree, 'GeneratorTests', released)
         failed = [name for name in COMPLETENESS if 'FAIL: ' + name in err]
-        product_failed = 'did not pass under the recorder' in err
-        caught = code != 0 and bool(failed) and not product_failed
+        # Caught only by the new writer itself: every product suite ran and passed,
+        # and a failing check names the new writer's function or module.
+        product_failed = ('did not pass under the recorder' in err
+                          or re.search(r'AssertionError: -?\d+ != 0 : (duplum/)?tests/', err) is not None)
+        named = 'fictional_extra' in err or 'ledger_extra' in err
+        caught = code != 0 and bool(failed) and named and not product_failed
         results.append(dict(part='writer', form=form, caught=caught, failing_tests=failed,
-                            product_suite_failed=product_failed))
+                            names_the_writer=named, product_suite_failed=product_failed))
         print('writer', form, 'caught' if caught else 'NOT CAUGHT', failed, flush=True)
+    with tempfile.TemporaryDirectory() as folder:
+        tree = Path(folder)
+        copy_tree(tree)
+        moved = protocol
+        for before, after in (MOVE_FROM, MOVE_IMPORT):
+            if moved.count(before) != 1:
+                raise SystemExit('The move does not apply exactly once.')
+            moved = moved.replace(before, after)
+        (tree / 'duplum' / 'src' / 'duplum' / 'owner_protocol.py').write_text(moved, encoding='utf-8')
+        records = tree / 'duplum' / 'src' / 'duplum' / 'delivery_records.py'
+        records.write_text(records.read_text(encoding='utf-8').rstrip('\n') + '\n' + MOVE_OPERATION, encoding='utf-8')
+        code, err = run(tree, 'GeneratorTests', released)
+    results.append(dict(part='move', form='writer-moved-into-named-operation', passes=code == 0))
+    print('move writer-moved-into-named-operation', 'passes' if code == 0 else 'FAILED', flush=True)
     baseline = {test: run(ROOT, test, released)[0] for test in sorted(set(tests.values())) + ['GeneratorTests']}
     print('baseline exit codes all zero:', all(code == 0 for code in baseline.values()))
     out.write_text(json.dumps(dict(python=sys.executable, results=results, baseline=baseline), indent=2), encoding='utf-8')

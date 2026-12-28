@@ -1,4 +1,4 @@
-"""Where product code writes the three binding tables, and which refusals it builds.
+"""Where product code writes the binding tables and identity companions, and which refusals it builds.
 
 Found by running it, not by reading SQL text. SQLite's authorizer reports every
 insert, update and delete on a table, however the statement was written
@@ -21,7 +21,8 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-LEDGER = ('owner_admissions', 'owner_refusals', 'owner_historical_bindings')
+# The three binding tables, and the identity companions archived beside them.
+LEDGER = ('owner_admissions', 'owner_refusals', 'owner_historical_bindings', 'owner_record_identity')
 WRITES = {sqlite3.SQLITE_INSERT: 'insert', sqlite3.SQLITE_UPDATE: 'update', sqlite3.SQLITE_DELETE: 'delete'}
 _RELATIVE = {}
 
