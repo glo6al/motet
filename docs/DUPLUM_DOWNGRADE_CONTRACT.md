@@ -8,10 +8,8 @@ as new. The same contract as data, with each rule's direct test, is
 
 It was established by running the unmodified released code, not by reading it
 (`tests/test_duplum_downgrade_contract.py`). The helper that writes and checks
-the archive, `tests/downgrade_archive.py`, is test code: it is not the
-fold-back command, which comes later and will be built to this contract and
-tested against the same harness. Nothing here runs in daily use, and a default
-store's schema does not change.
+the archive, `tests/downgrade_archive.py`, is test code. A default store's
+schema does not change (tested).
 
 ## What the new ledger holds
 
@@ -22,8 +20,9 @@ Three tables bind IDs:
   belongs to another operation (an agents' request, an attachment) and so has
   no admission row.
 - `owner_historical_bindings`: past-only records for owner rows that existed
-  before admission identities did. They can never accept, deliver or refresh a
-  deadline.
+  before admission identities did. They grant nothing: the admission call
+  refuses them (build 2's rule, tested there), and here a restored historical
+  binding never answers as an admission (tested).
 
 A bound ID is any ID in any of the three.
 
@@ -48,15 +47,20 @@ If any ID would be covered by none of these, the fold-back refuses.
 
 ## What the released version does with it
 
-Shown on Python 3.14 and 3.9, for every ID in every fixture, in a plain store
-and in one with the attachment guard installed:
+Shown for every ID in every fixture. Each fixture runs in a plain store and
+again with the attachment guard installed from the start, except the three
+that install the guard themselves part-way through (`attachment`,
+`burned_prefix`, `mixed_late_guard`), which run once:
 
 - It opens the file with its own start-up checks passing, shows the rows still
   kept, and takes new sends with new IDs, an agents' request with its answer,
   and an attachment admission.
 - Repeating a bound ID through any route it offers (the page's send action, the
-  retry action, a direct resubmission, or the same ID as a live control)
-  changes no row of any table and starts no provider program. The answer is:
+  retry action with a genuinely resendable message waiting, a direct
+  resubmission, or the same ID as a live control) changes no row of any table
+  and starts no provider program. The waiting message is still offered
+  afterwards, and the same message retried under a fresh ID does reach the
+  release's resend branch. The answer is:
   - expiry-covered: 409, "This control request has expired and cannot be
     replayed. Issue a new explicit request; nothing was sent."
   - expiry-covered, but held because its stored body cannot be classified:
@@ -66,6 +70,11 @@ and in one with the attachment guard installed:
   - covered by the attachment protection: 409, "That identifier is protected
     by owner attachment storage."
   - The retry route gives the same words without an HTTP status.
+- It never offers a bound ID's own message for resending: every relay decision
+  is fenced to the boot of the process that wrote it, and the release always
+  starts after the fold-back. With that fence forced to match, it would offer
+  only messages that were never sent (refused as not submitted), and resend
+  their words once under the new request's ID, never writing the bound ID.
 - Its own retention removes old rows but never the archive or an expired entry.
 - Without coverage (the ledger simply discarded), the same harness sees the
   release send a pruned or refused owner ID again as a new message, and take
@@ -73,26 +82,31 @@ and in one with the attachment guard installed:
   prevents.
 
 This is the replay limit: while back, repeating an action on a message from
-before the fold-back gets "expired", not its receipt.
+before the fold-back gets one of the three refusals above ("expired", "could
+not be safely classified" or "protected by owner attachment storage"), not its
+receipt.
 
 ## Going forward again
 
 - The archive must match its seal, the anchor and cohort the caller kept, and
   its own content rules, and every recorded route must still hold. Otherwise
-  nothing moves.
+  the move is refused and nothing changes: every row of every table is
+  compared before and after each refusal.
 - The three tables end with exactly the archived rows. A row written to them
   while back refuses the move.
 - Historical bindings come back as the same text in their own table, never as
   admissions.
 - Only the expired entries the fold-back wrote are removed. Earlier entries,
   and entries the release wrote while back, stay.
-- The archive is dropped in the same transaction, so back, forward and back
-  again gives equal bindings and equal coverage.
+- Going forward is one transaction. A fault forced at a late step (removing
+  an owned entry, or dropping the archive, the very last step) leaves the
+  archive, the bindings and the expired entries as they were, and the move
+  then goes through. Back, forward and back again gives equal bindings and
+  equal coverage.
 
 ## Rules
 
-Each rule has one direct test in `ContractRuleTests`, and each was taken out of
-a copy of the helper to show that its test then fails.
+Each rule has one direct test in `ContractRuleTests`.
 
 | Rule | Plain sentence |
 | --- | --- |
@@ -107,17 +121,30 @@ a copy of the helper to show that its test then fails.
 | ids-complete | The archived ID list equals the IDs of the archived rows. |
 | snapshot-digest | The archived rows match their recorded digest. |
 | row-shape | Every archived admission has its five fields, its outcome among them. |
-| outcome-matches-profile | A refused admission has its refusal profile for the same hash, and an accepted one has none. |
-| historical-record-valid | A historical record is past-only, names its own ID and matches its own hash. |
+| refused-has-its-profile | A refused admission has its refusal profile for the same hash. |
+| accepted-has-no-profile | An accepted admission has no refusal profile for the same hash. |
+| historical-record-valid | A historical record is past-only, names its own row's ID and matches its own stored text's hash. |
 | no-live-ledger-while-back | While back, the binding tables and identity companions hold no rows. |
 | restore-exactly | Going forward, the binding tables end with exactly the archived rows. |
+| forward-is-one-transaction | A refusal or a fault at any step of going forward, the last included, changes nothing. |
 | remove-only-owned | Going forward removes only the entries the fold-back created. |
 | historical-stays-historical | Historical bindings come back as historical, never as admissions. |
 | retire-on-forward | Going forward drops the archive, so back, forward, back gives equal results. |
 | one-archive-at-a-time | A fold-back is refused while an archive is already there. |
 
-## Limits
+The fixture walk is checked for completeness by running the product: every
+write to the three tables made by product code while its own test files for
+these modules run, however the SQL is written, and every refusal it builds,
+must also be made by the walk (`GeneratorTests`).
 
+## Not tested here
+
+These are true of this build but no test in this tree fails if they stop being
+true:
+
+- The helper is test code, not the fold-back command; nothing here runs in
+  daily use. The fold-back command comes later and will be built to this
+  contract and tested against the same harness.
 - The helper restores binding metadata only. Rebuilding delivery rows and
   identity companions, revision reconciliation and crash recovery belong to the
   offline fold-back and the mover.
@@ -126,6 +153,13 @@ a copy of the helper to show that its test then fails.
   part-way can leave entries it wrote; the fold-back command owns that recovery.
 - A seal beside its body detects damage. It does not stop someone who replaces
   both the archive and the anchor the caller kept.
+- Each rule was shown to matter by taking it out of a copy of the helper and
+  running its direct test (`tests/downgrade_removal_proofs.py`, run by hand,
+  not in CI).
+- The released tree is never added to the repository: the workflow exports it
+  into the runner's temporary folder.
+- The product's own test files are run under the recorder in-process; writes
+  made only in subprocesses those files start are not recorded.
 
 ## How the tests reach the released code
 
@@ -133,5 +167,4 @@ The tests export commit `86e51dd` with `git archive` into a temporary folder
 outside the tree, check every file against a manifest, and run it in a child
 process (`python -I -S -B`) whose import path holds only that export. In CI the
 workflow fetches that one commit by its hash and exports it into the runner's
-temporary folder before the suite runs; the released tree is never added to the
-repository.
+temporary folder before the suite runs.

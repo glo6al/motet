@@ -8,12 +8,10 @@ product code writes historical bindings yet; the fixture inserts the planned
 record into the table row_import declares, exactly as the import tests do.
 """
 from contextlib import closing, contextmanager, ExitStack
-import ast
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -38,40 +36,10 @@ CASES = ('accepted_retained', 'accepted_pruned', 'accepted_aged_out', 'unknown',
 # These install the attachment guard themselves, after their other writes.
 NATIVE_CASES = ('attachment', 'burned_prefix', 'mixed_late_guard')
 LEDGER_TABLES = ('owner_admissions', 'owner_refusals', row_import.HISTORICAL_TABLE)
-_LEDGER_WRITE = re.compile(r"'((?:INSERT|UPDATE|DELETE|REPLACE)[^'\n]*?\b(?:" + '|'.join(LEDGER_TABLES) + r")\b[^'\n]*)'")
 # The only writer of historical bindings is this fixture's import step (as in
-# tests/test_row_import.py). A product writer added later is found by
-# ledger_write_sites() and must be walked before the completeness test passes.
+# tests/test_row_import.py). Product writers are found by running the product:
+# see tests/ledger_write_trace.py.
 HISTORICAL_INSERT = 'INSERT INTO owner_historical_bindings VALUES (?,?)'
-
-
-def ledger_write_sites():
-    """Every product SQL literal that writes a binding table, from source text."""
-    sites = set()
-    for folder in (ROOT / 'duplum' / 'src', ROOT / 'src'):
-        for path in sorted(folder.rglob('*.py')):
-            for match in _LEDGER_WRITE.finditer(path.read_text(encoding='utf-8')):
-                sites.add(match.group(1))
-    return sites
-
-
-def site_pattern(literal):
-    """Match a traced statement, expanded or not, to its source literal."""
-    return re.compile(r'\s*' + r'.+?'.join(re.escape(part) for part in literal.split('?')) + r'\s*', re.S)
-
-
-def protocol_refusals():
-    """Each Refusal(...) the bridge itself constructs, from its source."""
-    tree = ast.parse((ROOT / 'duplum' / 'src' / 'duplum' / 'owner_protocol.py').read_text(encoding='utf-8'))
-    found = set()
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'Refusal'
-                and len(node.args) == 3):
-            try:
-                found.add(tuple(ast.literal_eval(arg) for arg in node.args))
-            except ValueError:
-                raise AssertionError('A bridge refusal is no longer a literal profile.') from None
-    return found
 
 
 @contextmanager
@@ -406,13 +374,12 @@ def build(root, case, *, guarded=False):
         raise ValueError('Unknown downgrade fixture.')
     root = Path(root).resolve()
     cohort, nonce = 'fixture-' + uuid.uuid4().hex, uuid.uuid4().hex
-    walk, statements = [], []
+    walk = []
     native_case = case in NATIVE_CASES
     guarded = guarded or native_case
     with _fixture(root, guarded=guarded and not native_case and case != 'held_peer_uncertain') as f:
         _owner_pin(f)
         protocol.initialize(f.store.db)
-        f.store.db.set_trace_callback(statements.append)
         f.bridge = protocol.BridgeAdmissions(f.store.db, f.store.lock)
         if case.startswith('foreign_') or case == 'held_peer_uncertain':
             _foreign(f, case, walk)
@@ -430,7 +397,6 @@ def build(root, case, *, guarded=False):
             _mixed(f, walk, False)
         else:
             _owner(f, case, walk)
-        f.store.db.set_trace_callback(None)
         with f.store.lock, f.store.db:
             if f.store.db.execute("SELECT 1 FROM owner_intents WHERE phase='pending'").fetchone():
                 raise AssertionError('Qualification cannot discard pending host intent authority.')
@@ -468,14 +434,12 @@ def build(root, case, *, guarded=False):
             database=str(f.state / 'officer-messages.sqlite3'), now=f.now, cohort=cohort,
             ids=ids, repeat_rows=repeat_rows,
             expected_data=dict(admissions=admissions, refusals=refusals, historical=historical),
-            payload_ids=payload_ids, walk=walk,
-            ledger_statements=[text for text in statements if _LEDGER_STATEMENT.search(text)])
+            payload_ids=payload_ids, walk=walk)
     (root / '.downgrade-fixture.json').write_text(json.dumps(dict(version=1, nonce=nonce,
         cohort=cohort, root=str(root))), encoding='utf-8')
     return descriptor
 
 
-_LEDGER_STATEMENT = re.compile(r'^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b[^;]*\b(?:' + '|'.join(LEDGER_TABLES) + r')\b', re.I)
 
 
 def error_walk(root):

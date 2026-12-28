@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'src')]
 import downgrade_fixtures as fixtures
 import export_released_tree
+import ledger_write_trace as trace
 from duplum import owner_protocol, row_import
 
 RELEASE = '86e51dd266cd477db656cff76f1ff9d74f27d730'
@@ -84,6 +85,13 @@ def rows(database, sql, parameters=()):
         return db.execute(sql, parameters).fetchall()
 
 
+def every_row(database):
+    """Every row of every table: the archive, the bindings, the expired entries and the rest."""
+    with closing(sqlite3.connect(database)) as db:
+        names = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        return {name: sorted(map(repr, db.execute('SELECT * FROM "' + name + '"'))) for name in names}
+
+
 class ContractHarness(unittest.TestCase):
     guarded = False
 
@@ -102,12 +110,15 @@ class ContractHarness(unittest.TestCase):
         home.mkdir(exist_ok=True)
         env.update(HOME=str(home), USERPROFILE=str(home), PYTHONDONTWRITEBYTECODE='1')
         # The child ends before run() returns: no process outlives its test.
+        before = every_row(config['database']) if failure else None
         completed = subprocess.run([sys.executable, '-I', '-S', '-B',
             str(ROOT / 'tests' / 'released_downgrade_child.py'), command],
             input=json.dumps(value), text=True, capture_output=True, env=env, timeout=300)
         if failure:
             self.assertNotEqual(completed.returncode, 0, completed.stdout)
             self.assertIn('ArchiveError', completed.stderr)
+            # A refusal moves nothing: archive, bindings, expired entries and every other row as they were.
+            self.assertEqual(every_row(config['database']), before)
             return completed
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         result = json.loads(completed.stdout)
@@ -121,7 +132,8 @@ class ContractHarness(unittest.TestCase):
         guarded = self.guarded if guarded is None else guarded
         if (guarded or case in fixtures.NATIVE_CASES) and not fixtures.supported_native():
             self.skipTest('The exact SQLite native guard capability is unavailable.')
-        return fixtures.build(self.root / case, case, guarded=guarded)
+        self.builds = getattr(self, 'builds', 0) + 1  # each build in a folder of its own
+        return fixtures.build(self.root / ('%s-%d' % (case, self.builds)), case, guarded=guarded)
 
     def prepared(self, case='mixed', **kwargs):
         data = self.fixture(case, **kwargs)
@@ -166,6 +178,31 @@ class ContractHarness(unittest.TestCase):
                     self.assertFalse(repeated['expired_entry'])
                 else:
                     self.assertTrue(repeated['expired_entry'])
+                if route == 'retry':
+                    # A genuinely eligible message was waiting, and is still waiting.
+                    self.assertTrue(repeated['retry_source'])
+                    self.assertEqual(repeated['retry_offered_after'], repeated['retry_source'])
+        self.assert_retry(data, exercise)
+
+    def assert_retry(self, data, exercise):
+        """The seeded source was live; a bound ID's own message is never offered for resending."""
+        control = exercise['retry_control']
+        self.assertEqual(control['source_state'], 'retried')
+        self.assertEqual(control['retried_by'], control['request_id'])
+        self.assertEqual(control['delivered']['request_id'], control['request_id'])
+        self.assertEqual(control['changed'], ['asks', 'requests'])
+        refused = {row[0] for row in data['expected_data']['admissions'] if row[2] == 'refused'}
+        sources = exercise['retry_sources']
+        self.assertEqual(sorted(sources), data['ids'])
+        for ident, answer in sources.items():
+            with self.subTest(retry_source=ident):
+                if answer['ask']:
+                    self.assertTrue(answer['fenced'])
+                    self.assertIsNone(answer['offered'])
+                    # Even with its boot fence forced to match, only a message that was never sent.
+                    self.assertIn(answer['offered_if_same_boot'], (None, ident))
+                    if answer['offered_if_same_boot']:
+                        self.assertIn(ident, refused)
 
     def assert_not_promoted(self, data):
         """Historical bindings come back as the same past-only text, never as admissions."""
@@ -255,37 +292,88 @@ for _case in fixtures.CASES:
 
 
 class GeneratorTests(unittest.TestCase):
-    """The fixture walk reaches every way today's code writes a binding."""
+    """The fixture walk reaches every way the product writes a binding.
+
+    Found by running, not by reading SQL text: tests/ledger_write_trace.py
+    records every write to the three tables (however written) and every
+    refusal profile built by product code, during the walk and during each of
+    the product's own test files for these modules.
+    """
+    # Product functions that name a binding table only to read it or declare it.
+    READ_SITES = frozenset({
+        ('duplum/src/duplum/owner_protocol.py', '<module>'),      # table declarations
+        ('duplum/src/duplum/owner_protocol.py', '_binding'),
+        ('duplum/src/duplum/owner_protocol.py', '_receipt'),
+        ('duplum/src/duplum/move_preflight.py', '<module>'),
+        ('duplum/src/duplum/move_preflight.py', 'cross_column_ids'),
+        ('duplum/src/duplum/namespace.py', '<module>'),           # the ID-space guard on admissions
+        ('duplum/src/duplum/namespace.py', 'schema'),
+        ('duplum/src/duplum/row_import.py', '<module>'),          # the historical table declaration
+        ('duplum/src/duplum/storage.py', '<module>'),             # the layout map
+    })
 
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory(prefix='duplum-walk-')
         cls.built = {}
-        for case in fixtures.CASES:
-            if case in fixtures.NATIVE_CASES and not fixtures.supported_native():
-                continue
-            cls.built[case] = fixtures.build(Path(cls.temporary.name) / case, case)
+        recorder = trace.Recorder().install()
+        try:
+            for case in fixtures.CASES:
+                if case in fixtures.NATIVE_CASES and not fixtures.supported_native():
+                    continue
+                cls.built[case] = fixtures.build(Path(cls.temporary.name) / case, case)
+        finally:
+            recorder.remove()
+        cls.walk = recorder.dump()
 
     @classmethod
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
-    def test_generator_walks_every_binding_writer_and_refusal(self):
-        sites = fixtures.ledger_write_sites()
-        self.assertTrue(sites)
-        observed = [text for built in self.built.values() for text in built['ledger_statements']]
-        for literal in sorted(sites | {fixtures.HISTORICAL_INSERT}):
-            with self.subTest(writer=literal):
-                pattern = fixtures.site_pattern(literal)
-                self.assertTrue(any(pattern.fullmatch(text) for text in observed))
-        # Every traced write is one of the known writers: nothing unnamed.
-        patterns = [fixtures.site_pattern(literal) for literal in sites | {fixtures.HISTORICAL_INSERT}]
-        for text in observed:
-            self.assertTrue(any(pattern.fullmatch(text) for pattern in patterns), text)
+    def product(self):
+        """Each product test file, run by itself under the recorder, in its own process."""
+        writes, refusals = set(), set()
+        suites = trace.product_suites()
+        self.assertTrue(suites)
+        with tempfile.TemporaryDirectory() as folder:
+            for number, suite in enumerate(suites):
+                out = Path(folder) / ('%d.json' % number)
+                done = subprocess.run([sys.executable, str(ROOT / 'tests' / 'ledger_write_trace.py'), str(out), suite],
+                                      cwd=str(ROOT), capture_output=True, text=True, timeout=600)
+                self.assertEqual(done.returncode, 0, suite + done.stderr[-2000:])
+                ran = json.loads(out.read_text(encoding='utf-8'))
+                # A failing product suite could hide a writer; its own failure is reported here.
+                self.assertTrue(ran['tests'] > 0 and ran['failures'] == 0, suite + ' did not pass under the recorder.')
+                writes |= {tuple(item) for item in ran['writes']}
+                refusals |= {tuple(item) for item in ran['refusals']}
+        return writes, refusals
+
+    def test_generator_reaches_every_product_binding_writer_and_refusal(self):
+        walked = {tuple(item) for item in self.walk['writes']}
+        walked_refusals = {tuple(item) for item in self.walk['refusals']}
+        self.assertTrue(walked and walked_refusals)
+        writes, refusals = self.product()
+        for site in sorted(writes):
+            with self.subTest(writer=site):
+                self.assertIn(site, walked)
+        for profile in sorted(refusals):
+            with self.subTest(refusal=profile):
+                self.assertIn(profile, walked_refusals)
+        for site in writes | walked:
+            self.assertNotIn(tuple(site[3:5]), self.READ_SITES, site)
+
+    def test_every_product_site_naming_a_binding_table_is_walked_or_reads(self):
+        writers = {tuple(item[3:5]) for item in self.walk['writes']}
+        for site in sorted(trace.mention_sites()):
+            with self.subTest(site=site):
+                self.assertTrue(site in writers or site in self.READ_SITES)
+        builders = {tuple(item[3:5]) for item in self.walk['refusals']}
+        for site in sorted(trace.refusal_call_sites()):
+            with self.subTest(refusal_site=site):
+                self.assertIn(site, builders)
         refusals = {(walk['result']['refusal']['kind'], walk['result']['refusal']['status'],
                      walk['result']['refusal']['message'])
                     for built in self.built.values() for walk in built['walk'] if 'refusal' in walk['result']}
-        self.assertLessEqual(fixtures.protocol_refusals(), refusals)
         self.assertIn(('generic', 409, 'The fictional send was refused.'), refusals)
         self.assertIn(('not_submitted', 409, 'The fictional send was refused.'), refusals)
 
@@ -455,12 +543,30 @@ class ContractRuleTests(ContractHarness):
             body['snapshot_digest'] = archive.digest(body['data'])
         self.corrupt(change)
 
-    def test_rule_wrong_archive_changed_historical_text(self):
+    def test_rule_wrong_archive_accepted_with_a_refusal_profile(self):
         def change(body):
-            row = body['data']['historical'][0]
-            row[1] = row[1].replace('"past-only"', '"present"')
+            accepted = next(row for row in body['data']['admissions'] if row[2] == 'accepted')
+            body['data']['refusals'] = sorted(body['data']['refusals'] + [
+                [accepted[0], accepted[1], 'generic', 409, 'A fictional refusal.', accepted[3]]],
+                key=lambda row: (row[0], row[1]))
             body['snapshot_digest'] = archive.digest(body['data'])
         self.corrupt(change)
+
+    def test_rule_wrong_archive_changed_historical_text(self):
+        def edit(field, value):
+            def change(body):
+                row = body['data']['historical'][0]
+                record = json.loads(row[1])
+                record[field] = value(record)
+                row[1] = json.dumps(record)
+                body['snapshot_digest'] = archive.digest(body['data'])
+            return change
+        for field, value in (('authority', lambda record: 'present'),
+                             ('request_id', lambda record: str(uuid.UUID(int=904))),
+                             ('record_hash', lambda record: hashlib.sha256(b'another fictional text').hexdigest()),
+                             ('stored_text', lambda record: record['stored_text'] + ' ')):
+            with self.subTest(field=field):
+                self.corrupt(edit(field, value))
 
     def test_rule_seal_and_anchor(self):
         def change(body):
@@ -496,6 +602,18 @@ class ContractRuleTests(ContractHarness):
             db.execute('INSERT INTO owner_refusals VALUES (?,?,?,?,?,?)',
                        (str(uuid.UUID(int=901)), 'a' * 64, 'generic', 409, 'A fictional later refusal.', 1.0))
         self.child('forward', data, failure=True)
+
+    def test_rule_forward_is_one_transaction(self):
+        for fault in ('expiry', 'drop'):
+            with self.subTest(fault=fault):
+                data, manifest = self.prepared('mixed')
+                self.assertTrue(manifest['inserted_expiry_ids'])
+                before = every_row(data['database'])
+                result = self.child('forward_with_fault', dict(data, fault=fault))
+                self.assertNotEqual(result['result']['result_kind'], 'return')
+                self.assertEqual(every_row(data['database']), before)
+                # Nothing was lost by the fault: the move then goes through.
+                self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
 
     def test_rule_remove_only_owned_entries_on_forward(self):
         data = self.fixture('mixed')
@@ -551,6 +669,30 @@ class ReleasedBehaviourTests(ContractHarness):
         self.assertTrue({row['request_id'] for row in pruned['snapshot']['requests']}.isdisjoint(data['payload_ids']))
         self.assertEqual(self.child('forward', data)['data'], data['expected_data'])
         self.assert_not_promoted(data)
+
+    def test_released_retry_would_resend_only_never_sent_words_under_a_new_id(self):
+        """Unreachable after a real fold-back (the fence is the writing process's boot);
+        forced here to show the resend still never writes a bound ID."""
+        retried = []
+        for case in ('refused_not_submitted', 'refuse_missing', 'mixed'):
+            data, manifest = self.prepared(case)
+            result = self.child('retry_same_boot', data)
+            profiles = {(row[0]): row[2] for row in data['expected_data']['refusals']}
+            outcomes = {row[0]: row[2] for row in data['expected_data']['admissions']}
+            for retry in result['retries']:
+                with self.subTest(case=case, bound_id=retry['request_id']):
+                    ident = retry['request_id']
+                    retried.append(ident)
+                    self.assertEqual(outcomes.get(ident), 'refused')
+                    self.assertEqual(profiles.get(ident), 'not_submitted')
+                    self.assertEqual(retry['delivered']['request_id'], retry['retry_id'])
+                    self.assertEqual(retry['delivered']['question'], retry['saved_question'])
+                    self.assertEqual(retry['rows_with_id']['requests'], 0)
+                    self.assertTrue(retry['expired_entry'])
+                    self.assertEqual(retry['changed'], ['asks', 'requests'])
+                    for table in ('owner_admissions', 'owner_refusals', 'owner_historical_bindings'):
+                        self.assertEqual(retry['rows_with_id'].get(table, 0), 0)
+        self.assertGreaterEqual(len(retried), 3)
 
     def test_released_control_writer_expiry_survives_forward_restoration(self):
         data = self.fixture('accepted_pruned')

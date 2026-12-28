@@ -145,13 +145,40 @@ def page_call(env, store, agent, question, ident):
     return handler.result
 
 
-def session_call(env, ident, name, arguments):
+def session_call(env, ident, name, arguments, text='Repeat the fictional saved request.'):
     scope = {'scope': 'room'}
     snapshot = env.conversation.read_snapshot(env.server.HISTORY, scope, ident)
-    session = env.actions.Session(env.server, ident, 'Repeat the fictional saved request.', scope, snapshot, authorized=True)
+    session = env.actions.Session(env.server, ident, text, scope, snapshot, authorized=True)
     # Session tools return an ordinary result, not an HTTP status.
     value = session.call(name, arguments)
     return dict(status=None, body=value, result_kind='session_tool')
+
+
+def seed_unsent(env, store, agent, number):
+    """A genuinely eligible retry source, written by the release's own session in this process.
+
+    The chat's queue is reported unavailable for this one send, so the release
+    refuses it as not sent and records it as the message a "try again" resends.
+    """
+    source = str(uuid.uuid4())
+    original = store.owner_capabilities
+    store.owner_capabilities = lambda *args, **kwargs: {'actions': {'queue': {
+        'available': False, 'reason': 'The fictional chat cannot take a queued message right now.'}}}
+    try:
+        result = session_call(env, source, 'relay_question',
+                              dict(agent=agent, question='Motet: Fictional unsent item ' + str(number) + '.'),
+                              text='Ask the fictional chat about item ' + str(number) + '.')
+    finally:
+        store.owner_capabilities = original
+    offered = env.server.officer_last_unsent()
+    if result['body'].get('delivery') != 'not_submitted' or not offered or offered['request_id'] != source:
+        raise AssertionError('The release did not record an eligible unsent source.')
+    return source
+
+
+def retry_offer(env):
+    offered = env.server.officer_last_unsent()
+    return offered['request_id'] if offered else None
 
 
 def started(store):
@@ -186,8 +213,9 @@ def exercise(env, config):
                 calls = (
                     # The page's send action, through the real HTTP handler.
                     ('page', lambda: page_call(env, store, agent, question, ident)),
-                    # The retry action, as a Motet request carrying the old ID.
-                    ('retry', lambda: session_call(env, ident, 'retry_unsent', {})),
+                    # The retry action ("try again"), as a Motet request carrying the old ID,
+                    # with a genuinely eligible unsent message waiting to be resent.
+                    ('retry', lambda: session_call(env, ident, 'retry_unsent', {}, text='try again')),
                     # A direct resubmission to the store, as an owner.
                     ('direct', lambda: outcome(lambda: store.submit(agent, question, ident, dict(runtime.AGENTS), author='owner'))),
                     # The same ID offered as a live control, the other owner ID space.
@@ -195,6 +223,7 @@ def exercise(env, config):
                         'steer', agent, 'A fictional control.', ident, dict(runtime.AGENTS)))),
                 )
                 for route, call in calls:
+                    source = seed_unsent(env, store, agent, len(results)) if route == 'retry' else None
                     before = facts(store)
                     with store.lock:
                         reservation = store._attachment_reservation(ident)
@@ -210,10 +239,64 @@ def exercise(env, config):
                                         rows_with_id={name: sum(ident in row for row in rows)
                                                       for name, rows in after.items()},
                                         launches=len(launches), expired_entry=expired,
+                                        retry_source=source, retry_offered_after=retry_offer(env) if source else None,
                                         reservation_state=reservation, native_guard_predicate=protected))
+            control = retry_control(env, store, agent)
         finally:
             env.m.subprocess.Popen = original
-        return dict(repeats=results, launches=len(launches), guard=store._attachment_guard is not None)
+        return dict(repeats=results, launches=len(launches), guard=store._attachment_guard is not None,
+                    retry_control=control, retry_sources=retry_sources(env, store, config))
+
+
+def retry_control(env, store, agent):
+    """The same seeded source, retried under a fresh ID, reaches the release's resend branch."""
+    source = seed_unsent(env, store, agent, 'control')
+    fresh = str(uuid.uuid4())
+    before = facts(store)
+    result = session_call(env, fresh, 'retry_unsent', {}, text='try again')
+    after = facts(store)
+    with store.lock:
+        row = store.db.execute('SELECT data FROM requests WHERE id=?', (fresh,)).fetchone()
+        decision = json.loads(store.db.execute('SELECT decision FROM asks WHERE id=?', (source,)).fetchone()[0])
+    return dict(source=source, request_id=fresh, result=result, delivered=json.loads(row[0]) if row else None,
+                source_state=decision['unsent']['state'], retried_by=decision['unsent'].get('retried_by'),
+                changed=sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name)))
+
+
+def retry_sources(env, store, config):
+    """Would the release ever offer a bound ID's own message as the one to resend?
+
+    It offers only the newest relay ask. Each bound ID's ask is made the only
+    candidate in a transaction that is rolled back, and the release's own
+    selection is asked. Every relay decision is fenced to the boot of the
+    process that wrote it, so the same is asked again with the fence rewritten
+    to this process's boot, which no real fold-back can produce.
+    """
+    answers = {}
+    fence = env.server.officer_context_fence()
+    with store.lock:
+        for ident in config['ids']:
+            raw = store.db.execute('SELECT decision FROM asks WHERE id=?', (ident,)).fetchone()
+            if raw is None or raw[0] is None:
+                answers[ident] = dict(ask=False)
+                continue
+            decision = json.loads(raw[0])
+            store.db.execute('BEGIN IMMEDIATE')
+            try:
+                store.db.execute('DELETE FROM main.asks WHERE id != ? AND ' + store._unreserved('asks.id'), (ident,))
+                offered = retry_offer(env)
+                if isinstance(decision, dict) and decision.get('context_fence') is not None:
+                    store.db.execute('UPDATE main.asks SET decision=? WHERE id=?',
+                                     (json.dumps(dict(decision, context_fence=fence), sort_keys=True), ident))
+                same_boot = retry_offer(env)
+            finally:
+                store.db.rollback()
+            unsent = decision.get('unsent') if isinstance(decision, dict) else None
+            answers[ident] = dict(ask=True, kind=decision.get('kind') if isinstance(decision, dict) else None,
+                                  unsent_state=unsent.get('state') if isinstance(unsent, dict) else None,
+                                  fenced=isinstance(decision, dict) and decision.get('context_fence') is not None,
+                                  offered=offered, offered_if_same_boot=same_boot)
+    return answers
 
 
 def inspect_store(env, config, *, prune=False):
@@ -508,6 +591,82 @@ def qualify(env, config):
     return result
 
 
+def retry_same_boot(env, config):
+    """Drive the resend for every bound ID the release would offer if its fence matched.
+
+    Not reachable after a real fold-back (the release always starts in a later
+    boot); this shows what the resend would then do: send the saved words once
+    under the new request's ID, and never write the bound ID itself.
+    """
+    with opened(env, config) as store:
+        started(store)
+        runtime = env.server
+        runtime.MESSAGING, runtime.HISTORY = store, None
+        runtime.AGENTS.clear()
+        original = env.m.subprocess.Popen
+        def forbidden(*args, **kwargs):
+            raise AssertionError('A retry attempted a provider launch.')
+        env.m.subprocess.Popen = forbidden
+        results = []
+        try:
+            fence = env.server.officer_context_fence()
+            for number, ident in enumerate(config['ids']):
+                with store.lock:
+                    raw = store.db.execute('SELECT decision FROM asks WHERE id=?', (ident,)).fetchone()
+                decision = json.loads(raw[0]) if raw and raw[0] else None
+                if not isinstance(decision, dict) or decision.get('context_fence') is None:
+                    continue
+                runtime.AGENTS[decision.get('agent')] = dict(runtime='Codex', name='Fictional chat')
+                with store.lock, store.db:
+                    store.db.execute('UPDATE main.asks SET decision=?,created=? WHERE id=?',
+                                     (json.dumps(dict(decision, context_fence=fence), sort_keys=True),
+                                      config['now'] + 1 + number, ident))
+                if retry_offer(env) != ident:
+                    continue
+                fresh = str(uuid.uuid4())
+                before = facts(store)
+                result = session_call(env, fresh, 'retry_unsent', {}, text='try again')
+                after = facts(store)
+                with store.lock:
+                    row = store.db.execute('SELECT data FROM requests WHERE id=?', (fresh,)).fetchone()
+                    expired = store.db.execute('SELECT 1 FROM expired_controls WHERE id=?', (ident,)).fetchone() is not None
+                results.append(dict(request_id=ident, retry_id=fresh, result=result,
+                                    delivered=json.loads(row[0]) if row else None,
+                                    saved_question=decision['unsent']['question'], expired_entry=expired,
+                                    rows_with_id={name: sum(ident in item for item in rows) for name, rows in after.items()},
+                                    changed=sorted(name for name in set(before) | set(after)
+                                                   if before.get(name) != after.get(name))))
+        finally:
+            env.m.subprocess.Popen = original
+        return dict(retries=results)
+
+
+def forward_with_fault(env, config):
+    """Going forward with a fault forced at one of its later steps.
+
+    'expiry': the removal of an owned expired entry is refused by a temporary
+    trigger, after the bindings were restored. 'drop': retiring the archive, the
+    very last step, is refused by an authorizer.
+    """
+    with opened(env, config, bind=False) as store:
+        with store.lock:
+            if config['fault'] == 'expiry':
+                store.db.execute('CREATE TEMP TRIGGER downgrade_fixture_forward_fault BEFORE DELETE ON '
+                                 "main.expired_controls BEGIN SELECT RAISE(ABORT, 'fictional forced fault'); END")
+            else:
+                def refuse_drop(action, table, *rest):
+                    if action == sqlite3.SQLITE_DROP_TABLE and table == 'duplum_downgrade_archive':
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                store.db.set_authorizer(refuse_drop)
+        result = outcome(lambda: archive_api(config).restore(store.db, config['expected_anchor'], config['cohort'],
+                                                             released_guard_predicate=guard_predicate(env)))
+        with store.lock:
+            store.db.set_authorizer(lambda *args: sqlite3.SQLITE_OK)  # None clears it only from 3.11
+            store.db.execute('DROP TRIGGER IF EXISTS temp.downgrade_fixture_forward_fault')
+        return dict(result=result)
+
+
 def remove_expiry(env, config):
     """Remove one recorded expiry entry, as a later damaged file might."""
     with opened(env, config, bind=False) as store:
@@ -550,7 +709,8 @@ def main():
                     prune=lambda e, c: inspect_store(e, c, prune=True), forward=forward, smoke=smoke,
                     qualify=qualify, control_expiry=control_expiry, blocked_expiry=blocked_expiry,
                     lose_native_protection=lose_native_protection, remove_expiry=remove_expiry,
-                    prepare_and_exercise=prepare_and_exercise)
+                    prepare_and_exercise=prepare_and_exercise, retry_same_boot=retry_same_boot,
+                    forward_with_fault=forward_with_fault)
     if sys.argv[1] not in commands:
         raise ValueError('Unknown released-reader fixture command.')
     result = commands[sys.argv[1]](env, config)

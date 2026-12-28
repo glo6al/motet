@@ -585,7 +585,7 @@ jobs:
           python tests/test_move_dormancy.py
       - name: Qualify the way back to the released version
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        timeout-minutes: 20
         shell: bash
         env:
           DUPLUM_RELEASED_TREE: ${{ runner.temp }}/duplum-released-86e51dd
