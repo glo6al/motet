@@ -147,6 +147,34 @@ class InboxStorageCases(unittest.TestCase):
         finally:
             self.db.rollback()
 
+    def test_inbox_schema_preserves_all_six_original_statements(self):
+        statements = []
+        class Connection:
+            def execute(self, sql):
+                statements.append(sql)
+                return object()
+            def commit(self):
+                raise AssertionError('The caller owns the commit.')
+            def rollback(self):
+                raise AssertionError('The caller owns the rollback.')
+        self.assertIsNone(delivery_records.DeliveryRecords._borrowed(Connection()).inbox_schema())
+        self.assertEqual(statements, [
+            """CREATE TABLE IF NOT EXISTS peer_inbox_requests (
+        request_id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL, inbox_revision TEXT NOT NULL,
+        payload_hash TEXT NOT NULL, credential_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('queued','claimed','replied','expired')),
+        claimed_at INTEGER, claim_hash TEXT, answer_hash TEXT)""",
+            """CREATE TABLE IF NOT EXISTS peer_inbox_payloads (
+        request_id TEXT PRIMARY KEY REFERENCES peer_inbox_requests(request_id), expires_at INTEGER NOT NULL,
+        text TEXT NOT NULL, text_preview TEXT NOT NULL, declared_sender TEXT, answer TEXT)""",
+            'CREATE INDEX IF NOT EXISTS peer_inbox_history ON peer_inbox_requests(created_at,request_id)',
+            'CREATE INDEX IF NOT EXISTS peer_inbox_target ON peer_inbox_requests(inbox_id,created_at,request_id)',
+            """CREATE INDEX IF NOT EXISTS peer_inbox_open ON peer_inbox_requests(inbox_id,inbox_revision,created_at,request_id)
+                  WHERE state IN ('queued','claimed')""",
+            'CREATE INDEX IF NOT EXISTS peer_inbox_expiry ON peer_inbox_payloads(expires_at,request_id)',
+        ])
+
     def test_maintenance_membership_load_and_page_keep_each_named_route(self):
         ident = self.send()['request_id']
         names = ('cleanup_inbox', 'inbox_request_exists', 'inbox_recent_count',
@@ -176,9 +204,13 @@ class InboxStorageCases(unittest.TestCase):
             self.db.rollback()
 
     def test_cleanup_is_bounded_ordered_hidden_work_in_the_callers_transaction(self):
-        ids = sorted((uid(), uid()))
-        for ident in reversed(ids):
-            self.seed(ident, NOW - 10, expires=NOW)
+        ids = sorted((uid(), uid(), uid()))
+        # Heap order, identifier order and expiry order deliberately disagree.
+        for index, expires in ((0, NOW), (2, NOW - 1), (1, NOW - 1)):
+            self.seed(ids[index], NOW - 10, expires=expires)
+        # A covering index must not hide a missing explicit ordering clause.
+        self.db.execute('DROP INDEX peer_inbox_expiry')
+        self.db.commit()
         with patch.object(peer_inbox, 'CLEANUP_ROWS', 1):
             self.db.execute('BEGIN')
             trace = []
@@ -188,16 +220,18 @@ class InboxStorageCases(unittest.TestCase):
             finally:
                 self.db.set_trace_callback(None)
             self.assertTrue(self.db.in_transaction)
-            self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[0],)).fetchone(), ('expired',))
-            self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[1],)).fetchone(), ('queued',))
+            self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[0],)).fetchone(), ('queued',))
+            self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[1],)).fetchone(), ('expired',))
+            self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[2],)).fetchone(), ('queued',))
             self.assertEqual([sql.split()[0] for sql in trace], ['SELECT', 'DELETE', 'UPDATE'])
             self.db.rollback()
-            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (2,))
-            self.assertEqual(peer_inbox.cleanup(self.db, NOW - 1), 0)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (3,))
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW - 2), 0)
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 1)
             self.assertEqual(peer_inbox.cleanup(self.db, NOW), 1)
             self.assertEqual(peer_inbox.cleanup(self.db, NOW), 1)
             self.db.commit()
-        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests').fetchone(), (2,))
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_requests').fetchone(), (3,))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (0,))
 
     def test_cleanup_failure_after_delete_leaves_rollback_to_its_caller(self):

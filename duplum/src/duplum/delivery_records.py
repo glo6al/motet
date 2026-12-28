@@ -418,3 +418,118 @@ class DeliveryRecords:
 
     def claude_grant_active(self, grant_id):
         return self.db.execute('SELECT 1 FROM claude_mod_grants WHERE id=? AND active=1', (grant_id,))
+
+    _CLAUDE_ENROLLMENT_ADDITIONS = {('grant_id', 'TEXT'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN grant_id TEXT',
+     ('client_id', 'TEXT'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN client_id TEXT',
+     ('connection_seq', 'INTEGER'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN connection_seq '
+                                    'INTEGER',
+     ('peer_protocol', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN '
+                                                      'peer_protocol INTEGER NOT NULL DEFAULT 0',
+     ('reply_notice_protocol', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD '
+                                                              'COLUMN reply_notice_protocol INTEGER '
+                                                              'NOT NULL DEFAULT 0',
+     ('lifecycle_protocol', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD '
+                                                           'COLUMN lifecycle_protocol INTEGER NOT NULL '
+                                                           'DEFAULT 0',
+     ('peer_envelope_limit', 'INTEGER NOT NULL DEFAULT 4000'): 'ALTER TABLE claude_mod_enrollments ADD '
+                                                               'COLUMN peer_envelope_limit INTEGER NOT '
+                                                               'NULL DEFAULT 4000',
+     ('release_protocol', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD '
+                                                         'COLUMN release_protocol INTEGER NOT NULL '
+                                                         'DEFAULT 0',
+     ('receipt_only', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN '
+                                                     'receipt_only INTEGER NOT NULL DEFAULT 0',
+     ('decision_seq', 'INTEGER NOT NULL DEFAULT 0'): 'ALTER TABLE claude_mod_enrollments ADD COLUMN '
+                                                     'decision_seq INTEGER NOT NULL DEFAULT 0'}
+
+    _CLAUDE_SETUP_COLUMN_READS = {'claude_mod_setup_codes': 'PRAGMA table_info(claude_mod_setup_codes)',
+     'claude_mod_grants': 'PRAGMA table_info(claude_mod_grants)'}
+
+    _CLAUDE_RECEIVE_ADDITIONS = {'claude_mod_setup_codes': 'ALTER TABLE claude_mod_setup_codes ADD COLUMN peer_receive INTEGER NOT '
+                               'NULL DEFAULT 0',
+     'claude_mod_grants': 'ALTER TABLE claude_mod_grants ADD COLUMN peer_receive INTEGER NOT NULL '
+                          'DEFAULT 0'}
+
+    def claude_create_pairs(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_pairs (\n            code_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL)')
+
+    def claude_create_enrollments(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_enrollments (\n            id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, agent TEXT NOT NULL,\n            project TEXT NOT NULL, generation TEXT, last_seen REAL NOT NULL, active INTEGER NOT NULL)')
+
+    def claude_create_agent_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS claude_mod_agents ON claude_mod_enrollments(agent,active)')
+
+    def claude_create_active_agent_index(self):
+        return self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS claude_mod_active_agent ON claude_mod_enrollments(agent) WHERE active=1')
+
+    def claude_create_decisions(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_decisions (\n            agent TEXT PRIMARY KEY, latest_seq INTEGER NOT NULL, opted_out INTEGER NOT NULL,\n            opted_out_seq INTEGER NOT NULL, issued_seq INTEGER NOT NULL DEFAULT 0)')
+
+    def claude_create_counter(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_decision_counter (\n            id INTEGER PRIMARY KEY CHECK (id = 1), issued INTEGER NOT NULL)')
+
+    def claude_create_reservations(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_reservations (\n            command_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, created REAL NOT NULL)')
+
+    def claude_create_reservation_index(self):
+        return self.db.execute('CREATE INDEX IF NOT EXISTS claude_mod_reservations_created ON claude_mod_reservations(created)')
+
+    def claude_create_setup_codes(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_setup_codes (\n            code_hash TEXT PRIMARY KEY, expires REAL NOT NULL)')
+
+    def claude_create_grants(self):
+        return self.db.execute('CREATE TABLE IF NOT EXISTS claude_mod_grants (\n            id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, active INTEGER NOT NULL)')
+
+    def claude_reset_connections(self):
+        return self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0')
+
+    def claude_heartbeat(self, last_seen, enrollment_id):
+        return self.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?', (last_seen, enrollment_id))
+
+    def claude_add_issued_column(self):
+        return self.db.execute('ALTER TABLE claude_mod_decisions ADD COLUMN issued_seq INTEGER NOT NULL DEFAULT 0')
+
+    def claude_add_pair_decision_column(self):
+        return self.db.execute('ALTER TABLE claude_mod_pairs ADD COLUMN decision_seq INTEGER NOT NULL DEFAULT 0')
+
+    def claude_insert_counter(self, issued):
+        return self.db.execute('INSERT INTO claude_mod_decision_counter (id,issued) VALUES (1,?)', (issued,))
+
+    def claude_enrollment_columns(self):
+        return self.db.execute('PRAGMA table_info(claude_mod_enrollments)')
+
+    def claude_add_enrollment_column(self, name, kind):
+        return self.db.execute(self._CLAUDE_ENROLLMENT_ADDITIONS[(name, kind)])
+
+    def claude_add_receive_column(self, table):
+        return self.db.execute(self._CLAUDE_RECEIVE_ADDITIONS[table])
+
+    def claude_pending_evidence(self, evidence, request_id):
+        return self.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?', (evidence, request_id))
+
+    def claude_decision_columns(self):
+        return self.db.execute('PRAGMA table_info(claude_mod_decisions)')
+
+    def claude_pair_columns(self):
+        return self.db.execute('PRAGMA table_info(claude_mod_pairs)')
+
+    def claude_counter_present(self):
+        return self.db.execute('SELECT 1 FROM claude_mod_decision_counter')
+
+    def claude_setup_columns(self, table):
+        return self.db.execute(self._CLAUDE_SETUP_COLUMN_READS[table])
+
+    def claude_launch_receipt(self, request_id):
+        return self.db.execute('SELECT launched FROM shared_bridge_requests WHERE transport_id=?', (request_id,))
+
+    def claude_completion_receipt(self, event_id):
+        return self.db.execute('SELECT request_id,fingerprint FROM peer_execution_events WHERE event_id=?', (event_id,))
+
+    def claude_max_decision_seq(self):
+        return self.db.execute('SELECT COALESCE(MAX(MAX(issued_seq,latest_seq)),0) FROM claude_mod_decisions')
+
+    def claude_max_pair_decision_seq(self):
+        return self.db.execute('SELECT COALESCE(MAX(decision_seq),0) FROM claude_mod_pairs')
+
+    def claude_startup_commit(self):
+        return self.db.commit()

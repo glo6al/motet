@@ -283,12 +283,9 @@ class ClaudeMod:
         self.shared = self.peers = self.reply_delivery = None
         self.room_snapshot = None
         self.attachment_mount = None
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_pairs (
-            code_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL)''')
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_enrollments (
-            id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, agent TEXT NOT NULL,
-            project TEXT NOT NULL, generation TEXT, last_seen REAL NOT NULL, active INTEGER NOT NULL)''')
-        columns = {r[1] for r in self.db.execute('PRAGMA table_info(claude_mod_enrollments)')}
+        DeliveryRecords._borrowed(self.db).claude_create_pairs()
+        DeliveryRecords._borrowed(self.db).claude_create_enrollments()
+        columns = {r[1] for r in DeliveryRecords._borrowed(self.db).claude_enrollment_columns()}
         for name, kind in (('grant_id', 'TEXT'), ('client_id', 'TEXT'), ('connection_seq', 'INTEGER'),
                            ('peer_protocol', 'INTEGER NOT NULL DEFAULT 0'),
                            ('reply_notice_protocol', 'INTEGER NOT NULL DEFAULT 0'),
@@ -301,51 +298,45 @@ class ClaudeMod:
                            # The owner decision this connection was made under (claude_mod_decisions.latest_seq).
                            ('decision_seq', 'INTEGER NOT NULL DEFAULT 0')):
             if name not in columns:
-                self.db.execute(f'ALTER TABLE claude_mod_enrollments ADD COLUMN {name} {kind}')
-        self.db.execute('CREATE INDEX IF NOT EXISTS claude_mod_agents ON claude_mod_enrollments(agent,active)')
-        self.db.execute('CREATE UNIQUE INDEX IF NOT EXISTS claude_mod_active_agent ON claude_mod_enrollments(agent) WHERE active=1')
+                DeliveryRecords._borrowed(self.db).claude_add_enrollment_column(name, kind)
+        DeliveryRecords._borrowed(self.db).claude_create_agent_index()
+        DeliveryRecords._borrowed(self.db).claude_create_active_agent_index()
         # The owner's connect and disconnect decisions for each chat, ordered here, whichever plugin copy or Claude
         # window sent them: one row per chat, written only inside the store's transactions. Absent means never
         # opted out, which is how every chat stood before this table existed.
         # latest_seq is the chat's last committed ticket. issued_seq is left from the earlier per-chat ledger: it is
         # no longer written, and is read only once, to start the shared counter above every ticket it issued.
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_decisions (
-            agent TEXT PRIMARY KEY, latest_seq INTEGER NOT NULL, opted_out INTEGER NOT NULL,
-            opted_out_seq INTEGER NOT NULL, issued_seq INTEGER NOT NULL DEFAULT 0)''')
-        if 'issued_seq' not in {r[1] for r in self.db.execute('PRAGMA table_info(claude_mod_decisions)')}:
-            self.db.execute('ALTER TABLE claude_mod_decisions ADD COLUMN issued_seq INTEGER NOT NULL DEFAULT 0')
+        DeliveryRecords._borrowed(self.db).claude_create_decisions()
+        if 'issued_seq' not in {r[1] for r in DeliveryRecords._borrowed(self.db).claude_decision_columns()}:
+            DeliveryRecords._borrowed(self.db).claude_add_issued_column()
         # A pairing code holds the ticket reserved when the owner created it, so a pairing made before a later
         # opt-out cannot lift it.
-        if 'decision_seq' not in {r[1] for r in self.db.execute('PRAGMA table_info(claude_mod_pairs)')}:
-            self.db.execute('ALTER TABLE claude_mod_pairs ADD COLUMN decision_seq INTEGER NOT NULL DEFAULT 0')
+        if 'decision_seq' not in {r[1] for r in DeliveryRecords._borrowed(self.db).claude_pair_columns()}:
+            DeliveryRecords._borrowed(self.db).claude_add_pair_decision_column()
         # Tickets come from one counter for every chat, so a command can reserve its place before it knows which
         # chat it is for. The counter starts above every ticket an earlier per-chat ledger issued or committed.
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_decision_counter (
-            id INTEGER PRIMARY KEY CHECK (id = 1), issued INTEGER NOT NULL)''')
-        if not self.db.execute('SELECT 1 FROM claude_mod_decision_counter').fetchone():
-            start = max(self.db.execute('SELECT COALESCE(MAX(MAX(issued_seq,latest_seq)),0) FROM claude_mod_decisions').fetchone()[0],
-                        self.db.execute('SELECT COALESCE(MAX(decision_seq),0) FROM claude_mod_pairs').fetchone()[0])
-            self.db.execute('INSERT INTO claude_mod_decision_counter (id,issued) VALUES (1,?)', (start,))
+        DeliveryRecords._borrowed(self.db).claude_create_counter()
+        if not DeliveryRecords._borrowed(self.db).claude_counter_present().fetchone():
+            start = max(DeliveryRecords._borrowed(self.db).claude_max_decision_seq().fetchone()[0],
+                        DeliveryRecords._borrowed(self.db).claude_max_pair_decision_seq().fetchone()[0])
+            DeliveryRecords._borrowed(self.db).claude_insert_counter(start)
         # A reservation is repeatable: the same owner command (its plugin copy and its number there) always gets the
         # same ticket back, so a lost answer and a retry never give an old command a newer place.
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_reservations (
-            command_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, created REAL NOT NULL)''')
-        self.db.execute('CREATE INDEX IF NOT EXISTS claude_mod_reservations_created ON claude_mod_reservations(created)')
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_setup_codes (
-            code_hash TEXT PRIMARY KEY, expires REAL NOT NULL)''')
-        self.db.execute('''CREATE TABLE IF NOT EXISTS claude_mod_grants (
-            id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, active INTEGER NOT NULL)''')
+        DeliveryRecords._borrowed(self.db).claude_create_reservations()
+        DeliveryRecords._borrowed(self.db).claude_create_reservation_index()
+        DeliveryRecords._borrowed(self.db).claude_create_setup_codes()
+        DeliveryRecords._borrowed(self.db).claude_create_grants()
         for table in ('claude_mod_setup_codes', 'claude_mod_grants'):
-            columns = {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}
+            columns = {r[1] for r in DeliveryRecords._borrowed(self.db).claude_setup_columns(table)}
             if 'peer_receive' not in columns:
-                self.db.execute(f'ALTER TABLE {table} ADD COLUMN peer_receive INTEGER NOT NULL DEFAULT 0')
+                DeliveryRecords._borrowed(self.db).claude_add_receive_column(table)
         # Connections cannot survive a WATCH process restart. Original receipts do.
-        self.db.execute('UPDATE claude_mod_enrollments SET generation=NULL,last_seen=0')
+        DeliveryRecords._borrowed(self.db).claude_reset_connections()
         for row in self.rows():
             if row.get('launched') and not row.get('settled') and row['state'] not in ('answered', 'failed'):
                 row.update(state='unknown', error='Motet restarted after a Claude mod claim. It will not resubmit.')
                 self.put(row, hold_observed=False)
-        self.db.commit()
+        DeliveryRecords._borrowed(self.db).claude_startup_commit()
 
     def rows(self):
         return [r for r in self.store.requests.rows() if r.get('transport') == TRANSPORT
@@ -1086,7 +1077,7 @@ class ClaudeMod:
 
     def poll(self, entry, data, agents, prepared, notice_proofs=None, observed=None):
         self.validate_poll(entry, data)
-        self.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?', (time.time(), entry['id']))
+        DeliveryRecords._borrowed(self.db).claude_heartbeat(time.time(), entry['id'])
         if entry['release_protocol'] == 1:
             self.note_pending_receipts(entry, data['pending_receipts'])
         rows = self.rows()
@@ -1153,8 +1144,7 @@ class ClaudeMod:
                 continue
             evidence = dict(record['evidence'])
             if peer_lifecycle.note_receipt_wait(evidence):
-                self.db.execute('UPDATE peer_execution SET evidence=? WHERE request_id=?',
-                                (json.dumps(evidence, sort_keys=True), request_id))
+                DeliveryRecords._borrowed(self.db).claude_pending_evidence(json.dumps(evidence, sort_keys=True), request_id)
 
     def released(self, entry):
         """Attempts released for this enrollment in the last day, so its plugin can reopen its own gate."""
@@ -1196,8 +1186,7 @@ class ClaudeMod:
                 or row['agent'] != entry['agent'] or not row.get('launched')):
             raise ReceiptError(409, 'Claude request does not match its original claim.')
         if self.peer_row(row):
-            launched = self.db.execute('SELECT launched FROM shared_bridge_requests WHERE transport_id=?',
-                                       (row['request_id'],)).fetchone()
+            launched = DeliveryRecords._borrowed(self.db).claude_launch_receipt(row['request_id']).fetchone()
             if not launched or launched[0] is None or not ident(row.get('mod_generation')):
                 raise ReceiptError(409, 'Claude peer claim has no original launch receipt.')
         if kind == 'completed':
@@ -1270,7 +1259,7 @@ class ClaudeMod:
             # Connection generation is not event identity: retained events replay
             # on the current authenticated connection without resubmitting input.
             fingerprint = digest(json.dumps({k:data[k] for k in ('request_id','attempt_id','turn_id','outcome','answer','event_id','occurred_at')}, sort_keys=True))
-            prior = self.db.execute('SELECT request_id,fingerprint FROM peer_execution_events WHERE event_id=?', (data['event_id'],)).fetchone()
+            prior = DeliveryRecords._borrowed(self.db).claude_completion_receipt(data['event_id']).fetchone()
             if prior and (prior[0] != row['request_id'] or prior[1] != fingerprint):
                 raise ReceiptError(409, 'Claude completion event conflicts with its original receipt.')
             evidence = lifecycle['evidence'] if lifecycle else row

@@ -29,30 +29,53 @@ READS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_agent_by_token'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_any_active_grant'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_command_reservation'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_completion_receipt'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_connected_derived_ids'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_counter_present'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_decision'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_decision_columns'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_derived_project'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_enrollment'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_enrollment_by_token'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_enrollment_columns'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_expired_connections'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_grant_active'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_grant_by_token'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_grant_peer_receive'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_issued'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_launch_receipt'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_main_enrollment_id'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_main_grant_active'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_max_decision_seq'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_max_pair_decision_seq'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_pair'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_pair_columns'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_pair_count'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_peer_target'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_recent_connected'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_registration_grant'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_setup_code'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_setup_code_count'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_setup_columns'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_setup_presence'),
 })
 
 WRITES = frozenset({
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_add_enrollment_column'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_add_issued_column'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_add_pair_decision_column'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_add_receive_column'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_clear_connection'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_active_agent_index'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_agent_index'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_counter'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_decisions'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_enrollments'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_grants'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_pairs'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_reservation_index'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_reservations'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_create_setup_codes'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_agent'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_enrollment'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_agent_pairs'),
@@ -62,13 +85,17 @@ WRITES = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_pair'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_setup_codes'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_expire_generation'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_heartbeat'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_counter'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_derived_enrollment'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_grant'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_manual_enrollment'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_pair'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_reservation'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_setup_code'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_pending_evidence'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_reconnect'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_reset_connections'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_revoke_derived_enrollments'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_revoke_grants'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_set_decision_seq'),
@@ -81,6 +108,7 @@ WRITES = frozenset({
 })
 
 CLOSED = frozenset({
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._decision'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._end_connections'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._issued'),
@@ -97,11 +125,14 @@ CLOSED = frozenset({
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.decision_access'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.decision_call'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.enroll'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.event'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.get'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.maintain'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.note_pending_receipts'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.pair'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.peer_capability'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.peer_row'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll_call'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.readiness_cause'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.register'),
@@ -119,19 +150,18 @@ class ControlStorageContractTests(unittest.TestCase):
     def test_control_family_leaves_only_startup_and_claim_receipt_owners(self):
         self.assertNotIn('claude_adapter', access.REMAINING_FAMILIES)
         path = 'duplum/src/duplum/claude_delivery.py'
-        self.assertEqual(access.REMAINING_FAMILIES['claude_startup'], ((path, 'ClaudeMod.__init__'),))
-        self.assertEqual(set(access.REMAINING_FAMILIES['claude_claims_and_receipts']),
-                         {(path, 'ClaudeMod.poll'), (path, 'ClaudeMod.note_pending_receipts'), (path, 'ClaudeMod.event')})
+        self.assertNotIn('claude_startup', access.REMAINING_FAMILIES)
+        self.assertNotIn('claude_claims_and_receipts', access.REMAINING_FAMILIES)
         remaining = {key for entries in access.REMAINING_FAMILIES.values() for key in entries}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (23, 201))
-        self.assertEqual(len(CLOSED), 31)
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (21, 197))
+        self.assertEqual(len(CLOSED), 35)
         self.assertFalse(CLOSED & remaining)
         self.assertEqual(CLOSED, {key for key in access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES if key[0] == path})
         self.assertTrue(CLOSED <= set(access.CLOSED_CALLS))
 
     def test_control_operations_keep_exact_privileged_write_and_context_roles(self):
-        self.assertEqual(len(READS), 27)
-        self.assertEqual(len(WRITES), 26)
+        self.assertEqual(len(READS), 36)
+        self.assertEqual(len(WRITES), 44)
         self.assertEqual({key for key in access.PRIVILEGED_IMPLEMENTATION_READERS if key[1].startswith('DeliveryRecords.claude_')}, READS)
         self.assertEqual({key for key in access.IMPLEMENTATION_WRITERS if key[1].startswith('DeliveryRecords.claude_')}, WRITES)
         self.assertEqual(access.CONNECTION_CONTEXT_IMPLEMENTATIONS, {CONTEXT})
