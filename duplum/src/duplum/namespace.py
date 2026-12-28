@@ -2,6 +2,7 @@
 import re
 
 from duplum.delivery_records import DeliveryRecords
+from duplum.joint_records import JointRecords
 
 
 FOREIGN_TABLE = 'foreign_ids'
@@ -113,20 +114,12 @@ class Namespace:
     def lookup(self, ids):
         """Read fixed memberships in bounded batches, preserving SQLite's left-column affinities."""
         with self.lock:
-            columns = _columns(self.db)
-            values, out = tuple(ids), {}
-            flags = ','.join(f'EXISTS (SELECT 1 FROM main.{table} AS found '
-                             f'WHERE found.{column}=wanted.key)' for table, column in columns)
-            for start in range(0, len(values), LOOKUP_BATCH):
-                batch = values[start:start + LOOKUP_BATCH]
-                parameters = tuple(value for number, ident in enumerate(batch) for value in (number, ident))
-                query = ('WITH wanted(position,key) AS (VALUES ' + ','.join('(?,?)' for _ in batch)
-                         + ') SELECT position,(SELECT class FROM main.foreign_ids WHERE id=wanted.key),'
-                         + flags + ' FROM wanted ORDER BY position')
-                for row in self.db.execute(query, parameters):
-                    out[batch[row[0]]] = {'class': row[1], 'tables': frozenset(
-                        table for (table, _), present in zip(columns, row[2:]) if present)}
-            return out
+            return JointRecords(self.db).namespace_membership(ids)
+
+    def delivery_membership(self, ids):
+        """Delivery facts only; host provenance is not a blanket refusal policy."""
+        with self.lock:
+            return DeliveryRecords(self.db, self.lock).delivery_membership(ids)
 
     def _reserve(self, ident, category, *, backfill=False):
         old = self.db.execute('SELECT class FROM main.foreign_ids WHERE id=?', (ident,)).fetchone()

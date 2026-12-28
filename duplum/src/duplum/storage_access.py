@@ -7,7 +7,7 @@ entry while a raw reference remains. Host entries include mixed and host-only SQ
 in the selected modules; they do not claim every host storage user is listed.
 """
 
-RAW_OPERATIONS = frozenset({'execute', 'executemany', 'executescript', 'cursor', 'commit', 'rollback'})
+RAW_OPERATIONS = frozenset({'execute', 'executemany', 'executescript', 'cursor', 'commit', 'rollback', 'blobopen', 'iterdump', 'backup'})
 HOST_MODULES = (
     'src/officer_messaging.py',
     'src/attachments_bridge_namespace.py',
@@ -97,7 +97,6 @@ REMAINING_FAMILIES = {
     ),
     'namespace_mutation_and_mixed_lookup': (
         ('duplum/src/duplum/namespace.py', 'Namespace._reserve'),
-        ('duplum/src/duplum/namespace.py', 'Namespace.lookup'),
         ('duplum/src/duplum/namespace.py', 'Namespace.reserve'),
         ('duplum/src/duplum/namespace.py', '_tables'),
         ('duplum/src/duplum/namespace.py', 'schema'),
@@ -224,7 +223,6 @@ REMAINING_FAMILIES = {
         ('src/officer_messaging.py', 'MessagingStore._existing_submission'),
         ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'),
         ('src/officer_messaging.py', 'MessagingStore._peer_capture_safe'),
-        ('src/officer_messaging.py', 'MessagingStore._peer_payload'),
         ('src/officer_messaging.py', 'MessagingStore._prune'),
         ('src/officer_messaging.py', 'MessagingStore._prune_rows'),
         ('src/officer_messaging.py', 'MessagingStore._public_request'),
@@ -326,16 +324,28 @@ REMAINING_FAMILIES = {
     ),
 }
 
-IMPLEMENTATION_READERS = frozenset({
+DELIVERY_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.admission_metadata'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.other_admission'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.transport_metadata'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.require_admission_reads'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.foreign_class'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.delivery_membership'),
 })
+
+# Joint reads deliberately combine host safeguards/body state and bridge facts.
+# They are not delivery-only readers and are outside that body's read firewall.
+JOINT_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/joint_records.py', 'JointRecords.protected_payload'),
+    ('duplum/src/duplum/joint_records.py', 'JointRecords.namespace_membership'),
+})
+IMPLEMENTATION_READERS = DELIVERY_IMPLEMENTATION_READERS | JOINT_IMPLEMENTATION_READERS
 
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
+    ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'),
+    ('src/officer_messaging.py', 'MessagingStore._peer_payload'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.lookup'),
     ('duplum/src/duplum/namespace.py', 'Namespace.foreign_class'),
     ('duplum/src/duplum/owner_api.py', '_require_admission_reads'),
     ('duplum/src/duplum/owner_api.py', 'launches'),
@@ -349,6 +359,12 @@ CLOSED_READERS = frozenset({
 # These compatibility wrappers may only compose the named reads and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership'): frozenset({
+        'DeliveryRecords', 'DeliveryRecords().delivery_membership'}),
+    ('src/officer_messaging.py', 'MessagingStore._peer_payload'): frozenset({
+        'self._attachment_reservation_sql', 'JointRecords', 'JointRecords().protected_payload'}),
+    ('duplum/src/duplum/namespace.py', 'Namespace.lookup'): frozenset({
+        'JointRecords', 'JointRecords().namespace_membership'}),
     ('duplum/src/duplum/peer_lifecycle.py', 'metadata'): frozenset({
         'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().admission_metadata'}),
     ('duplum/src/duplum/peer_lifecycle.py', 'has_admission'): frozenset({'metadata'}),

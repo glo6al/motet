@@ -81,3 +81,28 @@ class DeliveryRecords:
     def foreign_class(self, ident):
         row = self.db.execute('SELECT class FROM main.foreign_ids WHERE id=?', (ident,)).fetchone()
         return row[0] if row is not None else None
+
+    def delivery_membership(self, ids):
+        """Return delivery facts without deciding an ownership conflict.
+
+        Host bodies, safeguards and provenance are not queried. An unavailable
+        query propagates. A host ask may legitimately share a delivery ID;
+        each caller retains its ownership policy.
+        """
+        from duplum import namespace
+        tables = namespace._tables(self.db)
+        columns = namespace.BRIDGE_COLUMNS + tuple(pair for pair in namespace.FUTURE_COLUMNS
+                                                   if pair[0] in tables)
+        values, out = tuple(ids), {}
+        flags = ','.join(f'EXISTS (SELECT 1 FROM main.{table} AS found '
+                         f'WHERE found.{column}=wanted.key)' for table, column in columns)
+        for start in range(0, len(values), namespace.LOOKUP_BATCH):
+            batch = values[start:start + namespace.LOOKUP_BATCH]
+            parameters = tuple(value for number, ident in enumerate(batch) for value in (number, ident))
+            query = ('WITH wanted(position,key) AS (VALUES ' + ','.join('(?,?)' for _ in batch)
+                     + ') SELECT position,(SELECT class FROM main.foreign_ids WHERE id=wanted.key),'
+                     + flags + ' FROM wanted ORDER BY position')
+            for row in self.db.execute(query, parameters):
+                out[batch[row[0]]] = {'class': row[1], 'tables': frozenset(
+                    table for (table, _), present in zip(columns, row[2:]) if present)}
+        return out

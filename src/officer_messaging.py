@@ -9,6 +9,8 @@ from duplum import owner_admission, codex_delivery, storage as duplum_storage
 from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL, CODEX_REPLY_EXPIRED,
                                    CODEX_PREVIOUS_SOURCE_UNAVAILABLE, CODEX_NEEDS_MAC)
 
+from duplum.joint_records import JointRecords
+
 import copy
 import errno
 import hashlib
@@ -791,11 +793,7 @@ class MessagingStore:
         """Get classification and legacy body from one exact SQLite snapshot."""
         with self.lock:
             state = self._attachment_reservation_sql('candidate.id')
-            selection = self.db.execute(f'''WITH selected AS (
-                SELECT candidate.id,{state} AS reservation FROM (SELECT ? AS id) AS candidate
-            ) SELECT reservation, CASE WHEN reservation={CLEAR} THEN
-                (SELECT data FROM requests WHERE requests.id=selected.id) END FROM selected''', (transport_id,))
-            reservation, data = selection.fetchone()
+            reservation, data = JointRecords(self.db).protected_payload(transport_id, state, clear=CLEAR)
         if reservation == CLEAR:
             return 'clear', (data,) if data is not None else None
         return ('uncertain' if reservation == UNCERTAIN else 'conflict'), None

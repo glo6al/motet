@@ -35,7 +35,7 @@ class ReadCases(unittest.TestCase):
     def test_public_surface_is_named_reads_and_construction_has_no_io(self):
         kind = delivery_records.DeliveryRecords
         self.assertEqual({name for name in vars(kind) if not name.startswith('_') and callable(getattr(kind, name))},
-            {'admission_metadata', 'other_admission', 'transport_metadata', 'require_admission_reads', 'foreign_class'})
+            {'admission_metadata', 'other_admission', 'transport_metadata', 'require_admission_reads', 'foreign_class', 'delivery_membership'})
         marker = object()
         with patch.object(threading, 'RLock', side_effect=AssertionError('No replacement lock.')), \
                 patch.object(sqlite3, 'connect', side_effect=AssertionError('No database open.')), \

@@ -560,7 +560,9 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         shell: bash
-        run: python tests/test_delivery_records.py
+        run: |
+          python tests/test_delivery_records.py
+          python tests/test_joint_record_reads.py
       - name: Check dormant records move layout and quiet checks
         if: ${{ !cancelled() }}
         timeout-minutes: 5
