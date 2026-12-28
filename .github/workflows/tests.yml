@@ -556,6 +556,11 @@ jobs:
           python tests/test_owner_mirror.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
+      - name: Check delivery storage read boundary
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: python tests/test_delivery_records.py
       - name: Check dormant records move layout and quiet checks
         if: ${{ !cancelled() }}
         timeout-minutes: 5

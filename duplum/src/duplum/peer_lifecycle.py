@@ -10,6 +10,8 @@ import math
 import uuid
 import time
 
+from duplum.delivery_records import DeliveryRecords
+
 TERMINAL = ('completed', 'dropped', 'retired')
 OPEN = ('submitted', 'running', 'uncertain')
 RETIRE_REASON = 'owner_requested_clear_unresolved_attempt'
@@ -55,14 +57,7 @@ def schema(db):
 
 
 def metadata(db, request_id=None):
-    result = {}
-    suffix, params = (' WHERE transport_id=?', (request_id,)) if request_id is not None else ('', ())
-    for tid, target, created, launched in db.execute('SELECT transport_id,target,created,launched FROM shared_bridge_requests' + suffix, params):
-        result[tid] = (target, created, launched, 2)
-    for tid, runtime, native, created, launched in db.execute('''SELECT r.transport_id,p.runtime,p.session,r.created,r.launched
-            FROM peer_requests r LEFT JOIN peer_principals p ON p.id=r.target''' + (' WHERE r.transport_id=?' if request_id is not None else ''), params):
-        result.setdefault(tid, ((('c:' if runtime == 'claude' else 'x:') + native) if native else '', created, launched, 1))
-    return result
+    return DeliveryRecords._borrowed(db).admission_metadata(request_id)
 
 
 def has_admission(db, ident):
@@ -74,8 +69,7 @@ def exact_admission(db, request_id):
     admission = metadata(db, request_id).get(request_id)
     if admission is None:
         return None
-    other = 'peer_requests' if admission[3] == 2 else 'shared_bridge_requests'
-    if db.execute(f'SELECT 1 FROM {other} WHERE transport_id=?', (request_id,)).fetchone():
+    if DeliveryRecords._borrowed(db).other_admission(request_id, admission[3]):
         return None
     return admission
 

@@ -3,6 +3,8 @@
 The symmetric HMAC key in this database is a same-user capability, not a
 verifier or native-chat attestation. Read access permits endpoint impersonation.
 """
+
+from duplum.delivery_records import DeliveryRecords
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -652,46 +654,9 @@ def shared_enabled(db):
 
 
 def transport_metadata(db, *, transport_ids=None, since=None, agent_id=None, launched_since=None):
-    """Union metadata without decoding payloads or scanning old tombstones.
-
-    Callers use retained transport IDs, a recency cutoff or one native target.
-    Malformed transport JSON cannot erase origin. Store callers hold its lock.
-    """
-    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if transport_ids is not None:
-        transport_ids = tuple(transport_ids)
-        if not transport_ids:
-            return {}
-    result = {}
-    for table, version in (('peer_requests', 1), ('shared_bridge_requests', 2)):
-        if table not in tables:
-            continue
-        clauses, params = [], []
-        if transport_ids is not None:
-            clauses.append('r.transport_id IN (' + ','.join('?' for _ in transport_ids) + ')')
-            params.extend(transport_ids)
-        if since is not None:
-            clauses.append('r.created > ?'); params.append(since)
-        if launched_since is not None:
-            clauses.append("(r.launched >= ? OR typeof(r.launched) NOT IN ('real','integer','null'))")
-            params.append(launched_since)
-        target_expr = "(CASE WHEN p.runtime='claude' THEN 'c:' ELSE 'x:' END)||p.session" if version == 1 else 'r.target'
-        if agent_id is not None:
-            if version == 1:
-                clauses.extend(('p.session=?', 'p.runtime=?'))
-                params.extend((agent_id[2:], 'claude' if agent_id.startswith('c:') else 'codex'))
-            else:
-                clauses.append('r.target=?'); params.append(agent_id)
-        query = 'SELECT r.transport_id,' + target_expr + ',r.created,r.launched FROM ' + table + ' r'
-        if version == 1:
-            query += ' LEFT JOIN peer_principals p ON p.id=r.target'
-        if clauses:
-            query += ' WHERE ' + ' AND '.join(clauses)
-        for tid, target, created, launched in db.execute(query, params):
-            result[tid] = dict(version=version, agent_id=target,
-                               native_id=target[2:] if isinstance(target, str) else None,
-                               created=created, launched_at=launched)
-    return result
+    """Preserve the public patch route and the caller's existing snapshot."""
+    return DeliveryRecords._borrowed(db).transport_metadata(transport_ids=transport_ids,
+        since=since, agent_id=agent_id, launched_since=launched_since)
 
 
 def valid_request_id(value):

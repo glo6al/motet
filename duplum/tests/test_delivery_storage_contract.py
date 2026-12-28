@@ -1,0 +1,235 @@
+"""Bounded storage regression fence, not runtime isolation or Python flow analysis."""
+import ast
+from collections import Counter
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import unittest
+
+from duplum import storage_access as access
+
+PACKAGE = Path(__file__).resolve().parents[1]
+ROOT = PACKAGE.parent
+
+
+def _call_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _call_name(node.value)
+        return prefix + '.' + node.attr if prefix else None
+    if isinstance(node, ast.Call):
+        prefix = _call_name(node.func)
+        return prefix + '()' if prefix else None
+    return None
+
+
+def source_facts(source):
+    """A captured execute/cursor attribute is raw even when not immediately called."""
+    tree = ast.parse(source)
+    scopes, raw, calls = {}, {}, {}
+
+    def walk(node, prefix=(), owner='<module>'):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix += (node.name,)
+            owner = '.'.join(prefix)
+            scopes[owner] = node
+        if isinstance(node, ast.Attribute) and node.attr in access.RAW_OPERATIONS:
+            raw.setdefault(owner, []).append(node.lineno)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in access.RAW_OPERATIONS):
+            raw.setdefault(owner, []).append(node.lineno)
+        if isinstance(node, ast.Call):
+            calls.setdefault(owner, []).append((node.lineno, _call_name(node.func)))
+        for child in ast.iter_child_nodes(node):
+            walk(child, prefix, owner)
+    walk(tree)
+    return scopes, raw, calls
+
+
+def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
+                         allowed_calls=None, include_host=True):
+    remaining = access.REMAINING_FAMILIES if remaining is None else remaining
+    implementation = access.IMPLEMENTATION_READERS if implementation is None else implementation
+    closed = access.CLOSED_READERS if closed is None else closed
+    allowed_calls = access.CLOSED_CALLS if allowed_calls is None else allowed_calls
+    facts = {path: source_facts(source) for path, source in sources.items()}
+    failures, owners = [], Counter()
+
+    def in_scope(key):
+        return include_host or key[0] not in access.HOST_MODULES
+
+    for family, members in remaining.items():
+        if not members:
+            failures.append(('empty_family', family))
+        for key in members:
+            if in_scope(key):
+                owners[key] += 1
+    for key in implementation:
+        if in_scope(key):
+            owners[key] += 1
+    for key, count in owners.items():
+        path, name = key
+        if count != 1 or key in closed:
+            failures.append(('duplicate_owner', key))
+        if path not in facts or name not in facts[path][0]:
+            failures.append(('missing_member', key))
+        elif name not in facts[path][1]:
+            failures.append(('stale_member', key))
+    for path, (scopes, raw, calls) in facts.items():
+        for name in raw:
+            key = (path, name)
+            if key not in owners:
+                failures.append(('unclassified_raw_access', key))
+        for key in closed:
+            if key[0] != path:
+                continue
+            name = key[1]
+            if name not in scopes:
+                failures.append(('missing_closed_reader', key))
+                continue
+            if name in raw:
+                failures.append(('closed_reader_raw_access', key))
+            if key not in allowed_calls:
+                failures.append(('missing_call_contract', key))
+            for line, call in calls.get(name, ()):
+                if call not in allowed_calls.get(key, ()):
+                    failures.append(('unlisted_closed_call', (path, name, line, call)))
+    for key in closed:
+        if in_scope(key) and key[0] not in facts:
+            failures.append(('missing_closed_reader', key))
+    if set(allowed_calls) != set(closed):
+        failures.append(('call_contract_membership', None))
+    return failures
+
+
+def _relative_name(path, root):
+    return path.relative_to(root).as_posix()
+
+
+def current_sources():
+    sources = {_relative_name(path, ROOT): path.read_text(encoding='utf-8')
+               for path in (PACKAGE / 'src' / 'duplum').rglob('*.py')}
+    include_host = (ROOT / 'src').is_dir()
+    if include_host:
+        for name in access.HOST_MODULES:
+            path = ROOT / name
+            if path.is_file():
+                sources[name] = path.read_text(encoding='utf-8')
+    return sources, include_host
+
+
+class StorageAccessContractTests(unittest.TestCase):
+    PATH = 'duplum/src/duplum/fictional.py'
+    RAW = 'def old(db):\n    return db.execute("SELECT 1")\n'
+    CLOSED = 'def routed(db):\n    return records.read(db)\n'
+
+    def check(self, source=None, remaining=None, **options):
+        options.setdefault('implementation', frozenset())
+        options.setdefault('closed', frozenset())
+        options.setdefault('allowed_calls', {})
+        return check_storage_access({self.PATH: self.RAW if source is None else source},
+            remaining={'unfinished': ((self.PATH, 'old'),)} if remaining is None else remaining,
+            **options)
+
+    def kinds(self, *args, **kwargs):
+        return {item[0] for item in self.check(*args, **kwargs)}
+
+    def closed_options(self):
+        key = (self.PATH, 'routed')
+        return dict(remaining={}, closed={key}, allowed_calls={key: {'records.read'}})
+
+    def test_current_source_has_only_the_explicit_remaining_families_and_named_read_object(self):
+        sources, host = current_sources()
+        self.assertEqual(check_storage_access(sources, include_host=host), [])
+
+    def test_registry_names_use_the_same_separator_on_both_path_platforms(self):
+        for kind in (PurePosixPath, PureWindowsPath):
+            root = kind('fictional')
+            path = root / 'duplum' / 'src' / 'duplum' / 'peer_bridge.py'
+            self.assertEqual(_relative_name(path, root), 'duplum/src/duplum/peer_bridge.py')
+
+    def test_removing_a_family_before_routing_its_reads_is_refused(self):
+        self.assertEqual(self.check(), [])
+        self.assertIn('unclassified_raw_access', self.kinds(remaining={}))
+
+    def test_new_direct_access_in_a_closed_reader_is_refused(self):
+        for expression in ('db.execute("SELECT 1")', 'db.executemany("SELECT 1", [])',
+                           'db.executescript("SELECT 1")', 'db.cursor()',
+                           'db.commit()', 'db.rollback()'):
+            with self.subTest(expression=expression):
+                self.assertIn('closed_reader_raw_access',
+                              self.kinds(self.CLOSED + '    ' + expression + '\n', **self.closed_options()))
+
+    def test_ordinary_method_and_cursor_aliases_do_not_hide_raw_access(self):
+        for extra in ('    run = db.execute\n    run("SELECT 1")\n',
+                      '    cursor = db.cursor()\n    cursor.execute("SELECT 1")\n',
+                      '    run = getattr(db, "execute")\n    run("SELECT 1")\n',
+                      '    hasattr(db, "execute")\n'):
+            with self.subTest(extra=extra):
+                self.assertIn('closed_reader_raw_access',
+                              self.kinds(self.CLOSED + extra, **self.closed_options()))
+
+    def test_new_raw_helper_is_unclassified_even_beside_a_remaining_family(self):
+        source = self.RAW + '\ndef hidden(alias):\n    return alias.execute("SELECT 1")\n'
+        self.assertIn('unclassified_raw_access', self.kinds(source))
+
+    def test_closed_reader_cannot_forward_to_a_remaining_raw_helper(self):
+        source = self.RAW + '\ndef routed(db):\n    return old(db)\n'
+        options = self.closed_options()
+        options['remaining'] = {'unfinished': ((self.PATH, 'old'),)}
+        self.assertIn('unlisted_closed_call', self.kinds(source, **options))
+
+    def test_implementation_permission_is_per_named_method_not_module_wide(self):
+        key = (self.PATH, 'old')
+        self.assertEqual(self.check(remaining={}, implementation={key}), [])
+        source = self.RAW + '\ndef another(db):\n    return db.execute("SELECT 2")\n'
+        self.assertIn('unclassified_raw_access',
+                      self.kinds(source, remaining={}, implementation={key}))
+
+    def test_a_remaining_member_must_exist(self):
+        self.assertIn('missing_member', self.kinds('def other():\n    pass\n'))
+
+    def test_a_remaining_member_cannot_keep_a_stale_raw_permission(self):
+        self.assertIn('stale_member', self.kinds('def old(db):\n    return 1\n'))
+
+    def test_each_raw_member_has_exactly_one_family(self):
+        key = (self.PATH, 'old')
+        self.assertIn('duplicate_owner', self.kinds(remaining={'one': (key,), 'two': (key,)}))
+
+    def test_a_closed_reader_cannot_also_be_a_remaining_member(self):
+        key = (self.PATH, 'old')
+        self.assertIn('duplicate_owner', self.kinds(closed={key}, allowed_calls={key: set()}))
+
+    def test_a_closed_reader_must_exist(self):
+        options = self.closed_options()
+        self.assertIn('missing_closed_reader', self.kinds('def other():\n    pass\n', **options))
+        self.assertIn('missing_closed_reader', {item[0] for item in check_storage_access(
+            {}, implementation=set(), **options)})
+
+    def test_every_closed_reader_has_a_call_contract(self):
+        options = self.closed_options()
+        options['allowed_calls'] = {}
+        self.assertIn('missing_call_contract', self.kinds(self.CLOSED, **options))
+        self.assertIn('call_contract_membership', self.kinds(self.CLOSED, **options))
+
+    def test_call_contract_has_no_unclaimed_reader(self):
+        self.assertIn('call_contract_membership',
+                      self.kinds(allowed_calls={(self.PATH, 'nonexistent'): set()}))
+
+    def test_remaining_families_are_not_empty_labels(self):
+        self.assertIn('empty_family', self.kinds(remaining={'unfinished': ()}))
+
+    def test_nested_helpers_are_not_covered_by_the_outer_functions_permission(self):
+        source = self.RAW + '    def nested():\n        return db.execute("SELECT 2")\n'
+        self.assertIn('unclassified_raw_access', self.kinds(source))
+
+    def test_host_permissions_are_optional_only_for_an_isolated_package_tree(self):
+        key = (access.HOST_MODULES[0], 'fictional')
+        options = dict(remaining={'host': (key,)}, implementation=set(), closed=set(), allowed_calls={})
+        self.assertEqual(check_storage_access({}, include_host=False, **options), [])
+        self.assertIn('missing_member', {item[0] for item in check_storage_access({}, **options)})
+
+
+if __name__ == '__main__':
+    unittest.main()

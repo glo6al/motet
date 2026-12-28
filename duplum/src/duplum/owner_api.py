@@ -1,4 +1,6 @@
 """Owner metadata and exact retirement for native peer requests."""
+
+from duplum.delivery_records import DeliveryRecords
 from copy import deepcopy
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -732,8 +734,7 @@ class ReadUnavailable(ValueError):
 
 def _require_admission_reads(store):
     # A missing ledger is unavailable, not proof that no peer delivery exists.
-    for table in ('peer_requests', 'shared_bridge_requests'):
-        store.db.execute('SELECT transport_id FROM ' + table + ' LIMIT 0')
+    DeliveryRecords._borrowed(store.db).require_admission_reads()
 
 
 def record(store, transport_id):

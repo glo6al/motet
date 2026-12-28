@@ -1,6 +1,8 @@
 """Permanent attachment IDs beside bridge records, before storage is split."""
 import re
 
+from duplum.delivery_records import DeliveryRecords
+
 
 FOREIGN_TABLE = 'foreign_ids'
 FOREIGN_SQL = 'CREATE TABLE foreign_ids (id TEXT PRIMARY KEY NOT NULL, class TEXT NOT NULL)'
@@ -104,9 +106,9 @@ class Namespace:
 
     def foreign_class(self, ident):
         """One indexed ownership read; absence is distinct from a failed query."""
-        with self.lock:
-            row = self.db.execute('SELECT class FROM main.foreign_ids WHERE id=?', (ident,)).fetchone()
-            return row[0] if row is not None else None
+        lock = self.lock
+        with lock:
+            return DeliveryRecords(self.db, lock).foreign_class(ident)
 
     def lookup(self, ids):
         """Read fixed memberships in bounded batches, preserving SQLite's left-column affinities."""
