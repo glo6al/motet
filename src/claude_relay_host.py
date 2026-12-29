@@ -87,15 +87,15 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             kept = self._offers.get(agent)
         if type(kept) is not _Offer or kept.expected.admission.owner_request_id != owner_id:
             return False
-        created_at = int(created * 1000) / 1000
-        expires_at = int((created_at + 900) * 1000) / 1000   # the contract's put formula, as 0.6.8's
+        created_ms = int(created * 1000)                      # v1.1: integer milliseconds, truncated, from the
+        expires_ms = created_ms + 900000                      # request's own creation, as 0.6.8's expiry
         try:
-            state, detail = self._put(kept, created_at, expires_at)
+            state, detail = self._put(kept, created_ms, expires_ms)
         except BridgeFailure:
             state, detail = 'refused', None
         if state in ('accepted', 'replayed'):
             with self._lock:
-                self._expires[owner_id] = expires_at
+                self._expires[owner_id] = expires_ms
             return True
         if state == 'handed_out':                             # already handed out under an earlier put
             self._recording(owner_id)
@@ -105,11 +105,11 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
                 del self._offers[agent]                       # admitted and unclaimed: "unknown", as 0.6.8
         return False
 
-    def _put(self, kept, created_at, expires_at):
+    def _put(self, kept, created_ms, expires_ms):
         a, entry = kept.expected.admission, kept.enrollment
         facts = dict(request_id=a.owner_request_id, chat=entry.agent, enrollment=entry.id, grant=entry.grant,
                      project=entry.project, admission_digest=kept.expected.digest, envelope_digest=a.envelope_sha256,
-                     created_at=created_at, expires_at=expires_at)
+                     created_ms=created_ms, expires_ms=expires_ms)
         try:
             return self._bridge.offers_put(**facts)
         except BridgeUnavailable:
@@ -144,9 +144,9 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         with self._lock:
             offer = self._offers.get(observed.agent)
             earlier = self._asks.get(owner_id)
-            expires_at = self._expires.get(owner_id)
+            expires_ms = self._expires.get(owner_id)
         if (type(offer) is not _Offer or not offer.matches(observed) or offer.expires_ms <= int(self._now() * 1000)
-                or offer.expected.admission.owner_request_id != owner_id or expires_at is None):
+                or offer.expected.admission.owner_request_id != owner_id or expires_ms is None):
             return None
         if earlier is not None and not self._settle_earlier(earlier, call):
             return None
@@ -178,7 +178,7 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             raise
         self._recording(owner_id, ask)
         return dict(request_id=owner_id, attempt_id=ask.attempt, native_id=observed.agent[2:],
-                    generation=observed.generation, envelope=a.envelope, expires_at=expires_at,
+                    generation=observed.generation, envelope=a.envelope, expires_at=expires_ms / 1000,
                     lifecycle_protocol=2, proof_expires_at=proof.expires_at)
 
     def _settle_earlier(self, earlier, call):
@@ -291,7 +291,7 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             attempt_id=facts['attempt_id'], agent_id=entry.agent, native_id=entry.agent[2:], enrollment_id=entry.id,
             grant_id=entry.grant, project_digest=entry.project_digest, workspace_digest=context[0],
             context_digest=context[1], generation=entry.generation, client_id=entry.client, lifecycle_protocol=2,
-            expires_ms=round(facts['offer']['expires_at'] * 1000), busy=True, first=None, collision=None, terminal_digest='',
+            expires_ms=facts['offer']['expires_ms'], busy=True, first=None, collision=None, terminal_digest='',
             conflict_digest='')
         if existing is not None and {k: v for k, v in existing.items() if k != 'checksum'} != receipt:
             raise LedgerError('protected_claude_conflict')
@@ -372,7 +372,7 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
                 fence.add(None)                               # the list itself is not known: retry it
                 break
             for facts in holds:
-                owner_id = facts['offer']['request_id']
+                owner_id = facts['request_id']
                 if self._commit(owner_id, facts) is None:
                     fence.add(owner_id)
                 else:
@@ -412,9 +412,9 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             except BridgeFailure:
                 return False
             for facts in holds:
-                if self._commit(facts['offer']['request_id'], facts) is None:
+                if self._commit(facts['request_id'], facts) is None:
                     with self._lock:
-                        self._fence.add(facts['offer']['request_id'])
+                        self._fence.add(facts['request_id'])
         return True
 
     def _recover_one(self, owner_id):

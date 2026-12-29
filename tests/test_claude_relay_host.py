@@ -34,6 +34,7 @@ import attachments_bridge_namespace
 from attachments_claude_service import EARLIER_DELIVERY_UNRESOLVED
 from attachments_types import AttachmentError
 import claude_relay_bridge_standin as standin
+import claude_relay_bridge_client as relay_client
 from claude_relay_bridge_client import BridgeClient, BridgeConflict, BridgeFailure
 from claude_relay_callback import REFUSED, handle_claim, parse_claim
 import claude_relay_host as relay
@@ -77,30 +78,43 @@ class DormancyTests(unittest.TestCase):
         self.assertNotIn('Relay', composition)
 
 
-def _uuid():
-    return str(uuid.uuid4())
+FIXTURE = ROOT / 'duplum' / 'tests' / 'fixtures' / 'relay_contract_v1.json'
+CONTRACT = json.loads(FIXTURE.read_text(encoding='utf-8'))
+VALUES, SHARED = CONTRACT['values'], CONTRACT['cases']
+START = VALUES['start']
 
 
-def contract_hold(state='handed_out', recording='awaiting', code=None):
-    """A hold in the shape of contract v1, section 1 (a compact hold omits offer and entry)."""
-    chat, enrollment, digest = 'c:' + _uuid(), _uuid(), 'a' * 64
-    value = dict(state=state, call_id=_uuid(), attempt_id=_uuid(), admission_digest=digest, chat=chat,
-                 enrollment=enrollment, handed_out_at=1000.5, released_at=None, recorded_at=None,
-                 host_recording=recording, recording_code=code,
-                 offer=dict(request_id=_uuid(), start=_uuid(), chat=chat, enrollment=enrollment, grant=_uuid(),
-                            project='/work/orchard', admission_digest=digest, envelope_digest='b' * 64,
-                            created_at=1000.0, expires_at=1900.0),
-                 entry=dict(id=enrollment, agent=chat, project='/work/orchard', grant_id=_uuid(), generation=_uuid(),
-                            client_id=_uuid(), last_seen=1000.25, active=1, lifecycle_protocol=2, receipt_only=False))
-    if state == 'compact':
-        del value['offer'], value['entry']
+def concrete(value):
+    """A fixture value made concrete for replay: '$NAME' from 'values', each '<any:...>' one valid instance, each
+    '<...-of:NAME>' computed as the fixture's rules say."""
+    if isinstance(value, dict):
+        return {k: concrete(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [concrete(v) for v in value]
+    if not isinstance(value, str):
+        return value
+    if value.startswith('$'):
+        return VALUES[value[1:]]
+    if value.startswith('<') and value.endswith('>'):
+        kind, _, name = value[1:-1].partition(':')
+        if kind == 'any':
+            return {'time': 1767225600.5, 'int': 1, 'digest': 'd' * 64, 'object': {}}.get(name, [])
+        if kind == 'digest-of':
+            return hashlib.sha256(VALUES[name].encode('utf-8')).hexdigest()
+        if kind == 'ms-as-seconds':
+            return VALUES[name] / 1000
+        if kind == 'bytes-longer-than':
+            return 'x' * (int(name) + 1)
     return value
 
 
-class ContractCaseTests(unittest.TestCase):
-    """The client against contract v1's cases: the exact arguments it builds, every valid answer accepted, malformed
-    ones refused. A stand-in for the shared fixture relay_contract_v1.json until its bytes exist (contract
-    questions, in the answer)."""
+def case(name):
+    return next(c for c in SHARED if c['name'] == name)
+
+
+class MalformedAnswerTests(unittest.TestCase):
+    """Answers outside the contract's shapes are 'unavailable', never taken as results (the fixture's valid answers
+    and errors are replayed in SharedFixtureTests)."""
 
     def client(self, answer, seen=None):
         def transport(operation, arguments, timeout):
@@ -111,99 +125,32 @@ class ContractCaseTests(unittest.TestCase):
             return answer
         return BridgeClient(transport, START)
 
-    def test_offers_check_every_answer_of_the_table(self):
-        seen = []
-        for state, reason in (('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'unchecked'),
-                              ('uncertain', None), ('blocked', None), ('refused', 'scope_changed')):
-            self.assertEqual(self.client(dict(state=state, reason=reason), seen).offers_check('c:x', 'e', 'g', '/p'),
-                             (state, reason))
-        self.assertEqual(seen[0][:2], ('offers.check', dict(chat='c:x', enrollment='e', grant='g', project='/p')))
-        for answer in ({'state': 'busy', 'reason': None}, {'state': 'ready'}, {'state': 'later', 'reason': None},
-                       {'state': 'refused', 'reason': 'expired'}, [], None, {'state': 'ready', 'reason': None, 'x': 1}):
-            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
-                self.client(answer).offers_check('c:x', 'e', 'g', '/p')
-
-    def test_offers_put_arguments_results_and_refusals(self):
-        seen, args = [], dict(request_id=_uuid(), chat='c:' + _uuid(), enrollment=_uuid(), grant=_uuid(),
-                              project='/p', admission_digest='a' * 64, envelope_digest='b' * 64,
-                              created_at=1000.0, expires_at=1900.0)
-        self.assertEqual(self.client({'state': 'accepted'}, seen).offers_put(**args), ('accepted', None))
-        self.assertEqual(seen[0][:2], ('offers.put', dict(args, start=START)))
-        self.assertEqual(self.client({'state': 'replayed'}).offers_put(**args), ('replayed', None))
-        hold = contract_hold()
-        hold['offer']['request_id'] = args['request_id']
-        self.assertEqual(self.client({'state': 'handed_out', 'hold': hold}).offers_put(**args)[0], 'handed_out')
-        for reason in ('retired_start', 'expired', 'changed', 'not_protected'):
-            self.assertEqual(self.client({'state': 'refused', 'reason': reason}).offers_put(**args), ('refused', reason))
-        self.assertEqual(self.client({'state': 'refused', 'reason': 'not_ready',
-                                      'check': {'state': 'busy', 'reason': 'offer'}}).offers_put(**args),
-                         ('refused', 'not_ready'))
-        for answer in ('accepted', {'state': 'refused', 'reason': 'other'}, {'state': 'refused', 'reason': 'not_ready'},
-                       {'state': 'handed_out'}, {'state': 'accepted', 'x': 1}):
-            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
-                self.client(answer).offers_put(**args)
-
-    def test_clear_register_and_recorded(self):
-        seen = []
-        counts = dict(state='cleared', offers=1, asks=0, retired=1)
-        self.assertEqual(self.client(counts, seen).offers_clear([START]), counts)
-        self.assertEqual(seen[0][:2], ('offers.clear', dict(starts=[START])))
-        self.assertEqual(self.client({'state': 'registered'}, seen).starts_register(4242, 'f' * 64), 'registered')
-        self.assertEqual(seen[1][:2], ('starts.register', dict(start=START, port=4242, key='f' * 64)))
-        self.assertEqual(self.client({'state': 'refused', 'reason': 'retired_start'}).starts_register(1, 'f' * 64),
-                         'refused')
-        ids = dict(request_id=_uuid(), call_id=_uuid(), attempt_id=_uuid(), admission_digest='a' * 64)
-        self.assertEqual(self.client({'state': 'recorded'}, seen).holds_recorded(**ids), 'recorded')
-        self.assertEqual(seen[2][:2], ('holds.recorded', dict(ids, outcome='recorded', code=None)))
-        self.assertEqual(self.client({'state': 'refused', 'code': 'protected_claude_conflict'}).holds_recorded(
-            **ids, outcome='refused', code='protected_claude_conflict'), 'refused')
-        for answer in ({'state': 'cleared'}, {'state': 'cleared', 'offers': -1, 'asks': 0, 'retired': 0}):
-            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
-                self.client(answer).offers_clear([START])
-        with self.assertRaises(BridgeFailure):
-            self.client({'state': 'refused', 'code': 'mirror_conflict'}).holds_recorded(
-                **ids, outcome='refused', code='protected_claude_conflict')
-
-    def test_lookup_and_unrecorded_every_state(self):
-        seen = []
-        rid = _uuid()
-        self.assertEqual(self.client({'state': 'pending'}, seen).holds_lookup(rid), ('pending', None))
-        call = _uuid()
-        self.assertEqual(self.client({'state': 'none'}, seen).holds_lookup(rid, call), ('none', None))
-        self.assertEqual([c[1] for c in seen], [dict(request_id=rid), dict(request_id=rid, call_id=call)])
-        for state in ('handed_out', 'released', 'compact'):
-            hold = contract_hold(state)
-            if state != 'compact':
-                hold['offer']['request_id'] = rid
-            self.assertEqual(self.client(hold).holds_lookup(rid)[0], state)
-        refused = contract_hold(recording='refused', code='mirror_conflict')
-        refused['offer']['request_id'] = rid
-        self.assertEqual(self.client(refused).holds_lookup(rid)[0], 'handed_out')
-        bad = contract_hold()
-        for broken in (dict(bad, state='later'), dict(bad, host_recording='refused'), dict(bad, extra=1),
-                       {k: v for k, v in bad.items() if k != 'entry'},
-                       dict(bad, entry=dict(bad['entry'], receipt_only=True)),
-                       dict(bad, offer=dict(bad['offer'], admission_digest='c' * 64))):
-            with self.subTest(broken=sorted(broken)), self.assertRaises(BridgeFailure):
-                self.client(broken).holds_lookup(bad['offer']['request_id'])
-        page = dict(holds=[contract_hold(recording='awaiting')], next=7)
-        holds, after = self.client(page, seen).holds_unrecorded(0)
-        self.assertEqual((len(holds), after, seen[-1][1]), (1, 7, dict(after=0, limit=50)))
-        for answer in (dict(holds=[], next=0), dict(holds=[contract_hold()] * 51, next=None), dict(holds=[])):
-            with self.subTest(answer=str(answer)[:40]), self.assertRaises(BridgeFailure):
+    def test_malformed_answers_are_unavailable(self):
+        rid, hold = VALUES['request'], concrete(case('lookup_handed_out')['expect'])
+        self.assertEqual(self.client(hold).holds_lookup(rid)[0], 'handed_out')
+        for broken in (dict(hold, state='later'), dict(hold, host_recording='refused'), dict(hold, extra=1),
+                       {k: v for k, v in hold.items() if k != 'entry'}, {k: v for k, v in hold.items() if k != 'request_id'},
+                       dict(hold, entry=dict(hold['entry'], receipt_only=True)),
+                       dict(hold, offer=dict(hold['offer'], admission_digest='c' * 64)),
+                       dict(hold, offer=dict(hold['offer'], expires_ms=hold['offer']['expires_ms'] + 1)),
+                       dict(hold, request_id=VALUES['request_other'])):
+            with self.subTest(broken=sorted(broken)), self.assertRaises(relay.BridgeUnavailable):
+                self.client(broken).holds_lookup(rid)
+        for answer in ({'state': 'busy', 'reason': None}, {'state': 'ready'}, {'state': 'refused', 'reason': 'expired'}):
+            with self.subTest(answer=answer), self.assertRaises(relay.BridgeUnavailable):
+                self.client(answer).offers_check(VALUES['chat'], VALUES['enrollment'], VALUES['grant'], VALUES['project'])
+        for answer in (dict(holds=[], next=0), dict(holds=[hold] * 51, next=None), dict(holds=[])):
+            with self.subTest(answer=str(answer)[:40]), self.assertRaises(relay.BridgeUnavailable):
                 self.client(answer).holds_unrecorded(0)
 
     def test_errors_timeouts_and_deadlines(self):
         seen = []
-        for error in (TimeoutError('fictional'), ConnectionError('fictional'), ValueError('conflict')):
-            with self.assertRaises(BridgeFailure):
-                self.client(error, seen).holds_lookup(_uuid(), timeout=60)
-        with self.assertRaises(BridgeFailure):
+        for error in (TimeoutError('fictional'), ConnectionError('fictional'), ValueError('fictional')):
+            with self.assertRaises(relay.BridgeUnavailable):
+                self.client(error, seen).holds_lookup(VALUES['request'], timeout=60)
+        with self.assertRaises(relay.BridgeUnavailable):
             self.client(TimeoutError('fictional'), seen).offers_clear([START])
         self.assertEqual([call[2] for call in seen], [5.0, 5.0, 5.0, 5.0], 'every call has a deadline of at most 5 s')
-
-
-START = str(uuid.uuid4())
 
 
 @unittest.skipUnless(os.name == 'posix' and base.GIT, 'Requires private POSIX SQLite fixtures and Git.')
@@ -769,12 +716,11 @@ class RelayHostTests(unittest.TestCase):
         owner_id, request = self.offered()
         with self.f.store._gate():
             created = self.f.requests._request(request['id'])['created']
-        created_at = int(created * 1000) / 1000
-        self.assertEqual((seen[0]['created_at'], seen[0]['expires_at']),
-                         (created_at, int((created_at + 900) * 1000) / 1000))
+        self.assertEqual((seen[0]['created_ms'], seen[0]['expires_ms']),
+                         (int(created * 1000), int(created * 1000) + 900000))
         self.assertIsNotNone(self.poll())
         self.recorded(owner_id)
-        self.assertEqual(self.bridge.holds[owner_id]['hold']['offer']['expires_at'], seen[0]['expires_at'])
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['offer']['expires_ms'], seen[0]['expires_ms'])
 
     def test_the_real_clean_up_and_prune_entry_points_refuse_a_relay_request_in_every_fenced_state(self):
         gate = self.block('holds.lookup')
@@ -825,8 +771,7 @@ class CallbackAuthenticationTests(unittest.TestCase):
     def test_a_call_without_the_start_key_never_reaches_the_host(self):
         host = mock.Mock()
         host.claim.return_value = None
-        fixture = next(c for c in SHARED if c['name'] == 'callback-wire-pair')
-        raw = json.dumps(fixture['args']).encode()
+        raw = json.dumps(concrete(case('callback_valid')['args'])).encode()
         for key in ('', 'wrong', 'f' * 63):
             self.assertEqual(handle_claim(host, 'f' * 64, key, raw), REFUSED)
         host.claim.assert_not_called()
@@ -834,31 +779,40 @@ class CallbackAuthenticationTests(unittest.TestCase):
         host.claim.assert_called_once()
 
 
-FIXTURE = ROOT / 'duplum' / 'tests' / 'fixtures' / 'relay_contract_v1.json'
-SHARED = json.loads(FIXTURE.read_text(encoding='utf-8'))
 CLIENT_OPS = {'starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
               'holds.recorded'}
-CALLBACK = 'POST /attachment-relay/v1/claim'
-CONTRACT_OPS = CLIENT_OPS | {'receipts.pending', 'receipts.refused', 'receipts.verdict', CALLBACK}
-NEVER_SENT = {'clear-malformed', 'recorded-timeout-not-permanent'}   # calls the host never makes
-DEFAULTS = {'holds.unrecorded': dict(after=0, limit=50), 'holds.recorded': dict(code=None)}
+CONTRACT_OPS = ['starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
+                'holds.recorded', 'receipts.pending', 'receipts.refused', 'receipts.verdict', 'callback.claim']
+NEVER_SENT = {'clear_empty_conflict', 'recorded_bad_code_conflict'}   # calls the host's client refuses to make
 
 
 class SharedFixtureTests(unittest.TestCase):
-    """Contract v1's shared fixture, replayed through the host's client: it builds exactly each case's arguments,
-    accepts each answer, and maps each error. The receipt operations are C2b.2's."""
+    """Contract v1.1's shared fixture, replayed through the host's client: it builds exactly each case's arguments,
+    accepts each valid answer and maps each error. The receipt operations are C2b.2's."""
 
-    def test_the_fixture_is_the_pinned_one_and_covers_the_contracts_operations(self):
+    def test_the_fixture_is_the_pinned_one_and_names_the_contracts_operations(self):
         pin = re.search(r'"([0-9a-f]{64})"', (ROOT / 'duplum/tests/relay_contract_version.py').read_text()).group(1)
         self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(), pin)
-        self.assertEqual({case['op'] for case in SHARED}, CONTRACT_OPS)
+        self.assertEqual((CONTRACT['version'], CONTRACT['ops'], CONTRACT['errors']),
+                         ('1.1', CONTRACT_OPS, ['conflict', 'unavailable']))
+        self.assertEqual({c['op'] for c in SHARED}, set(CONTRACT_OPS) | {'wire'})
+
+    def test_every_state_and_reason_the_client_reads_appears(self):
+        expects = [(c['op'], c['expect']) for c in SHARED]
+        checks = {(e['state'], e['reason']) for op, e in expects if op == 'offers.check' and 'state' in e}
+        self.assertEqual(checks, relay_client.CHECK)
+        puts = {e['state'] if e['state'] != 'refused' else e['reason'] for op, e in expects if op == 'offers.put'
+                and 'state' in e}
+        self.assertEqual(puts, {'accepted', 'replayed', 'handed_out', *relay_client.PUT_REFUSALS})
+        lookups = {e['state'] for op, e in expects if op == 'holds.lookup' and 'state' in e}
+        self.assertEqual(lookups, {'none', 'pending', 'handed_out', 'released', 'compact'})
 
     def call(self, case, seen):
-        args = case['args']
+        args = concrete(case['args'])
 
         def transport(operation, arguments, timeout):
             seen.append((operation, arguments))
-            return case['expect']
+            return concrete(case['expect'])
         client = BridgeClient(transport, args.get('start', START))
         op = case['op']
         if op == 'starts.register':
@@ -870,55 +824,74 @@ class SharedFixtureTests(unittest.TestCase):
         if op == 'offers.clear':
             return client.offers_clear(args['starts'])
         if op == 'holds.lookup':
-            return client.holds_lookup(args['request_id'], args.get('call_id'))
+            return client.holds_lookup(args['request_id'], args['call_id'])
         if op == 'holds.unrecorded':
-            return client.holds_unrecorded(args.get('after', 0), limit=args.get('limit', 50))
+            return client.holds_unrecorded(args['after'], limit=args['limit'])
         return client.holds_recorded(**args)
 
     def test_every_case_the_client_makes(self):
-        names = []
-        for case in SHARED:
-            if case['op'] not in CLIENT_OPS:
+        done = []
+        for c in SHARED:
+            if c['op'] not in CLIENT_OPS:
                 continue
-            with self.subTest(case=case['name']):
-                seen, expect = [], case['expect']
-                if case['name'] in NEVER_SENT:
+            with self.subTest(case=c['name']):
+                seen, expect = [], c['expect']
+                if c['name'] in NEVER_SENT:
                     with self.assertRaises(ValueError):
-                        self.call(case, seen)
+                        self.call(c, seen)
                     self.assertEqual(seen, [], 'refused before it is sent')
                 elif expect.get('error') == 'conflict':
                     with self.assertRaises(BridgeConflict):
-                        self.call(case, seen)
+                        self.call(c, seen)
                 elif expect.get('error') == 'unavailable':
                     with self.assertRaises(relay.BridgeUnavailable):
-                        self.call(case, seen)
+                        self.call(c, seen)
                 else:
-                    self.call(case, seen)
-                if seen:                                   # the fixture spells defaults only sometimes
-                    defaults = DEFAULTS.get(case['op'], {})
-                    self.assertEqual(seen, [(case['op'], dict(defaults, **case['args']))], "the case's arguments")
-                names.append(case['name'])
-        self.assertGreaterEqual(len(names), 40)
+                    self.call(c, seen)
+                if seen:
+                    self.assertEqual(seen, [(c['op'], concrete(c['args']))], "exactly the case's arguments")
+                done.append(c['name'])
+        self.assertEqual(len(done), sum(c['op'] in CLIENT_OPS for c in SHARED))
+
+    def test_the_wire_cases(self):
+        lookup = lambda answer: BridgeClient(lambda *_: answer, START).holds_lookup(VALUES['request'])
+        check = lambda answer: BridgeClient(lambda *_: answer, START).offers_check(
+            VALUES['chat'], VALUES['enrollment'], VALUES['grant'], VALUES['project'])
+        for c in SHARED:
+            if c['op'] != 'wire':
+                continue
+            with self.subTest(case=c['name']):
+                args = c['args']
+                if 'raised' in args:
+                    error = BridgeConflict if c['expect'] == {'error': 'conflict'} else relay.BridgeUnavailable
+                    with self.assertRaises(error):
+                        lookup(c['expect'])
+                else:
+                    self.assertEqual(c['expect'], {'client_error': 'unavailable'})
+                    with self.assertRaises(relay.BridgeUnavailable):
+                        check(args['answer_bytes'] if 'answer_bytes' in args else args['answer'])
 
     def test_the_callback_cases(self):
-        for case in SHARED:
-            if case['op'] != CALLBACK:
+        offer = dict(request_id=VALUES['request'], expires_ms=VALUES['expires_ms'],
+                     envelope_digest=hashlib.sha256(VALUES['envelope'].encode('utf-8')).hexdigest())
+        for c in SHARED:
+            if c['op'] != 'callback.claim':
                 continue
-            with self.subTest(case=case['name']):
-                parsed = parse_claim(json.dumps(case['args']).encode())
-                self.assertEqual(parsed['entry']['receipt_only'], False)
+            with self.subTest(case=c['name']):
+                args, expect = concrete(c['args']), concrete(c['expect'])
+                raw = json.dumps(args).encode()
+                self.assertEqual(parse_claim(raw)['entry']['receipt_only'], False)
                 host = mock.Mock()
-                if case['name'] == 'callback-wire-pair':
-                    host.claim.return_value = case['expect']
-                    self.assertEqual(json.loads(handle_claim(host, 'k', 'k', json.dumps(case['args']).encode())),
-                                     case['expect'])
-                else:                                      # an oversized answer or envelope is never sent
-                    host.claim.return_value = dict(SHARED_PAIR, envelope='x' * (
-                        40000 if case['name'] == 'callback-oversized-answer' else 4001))
-                    self.assertEqual(handle_claim(host, 'k', 'k', json.dumps(case['args']).encode()), REFUSED)
-
-
-SHARED_PAIR = next(c for c in SHARED if c['name'] == 'callback-wire-pair')['expect']
+                host.claim.return_value = expect['answer'] if isinstance(expect['answer'], dict) else None
+                body = handle_claim(host, 'k', 'k', raw)
+                if c['name'] == 'callback_valid':
+                    self.assertEqual(json.loads(body), expect['answer'])
+                    self.assertTrue(standin.StandInBridge.claim_ok(json.loads(body), offer, args['entry']))
+                elif c['name'] in ('callback_long_envelope', 'callback_oversize', 'callback_host_refusal'):
+                    self.assertEqual(body, REFUSED, 'the host never sends it')
+                else:                                      # the bridge refuses the answer
+                    self.assertFalse(standin.StandInBridge.claim_ok(expect['answer'], offer, args['entry']))
+                self.assertEqual(expect['outcome'], 'handed_out' if c['name'] == 'callback_valid' else 'no_claim')
 
 
 if __name__ == '__main__':
