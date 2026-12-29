@@ -31,6 +31,7 @@ class Case:
     activity: str = ''
     change: str = ''
     difference: str = ''
+    renewed: str = ''
 
     @property
     def stage_flags(self):
@@ -51,7 +52,7 @@ ROWS = (
     Case('X10', 'U', probe=False),
     Case('X11', 'W', file_age=7260, record_age=7260, scan=False, difference='Warm-up'),
     Case('X12', 'X', stage='sub', native_mark='sub'),
-    Case('X13', 'R', change='archive'),
+    Case('X13', 'R', change='archive', renewed='X'),
     Case('X14', 'Q', stage='sub', provider_parent_verified=False, difference='must not promote'),
     Case('X15', 'Q', file_age=120, record_age=3600),
     Case('X16', 'R', file_age=7200, record_age=7260, followed=True),
@@ -62,7 +63,7 @@ ROWS = (
     Case('C01', 'R', 'claude'),
     Case('C02', 'R', 'claude', stage='inside'),
     Case('C03', 'C', 'claude', stage='outside', difference='pending D1'),
-    Case('C04', 'R', 'claude', change='outside', difference='pending D1'),
+    Case('C04', 'R', 'claude', change='outside', difference='pending D1', renewed='C'),
     Case('C05', 'C', 'claude', stage='sub', provider_parent_verified=False, difference='must not promote'),
     Case('C06', 'L', 'claude', activity='lease_absent'),
     Case('A01', 'R', 'antigravity'),
@@ -81,21 +82,23 @@ VARIANTS = (
     replace(BY_ID['X09'], id='X09/unreadable', desktop='unreadable'),
     replace(BY_ID['X10'], id='X10/worker', probe=True, worker_failed=True),
     replace(BY_ID['X11'], id='X11/directory', expected='W_DIR', scan=True, activity='directory_pending', difference=''),
-    replace(BY_ID['X13'], id='X13/already-archived', expected='X', native_mark='archived', change=''),
+    replace(BY_ID['X13'], id='X13/already-archived', expected='X', native_mark='archived', change='', renewed=''),
     replace(BY_ID['X15'], id='X15/file-clock', file_age=3600, record_age=120),
     replace(BY_ID['X15'], id='X15/file-boundary', file_age=1200, record_age=1199),
     replace(BY_ID['X15'], id='X15/record-boundary', file_age=1199, record_age=1200),
     replace(BY_ID['X16'], id='X16/after-boundary', expected='Q', file_age=7201),
     replace(BY_ID['X17'], id='X17/no-index', expected='CHANGED', activity='no_index'),
-    replace(BY_ID['X18'], id='X18/rejoin', change='rejoin'),
+    replace(BY_ID['X18'], id='X18/rejoin', change='rejoin', renewed='R'),
+    replace(BY_ID['X18'], id='X18/rejoin-stop', change='rejoin_stop', renewed='R'),
     replace(BY_ID['C01'], id='C01/no-stage', stage='absent'),
     replace(BY_ID['C01'], id='C01/legacy-no-stage', stage='absent', activity='legacy', difference='pending D1'),
     replace(BY_ID['C02'], id='C02/legacy-inside', activity='legacy'),
     replace(BY_ID['C04'], id='C04/parent-race', change='parent'),
-    replace(BY_ID['C04'], id='C04/final-veto', change='final_veto'),
+    replace(BY_ID['C04'], id='C04/final-veto', change='final_veto', renewed='R'),
+    replace(BY_ID['C04'], id='C04/final-folder-veto', change='final_folder_veto', renewed='R'),
     replace(BY_ID['C05'], id='C05/native-child', expected='I', stage='', native_mark='sub', difference=''),
     replace(BY_ID['C06'], id='C06/opted-out', expected='OPTED', activity='opted_out'),
-    replace(BY_ID['A03'], id='A03/helper-loss', activity='', change='helper_off'),
+    replace(BY_ID['A03'], id='A03/helper-loss', activity='', change='helper_off', renewed='A'),
 )
 
 GENERIC = 'The selected chat is unavailable or changed. List agents again.'
@@ -110,22 +113,32 @@ AG_PARENT = 'Antigravity chats with a parent cannot receive messages.'
 CLAUDE_MISSING = "Motet couldn't find the selected chat, so nothing was sent."
 CLAUDE_LEASE = f"{TITLE} isn't connected to Motet, so nothing was sent and you can retry the same selection later."
 REFUSED = (False, '')
+PENDING_PROVIDER_ANSWER = (None, None, None, REFUSED)
+STOP_REFUSAL = f"{TITLE}'s last turn was stopped, so Motet didn't send this. Nothing was sent."
+FINAL_VETO = 'Claude peer authorization changed before claim. Nothing was submitted.'
+TERMINAL_CLAUDE_VETOES = ('final_veto', 'final_folder_veto')
+CODEX_REJOINS = ('rejoin', 'rejoin_stop')
 
 # Entries contain capability, cause, and reason. Admission has state, error,
 # and eligibility for the quiet path. Claim records durable authorization and error.
 def expectation(code, case):
     if code == 'R':
-        launched = not (case.change in ('outside', 'parent', 'archive', 'helper_off', 'final_veto')
+        launched = not (case.change in ('outside', 'parent', 'archive', 'helper_off', 'rejoin_stop', *TERMINAL_CLAUDE_VETOES)
                         or case.activity == 'running' or (case.stage == 'inside' and case.activity == 'legacy'))
-        error = {'archive': GENERIC, 'final_veto': 'Claude peer authorization changed before claim. Nothing was submitted.'}.get(case.change, '')
+        error = FINAL_VETO if case.change in TERMINAL_CLAUDE_VETOES else {
+            'archive': GENERIC, 'rejoin_stop': STOP_REFUSAL,
+        }.get(case.change, '')
         return ('reachable', '', ''), (200, ''), (200, 'sending', '', False), (launched, error)
     if code in ('Q', 'STOP', 'CHANGED', 'W_DIR'):
-        errors = {'Q': '', 'STOP': f"{TITLE}'s last turn was stopped, so Motet didn't send this. Nothing was sent.",
+        errors = {'Q': '', 'STOP': STOP_REFUSAL,
                   'CHANGED': CONFIRM, 'W_DIR': f'Motet is still finding chats, so nothing was sent to {TITLE}.'}
         accepted = code == 'Q'
+        if accepted and case.change == 'rejoin_stop':
+            claim = (False, STOP_REFUSAL)
+        else:
+            claim = (True, '') if accepted else REFUSED
         return (('unverified', '', QUIET), (409, 'Selected chat is unverified: ' + QUIET),
-                (200, 'sending', '', True) if accepted else (409, '', errors[code], False),
-                (True, '') if accepted else REFUSED)
+                (200, 'sending', '', True) if accepted else (409, '', errors[code], False), claim)
     if code in ('X', 'I'):
         strict = GONE if code == 'X' else CLAUDE_MISSING
         return None, (409, strict), (409, '', GENERIC if code == 'X' else strict, False), REFUSED
@@ -169,7 +182,7 @@ def provider_answer(case):
         return 'U'
     if case.activity == 'directory_pending':
         return 'W_DIR'
-    file_age, record_age = (0, 0) if case.change in ('append', 'rejoin') else (case.file_age, case.record_age)
+    file_age, record_age = (0, 0) if case.change in ('append', *CODEX_REJOINS) else (case.file_age, case.record_age)
     follow = ((case.followed and not case.cold and file_age <= 7200)
               or (0 <= file_age < 1200 and 0 <= record_age < 1200))
     if follow and case.provider_parent_verified:
@@ -181,7 +194,7 @@ def with_interest(case, now, observed, captured):
     if observed is not None and 0 <= now - observed < 10:
         return captured
     prediction = provider_answer(case)
-    return ((None, None, None, REFUSED) if prediction is None else expectation(prediction, case))
+    return PENDING_PROVIDER_ANSWER if prediction is None else expectation(prediction, case)
 
 
 def result(call, refusal):
@@ -192,6 +205,15 @@ def result(call, refusal):
 
 
 class DiscoveryComparison(unittest.TestCase):
+    def observe_directory(self, f, pin=None):
+        entry = next((item for item in f.directory.list_agents(provider=f.case.provider)['agents']
+                      if item['agent_id'] == f.aid), None)
+        if pin is None:
+            pin = entry['identity_revision'] if entry else '0' * 64
+        listed = (entry['capability'], entry.get('readiness_cause', ''), entry['reason']) if entry else None
+        status, strict = result(lambda: f.directory.resolve(f.aid, pin), f.directory_api.DirectoryError)
+        return listed, (status, '' if status == 200 else strict), pin
+
     def baseline(self, case, f):
         if case.provider == 'codex':
             f.path = f.rollout()
@@ -223,12 +245,7 @@ class DiscoveryComparison(unittest.TestCase):
 
         f.capture_now()
         f.refresh()
-        entry = next((item for item in f.directory.list_agents(provider=case.provider)['agents']
-                      if item['agent_id'] == f.aid), None)
-        pin = entry['identity_revision'] if entry else '0' * 64
-        listed = (entry['capability'], entry.get('readiness_cause', ''), entry['reason']) if entry else None
-        status, strict = result(lambda: f.directory.resolve(f.aid, pin), f.directory_api.DirectoryError)
-        resolved = (status, '' if status == 200 else strict)
+        listed, resolved, pin = self.observe_directory(f)
         if case.activity == 'directory_pending':
             f.directory._published_status = {'complete': False, 'reasons': ['Metadata discovery is still in progress; retry later without polling.']}
         if case.activity == 'proof_race':
@@ -246,7 +263,7 @@ class DiscoveryComparison(unittest.TestCase):
         if status != 200:
             self.assertEqual(rows, [])
             self.assertEqual(f.store.db.execute('SELECT count(*) FROM shared_bridge_requests').fetchone(), (0,))
-            return listed, resolved, (status, '', sent, False), REFUSED
+            return pin, (listed, resolved, (status, '', sent, False), REFUSED)
         [row] = rows
         quiet = bool(row.get('codex_quiet'))
         admitted = (200, sent['state'], sent['error'], quiet)
@@ -259,7 +276,7 @@ class DiscoveryComparison(unittest.TestCase):
             self.assertEqual(bool(current.get('mod_attempt_id')), claim[0])
         if quiet and claim[0]:
             self.assert_open_eligible(f, current)
-        return listed, resolved, admitted, claim
+        return pin, (listed, resolved, admitted, claim)
 
     def claim(self, case, f, row):
         if case.provider == 'claude':
@@ -273,19 +290,16 @@ class DiscoveryComparison(unittest.TestCase):
                 f.stack.enter_context(patch.object(f.store.shared, 'prepare_mod_claim', side_effect=change_after_prepare))
                 if case.change == 'outside':
                     cwd = f.outside
-            if case.change == 'final_veto':
+            if case.change in TERMINAL_CLAUDE_VETOES:
                 authorize = f.store.shared.authorize_mod_claim_in_transaction
 
                 def veto_after_poll_snapshot(*args):
-                    f.stage[f.aid]['sub'] = True
+                    flags = {'sub': True} if case.change == 'final_veto' else {'cwd': str(f.outside)}
+                    f.stage[f.aid].update(flags)
                     return authorize(*args)
 
                 with patch.object(f.store.shared, 'authorize_mod_claim_in_transaction', side_effect=veto_after_poll_snapshot):
                     response = f.poll(cwd)
-                f.stage[f.aid] = dict(f.item)
-                f.capture_now()
-                self.assertEqual(f.directory.resolve(f.aid, row['identity_revision'])['capability'], 'reachable')
-                self.assertIsNone(f.poll(cwd)['claim'])
             else:
                 response = f.poll(None if case.activity == 'legacy' else cwd)
             return response['claim'] is not None, f.store.shared.result(REQUEST)['error']
@@ -293,9 +307,9 @@ class DiscoveryComparison(unittest.TestCase):
             if case.change == 'helper_off':
                 f.receiver.seen -= 30
             return f.receiver.poll() is not None, f.store.shared.result(REQUEST)['error']
-        if case.change in ('append', 'rejoin'):
-            f.append('task_complete')
-            if case.change == 'rejoin':
+        if case.change in ('append', *CODEX_REJOINS):
+            f.append('task_aborted' if case.change == 'rejoin_stop' else 'task_complete')
+            if case.change in CODEX_REJOINS:
                 f.stage[f.aid] = dict(f.item)
                 f.capture_now()
         elif case.change == 'archive':
@@ -319,12 +333,16 @@ class DiscoveryComparison(unittest.TestCase):
         for case in (*ROWS, *VARIANTS):
             with self.subTest(row=case.id), ExitStack() as stack:
                 f = Fixture(case, stack)
-                actual = self.baseline(case, f)
-                self.assertEqual(actual, expectation(case.expected, case))
-                self.assertEqual(with_interest(case, 109.999, 100, actual), actual)
+                pin, actual = self.baseline(case, f)
+                baseline = expectation(case.expected, case)
+                self.assertEqual(actual, baseline)
+                self.assertEqual(with_interest(case, 109.999, 100, actual), baseline)
                 no_feed = with_interest(case, 110, None, actual)
                 self.assertEqual(with_interest(case, 110, 100, actual), no_feed)
                 if case.difference == 'pending D1':
+                    # D1 has no pinned listing or admission answer here. A fallback
+                    # through the ordinary R profile must not fill in those columns.
+                    self.assertEqual(no_feed[:3], (None, None, None))
                     self.assertEqual(no_feed[3], REFUSED)
                 elif case.difference == 'must not promote':
                     self.assertNotEqual(no_feed[0][0], 'reachable')
@@ -335,13 +353,23 @@ class DiscoveryComparison(unittest.TestCase):
                     self.assertNotEqual(actual, no_feed)
                 else:
                     self.assertEqual(actual, no_feed)
-                renewed = actual
-                if case.change == 'rejoin':
-                    [target] = f.directory.list_agents()['agents']
-                    self.assertEqual(target['capability'], 'reachable')
-                    renewed = expectation('R', case)
                 self.assertEqual(with_interest(case, 115, 100, actual), no_feed)
-                self.assertEqual(with_interest(case, 115, 115, renewed), renewed)
+
+                if case.change in TERMINAL_CLAUDE_VETOES:
+                    f.stage[f.aid] = dict(f.item)
+                f.capture_now()
+                f.refresh()
+                listed, resolved, _ = self.observe_directory(f, pin)
+                # Renew discovery without changing the original send or claim.
+                renewed = (listed, resolved, *actual[2:])
+                expected_renewal = (*expectation(case.renewed or case.expected, case)[:2], *baseline[2:])
+                self.assertEqual(with_interest(case, 115, 115, renewed), expected_renewal)
+                if case.change in TERMINAL_CLAUDE_VETOES:
+                    self.assertIsNone(f.poll(f.project)['claim'])
+                    [current] = f.store._rows()
+                    self.assertFalse(current['launched'])
+                    self.assertFalse(current.get('mod_attempt_id'))
+                    self.assertEqual(f.store.shared.result(REQUEST)['error'], FINAL_VETO)
 
     def test_p01_isolated_proof_contract(self):
         case = BY_ID['X03']

@@ -146,6 +146,8 @@ class Fixture:
         """One or two real watcher passes, with only a fictional tail and bookkeeping boundaries."""
         case = self.case
         path, item, aid = str(self.path), self.item, self.aid
+        if self.host.WIN:
+            path = path.replace('\\', '/')
         stage = self.stage
 
         class Tail:
