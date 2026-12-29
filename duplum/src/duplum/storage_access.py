@@ -3471,6 +3471,7 @@ PAYLOAD_READ_CALLS = {
 }
 
 PROTECTION_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/attachment_marker.py', 'AttachmentMarkerOperations.classify_sample'),
     ('duplum/src/duplum/protection.py', 'PayloadRecords.cell'),
     ('duplum/src/duplum/protection.py', 'PayloadRecords.cells'),
     ('duplum/src/duplum/protection.py', 'PayloadRecords.encoding'),
@@ -3483,6 +3484,7 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('src/attachments_owner_guards.py', '_request_namespace_guards'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.admissions'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.identities'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.foreign_ids'),
@@ -3501,6 +3503,7 @@ MOVE_IMPLEMENTATION_READERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_WRITERS = frozenset({
+    ('src/attachments_owner_guards.py', 'drop_shared_request_namespace_guards'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'),

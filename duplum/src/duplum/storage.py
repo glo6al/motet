@@ -116,10 +116,9 @@ INDEX_MAP = MappingProxyType({
        for table, count in _AUTO_INDEX_COUNTS.items() for number in range(1, count + 1)},
 })
 
-# Namespace checks remain bridge-owned. The shared attachment triggers refer to
-# host link/outcome/permit tables and cannot be copied as unchanged SQL. Their
-# named obligations are rebound by the mover's phase-specific guard plan. The
-# cross-column quiet gate excludes existing rows that need the shared guard.
+# The inventory names the shared source guards even when neither split file
+# keeps them. Host guards stay on retained tables. Bridge namespace guards and
+# the move's quarantine gate enforce the corresponding bridge protections.
 TriggerRule = namedtuple('TriggerRule', 'table owners transfer')
 _NAMESPACE_COLUMNS = (
     ('requests', 'id'), ('peer_requests', 'transport_id'),
@@ -137,8 +136,9 @@ TRIGGER_MAP = MappingProxyType({
                    'new_binding_namespace' if table == 'owner_historical_bindings' else 'whole')
        for table, column in _NAMESPACE_COLUMNS for event in ('insert', 'update')},
     **{'owner_attachment_guard_v1_%s_%s' % (table, event):
-       TriggerRule(table, ('host', 'bridge') if table == 'requests' else
-                   (('host',) if table in _HOST_TABLES else ('bridge',)), 'rebind_attachment_guard')
+       (TriggerRule(table, ('host',), 'keep_host_attachment_guard')
+        if table == 'requests' or table in _HOST_TABLES else
+        TriggerRule(table, (), 'retire_shared_attachment_guard'))
        for table in _GUARDED_TABLES for event in ('insert', 'update', 'delete')},
 })
 CHANGE_COUNTER = MappingProxyType({
@@ -736,10 +736,10 @@ def recover(host_state_dir, reader=CURRENT_READER):
             db.close()
 
 
-def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=None):
+def check_split_schema(db, schema='main', *, host_schema=None):
     """Validate before host tombstones; build 8 separately requires split state."""
     from duplum.production_schema import check_split_schema as check
-    return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)
+    return check(db, schema, host_schema=host_schema)
 
 
 def _host_lock_proof(folder, directory, host_lock_fd):

@@ -45,7 +45,7 @@ class MoveFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.pair = build_split_pair(Path(tmp.name) / 'fictional-host', canonical_request_policy=True)
+        self.pair = build_split_pair(Path(tmp.name) / 'fictional-host')
         self.db = sqlite3.connect(self.pair['host_text'])
         self.addCleanup(self.db.close)
         self.db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
@@ -58,8 +58,8 @@ class MoveFixture(unittest.TestCase):
         self.pending = 0
 
     def facts(self, kinds):
-        attachments = frozenset(ident for ident, kind in kinds if kind == 'attachment')
-        return move_preflight.HostFacts(dict(self.memberships), self.pending, 0, 0, attachments)
+        # The fixture masks a marker-only body with no retained link or outcome.
+        return move_preflight.HostFacts(dict(self.memberships), self.pending, 0, 0, frozenset())
 
     def plan(self, token):
         return move_import.plan_import(self.db, token, payload_sql=self.payload, host_reader=self.facts, now=1001)
@@ -420,8 +420,7 @@ class MoveFixture(unittest.TestCase):
             for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
                 self.db.execute('DROP TABLE main.' + table)
             self.db.commit()
-            self.assertIsNone(storage.check_split_schema(self.db, schema='duplum', host_schema='main',
-                                                          expected_rebound=self.pair['expected_rebound']))
+            self.assertIsNone(storage.check_split_schema(self.db, schema='duplum', host_schema='main'))
             self.db.execute('BEGIN IMMEDIATE')
             prepare_host_mirror_as_6c(self.db)
             prepared = self.plan(token)

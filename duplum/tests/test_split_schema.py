@@ -26,8 +26,7 @@ class SplitSchemaTests(unittest.TestCase):
         self.db.execute('ATTACH DATABASE ? AS host', (str(self.pair['host_text']),))
 
     def check(self, host=True):
-        return check_split_schema(self.db, host_schema='host' if host else None,
-                                  expected_rebound=self.pair['expected_rebound'])
+        return check_split_schema(self.db, host_schema='host' if host else None)
 
     def test_exact_fixture_and_attached_alias(self):
         self.assertIsNone(self.check())
@@ -35,8 +34,7 @@ class SplitSchemaTests(unittest.TestCase):
         self.db.close()
         with closing(sqlite3.connect(self.pair['host_text'])) as db:
             db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
-            self.assertIsNone(check_split_schema(db, 'duplum', host_schema='main',
-                                                expected_rebound=self.pair['expected_rebound']))
+            self.assertIsNone(check_split_schema(db, 'duplum', host_schema='main'))
 
     def test_fixture_has_real_tombstones_host_tables_and_empty_log_frontier(self):
         with closing(sqlite3.connect(self.pair['host'])) as host:
@@ -167,18 +165,26 @@ class SplitSchemaTests(unittest.TestCase):
         self.db.execute('CREATE TRIGGER '+name+' BEFORE INSERT ON peer_requests BEGIN SELECT 1; END')
         self.assertEqual(self.check(), 'schema_triggers')
 
-    def test_changed_rebound_trigger_body(self):
-        name=next(iter(self.pair['expected_rebound']))
-        table=storage.TRIGGER_MAP[name].table
-        event=name.rsplit('_',1)[1].upper()
-        self.db.execute('DROP TRIGGER '+name)
-        self.db.execute(f'CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT 1; END')
-        self.assertEqual(self.check(), 'schema_triggers')
+    def test_old_request_policy_is_not_the_canonical_split_guard(self):
+        from duplum.namespace import trigger_definitions
+        for event in ('insert', 'update'):
+            with self.subTest(event=event):
+                self.db.execute('SAVEPOINT old_policy')
+                name = 'duplum_foreign_ids_requests_id_' + event
+                self.db.execute('DROP TRIGGER ' + name)
+                self.db.execute(trigger_definitions()[name])
+                self.assertEqual(self.check(), 'schema_triggers')
+                self.db.execute('ROLLBACK TO old_policy')
+                self.db.execute('RELEASE old_policy')
 
-    def test_absent_or_incomplete_rebound_authority_fails_closed(self):
-        self.assertEqual(check_split_schema(self.db), 'schema_triggers')
-        self.assertEqual(storage.check_split_schema(self.db), 'schema_triggers')
-        self.assertEqual(check_split_schema(self.db, expected_rebound={}), 'schema_triggers')
+    def test_marker_unavailable_refuses_the_actual_split_schema(self):
+        def without_json(action, first, second, *_):
+            if action == sqlite3.SQLITE_FUNCTION and second == 'json_valid':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(without_json)
+        self.assertEqual(self.check(), 'schema_marker_unavailable')
 
     def test_second_meta_row(self):
         self.db.execute('PRAGMA ignore_check_constraints=ON')
@@ -217,18 +223,18 @@ class SplitSchemaTests(unittest.TestCase):
         self.assertIsNone(self.check())
 
     def test_normalization_ignores_sql_whitespace_not_string_literals(self):
-        name=next(iter(self.pair['expected_rebound']))
-        sql=self.pair['expected_rebound'][name]
+        name = 'duplum_foreign_ids_requests_id_insert'
+        sql, = self.db.execute('SELECT sql FROM sqlite_schema WHERE name=?', (name,)).fetchone()
         self.db.execute('DROP TRIGGER '+name)
         self.db.execute(sql.replace(' BEFORE ', '\n BEFORE   '))
         self.assertIsNone(self.check())
         self.db.execute('DROP TRIGGER '+name)
-        self.db.execute(sql.replace('fictional rebound guard','fictional REBOUND guard'))
+        self.db.execute(sql.replace('storage protection conflict', 'Storage Protection Conflict'))
         self.assertEqual(self.check(), 'schema_triggers')
 
     def test_unavailable_schema_and_unknown_alias_return_fixed_kind(self):
         self.assertEqual(check_split_schema(self.db,'not_attached'), 'schema_unavailable')
-        self.assertEqual(check_split_schema(self.db,host_schema='duplum',expected_rebound=self.pair['expected_rebound']), 'schema_unavailable')
+        self.assertEqual(check_split_schema(self.db, host_schema='duplum'), 'schema_unavailable')
 
 
 if __name__=='__main__':unittest.main()

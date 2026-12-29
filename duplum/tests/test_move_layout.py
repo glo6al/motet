@@ -47,17 +47,16 @@ class LayoutDataTests(unittest.TestCase):
         for rule in storage.INDEX_MAP.values():
             self.assertIn(rule.table, storage.TABLE_MAP)
 
-    def test_shared_safeguards_are_explicitly_rebound_and_never_blindly_copied(self):
+    def test_shared_safeguards_pin_the_retained_and_retired_triggers(self):
         self.assertEqual(len(storage.TRIGGER_MAP), 46)
         for name, rule in storage.TRIGGER_MAP.items():
             with self.subTest(name=name):
                 self.assertIn(rule.table, storage.TABLE_MAP)
                 if name.startswith('owner_attachment_guard_v1_'):
-                    self.assertEqual(rule.transfer, 'rebind_attachment_guard')
-                    expected = ('host', 'bridge') if rule.table == 'requests' else (
-                        ('host',) if rule.table in ('controls', 'expired_controls', 'asks', 'request_fulfillments')
-                        else ('bridge',))
-                    self.assertEqual(rule.owners, expected)
+                    retained = rule.table in ('requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments')
+                    self.assertEqual(rule.owners, ('host',) if retained else ())
+                    self.assertEqual(rule.transfer, 'keep_host_attachment_guard' if retained else
+                                     'retire_shared_attachment_guard')
                 else:
                     self.assertEqual(rule.owners, ('bridge',))
                     self.assertEqual(rule.transfer, 'rebind_request_policy' if rule.table == 'requests' else
@@ -66,6 +65,7 @@ class LayoutDataTests(unittest.TestCase):
                           if rule.transfer == 'new_binding_namespace'}, {
             'duplum_foreign_ids_owner_historical_bindings_id_insert',
             'duplum_foreign_ids_owner_historical_bindings_id_update'})
+        self.assertEqual(sum('bridge' in rule.owners for rule in storage.TRIGGER_MAP.values()), 16)
 
     def test_production_opener_layout_is_the_declared_bridge_side(self):
         self.assertEqual(storage.PRODUCTION_LAYOUT.tables, storage.SPLIT_BRIDGE_TABLES - {'sqlite_sequence'})

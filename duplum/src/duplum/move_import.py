@@ -107,6 +107,9 @@ def _plan(db, evidence, payload_sql, host_reader, now):
         raise MoveImportRefused('owner_change_frontier')
     frontier = counter[0][0] if counter else None
     foreign = dict(ops.foreign_ids())
+    if any(foreign.get(ident) != 'attachment' for ident in facts.protected_ids):
+        # A retained H attachment still needs its permanent namespace protection on D.
+        raise MoveImportRefused('attachment_namespace_unprepared')
     moved = tuple((row.id, row.kind, row.text) for row in source_rows if row.kind in _MOVED)
     moved_ids = {ident for ident, _, _ in moved}
     if moved_ids & foreign.keys():

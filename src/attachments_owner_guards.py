@@ -29,6 +29,8 @@ SHARED_KEYS = (
     ('peer_execution_events', ('request_id',), (('event_id',),)),
     ('peer_reply_admissions', ('request_id',), (('request_id',),)),
 )
+SPLIT_HOST_KEYS = SHARED_KEYS[:5]
+SHARED_REQUEST_NAMESPACE = ('duplum_foreign_ids_requests_id_insert', 'duplum_foreign_ids_requests_id_update')
 
 # Match the actual shared owner declarations. Exact column affinity/collation
 # and uniqueness matter to the BEFORE INSERT/UPDATE displaced-row probes.
@@ -87,9 +89,9 @@ def _displaces(table, columns, keys, event):
             f'AND {_protected(table, columns, "existing")})')
 
 
-def _trigger_definitions():
+def _trigger_definitions(keys_by_table=SHARED_KEYS):
     triggers = {}
-    for table, columns, keys in SHARED_KEYS:
+    for table, columns, keys in keys_by_table:
         for event in ('INSERT', 'UPDATE', 'DELETE'):
             sides = {'INSERT': ('NEW',), 'UPDATE': ('OLD', 'NEW'), 'DELETE': ('OLD',)}[event]
             protected = '(' + ' OR '.join(_protected(table, columns, side) for side in sides) + ')'
@@ -144,15 +146,15 @@ def _table(db, catalogue, name, declaration, unique_keys):
         raise OwnerGuardError('Owner attachment protection uniqueness is unavailable.')
 
 
-def _validate_base_layout(db, catalogue):
-    for table, _, keys in SHARED_KEYS:
+def _validate_base_layout(db, catalogue, keys_by_table=SHARED_KEYS):
+    for table, _, keys in keys_by_table:
         _table(db, catalogue, table, SHARED_DECLARATIONS[table], keys)
     if not sqlite_marker_available(db):
         raise OwnerGuardError('Owner attachment protection JSON checks are unavailable.')
 
 
-def _validate_layout(db, catalogue):
-    _validate_base_layout(db, catalogue)
+def _validate_layout(db, catalogue, keys_by_table=SHARED_KEYS):
+    _validate_base_layout(db, catalogue, keys_by_table)
     for table in (LINKS, OUTCOMES):
         _table(db, catalogue, table, RECORD, (('owner_request_id',),))
 
@@ -207,19 +209,54 @@ def _install_protection(db):
         raise OwnerGuardError('Owner attachment protection schema is unavailable.') from None
 
 
+def _request_namespace_guards(db):
+    return dict(db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='trigger' "
+                           'AND name IN (?,?)', SHARED_REQUEST_NAMESPACE))
+
+
+def drop_shared_request_namespace_guards(db):
+    """Move participant: drop the two H request triggers that refer to moved IDs."""
+    from attachments_bridge_namespace import namespace, request_policy
+
+    if not db.in_transaction:
+        raise OwnerGuardError('Owner attachment protection requires a writer.')
+    installed = OwnerAttachmentGuard.probe(db)
+    if installed is not None:
+        installed.require_unshadowed()
+    shared = namespace.trigger_definitions(request_policy(db))
+    expected = {name: _normalized(shared[name]) for name in SHARED_REQUEST_NAMESPACE}
+    actual = {name: _normalized(sql) for name, sql in _request_namespace_guards(db).items()}
+    if actual != expected:
+        raise OwnerGuardError('Owner attachment protection triggers are unavailable.')
+    for name in SHARED_REQUEST_NAMESPACE:
+        db.execute('DROP TRIGGER main.' + name)
+
+
 class OwnerAttachmentGuard:
-    def __init__(self, db, lock):
+    def __init__(self, db, lock, *, keys_by_table=SHARED_KEYS):
         self.db, self.lock = db, lock
+        self._keys_by_table = keys_by_table
         self.capacity = None
         self._schema_version = None
 
     @classmethod
     def probe(cls, db, *, lock=None):
+        return cls._probe(db, lock, SHARED_KEYS)
+
+    @classmethod
+    def probe_split(cls, db, *, lock=None):
+        """Validate the retained H guards on an explicitly selected split host."""
+        if _request_namespace_guards(db):
+            raise OwnerGuardError('Owner attachment protection triggers are unavailable.')
+        return cls._probe(db, lock, SPLIT_HOST_KEYS)
+
+    @classmethod
+    def _probe(cls, db, lock, keys_by_table):
         catalogue = _catalogue(db)
         if not ({LINKS, OUTCOMES, PERMIT} & catalogue.keys() or
                 any(name.startswith(TRIGGER_PREFIX) for name in catalogue)):
             return None
-        guard = cls(db, lock)
+        guard = cls(db, lock, keys_by_table=keys_by_table)
         guard.require_schema(catalogue)
         return guard
 
@@ -241,10 +278,12 @@ class OwnerAttachmentGuard:
         if catalogue is None and version == self._schema_version:
             return
         catalogue = _catalogue(self.db) if catalogue is None else catalogue
-        _validate_layout(self.db, catalogue)
+        _validate_layout(self.db, catalogue, self._keys_by_table)
         _table(self.db, catalogue, PERMIT, PERMIT_DECLARATION, ())
         triggers = {name: _normalized(sql) for name, sql in catalogue.items() if name.startswith(TRIGGER_PREFIX)}
-        if triggers != {name: _normalized(sql) for name, sql in _trigger_definitions().items()}:
+        if triggers != {name: _normalized(sql) for name, sql in _trigger_definitions(self._keys_by_table).items()}:
+            raise OwnerGuardError('Owner attachment protection triggers are unavailable.')
+        if self._keys_by_table is SPLIT_HOST_KEYS and _request_namespace_guards(self.db):
             raise OwnerGuardError('Owner attachment protection triggers are unavailable.')
         self.require_neutral()
         self._schema_version = version

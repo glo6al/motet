@@ -1137,6 +1137,8 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Existing permit write is restricted to the attachment-owned H payload ID, not an ordinary D admission.'),
     ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload', 'sql', 'requests', 3):
         ('one-side', 'Existing permit write is restricted to the attachment-owned H payload ID, not an ordinary D admission.'),
+    ('src/attachments_owner_guards.py', 'drop_shared_request_namespace_guards', 'call', 'namespace.trigger_definitions', 1):
+        ('one-side', 'Dormant move checks canonical declaration text before dropping the two H request namespace triggers.'),
     ('src/attachments_owner_guards.py', '_install_protection', 'reference', 'namespace.NamespaceError', 1):
         ('open: later', 'Shared attachment guard, catalogue and quarantine authority is rebound in builds 6-9; no 4d lock moves these tables.'),
     ('src/attachments_owner_guards.py', '_trigger_definitions', 'guard_trigger', 'peer_execution:DELETE', 1):
@@ -1169,8 +1171,6 @@ OUTSIDE_PARENTS = {
         ('open: later', 'Declared moved-table guard/schema root; attachment authority and rebind remain in builds 6-9.'),
     ('src/attachments_owner_guards.py', '_trigger_definitions', 'guard_trigger', 'shared_bridge_requests:UPDATE', 1):
         ('open: later', 'Declared moved-table guard/schema root; attachment authority and rebind remain in builds 6-9.'),
-    ('src/attachments_owner_guards.py', '_trigger_definitions', 'sql_definition', 'peer_execution,peer_execution_events,peer_reply_admissions,peer_requests,requests,shared_bridge_requests', 1):
-        ('open: later', 'Shared attachment guard, catalogue and quarantine authority is rebound in builds 6-9; no 4d lock moves these tables.'),
     ('src/attachments_owner_guards.py', '_validate_base_layout', 'guard_schema', 'peer_execution', 1):
         ('open: later', 'Declared moved-table guard/schema root; attachment authority and rebind remain in builds 6-9.'),
     ('src/attachments_owner_guards.py', '_validate_base_layout', 'guard_schema', 'peer_execution_events', 1):

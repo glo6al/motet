@@ -23,15 +23,16 @@ class Worker:
 
 def preparation_references(source, path):
     forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture',
-                 'check_split_schema', 'production_schema', 'move_import'}
+                 'check_split_schema', 'production_schema', 'move_import', 'split_guards',
+                 'bridge_trigger_definitions', 'drop_shared_request_namespace_guards', 'probe_split'}
     if path != 'duplum/src/duplum/move_import.py':
         forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot',
                       'plan_import', 'apply_import', 'verify_import'}
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None, expected_rebound=None):\n'
+    wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None):\n'
         '    from duplum.production_schema import check_split_schema as check\n'
-        '    return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)\n').body[0]
+        '    return check(db, schema, host_schema=host_schema)\n').body[0]
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -46,6 +47,14 @@ def preparation_references(source, path):
         if not any(name.rsplit('.', 1)[-1] in forbidden for name in names):
             continue
         owner = parents.get(node)
+        if path == 'duplum/src/duplum/production_schema.py':
+            if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
+                    and names == ['duplum', 'namespace', 'split_guards']):
+                continue
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == 'split_guards'
+                    and node.func.attr == 'bridge_trigger_definitions'):
+                continue
         if path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.ImportFrom) and isinstance(owner, ast.FunctionDef):
             body = owner.body[1:] if (owner.body and isinstance(owner.body[0], ast.Expr)
                 and isinstance(owner.body[0].value, ast.Constant) and isinstance(owner.body[0].value.value, str)) else owner.body
@@ -73,9 +82,16 @@ class DormantPreparationTests(unittest.TestCase):
         for extra in ('\nfrom duplum import production_schema\n',
                       '\ndef other(db):\n    return check_split_schema(db)\n',
                       '\ndef other(db):\n    from duplum.production_schema import check_split_schema as check\n    return check(db)\n',
-                      '\ndef other():\n    def check_split_schema(db, schema="main", *, host_schema=None, expected_rebound=None):\n        from duplum.production_schema import check_split_schema as check\n        return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)\n    return check_split_schema\n'):
+                      '\ndef other():\n    def check_split_schema(db, schema="main", *, host_schema=None):\n        from duplum.production_schema import check_split_schema as check\n        return check(db, schema, host_schema=host_schema)\n    return check_split_schema\n'):
             with self.subTest(extra=extra):
                 self.assertTrue(preparation_references(source + extra, path))
+
+    def test_split_guard_installation_and_probe_are_dormant(self):
+        for source in ('from duplum import split_guards', 'guards.bridge_trigger_definitions(db)',
+                       'guards.drop_shared_request_namespace_guards(db)', 'OwnerAttachmentGuard.probe_split(db)'):
+            for path in ('src/officer_messaging.py', 'duplum/src/duplum/__main__.py', 'duplum/src/duplum/worker.py'):
+                with self.subTest(source=source, path=path):
+                    self.assertEqual(preparation_references(source, path), [path])
 
     def test_real_start_never_touches_partner_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

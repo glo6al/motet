@@ -1,12 +1,11 @@
 """Dormant split-file schema validation through named storage reads only."""
-from collections.abc import Mapping
 import sqlite3
 
-from duplum import namespace
+from duplum import namespace, split_guards
 
 
-def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=None):
-    """Return None or a fixed refusal kind; rebound authority is caller-supplied.
+def check_split_schema(db, schema='main', *, host_schema=None):
+    """Return None or a fixed refusal kind from the canonical split declarations.
 
     Host-text comparison runs before the mover installs host tombstones. Both
     prepared and split states are valid here; build 8 must require split at open.
@@ -33,16 +32,8 @@ def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=
             return 'schema_indexes'
         actual_triggers = {name: (table, sql) for kind, name, table, sql in rows if kind == 'trigger'}
         trigger_rules = {name: rule for name, rule in storage.TRIGGER_MAP.items() if 'bridge' in rule.owners}
-        rebound_names = {name for name, rule in trigger_rules.items() if rule.transfer.startswith('rebind_')}
-        if not isinstance(expected_rebound, Mapping) or set(expected_rebound) != rebound_names:
-            return 'schema_triggers'
-        if any(not isinstance(sql, str) or not sql.strip() for sql in expected_rebound.values()):
-            return 'schema_triggers'
-        package = namespace.trigger_definitions(include_owner_admissions=True)
-        package.update(namespace.NEW_BINDING_TRIGGERS)
-        expected = {name: package[name] for name, rule in trigger_rules.items() if name not in rebound_names}
-        expected.update(expected_rebound)
-        if set(actual_triggers) != set(expected):
+        expected = split_guards.bridge_trigger_definitions(db)
+        if set(actual_triggers) != set(expected) or set(expected) != set(trigger_rules):
             return 'schema_triggers'
         if any(namespace._normalized(actual_triggers[name][1]) != namespace._normalized(sql)
                or actual_triggers[name][0] != trigger_rules[name].table for name, sql in expected.items()):
@@ -67,5 +58,7 @@ def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=
                 if rule.creation == 'explicit' and indexes[name][1] != host_indexes.get(name):
                     return 'schema_host_text'
         return None
+    except split_guards.SplitGuardError:
+        return 'schema_marker_unavailable'
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
         return 'schema_unavailable'

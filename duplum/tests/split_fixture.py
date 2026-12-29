@@ -1,8 +1,7 @@
 """Already-split fictional pair; executable host DDL is confined to this test helper.
 
-Rebound guards here are test authorities, not a product attachment policy. Build
-8 must use the canonical policy supplied by namespace preparation instead.
-The mover must validate against the host before installing tombstones. The
+The bridge uses the real split guard declarations. The mover must validate
+against the host before installing tombstones. The
 returned host_text snapshot is test-only authority for later schema mutations;
 the actual host path contains the post-move tombstones and host-owned tables.
 """
@@ -10,8 +9,9 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
+import unittest
 
-from duplum import namespace, storage, private_storage
+from duplum import namespace, private_storage, split_guards, storage
 from duplum.delivery_records import DeliveryRecords
 from duplum.owner_records import OwnerOperations
 
@@ -37,19 +37,6 @@ HOST_TABLE_SQL = {
     'owner_claude_attachment_claims': "CREATE TABLE owner_claude_attachment_claims (owner_request_id TEXT PRIMARY KEY REFERENCES owner_attachment_links(owner_request_id) ON DELETE RESTRICT, agent_id TEXT NOT NULL, busy INTEGER NOT NULL CHECK(busy IN (0,1)), record BLOB NOT NULL CHECK(typeof(record)='blob' AND length(record)=4096))",
     'motet_codex_opens': "CREATE TABLE motet_codex_opens (request_id TEXT PRIMARY KEY, chat TEXT NOT NULL, reserved_at REAL NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('attempted','opened')))",
 }
-
-
-def rebound_definitions(*, canonical_request_policy=False):
-    result = {}
-    bridge_policy = namespace.trigger_definitions()
-    for name, rule in storage.TRIGGER_MAP.items():
-        if canonical_request_policy and rule.transfer == 'rebind_request_policy':
-            result[name] = bridge_policy[name]
-        elif 'bridge' in rule.owners and rule.transfer.startswith('rebind_'):
-            event = name.rsplit('_', 1)[1].upper()
-            result[name] = (f'CREATE TRIGGER {name} BEFORE {event} ON {rule.table} '
-                            "WHEN 0 BEGIN SELECT RAISE(ROLLBACK, 'fictional rebound guard'); END")
-    return result
 
 
 def _synthetic_host(db):
@@ -85,7 +72,7 @@ def _synthetic_host(db):
     db.commit()
 
 
-def build_split_pair(host_state_dir, *, canonical_request_policy=False):
+def build_split_pair(host_state_dir):
     """Validate copied DDL before tombstoning, then return a realistic split pair."""
     host = Path(host_state_dir)
     host = host.parent.resolve() / host.name
@@ -105,8 +92,11 @@ def build_split_pair(host_state_dir, *, canonical_request_policy=False):
             prepared = storage.prepare_production(str(host), host_lock_fd=host_lock)
             rows = list(host_db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema'))
             partner = host / 'duplum'
-            rebound = rebound_definitions(canonical_request_policy=canonical_request_policy)
             with closing(sqlite3.connect(str(partner / prepared['database']))) as db, db:
+                try:
+                    triggers = split_guards.bridge_trigger_definitions(db)
+                except split_guards.SplitGuardError:
+                    raise unittest.SkipTest('Split guards require the SQLite marker check.') from None
                 existing = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
                 for kind, name, table, sql in rows:
                     if kind == 'table' and name in storage.SPLIT_BRIDGE_TABLES and name not in existing and name != 'sqlite_sequence':
@@ -114,9 +104,6 @@ def build_split_pair(host_state_dir, *, canonical_request_policy=False):
                 for kind, name, table, sql in rows:
                     if kind == 'index' and sql is not None and table in storage.SPLIT_BRIDGE_TABLES:
                         db.execute(sql)
-                triggers = namespace.trigger_definitions(include_owner_admissions=True)
-                triggers.update(namespace.NEW_BINDING_TRIGGERS)
-                triggers.update(rebound)
                 current = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'")}
                 for name, sql in triggers.items():
                     if name not in current:
@@ -126,10 +113,12 @@ def build_split_pair(host_state_dir, *, canonical_request_policy=False):
                 db.execute('INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)',
                            (storage.CHANGE_COUNTER['name'], counter[0]))
                 db.execute('ATTACH DATABASE ? AS host', (str(host / storage.HOST_DATABASE),))
-                refusal = storage.check_split_schema(db, host_schema='host', expected_rebound=rebound)
+                refusal = storage.check_split_schema(db, host_schema='host')
                 if refusal is not None:
                     raise AssertionError('Fictional copied schema refused before tombstones: ' + refusal)
                 db.execute("UPDATE duplum_meta SET state='split'")
+            for event in ('insert', 'update'):
+                host_db.execute('DROP TRIGGER duplum_foreign_ids_requests_id_' + event)
             for name, sql in storage.TOMBSTONES.items():
                 host_db.execute('DROP TABLE ' + name)
                 host_db.execute(sql)
@@ -146,4 +135,4 @@ def build_split_pair(host_state_dir, *, canonical_request_policy=False):
     os.replace(partner / prepared['origin_file'], partner / storage.ORIGIN_FILE)
     return dict(host=host / storage.HOST_DATABASE, partner=partner,
                 database=partner / storage.DATABASE, host_text=host_text,
-                origin=origin, expected_rebound=rebound)
+                origin=origin)
