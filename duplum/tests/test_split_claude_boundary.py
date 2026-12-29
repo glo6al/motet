@@ -3,6 +3,10 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from duplum import claude_delivery, peer_lifecycle, peer_progress
 
 from duplum.delivery_records import DeliveryRecords
 from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
@@ -123,6 +127,44 @@ class SplitClaudeBoundaryTests(unittest.TestCase):
             self.assertFalse(self.db.in_transaction)
             self.assertEqual(self.db.total_changes, before)
             self.assertEqual(self.observed(), [])
+
+
+class SplitPutTests(unittest.TestCase):
+    def test_split_put_delegates_once_and_never_runs_the_shared_lifecycle_or_progress(self):
+        calls = []
+        row = {'fictional': 'participant input'}
+        service = object.__new__(claude_delivery.ClaudeMod)
+        service.db = None  # The split call contract must never use this field.
+        requests = SimpleNamespace(mode='split')
+        service.store = SimpleNamespace(requests=requests)
+        with patch.object(peer_lifecycle, 'reconcile', side_effect=AssertionError('Shared lifecycle ran in split put.')), \
+                patch.object(peer_progress, 'ensure', side_effect=AssertionError('Shared progress ran in split put.')):
+            for result in ('saved', 'pruned', 'unchanged'):
+                def write_in(value, **kwargs):
+                    calls.append((value, kwargs))
+                    return result
+                requests.write_in = write_in
+                self.assertEqual(service.put(row, hold_observed=True), result)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(value is row and kwargs == {'hold_observed': True} for value, kwargs in calls))
+        self.assertEqual(row, {'fictional': 'participant input'})
+
+    def test_split_put_refuses_every_nonaccepted_participant_outcome(self):
+        service = object.__new__(claude_delivery.ClaudeMod)
+        service.db = None  # The split call contract must never use this field.
+        requests = SimpleNamespace(mode='split')
+        service.store = SimpleNamespace(requests=requests)
+        for result in ('refused', 'not_saved', None, False, 'unlisted'):
+            with self.subTest(outcome=result):
+                calls = []
+                def write_in(value, **kwargs):
+                    calls.append(value)
+                    return result
+                requests.write_in = write_in
+                with self.assertRaises(RequestStorageError) as refusal:
+                    service.put({'fictional': 'input'})
+                self.assertEqual(str(refusal.exception), REQUEST_LAYOUT_UNAVAILABLE)
+                self.assertEqual(calls, [{'fictional': 'input'}])
 
 
 if __name__ == '__main__':

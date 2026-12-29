@@ -6,9 +6,16 @@ from types import SimpleNamespace
 import unittest
 from test_new_chat_http import Handler, NATIVE
 from managed_claude_http import handle_http
+from duplum.storage_views import StorageViews
 
 RUN = '/api/managed-claude/runs/' + NATIVE
 PERMISSION = '22222222-2222-4222-8222-222222222222'
+
+
+def shared_owner_store(db):
+    """A real shared view for the ordinary host-store test double."""
+    lock = threading.RLock()
+    return SimpleNamespace(db=db, lock=lock, _storage_views=StorageViews.shared(db, lock))
 
 
 class Manager:
@@ -130,13 +137,13 @@ class ManagedHttpTests(unittest.TestCase):
                 db.execute('CREATE TABLE '+table+' (id TEXT)')
             for invalid in ([], {}, 3, None, 'not-a-uuid'):
                 h, manager = self.post(json.dumps({'requestId': invalid, 'decision': 'allow'}).encode()), Manager()
-                handle_http(h, manager, 'fictional-key', 18801, SimpleNamespace(db=db, lock=threading.RLock()))
+                handle_http(h, manager, 'fictional-key', 18801, shared_owner_store(db))
                 self.assertEqual(h.result[0], 400)
                 self.assertFalse(manager.calls)
             for table in ('requests', 'controls', 'expired_controls'):
                 db.execute('INSERT INTO '+table+' VALUES(?)', (NATIVE,))
                 h, manager = self.post(), Manager()
-                handle_http(h, manager, 'fictional-key', 18801, SimpleNamespace(db=db, lock=threading.RLock()))
+                handle_http(h, manager, 'fictional-key', 18801, shared_owner_store(db))
                 self.assertEqual(h.result[0], 409)
                 self.assertFalse(manager.calls)
                 db.execute('DELETE FROM '+table)
@@ -191,7 +198,7 @@ class ManagedHttpTests(unittest.TestCase):
                 db.execute('CREATE TABLE ' + table + ' (id TEXT)')
             db.execute('INSERT INTO requests VALUES(?)', (PERMISSION,))
             h, manager = self.stop_post({'requestId': PERMISSION, 'agent': 'c:' + NATIVE}), Manager()
-            handle_http(h, manager, 'fictional-key', 18801, SimpleNamespace(db=db, lock=threading.RLock()))
+            handle_http(h, manager, 'fictional-key', 18801, shared_owner_store(db))
             self.assertEqual(h.result[0], 409)
             self.assertFalse(manager.calls)
         finally:

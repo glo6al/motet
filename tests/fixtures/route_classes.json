@@ -136,7 +136,7 @@
         "/api/managed-claude/runs/([0-9a-f-]{36})/permissions/([0-9a-f-]{36})",
         "/api/managed-claude/runs/([0-9a-f-]{36})/stop"
       ],
-      "dispatch": "e024e4048524494c5b37d7504d802f62b46787485e0ad716df791ebf6545f20e"
+      "dispatch": "889ed4c0f6f047ae77d7f9d9c63e7ac1d7d0936a07527e4df9b774d3de0db5dd"
     },
     "peer_admin": {
       "route_strings": [

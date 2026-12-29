@@ -8,6 +8,7 @@ selection/order is qualified by 5b3, not by these receipt regressions.
 """
 from contextlib import closing, contextmanager
 import json
+import inspect
 from pathlib import Path
 import sqlite3
 import sys
@@ -136,8 +137,20 @@ class SplitClaudeDeliveryTests(unittest.TestCase):
         with peer_fixture() as f:
             before = host_state(f)
             request = send(f)
-            claim = poll(f)['claim']
+            old_calls = []
+            lifecycle, progress = peer_lifecycle.reconcile, peer_progress.ensure
+            def reconcile(*args, **kwargs):
+                if inspect.currentframe().f_back.f_code is claude_delivery.ClaudeMod.put.__code__:
+                    old_calls.append('lifecycle')
+                return lifecycle(*args, **kwargs)
+            def ensure(*args, **kwargs):
+                if inspect.currentframe().f_back.f_code is claude_delivery.ClaudeMod.put.__code__:
+                    old_calls.append('progress')
+                return progress(*args, **kwargs)
+            with patch.object(peer_lifecycle, 'reconcile', reconcile), patch.object(peer_progress, 'ensure', ensure):
+                claim = poll(f)['claim']
             self.assert_claim(f, request, claim)
+            self.assertEqual(old_calls, [], 'Split put duplicated the participant lifecycle or progress.')
             self.assertIsNone(poll(f)['claim'])
             duplicate = f.store.shared.send(f.credential, f.agent, f.target['identity_revision'],
                 'Report the fictional peer result.', request.client_id, 'Fictional requester')
