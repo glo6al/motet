@@ -17,11 +17,12 @@ def read_request_body(handler, limit=64 * 1024, seconds=2):
 
     A server that answers and closes while request bytes are still unread ends the connection with a reset, and a
     Windows client then loses the answer (WinError 10053). Returns the body, or None when the request has no single
-    numeric Content-Length or announces more than ``limit`` bytes (those are left unread). A body that has not
-    arrived within ``seconds`` raises TimeoutError."""
+    numeric Content-Length, announces more than ``limit`` bytes (those are left unread) or ends before its declared
+    length. A body that has not arrived within ``seconds`` raises TimeoutError."""
     lengths = handler.headers.get_all('Content-Length', [])
     if (handler.headers.get_all('Transfer-Encoding', []) or len(lengths) > 1
-            or lengths and not (lengths[0].isascii() and lengths[0].isdigit())):
+            or lengths and not (lengths[0].isascii() and lengths[0].isdigit())
+            or lengths and len(lengths[0].lstrip('0')) > len(str(limit))):
         return None
     count = int(lengths[0]) if lengths else 0
     if count > limit:
@@ -37,7 +38,7 @@ def read_request_body(handler, limit=64 * 1024, seconds=2):
             handler.connection.settimeout(left)
             chunk = handler.rfile.read1(count - len(raw))
             if not chunk:
-                break
+                return None  # The client ended before its declared length.
             raw.extend(chunk)
     finally:
         handler.connection.settimeout(previous)

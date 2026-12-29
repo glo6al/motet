@@ -388,15 +388,22 @@ class HttpTests(unittest.TestCase):
     # There the abort is accepted on Windows alone; every other check, and every other system, asserts the refusal.
     LATE_BODY_ABORTS = (ConnectionAbortedError, ConnectionResetError) if os.name == 'nt' else ()
 
-    def assert_refused(self, status, send):
+    def assert_refused(self, status, prepare):
+        """``prepare()`` makes the proof, connects and sends the headers, all outside the waiver, and returns the
+        connection with the body still to send. The waiver covers only sending that body and reading the answer's
+        status line and headers; the status is checked before the answer's body is read."""
+        connection, body = prepare()
         try:
-            answer = send()
-        except self.LATE_BODY_ABORTS:
-            return
-        if isinstance(status, tuple):
-            self.assertIn(answer[0], status)
-        else:
-            self.assertEqual(answer[0], status)
+            try:
+                connection.send(body)
+                response = connection.getresponse()
+            except self.LATE_BODY_ABORTS:
+                return
+            self.assertIn(response.status, status if isinstance(status, tuple) else (status,))
+            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+            json.loads(response.read())
+        finally:
+            connection.close()
 
     def setUp(self):
         self.engine = Engine()
@@ -415,7 +422,8 @@ class HttpTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(2)
 
-    def request(self, path='/v1/status', data=None, method=None, headers=(), key=True):
+    def open_request(self, path='/v1/status', data=None, method=None, headers=(), key=True):
+        """Make the proof, connect and send the headers; returns the connection and the body still to send."""
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
         if isinstance(data, dict):
             data = json.dumps(data).encode()
@@ -435,7 +443,14 @@ class HttpTests(unittest.TestCase):
             connection.putheader('Content-Type', 'application/json')
         for name, value in headers:
             connection.putheader(name, value)
-        connection.endheaders(data)
+        connection.connect()
+        connection.endheaders()
+        return connection, data
+
+    def request(self, path='/v1/status', data=None, method=None, headers=(), key=True):
+        connection, data = self.open_request(path, data, method, headers, key)
+        if data is not None:
+            connection.send(data)
         response = connection.getresponse()
         result = response.status, json.loads(response.read())
         self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
@@ -466,8 +481,8 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(self.request(path)[0], 400)
         for headers in ([('Content-Length', '2')], [('Transfer-Encoding', 'chunked')], [('Content-Type', 'text/plain')]):
             # Refused before the body is read: the known Windows limit above.
-            self.assert_refused((400, 403), lambda: self.request('/v1/start', b'{}', headers=headers))
-        self.assert_refused(413, lambda: self.request('/v1/start', b'x' * 4097))
+            self.assert_refused((400, 403), lambda: self.open_request('/v1/start', b'{}', headers=headers))
+        self.assert_refused(413, lambda: self.open_request('/v1/start', b'x' * 4097))
 
     def test_stop_and_events_flow_without_any_messaging_route(self):
         code, data = self.request('/v1/start', {'intervalSeconds': .25})
@@ -486,14 +501,23 @@ class HttpTests(unittest.TestCase):
         ident = self.request('/v1/start', {})[1]['sessionId']
         self.assertEqual(self.request('/v1/events', {'sessionId': ident, 'after': 123})[0], 409)
 
-    def signed(self,path,body=None,proof=None,headers=None):
+    def open_signed(self,path,body=None,proof=None,headers=None):
+        """As ``connection.request`` would send it, up to the headers; returns the connection and the body."""
         verb='POST' if body is not None else 'GET'
         extra=dict(headers or {})
         if body is not None:extra.setdefault('Content-Type','application/octet-stream')
         values=request_headers(self.key,self.port,verb,path,body,extra_headers=extra) if proof is None else proof
         connection=http.client.HTTPConnection('127.0.0.1',self.port,timeout=2)
+        connection.putrequest(verb,path)
+        if body is not None:connection.putheader('Content-Length',str(len(body)))
+        for name,value in {**values,**extra}.items():connection.putheader(name,value)
+        connection.connect();connection.endheaders()
+        return connection,body
+
+    def signed(self,path,body=None,proof=None,headers=None):
+        connection,body=self.open_signed(path,body,proof,headers)
         try:
-            connection.request(verb,path,body,{**values,**extra})
+            if body is not None:connection.send(body)
             response=connection.getresponse();return response.status,json.loads(response.read())
         finally:connection.close()
 
@@ -570,11 +594,10 @@ class HttpTests(unittest.TestCase):
         before=len(self.engine.calls)
         for changes,actual in [({'X-Dictation-Sequence':'1'},body),({'X-Dictation-Session':'f'*48},body),({},struct.pack('<f',.5)*4),({'Content-Type':'application/json'},body)]:
             proof=request_headers(self.key,self.port,'POST','/v1/audio',body,extra_headers=base)
-            send=lambda:self.signed('/v1/audio',actual,proof,{**base,**changes})
             if changes:  # A changed signed header is refused before the body is read: the known Windows limit above.
-                self.assert_refused(403,send)
+                self.assert_refused(403,lambda:self.open_signed('/v1/audio',actual,proof,{**base,**changes}))
             else:  # A changed body is read whole before its refusal, so no abort is accepted.
-                self.assertEqual(send()[0],403)
+                self.assertEqual(self.signed('/v1/audio',actual,proof,{**base,**changes})[0],403)
         self.assertEqual(len(self.engine.calls),before)
 
     def test_busy_port_constructor_closes_safely_before_admission_start(self):

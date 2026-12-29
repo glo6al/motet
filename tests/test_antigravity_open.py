@@ -41,6 +41,8 @@ class FixtureBroker(BaseHTTPRequestHandler):
         raw = read_request_body(self)
         if self.headers.get('Authorization') != 'Bearer ' + fixture.connection['owner_token']:
             self.send_response(403); self.end_headers(); return
+        if method == 'POST' and raw is None:  # Unsupported framing, too large, or ended early.
+            self.send_response(400); self.end_headers(); return
         if method == 'POST':
             body = json.loads(raw)
             fixture.posts.append(body)
