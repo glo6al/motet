@@ -72,34 +72,133 @@ class DormancyTests(unittest.TestCase):
         self.assertNotIn('Relay', composition)
 
 
-class ClientShapeTests(unittest.TestCase):
-    def client(self, answer):
-        return BridgeClient(lambda operation, payload, timeout: answer, str(uuid.uuid4()), str(uuid.uuid4()))
+def _uuid():
+    return str(uuid.uuid4())
 
-    def test_answers_outside_the_agreed_shape_are_not_known(self):
-        for answer in ({'state': 'busy'}, {'state': 'ready', 'reason': 'hold'}, {'state': 'later'}, [], None,
-                       {'state': 'ready', 'extra': 1}):
+
+def contract_hold(state='handed_out', recording='awaiting', code=None):
+    """A hold in the shape of contract v1, section 1 (a compact hold omits offer and entry)."""
+    chat, enrollment, digest = 'c:' + _uuid(), _uuid(), 'a' * 64
+    value = dict(state=state, call_id=_uuid(), attempt_id=_uuid(), admission_digest=digest, chat=chat,
+                 enrollment=enrollment, handed_out_at=1000.5, released_at=None, recorded_at=None,
+                 host_recording=recording, recording_code=code,
+                 offer=dict(request_id=_uuid(), start=_uuid(), chat=chat, enrollment=enrollment, grant=_uuid(),
+                            project='/work/orchard', admission_digest=digest, envelope_digest='b' * 64,
+                            created_at=1000.0, expires_at=1900.0),
+                 entry=dict(id=enrollment, agent=chat, project='/work/orchard', grant_id=_uuid(), generation=_uuid(),
+                            client_id=_uuid(), last_seen=1000.25, active=1, lifecycle_protocol=2, receipt_only=False))
+    if state == 'compact':
+        del value['offer'], value['entry']
+    return value
+
+
+class ContractCaseTests(unittest.TestCase):
+    """The client against contract v1's cases: the exact arguments it builds, every valid answer accepted, malformed
+    ones refused. A stand-in for the shared fixture relay_contract_v1.json until its bytes exist (contract
+    questions, in the answer)."""
+
+    def client(self, answer, seen=None):
+        def transport(operation, arguments, timeout):
+            if seen is not None:
+                seen.append((operation, arguments, timeout))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return BridgeClient(transport, START)
+
+    def test_offers_check_every_answer_of_the_table(self):
+        seen = []
+        for state, reason in (('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'unchecked'),
+                              ('uncertain', None), ('blocked', None), ('refused', 'scope_changed')):
+            self.assertEqual(self.client(dict(state=state, reason=reason), seen).offers_check('c:x', 'e', 'g', '/p'),
+                             (state, reason))
+        self.assertEqual(seen[0][:2], ('offers.check', dict(chat='c:x', enrollment='e', grant='g', project='/p')))
+        for answer in ({'state': 'busy', 'reason': None}, {'state': 'ready'}, {'state': 'later', 'reason': None},
+                       {'state': 'refused', 'reason': 'expired'}, [], None, {'state': 'ready', 'reason': None, 'x': 1}):
             with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
                 self.client(answer).offers_check('c:x', 'e', 'g', '/p')
-        for answer in ({'state': 'none', 'facts': {}}, {'state': 'handed_out', 'recording': 'awaiting'},
-                       {'state': 'compact', 'recording': 'recorded', 'facts': {}}):
+
+    def test_offers_put_arguments_results_and_refusals(self):
+        seen, args = [], dict(request_id=_uuid(), chat='c:' + _uuid(), enrollment=_uuid(), grant=_uuid(),
+                              project='/p', admission_digest='a' * 64, envelope_digest='b' * 64,
+                              created_at=1000.0, expires_at=1900.0)
+        self.assertEqual(self.client({'state': 'accepted'}, seen).offers_put(**args), ('accepted', None))
+        self.assertEqual(seen[0][:2], ('offers.put', dict(args, start=START)))
+        self.assertEqual(self.client({'state': 'replayed'}).offers_put(**args), ('replayed', None))
+        hold = contract_hold()
+        hold['offer']['request_id'] = args['request_id']
+        self.assertEqual(self.client({'state': 'handed_out', 'hold': hold}).offers_put(**args)[0], 'handed_out')
+        for reason in ('retired_start', 'expired', 'changed', 'not_protected'):
+            self.assertEqual(self.client({'state': 'refused', 'reason': reason}).offers_put(**args), ('refused', reason))
+        self.assertEqual(self.client({'state': 'refused', 'reason': 'not_ready',
+                                      'check': {'state': 'busy', 'reason': 'offer'}}).offers_put(**args),
+                         ('refused', 'not_ready'))
+        for answer in ('accepted', {'state': 'refused', 'reason': 'other'}, {'state': 'refused', 'reason': 'not_ready'},
+                       {'state': 'handed_out'}, {'state': 'accepted', 'x': 1}):
             with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
-                self.client(answer).holds_lookup(str(uuid.uuid4()))
-        self.assertEqual(self.client({'state': 'busy', 'reason': 'unchecked'}).offers_check('c:x', 'e', 'g', '/p'),
-                         ('busy', 'unchecked'))
+                self.client(answer).offers_put(**args)
 
-    def test_a_transport_failure_or_timeout_is_not_known_and_every_call_has_a_deadline(self):
+    def test_clear_register_and_recorded(self):
         seen = []
+        counts = dict(state='cleared', offers=1, asks=0, retired=1)
+        self.assertEqual(self.client(counts, seen).offers_clear([START]), counts)
+        self.assertEqual(seen[0][:2], ('offers.clear', dict(starts=[START])))
+        self.assertEqual(self.client({'state': 'registered'}, seen).starts_register(4242, 'f' * 64), 'registered')
+        self.assertEqual(seen[1][:2], ('starts.register', dict(start=START, port=4242, key='f' * 64)))
+        self.assertEqual(self.client({'state': 'refused', 'reason': 'retired_start'}).starts_register(1, 'f' * 64),
+                         'refused')
+        ids = dict(request_id=_uuid(), call_id=_uuid(), attempt_id=_uuid(), admission_digest='a' * 64)
+        self.assertEqual(self.client({'state': 'recorded'}, seen).holds_recorded(**ids), 'recorded')
+        self.assertEqual(seen[2][:2], ('holds.recorded', dict(ids, outcome='recorded', code=None)))
+        self.assertEqual(self.client({'state': 'refused', 'code': 'protected_claude_conflict'}).holds_recorded(
+            **ids, outcome='refused', code='protected_claude_conflict'), 'refused')
+        for answer in ({'state': 'cleared'}, {'state': 'cleared', 'offers': -1, 'asks': 0, 'retired': 0}):
+            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
+                self.client(answer).offers_clear([START])
+        with self.assertRaises(BridgeFailure):
+            self.client({'state': 'refused', 'code': 'mirror_conflict'}).holds_recorded(
+                **ids, outcome='refused', code='protected_claude_conflict')
 
-        def transport(operation, payload, timeout):
-            seen.append(timeout)
-            raise TimeoutError('fictional')
-        client = BridgeClient(transport, str(uuid.uuid4()), str(uuid.uuid4()))
+    def test_lookup_and_unrecorded_every_state(self):
+        seen = []
+        rid = _uuid()
+        self.assertEqual(self.client({'state': 'pending'}, seen).holds_lookup(rid), ('pending', None))
+        call = _uuid()
+        self.assertEqual(self.client({'state': 'none'}, seen).holds_lookup(rid, call), ('none', None))
+        self.assertEqual([c[1] for c in seen], [dict(request_id=rid), dict(request_id=rid, call_id=call)])
+        for state in ('handed_out', 'released', 'compact'):
+            hold = contract_hold(state)
+            if state != 'compact':
+                hold['offer']['request_id'] = rid
+            self.assertEqual(self.client(hold).holds_lookup(rid)[0], state)
+        refused = contract_hold(recording='refused', code='mirror_conflict')
+        refused['offer']['request_id'] = rid
+        self.assertEqual(self.client(refused).holds_lookup(rid)[0], 'handed_out')
+        bad = contract_hold()
+        for broken in (dict(bad, state='later'), dict(bad, host_recording='refused'), dict(bad, extra=1),
+                       {k: v for k, v in bad.items() if k != 'entry'},
+                       dict(bad, entry=dict(bad['entry'], receipt_only=True)),
+                       dict(bad, offer=dict(bad['offer'], admission_digest='c' * 64))):
+            with self.subTest(broken=sorted(broken)), self.assertRaises(BridgeFailure):
+                self.client(broken).holds_lookup(bad['offer']['request_id'])
+        page = dict(holds=[contract_hold(recording='awaiting')], next=7)
+        holds, after = self.client(page, seen).holds_unrecorded(0)
+        self.assertEqual((len(holds), after, seen[-1][1]), (1, 7, dict(after=0, limit=50)))
+        for answer in (dict(holds=[], next=0), dict(holds=[contract_hold()] * 51, next=None), dict(holds=[])):
+            with self.subTest(answer=str(answer)[:40]), self.assertRaises(BridgeFailure):
+                self.client(answer).holds_unrecorded(0)
+
+    def test_errors_timeouts_and_deadlines(self):
+        seen = []
+        for error in (TimeoutError('fictional'), ConnectionError('fictional'), ValueError('conflict')):
+            with self.assertRaises(BridgeFailure):
+                self.client(error, seen).holds_lookup(_uuid(), timeout=60)
         with self.assertRaises(BridgeFailure):
-            client.holds_lookup(str(uuid.uuid4()), timeout=60)
-        with self.assertRaises(BridgeFailure):
-            client.offers_clear([])
-        self.assertEqual(seen, [5.0, 5.0])
+            self.client(TimeoutError('fictional'), seen).offers_clear([START])
+        self.assertEqual([call[2] for call in seen], [5.0, 5.0, 5.0, 5.0], 'every call has a deadline of at most 5 s')
+
+
+START = str(uuid.uuid4())
 
 
 @unittest.skipUnless(os.name == 'posix' and base.GIT, 'Requires private POSIX SQLite fixtures and Git.')
@@ -111,7 +210,6 @@ class RelayHostTests(unittest.TestCase):
     def setUp(self):
         self.bridge = standin.StandInBridge(clock=lambda: time.time())
         self.start_id = str(uuid.uuid4())
-        self.host_owner = str(uuid.uuid4())
         self.setUp_base()
         f, permission = self.f, self.permission
         self.bridge.probe = lambda: ('owner lock' if f.messaging.lock._is_owned() else
@@ -130,7 +228,7 @@ class RelayHostTests(unittest.TestCase):
 
     def mount(self, *, install=False, reconcile=True, start=None):
         f = self.f
-        client = BridgeClient(self.bridge.transport, self.host_owner, start or self.start_id)
+        client = BridgeClient(self.bridge.transport, start or self.start_id)
         adapter = relay.RelayClaudeAdapter(f.requests, f.owner, f.mirror, f.resources, f.materializer,
             owner_scope=self.permission.operation, reconcile=self.reconcile if reconcile else None,
             allow_install=install, enabled=True, clock=lambda: time.time(), bridge=client)
@@ -179,7 +277,8 @@ class RelayHostTests(unittest.TestCase):
                     ('owner_attachment_links', 'owner_attachment_outcomes', base.CLAUDE_CLAIMS)]
 
     def recorded(self, owner_id):
-        wait_for(lambda: self.bridge.holds.get(owner_id, {}).get('recording') == 'recorded', message='recorded')
+        wait_for(lambda: self.bridge.holds.get(owner_id, {}).get('hold', {}).get('host_recording') == 'recorded',
+                 message='recorded')
 
     def block(self, operation, *, only='relay-record'):
         """Hold every matching call from the recording thread until released (each bounded by its own deadline)."""
@@ -199,11 +298,12 @@ class RelayHostTests(unittest.TestCase):
         self.assertIsNotNone(claim)
         self.assertEqual((claim['request_id'], claim['lifecycle_protocol']), (owner_id, 2))
         self.recorded(owner_id)
-        facts = self.bridge.holds[owner_id]['facts']
+        facts = self.bridge.holds[owner_id]['hold']
         with self.f.owner.lock:
             link, outcome, _, record, _ = self.adapter._linked(owner_id)
         self.assertEqual((link['claim'], record['attempt_id']), ('claimed', claim['attempt_id']))
-        self.assertEqual(outcome['updated_ms'], facts['handed_out_ms'], "the claim takes the bridge's handout time")
+        self.assertEqual(outcome['updated_ms'], round(facts['handed_out_at'] * 1000),
+                         "the claim takes the bridge's handout time")
         wait_for(lambda: self.lease_free(request), message='lease released')
         self.assertEqual(self.bridge.violations, [], 'no bridge call under a host lock, writer or claim scope')
         self.assertNotIn(self.entry['agent'], self.adapter._offers, 'the handed-out offer is gone')
@@ -313,10 +413,14 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual(self.bridge.calls.count('holds.recorded'), 1)
         # A handout whose facts can never match H: refused for good, sent once as such.
         other_id, _ = self.second_chat_offer()
-        self.bridge.before['holds.lookup'] = lambda payload, timeout: self.bridge.holds.get(
-            payload['owner_request_id'], {}).get('facts', {}).update(admission_digest='0' * 64)
+        def unmatched(arguments, timeout):                # a handout whose facts can never match H
+            hold = self.bridge.holds.get(arguments['request_id'], {}).get('hold')
+            if hold is not None:
+                hold['admission_digest'] = hold['offer']['admission_digest'] = '0' * 64
+        self.bridge.before['holds.lookup'] = unmatched
         self.assertIsNotNone(self.poll_second())
-        wait_for(lambda: self.bridge.holds.get(other_id, {}).get('recording') == 'refused', message='refused')
+        wait_for(lambda: self.bridge.holds.get(other_id, {}).get('hold', {}).get('host_recording') == 'refused',
+                 message='refused')
 
     def second_chat_offer(self):
         f = self.f
@@ -362,7 +466,7 @@ class RelayHostTests(unittest.TestCase):
             return reserve(ledger, owner_id)
         with mock.patch.object(attachments_bridge_namespace, 'reserve', watched):
             self.offered()
-        self.assertEqual(seen, [True])
+        self.assertEqual(seen, [False, True], 'reserved off the host lock first, then re-checked under it')
 
     # Shutdown and start-up -------------------------------------------------------------------------------------
     def test_the_drain_closes_admission_before_it_waits(self):
@@ -407,7 +511,7 @@ class RelayHostTests(unittest.TestCase):
         gate.set()
         self.assertEqual(fence, set())
         self.assertFalse(restarted.fenced(owner_id))
-        self.assertEqual(self.bridge.holds[owner_id]['recording'], 'recorded', 'nothing lost')
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded', 'nothing lost')
         with self.f.owner.lock:
             self.assertEqual(restarted._linked(owner_id)[0]['claim'], 'claimed')
         self.assertTrue(self.lease_free(request))
@@ -417,16 +521,20 @@ class RelayHostTests(unittest.TestCase):
         self.bridge.lose.add('holds.recorded')
         owner_id, _ = self.offered()
         self.assertIsNotNone(self.poll())
-        wait_for(lambda: self.bridge.holds[owner_id]['recording'] == 'recorded' or
-                 self.bridge.calls.count('holds.recorded') >= 1, message='first recorded attempt')
+        wait_for(lambda: self.bridge.calls.count('holds.recorded') >= 1, message='first recorded attempt')
         self.adapter.stop()
         self.bridge.lose.clear()
-        self.bridge.holds[owner_id]['recording'] = 'awaiting'   # its answer was lost before the bridge kept it
+        self.bridge.holds[owner_id]['hold']['host_recording'] = 'awaiting'   # lost before the bridge kept it
         restarted = self.mount(start=str(uuid.uuid4()))
         with mock.patch.object(restarted, '_write_claim', side_effect=AssertionError('written twice')):
             self.assertEqual(restarted.recover([self.start_id]), set())
-        self.assertEqual(self.bridge.holds[owner_id]['recording'], 'recorded')
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
         restarted.stop()
+
+    def test_the_callback_key_is_registered_and_a_cleared_start_never_comes_back(self):
+        self.assertEqual(self.adapter.register_callback(4242, 'f' * 64), 'registered')
+        self.assertTrue(self.adapter.drain(5))
+        self.assertEqual(self.adapter.register_callback(4242, 'f' * 64), 'refused')
 
     # Before copying --------------------------------------------------------------------------------------------
     def test_the_check_before_copying_refuses_with_todays_words(self):
@@ -435,13 +543,14 @@ class RelayHostTests(unittest.TestCase):
         service.store, service.requests, service.messaging, service.adapter = f.store, f.requests, f.messaging, \
             self.adapter
         service._current = lambda destination: ('scope', None, dict(self.entry))
-        for answer, refused in (({'state': 'ready'}, False), ({'state': 'busy', 'reason': 'offer'}, True),
-                                (None, True)):
+        for answer, refused in (({'state': 'ready', 'reason': None}, False),
+                                ({'state': 'busy', 'reason': 'offer'}, True),
+                                ({'state': 'refused', 'reason': 'scope_changed'}, True), (None, True)):
             with self.subTest(answer=answer):
                 self.bridge.before['offers.check'] = (lambda payload, timeout: (_ for _ in ()).throw(
                     ConnectionError('fictional'))) if answer is None else None
                 if answer is not None:
-                    self.bridge.offers_check = lambda payload, answer=answer: answer
+                    self.bridge.offers_check = lambda answer=answer, **_: answer
                 r = self.intent()
                 self.assertEqual(service._refuse_blocked_send(r['id'], r['capability'], dict(
                     revision=r['revision'], fingerprint=r['fingerprint']), self.entry['agent']), refused)

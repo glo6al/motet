@@ -1,9 +1,10 @@
-"""The host's client for the bridge's Claude file relay operations (dormant: nothing in the product builds it).
+"""The host's client for the Claude file relay, to CONTRACT-duplum-relay-bridge-host v1 (dormant: nothing in the
+product builds it). Every bridge call of the host goes through this one class.
 
-Every call goes through an injected transport, ``transport(operation, payload, timeout) -> payload``, and every
-answer is checked against a closed shape before it is used. Nothing here imports the bridge, so no product path can
-reach it through this module. A call that fails, times out or answers in an unexpected shape raises BridgeFailure:
-the caller treats that as "not known", never as success.
+Calls go through an injected transport, ``transport(operation, arguments, timeout) -> answer``, and every answer is
+checked against the contract's closed shape before it is used. The two error kinds reach the client as
+BridgeConflict and BridgeUnavailable; anything else, a timeout or a malformed answer is also "not known"
+(BridgeUnavailable). A refusal is a result, never an error. Nothing here imports the bridge.
 """
 import math
 import uuid
@@ -11,148 +12,208 @@ import uuid
 DEFAULT_TIMEOUT = 5.0
 MIN_TIMEOUT = 0.2
 PAGE = 50
-CHECK_STATES = ('ready', 'busy', 'uncertain', 'blocked')
-BUSY_REASONS = ('hold', 'offer', 'unchecked')
-PUT_RESULTS = ('accepted', 'replayed', 'hold', 'refused')
-LOOKUP_STATES = ('none', 'pending', 'handed_out', 'released', 'compact')
-RECORDINGS = ('awaiting', 'recorded', 'refused')
-FACT_KEYS = frozenset(('owner_request_id', 'call_id', 'attempt_id', 'admission_digest', 'envelope_digest',
-                       'entry', 'expires_ms', 'handed_out_ms'))
-ENTRY_KEYS = frozenset(('id', 'grant_id', 'agent', 'project', 'generation', 'client_id', 'lifecycle_protocol',
-                        'active', 'last_seen'))
+CHECK = {('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'unchecked'), ('uncertain', None),
+         ('blocked', None), ('refused', 'scope_changed')}
+PUT_REFUSALS = ('retired_start', 'expired', 'changed', 'not_protected', 'not_ready')
+CONFLICT_CODES = ('protected_claude_conflict', 'mirror_conflict', 'claude_attachment_conflict')
+HOLD_KEYS = frozenset(('state', 'call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
+                       'released_at', 'recorded_at', 'host_recording', 'recording_code', 'offer', 'entry'))
+OFFER_KEYS = frozenset(('request_id', 'start', 'chat', 'enrollment', 'grant', 'project', 'admission_digest',
+                        'envelope_digest', 'created_at', 'expires_at'))
+ENTRY_KEYS = frozenset(('id', 'agent', 'project', 'grant_id', 'generation', 'client_id', 'last_seen', 'active',
+                        'lifecycle_protocol', 'receipt_only'))
 
 
 class BridgeFailure(Exception):
-    """The bridge's answer is not known: it failed, timed out or did not have the agreed shape."""
+    """The bridge's answer is not usable as it stands."""
 
 
-def _uuid(value):
+class BridgeUnavailable(BridgeFailure):
+    """Transient, unknown or malformed: retry with back-off; never taken as success."""
+
+
+class BridgeConflict(BridgeFailure):
+    """The arguments do not match the stored facts: permanent for that call."""
+
+
+def _bad(what):
+    raise BridgeUnavailable(what)
+
+
+def _id(value):
     try:
         if type(value) is str and str(uuid.UUID(value)) == value:
             return value
     except ValueError:
         pass
-    raise BridgeFailure('identifier')
+    _bad('identifier')
 
 
-def _text(value, limit=4096):
-    if type(value) is not str or not value or len(value) > limit or '\0' in value:
-        raise BridgeFailure('text')
+def _chat(value):
+    if type(value) is not str or not value.startswith('c:'):
+        _bad('chat')
+    _id(value[2:])
     return value
 
 
-def _ms(value):
-    if type(value) is not int or not 0 <= value <= 2**53 - 1:
-        raise BridgeFailure('time')
+def _digest(value):
+    if type(value) is not str or len(value) != 64 or value.strip('0123456789abcdef'):
+        _bad('digest')
+    return value
+
+
+def _time(value, *, none=False):
+    if none and value is None:
+        return value
+    if type(value) not in (int, float) or type(value) is bool or not math.isfinite(value) or value < 0:
+        _bad('time')
     return value
 
 
 def _closed(answer, required, optional=()):
     if type(answer) is not dict or not set(required) <= set(answer) <= set(required) | set(optional):
-        raise BridgeFailure('shape')
+        _bad('shape')
     return answer
 
 
-def handout_facts(value):
-    """The facts the bridge recorded at a handout, checked before the host writes anything from them."""
-    _closed(value, FACT_KEYS)
-    for key in ('owner_request_id', 'call_id', 'attempt_id'):
-        _uuid(value[key])
-    for key in ('admission_digest', 'envelope_digest'):
-        if type(value[key]) is not str or len(value[key]) != 64 or value[key].strip('0123456789abcdef'):
-            raise BridgeFailure('digest')
-    entry = _closed(value['entry'], ENTRY_KEYS)
+def entry_facts(value):
+    """Section 3: the entry projection, under 0.6.8's names."""
+    entry = _closed(value, ENTRY_KEYS)
     for key in ('id', 'grant_id', 'generation', 'client_id'):
-        _uuid(entry[key])
-    _text(entry['agent'], 64)
-    _text(entry['project'])
-    if entry['lifecycle_protocol'] != 2 or type(entry['lifecycle_protocol']) is not int or entry['active'] != 1:
-        raise BridgeFailure('entry')
-    if type(entry['last_seen']) not in (int, float) or not math.isfinite(entry['last_seen']):
-        raise BridgeFailure('entry')
-    _ms(value['expires_ms'])
-    _ms(value['handed_out_ms'])
+        _id(entry[key])
+    _chat(entry['agent'])
+    if (type(entry['project']) is not str or not entry['project'] or entry['active'] != 1
+            or type(entry['active']) is not int or entry['lifecycle_protocol'] != 2
+            or type(entry['lifecycle_protocol']) is not int or entry['receipt_only'] is not False):
+        _bad('entry')
+    _time(entry['last_seen'])
+    return entry
+
+
+def offer_facts(value):
+    offer = _closed(value, OFFER_KEYS)
+    for key in ('request_id', 'start', 'enrollment', 'grant'):
+        _id(offer[key])
+    _chat(offer['chat'])
+    _digest(offer['admission_digest'])
+    _digest(offer['envelope_digest'])
+    _time(offer['created_at'])
+    _time(offer['expires_at'])
+    return offer
+
+
+def hold(value, request_id=None):
+    """Section 1, the hold in any state; a compact hold omits offer and entry."""
+    if type(value) is not dict or value.get('state') not in ('handed_out', 'released', 'compact'):
+        _bad('hold')
+    compact = value['state'] == 'compact'
+    _closed(value, HOLD_KEYS - ({'offer', 'entry'} if compact else set()))
+    _id(value['call_id'])
+    _id(value['attempt_id'])
+    _id(value['enrollment'])
+    _digest(value['admission_digest'])
+    _chat(value['chat'])
+    _time(value['handed_out_at'])
+    _time(value['released_at'], none=True)
+    _time(value['recorded_at'], none=True)
+    if value['host_recording'] not in ('awaiting', 'recorded', 'refused') or (
+            (value['host_recording'] == 'refused') != (value['recording_code'] in CONFLICT_CODES)
+            or value['host_recording'] != 'refused' and value['recording_code'] is not None):
+        _bad('recording')
+    if not compact:
+        offer_facts(value['offer'])
+        entry_facts(value['entry'])
+        if (value['offer']['admission_digest'] != value['admission_digest'] or value['entry']['agent'] != value['chat']
+                or value['offer']['request_id'] != (request_id or value['offer']['request_id'])):
+            _bad('hold')
     return value
 
 
 class BridgeClient:
-    def __init__(self, transport, host_owner, host_start):
+    def __init__(self, transport, start):
         if not callable(transport):
             raise TypeError('transport')
         self._transport = transport
-        self.host_owner = _uuid(host_owner)
-        self.host_start = _uuid(host_start)
+        self.start = _id(start)
 
-    def _call(self, operation, payload, timeout):
+    def _call(self, operation, arguments, timeout):
         timeout = DEFAULT_TIMEOUT if timeout is None else max(MIN_TIMEOUT, min(DEFAULT_TIMEOUT, timeout))
         try:
-            return self._transport(operation, payload, timeout)
+            return self._transport(operation, arguments, timeout)
         except BridgeFailure:
             raise
         except Exception as error:     # any transport error, a timeout included, is "not known"
-            raise BridgeFailure(type(error).__name__) from None
+            raise BridgeUnavailable(type(error).__name__) from None
+
+    def starts_register(self, port, key, *, timeout=None):
+        answer = self._call('starts.register', dict(start=self.start, port=port, key=key), timeout)
+        if answer == {'state': 'registered'}:
+            return 'registered'
+        if answer == {'state': 'refused', 'reason': 'retired_start'}:
+            return 'refused'
+        _bad('register')
 
     def offers_check(self, chat, enrollment, grant, project, *, timeout=None):
         answer = _closed(self._call('offers.check', dict(chat=chat, enrollment=enrollment, grant=grant,
-                                                         project=project), timeout), ('state',), ('reason',))
-        if answer['state'] not in CHECK_STATES:
-            raise BridgeFailure('state')
-        if (answer['state'] == 'busy') != (answer.get('reason') in BUSY_REASONS):
-            raise BridgeFailure('reason')
-        return answer['state'], answer.get('reason')
+                                                         project=project), timeout), ('state', 'reason'))
+        if (answer['state'], answer['reason']) not in CHECK:
+            _bad('check')
+        return answer['state'], answer['reason']
 
-    def offers_put(self, *, owner_request_id, chat, enrollment, grant, project, admission_digest, envelope_digest,
-                   created_ms, expires_ms, timeout=None):
-        answer = _closed(self._call('offers.put', dict(
-            owner_request_id=owner_request_id, chat=chat, enrollment=enrollment, grant=grant, project=project,
-            admission_digest=admission_digest, envelope_digest=envelope_digest, created_ms=created_ms,
-            expires_ms=expires_ms, host_owner=self.host_owner, host_start=self.host_start), timeout),
-            ('result',), ('code',))
-        if answer['result'] not in PUT_RESULTS:
-            raise BridgeFailure('result')
-        return answer['result']
+    def offers_put(self, *, request_id, chat, enrollment, grant, project, admission_digest, envelope_digest,
+                   created_at, expires_at, timeout=None):
+        answer = self._call('offers.put', dict(
+            request_id=request_id, start=self.start, chat=chat, enrollment=enrollment, grant=grant, project=project,
+            admission_digest=admission_digest, envelope_digest=envelope_digest, created_at=created_at,
+            expires_at=expires_at), timeout)
+        if answer in ({'state': 'accepted'}, {'state': 'replayed'}):
+            return answer['state'], None
+        if type(answer) is dict and answer.get('state') == 'handed_out' and set(answer) == {'state', 'hold'}:
+            return 'handed_out', hold(answer['hold'], request_id)
+        if type(answer) is dict and answer.get('state') == 'refused' and answer.get('reason') in PUT_REFUSALS:
+            if answer['reason'] == 'not_ready':
+                _closed(answer, ('state', 'reason', 'check'))
+                check = _closed(answer['check'], ('state', 'reason'))
+                if (check['state'], check['reason']) not in CHECK or check['state'] == 'ready':
+                    _bad('put')
+            else:
+                _closed(answer, ('state', 'reason'))
+            return 'refused', answer['reason']
+        _bad('put')
 
     def offers_clear(self, starts, *, timeout=None):
-        """Clear this host's offers of the named starts: its earlier, abandoned starts at start-up, or its own
-        retiring start at the end of a drain."""
-        starts = [_uuid(start) for start in starts]
-        answer = _closed(self._call('offers.clear', dict(host_owner=self.host_owner, starts=starts), timeout),
-                         ('cleared',))
-        if type(answer['cleared']) is not int or answer['cleared'] < 0:
-            raise BridgeFailure('cleared')
-        return answer['cleared']
+        """At start-up: every earlier start of this host. At the end of the drain: this start."""
+        if type(starts) is not list or not starts:
+            raise ValueError('starts')
+        answer = _closed(self._call('offers.clear', dict(starts=[_id(s) for s in starts]), timeout),
+                         ('state', 'offers', 'asks', 'retired'))
+        if answer['state'] != 'cleared' or any(type(answer[k]) is not int or answer[k] < 0
+                                               for k in ('offers', 'asks', 'retired')):
+            _bad('clear')
+        return answer
 
-    def holds_lookup(self, owner_request_id, *, timeout=None):
-        answer = _closed(self._call('holds.lookup', dict(owner_request_id=owner_request_id), timeout),
-                         ('state',), ('facts', 'recording'))
-        state = answer['state']
-        if state not in LOOKUP_STATES:
-            raise BridgeFailure('state')
-        if state in ('none', 'pending'):
-            if set(answer) != {'state'}:
-                raise BridgeFailure('shape')
-            return state, None, None
-        if answer.get('recording') not in RECORDINGS or (state == 'compact') != ('facts' not in answer):
-            raise BridgeFailure('shape')
-        facts = None if state == 'compact' else handout_facts(answer['facts'])
-        if facts is not None and facts['owner_request_id'] != owner_request_id:
-            raise BridgeFailure('owner')
-        return state, facts, answer['recording']
+    def holds_lookup(self, request_id, call_id=None, *, timeout=None):
+        """('pending' | 'none', None), or (state, hold) for a hold in any state."""
+        arguments = dict(request_id=request_id) if call_id is None else dict(request_id=request_id, call_id=call_id)
+        answer = self._call('holds.lookup', arguments, timeout)
+        if answer in ({'state': 'pending'}, {'state': 'none'}):
+            return answer['state'], None
+        return answer.get('state') if type(answer) is dict else None, hold(answer, request_id)
 
-    def holds_unrecorded(self, after='', *, limit=PAGE, timeout=None):
-        answer = _closed(self._call('holds.unrecorded', dict(after=after, limit=limit), timeout), ('items', 'next'))
-        items = answer['items']
-        if type(items) is not list or len(items) > limit or answer['next'] not in (None, *items[-1:]):
-            raise BridgeFailure('page')
-        return [_uuid(item) for item in items], answer['next']
+    def holds_unrecorded(self, after=0, *, limit=PAGE, timeout=None):
+        answer = _closed(self._call('holds.unrecorded', dict(after=after, limit=limit), timeout), ('holds', 'next'))
+        if (type(answer['holds']) is not list or len(answer['holds']) > limit
+                or answer['next'] is not None and (type(answer['next']) is not int or answer['next'] <= after)):
+            _bad('page')
+        return [hold(item) for item in answer['holds']], answer['next']
 
-    def holds_recorded(self, *, owner_request_id, call_id, attempt_id, admission_digest, outcome='recorded',
-                       code='', timeout=None):
-        if outcome not in ('recorded', 'refused') or (outcome == 'refused') != bool(code):
+    def holds_recorded(self, *, request_id, call_id, attempt_id, admission_digest, outcome='recorded', code=None,
+                       timeout=None):
+        if outcome not in ('recorded', 'refused') or (outcome == 'refused') != (code in CONFLICT_CODES):
             raise ValueError('outcome')
-        answer = _closed(self._call('holds.recorded', dict(
-            owner_request_id=owner_request_id, call_id=call_id, attempt_id=attempt_id,
-            admission_digest=admission_digest, outcome=outcome, code=code), timeout), ('recording',))
-        if answer['recording'] != outcome:
-            raise BridgeFailure('recording')
+        answer = self._call('holds.recorded', dict(request_id=request_id, call_id=call_id, attempt_id=attempt_id,
+                                                   admission_digest=admission_digest, outcome=outcome, code=code),
+                            timeout)
+        if answer != ({'state': 'recorded'} if outcome == 'recorded' else {'state': 'refused', 'code': code}):
+            _bad('recorded')
         return outcome

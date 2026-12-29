@@ -3211,6 +3211,10 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
     # C2b.1, the dormant Claude file relay (host side): one block.
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.offer', 'appearance', 'namespace.NamespaceError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.offer', 'reference', 'namespace.NamespaceError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'appearance', 'namespace.db', 1):
         ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
     ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'reference', 'namespace.db', 1):
