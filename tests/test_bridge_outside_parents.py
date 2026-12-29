@@ -3406,6 +3406,25 @@ EVIDENCE_NESTED_ARGUMENTS = frozenset({
 
 
 
+def dormant_split_imports(trees):
+    """No product module imports the new dormant entry or fixture support."""
+    found = []
+    for path, tree in trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module] + [(node.module + '.' + alias.name) if node.module else alias.name for alias in node.names]
+            elif (isinstance(node, ast.Call) and dotted(node.func).rsplit('.', 1)[-1] in ('__import__', 'import_module')
+                  and node.args and isinstance(node.args[0], ast.Constant)):
+                names = [node.args[0].value]
+            else:
+                continue
+            if any(type(value) is str and {'split_requests', 'split_fixture_support'} & set(value.split('.')) for value in names):
+                found.append(path)
+    return found
+
+
 class OutsideParentInventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -3795,6 +3814,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
                                                'admit', 'lookup', 'record', 'report', 'remove'})
 
     def test_dormant_owner_admission_stays_unimported_by_product_code(self):
+        self.assertEqual(dormant_split_imports(self.trees), [])
         imports = []
         mirror_imports = []
         for path, tree in self.trees.items():
@@ -3817,6 +3837,19 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 self.assertEqual(status, 'one-side' if key in DORMANT_VALIDATION_SITES else 'open: 5a')
             if key[0] == 'src/officer_move_preflight.py':
                 self.assertEqual(status, 'open: later')
+
+    def test_split_entry_and_fixture_support_stay_dormant_in_both_product_roots(self):
+        for path in ('src/fictional.py', 'duplum/src/duplum/fictional.py'):
+            for source in ('import duplum.split_requests',
+                           'from duplum import split_requests',
+                           'from duplum.split_requests import SplitRequestStore',
+                           "__import__('duplum.split_requests')",
+                           "importlib.import_module('duplum.split_requests')",
+                           'import split_fixture_support',
+                           'from split_fixture_support import split_partition'):
+                with self.subTest(path=path, source=source):
+                    self.assertEqual(dormant_split_imports({path: ast.parse(source)}), [path])
+        self.assertEqual(dormant_split_imports({'src/fictional.py': ast.parse('import unrelated')}), [])
 
     def test_readiness_thread_wake_and_live_control_parents_remain_reachable(self):
         server = self.trees['src/server.py']

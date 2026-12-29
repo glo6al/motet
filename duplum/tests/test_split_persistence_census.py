@@ -282,6 +282,7 @@ WRITERS = {('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchang
  ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.put'): '5b4',
  ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'): '5b4',
  ('duplum/src/duplum/peer_reply_delivery.py', 'revoke_offline.revoke'): 'unchanged D',
+ ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'): '5b2',
  ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload'): '5c',
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._admit_reserved'): '5c',
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._write'): '5c',
@@ -329,7 +330,7 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
 FAMILY_SIGNATURE = 'e6e8e9d1608e21b9519ef9bbb56c735110cbf75617190d91b7b9d6754a612c38'
-WRITER_SIGNATURE = '61fc6ecaa55f969d096b2b7195c66654defc8067f30d5074a3435bb81a2da046'
+WRITER_SIGNATURE = 'e5003e453883f44fab0f49645e9ca43b3b751e22ba55be4fc51351b710be36e6'
 PAIR_SIGNATURE = '3c5e8b531a1ee6375f10f8ec09531462bee41c82318df8a593b2d182d30ed9ae'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'

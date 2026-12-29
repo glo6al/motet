@@ -215,6 +215,8 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.prune'),
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'),
             ('duplum/src/duplum/owner_protocol.py', 'initialize'),
+            ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'),
+            ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
         })
         self.assertFalse(owners & remaining)
         self.assertTrue(owners <= set(access.CLOSED_CALLS))

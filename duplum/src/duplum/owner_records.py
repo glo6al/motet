@@ -127,3 +127,15 @@ class OwnerOperations:
 
     def trim_changes(self, through_seq):
         return self.db.execute('DELETE FROM owner_changes WHERE seq<=?', (through_seq,))
+
+    def request_ids(self):
+        return self.db.execute('SELECT id FROM requests')
+
+    def request_text(self, ident):
+        return self.db.execute('SELECT data FROM requests WHERE id=?', (ident,))
+
+    def historical_binding(self, ident):
+        return self.db.execute('SELECT record FROM owner_historical_bindings WHERE id=?', (ident,))
+
+    def encoding(self):
+        return self.db.execute('PRAGMA encoding')

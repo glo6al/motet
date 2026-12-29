@@ -18,6 +18,8 @@ class DormancyTests(unittest.TestCase):
             for path in (ROOT / folder).rglob('*.py'):
                 if path.name == 'officer_move_preflight.py':
                     continue  # This dormant adapter imports the bridge's facts type only.
+                if path.relative_to(ROOT).as_posix() == 'duplum/src/duplum/split_requests.py':
+                    continue  # Dormant ownership entry uses the canonical historical binding.
                 tree = ast.parse(path.read_text(encoding='utf-8'))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):

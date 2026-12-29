@@ -180,6 +180,7 @@ CLOSED = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'save_in'),
     ('duplum/src/duplum/owner_protocol.py', 'prune_in'),
     ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'),
 })
 
 

@@ -440,6 +440,9 @@ CLOSED_BOUNDARIES = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'),
     ('duplum/src/duplum/owner_protocol.py', 'initialize'),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.prune'),
+    # Dormant split entry; exact owners, not module-wide SQL authority.
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
 })
 CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
@@ -491,6 +494,8 @@ CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'),
     ('duplum/src/duplum/owner_protocol.py', 'prune_in'),
     ('duplum/src/duplum/owner_protocol.py', 'save_in'),
+    # Dormant split entry; exact owners, not module-wide SQL authority.
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'),
 })
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
@@ -581,10 +586,177 @@ CLOSED_READERS = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._validate_row'),
     ('duplum/src/duplum/owner_protocol.py', '_record_in'),
     ('duplum/src/duplum/owner_protocol.py', '_validate_row_in'),
+    # Dormant split entry; exact owners, not module-wide SQL authority.
+    ('duplum/src/duplum/split_requests.py', 'SplitNotReady.__init__'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.__init__'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._facts'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._historical'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._provenance'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._read_rows'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._reserved'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.owner'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.rows'),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.host_scope'),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.reserved'),
+    ('duplum/src/duplum/split_requests.py', '_ProgressStore.__init__'),
 })
 # These compatibility wrappers may only compose named reads/writes and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    # Dormant split ownership and its finite progress adapter.
+    ('duplum/src/duplum/split_requests.py', 'SplitNotReady.__init__'): frozenset({
+        'super',
+        'super().__init__',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.__init__'): frozenset({
+        'Namespace',
+        'SplitNotReady',
+        '_ProgressStore',
+        'callable',
+        'getattr',
+        'isinstance',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._facts'): frozenset({
+        'SplitNotReady',
+        'len',
+        'self.protection.classify_request_ids',
+        'tuple',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'): frozenset({
+        'd.acquire',
+        'd.release',
+        'h.acquire',
+        'h.release',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._historical'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().historical_binding',
+        'OwnerOperations().historical_binding().fetchone',
+        'SplitNotReady',
+        'json.loads',
+        'row_import.HistoricalBinding',
+        'row_import.HistoricalBinding().dump',
+        'type',
+        'value.get',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'): frozenset({'owner_protocol._json', 'SplitNotReady', 'OwnerOperations().encoding', 'json.dumps', 'OwnerOperations', 'payload.encode', 'self.protection._captured', 'OwnerOperations().encoding().fetchone'}),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._provenance'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().binding',
+        'OwnerOperations().binding().fetchone',
+        'OwnerOperations().identity_blob',
+        'OwnerOperations().identity_blob().fetchone',
+        'OwnerOperations().request_text',
+        'OwnerOperations().request_text().fetchone',
+        'json.loads',
+        'owner_protocol.Identity.load',
+        'owner_protocol._key',
+        'owner_protocol._timestamp',
+        'peer_lifecycle.exact_admission',
+        'row.get',
+        'row_classifier.classify_row',
+        'self._facts',
+        'self._historical',
+        'self.namespace.foreign_class',
+        'sum',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._read_rows'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().binding',
+        'OwnerOperations().binding().fetchone',
+        'SplitNotReady',
+        'json.loads',
+        'owner_protocol._validate_row_in',
+        'peer_lifecycle.exact_admission',
+        'result.append',
+        'row.get',
+        'row_classifier.classify_row',
+        'self._provenance',
+        'self._snapshot',
+        'sorted',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._reserved'): frozenset({
+        'bool',
+        'self._facts',
+        'self.namespace.foreign_class',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().request_ids',
+        'SplitNotReady',
+        'any',
+        'self.protection.classified_rows',
+        'set',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.owner'): frozenset({
+        'SplitNotReady',
+        'self._provenance',
+        'self._snapshot',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.rows'): frozenset({
+        'SplitNotReady',
+        'self._held',
+        'self._read_rows',
+        'type',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().transaction_active',
+        'SplitNotReady',
+        'operations.begin_transaction',
+        'operations.commit_transaction',
+        'operations.rollback_transaction',
+        'self.write_in',
+    }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'): frozenset({
+        'DeliveryRecords',
+        'DeliveryRecords().replace_request',
+        'OwnerOperations',
+        'OwnerOperations().binding',
+        'OwnerOperations().binding().fetchone',
+        'OwnerOperations().request_exists',
+        'OwnerOperations().request_exists().fetchone',
+        'OwnerOperations().transaction_active',
+        'SplitNotReady',
+        'copy.deepcopy',
+        'dict',
+        'json.loads',
+        'owner_protocol._timestamp',
+        'owner_protocol._validate_row_in',
+        'owner_protocol.save_in',
+        'peer_lifecycle.get',
+        'peer_lifecycle.project_terminal',
+        'peer_lifecycle.reconcile',
+        'peer_progress.ensure',
+        'peer_progress.observe',
+        "previous['evidence'].get",
+        'previous_row.get',
+        'row.get',
+        'self._payload',
+        'self._provenance',
+        'self._snapshot',
+        'type',
+        'value.get',
+    }),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'): frozenset({
+    }),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.host_scope'): frozenset({
+        'nullcontext',
+    }),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.reserved'): frozenset({
+        'self.requests._reserved',
+    }),
+    ('duplum/src/duplum/split_requests.py', '_ProgressStore.__init__'): frozenset({
+        '_ProgressReservation',
+    }),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.prune'): frozenset({
         '_key',
         'prune_in',
@@ -3353,6 +3525,11 @@ OWNER_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.rows'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.tables'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.transaction_active'),
+    # The dormant split entry reads existing bodies and immutable provenance.
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.encoding'),
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.historical_binding'),
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.request_ids'),
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.request_text'),
 })
 
 OWNER_IMPLEMENTATION_WRITERS = frozenset({
@@ -3393,3 +3570,11 @@ OWNER_ADMIN_IMPLEMENTATION_READERS = frozenset({
 OWNER_ADMIN_IMPLEMENTATION_WRITERS = frozenset({
     ('duplum/src/duplum/owner_admin_records.py', 'OwnerAdminOperations.update_release_evidence'),
 })
+
+
+# Host policy stays on H; these are the dormant split entry's exact consumers.
+SPLIT_HOST_PROTECTION_CALLS = {
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._facts'): frozenset({'self.protection.classify_request_ids'}),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'): frozenset({'self.protection._captured'}),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'): frozenset({'self.protection.classified_rows'}),
+}

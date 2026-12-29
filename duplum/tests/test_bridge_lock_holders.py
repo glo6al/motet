@@ -19,7 +19,7 @@ import unittest
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
 STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'one-side, needs no H',
-                      'open: 4d', 'open: 5b', 'open: 6', 'open: 8'})
+                      'open: 4d', 'open: 5b', 'open: 6', 'open: 8', 'ordered: 5b1, dormant'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
 CONNECTIONS = frozenset({'db', 'conn', 'connection', 'self.db', 'self.conn',
@@ -157,7 +157,8 @@ def holder_sites(tree, path):
 
         def kind(value):
             text = resolved(value)
-            if text in LOCKS or text.endswith(('.bridge.lock', '.bridge_host.lock')):
+            if (text in LOCKS or text.endswith(('.bridge.lock', '.bridge_host.lock'))
+                    or path == SPLIT_REQUEST_PATH and text == 'self.views.host.lock'):
                 return 'lock', text
             if text in CONNECTIONS or text.endswith(('.bridge.db', '.bridge_host.db')):
                 return 'connection', text
@@ -606,6 +607,22 @@ for _key in QUALIFIED_4D3_HOLDERS:
                      'Exact worker/wake observation or finite two-caller maintenance region; shared routing stays unchanged, owner routing remains 5a and physical persistence 5b.')
     ORDERED_PHASES[_key] = 'ordered in 4d3'
 
+# New dormant entry only: detecting its H view must not change the original
+# three HostProtection nested-D inventories or imply a general H-lock census.
+SPLIT_REQUEST_PATH = 'duplum/src/duplum/split_requests.py'
+SPLIT_REQUEST_PHASE = 'ordered: 5b1, dormant'
+SPLIT_PUBLIC_OWNERS = frozenset({'SplitRequestStore.owner', 'SplitRequestStore.rows',
+                               'SplitRequestStore.write_in', 'SplitRequestStore.save'})
+SPLIT_REQUEST_HOLDERS = frozenset(
+    {(SPLIT_REQUEST_PATH, owner, 'lock', expression, 1)
+     for owner in SPLIT_PUBLIC_OWNERS
+     for expression in ('self.views.host.lock', 'self.views.bridge.lock')}
+    | {(SPLIT_REQUEST_PATH, 'SplitRequestStore._held', 'acquire', expression, 1)
+       for expression in ('self.views.host.lock', 'self.views.bridge.lock')})
+for _key in SPLIT_REQUEST_HOLDERS:
+    HOLDERS[_key] = (SPLIT_REQUEST_PHASE,
+        'Dormant explicit H-before-D entry, or its exact nonblocking H/D helper; no product importer or split activation.')
+
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
         ('open: 8', 'Build 8 binds construction/startup request put and progress after builds 6/7; no live split writer is qualified here.'),
@@ -668,7 +685,7 @@ BEGIN_SITES = {
     ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'):
         ('one-side, needs no H', 'Called inside the listed namespace reservation lock.'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'):
-        ('one-side, needs no H', 'Called inside the listed BridgeAdmissions._transaction lock.'),
+        ('one-side, needs no H', 'Called inside the listed BridgeAdmissions._transaction lock or the exact dormant split-save authority below.'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'):
         ('open: 6', 'Build 6 supplies production initialization; this existing fixture initializer stays dormant and is not a live split writer.'),
     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'):
@@ -866,6 +883,8 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
             if key == OP01_ENTRANCE:
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
+            if path == SPLIT_REQUEST_PATH and owner in SPLIT_PUBLIC_OWNERS:
+                ordered = items == ['self.views.host.lock', 'self.views.bridge.lock']
             if path == 'duplum/src/duplum/storage_views.py':
                 if owner == '_host_scope':
                     ordered = items == ['views.host.lock']
@@ -878,11 +897,116 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                            and outer.body == [statement]
                            and [name(item.context_expr) for item in outer.items] == ['self.views.host.lock'])
             if status.startswith('ordered'):
-                wanted = ORDERED_PHASES.get(key, 'ordered in 4c2' if path.endswith(('/peer_bridge.py', '/owner_api.py', '/peer_progress.py')) else 'ordered in 4c1')
+                wanted = (SPLIT_REQUEST_PHASE if key in SPLIT_REQUEST_HOLDERS else
+                          ORDERED_PHASES.get(key, 'ordered in 4c2' if path.endswith(('/peer_bridge.py', '/owner_api.py', '/peer_progress.py')) else 'ordered in 4c1'))
                 if not ordered or status != wanted:
                     failures.append((key, 'ordered entrance missing or misclassified'))
             elif ordered:
                 failures.append((key, 'ordered entrance labelled unordered'))
+    if SPLIT_REQUEST_PATH in trees:
+        failures.extend(split_request_order_failures(trees))
+    return failures
+
+
+def split_request_order_failures(trees):
+    """Exact dormant public entrances and one finite acquire/release helper."""
+    tree = trees.get(SPLIT_REQUEST_PATH)
+    if tree is None:
+        return [(SPLIT_REQUEST_PATH, 'dormant split entry source missing')]
+    functions = {}
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+            functions[owner] = node
+        for child in ast.iter_child_nodes(node):
+            visit(child, owner)
+    visit(tree)
+    failures = []
+    for owner in SPLIT_PUBLIC_OWNERS:
+        function = functions.get(owner)
+        held = [node for node in ast.walk(function) if isinstance(node, ast.With)
+                and tuple(name(item.context_expr) for item in node.items) ==
+                    ('self.views.host.lock', 'self.views.bridge.lock')] if function else []
+        if len(held) != 1 or held[0] not in function.body:
+            failures.append((owner, 'dormant public H-before-D entrance changed'))
+    original = ast.parse("""@contextmanager
+ def _held(self, nonblocking=False):
+    h, d = self.views.host.lock, self.views.bridge.lock
+    first = h.acquire(blocking=not nonblocking)
+    if not first:
+        yield False
+        return
+    try:
+        second = d.acquire(blocking=not nonblocking)
+        if not second:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            d.release()
+    finally:
+        h.release()
+""".replace('\n def _held', '\ndef _held')).body[0]
+    helper = functions.get('SplitRequestStore._held')
+    if helper is None or ast.dump(helper, include_attributes=False) != ast.dump(original, include_attributes=False):
+        failures.append(('SplitRequestStore._held', 'nonblocking H-first/D-second/reverse-release body changed'))
+    # A reference, alias or another owner may not borrow this helper. Its sole
+    # original with statement owns the acquired flag and the false return.
+    _, parents, _ = tree_index(tree)
+    references = []
+    for owner, function in functions.items():
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(function):
+            if isinstance(node, ast.Attribute) and node.attr == '_held':
+                references.append((owner, node))
+    expected_with = ast.parse('with self._held(True) as acquired:\n    return self._read_rows() if acquired else False\n').body[0]
+    if len(references) != 1 or references[0][0] != 'SplitRequestStore.rows':
+        failures.append(('SplitRequestStore._held', 'nonblocking helper caller set changed'))
+    else:
+        node = references[0][1]; call = parents.get(id(node)); item = parents.get(id(call))
+        statement = parents.get(id(item)) if isinstance(item, ast.withitem) else None
+        if (not isinstance(statement, ast.With)
+                or ast.dump(statement, include_attributes=False) != ast.dump(expected_with, include_attributes=False)):
+            failures.append(('SplitRequestStore.rows', 'nonblocking flag/false-return statement changed'))
+    return failures
+
+
+# Physical BEGIN remains the already listed OwnerOperations operation. This
+# is one named caller authority, never a new raw SQL BEGIN or a host writer.
+NAMED_BEGIN_AUTHORITIES = {
+    (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'OwnerOperations.begin_transaction'):
+        (SPLIT_REQUEST_PHASE, 'D BEGIN IMMEDIATE under the exact dormant H-then-D entrance; physical SQL stays in owner_records.py.'),
+}
+
+
+def split_request_begin_failures(trees):
+    tree = trees.get(SPLIT_REQUEST_PATH)
+    if tree is None:
+        return [(SPLIT_REQUEST_PATH, 'dormant split entry source missing')]
+    sites = []; function = None
+    def visit(node, owner=''):
+        nonlocal function
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            owner = owner + '.' + node.name if owner else node.name
+            if owner == 'SplitRequestStore.save': function = node
+        if isinstance(node, ast.Call) and name(node.func).rsplit('.', 1)[-1] == 'begin_transaction':
+            sites.append((owner, node))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    failures = []
+    expected = ('SplitRequestStore.save', ast.parse('operations.begin_transaction(True)').body[0].value)
+    if (len(sites) != 1 or sites[0][0] != expected[0]
+            or ast.dump(sites[0][1], include_attributes=False) != ast.dump(expected[1], include_attributes=False)):
+        failures.append((SPLIT_REQUEST_PATH, 'named D begin caller changed'))
+    wanted = ast.parse('operations = OwnerOperations(self.views.bridge.db)').body[0]
+    assignments = [node for node in ast.walk(function) if isinstance(node, ast.Assign)
+                   and any(name(target) == 'operations' for target in node.targets)] if function else []
+    if len(assignments) != 1 or ast.dump(assignments[0], include_attributes=False) != ast.dump(wanted, include_attributes=False):
+        failures.append((SPLIT_REQUEST_PATH, 'named begin is not bound to the bridge connection'))
+    if raw_begin_sites({SPLIT_REQUEST_PATH: tree}):
+        failures.append((SPLIT_REQUEST_PATH, 'raw begin bypasses the named operation'))
     return failures
 
 
@@ -1151,6 +1275,50 @@ class BridgeLockHolderTests(unittest.TestCase):
             with self.subTest(host_body=body):
                 tree = ast.parse('def extra(store):\n    ' + body + '\n')
                 self.assertTrue(census_failures({'src/fictional.py': tree}, {}))
+
+    def test_dormant_split_request_holders_are_exact_and_ordered(self):
+        self.assertEqual(len(SPLIT_REQUEST_HOLDERS), 10)
+        self.assertEqual({key: HOLDERS[key][0] for key in SPLIT_REQUEST_HOLDERS},
+                         {key: SPLIT_REQUEST_PHASE for key in SPLIT_REQUEST_HOLDERS})
+        self.assertEqual(split_request_order_failures(self.trees), [])
+        source = self.trees[SPLIT_REQUEST_PATH]
+        for owner in sorted(SPLIT_PUBLIC_OWNERS):
+            changed = copy.deepcopy(source)
+            function = next(node for node in ast.walk(changed)
+                            if isinstance(node, ast.FunctionDef) and node.name == owner.rsplit('.', 1)[-1])
+            statement = next(node for node in ast.walk(function) if isinstance(node, ast.With)
+                             and [name(item.context_expr) for item in node.items] ==
+                                 ['self.views.host.lock', 'self.views.bridge.lock'])
+            statement.items = statement.items[1:]
+            with self.subTest(owner=owner):
+                self.assertTrue(split_request_order_failures({SPLIT_REQUEST_PATH: changed}))
+        changed = copy.deepcopy(source)
+        helper = next(node for node in ast.walk(changed)
+                      if isinstance(node, ast.FunctionDef) and node.name == '_held')
+        helper.body[0].value.elts.reverse()
+        self.assertTrue(split_request_order_failures({SPLIT_REQUEST_PATH: changed}))
+        changed = ast.parse(ast.unparse(source) + '\nclass Extra:\n    def borrowed(self, unit):\n        return unit._held(True)\n')
+        self.assertTrue(split_request_order_failures({SPLIT_REQUEST_PATH: changed}))
+
+    def test_dormant_split_save_has_one_named_immediate_bridge_boundary(self):
+        self.assertEqual(NAMED_BEGIN_AUTHORITIES, {
+            (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'OwnerOperations.begin_transaction'):
+                (SPLIT_REQUEST_PHASE, 'D BEGIN IMMEDIATE under the exact dormant H-then-D entrance; physical SQL stays in owner_records.py.'),
+        })
+        self.assertEqual(split_request_begin_failures(self.trees), [])
+        self.assertEqual(raw_begin_sites({SPLIT_REQUEST_PATH: self.trees[SPLIT_REQUEST_PATH]}), [])
+        changed = copy.deepcopy(self.trees[SPLIT_REQUEST_PATH])
+        begin = next(node for node in ast.walk(changed) if isinstance(node, ast.Call)
+                     and name(node.func) == 'operations.begin_transaction')
+        begin.args = [ast.Constant(value=False)]
+        self.assertTrue(split_request_begin_failures({SPLIT_REQUEST_PATH: changed}))
+        changed = copy.deepcopy(self.trees[SPLIT_REQUEST_PATH])
+        # Replace the specific save-owner binding, not an arbitrary earlier read.
+        function = next(node for node in ast.walk(changed) if isinstance(node, ast.FunctionDef) and node.name == 'save')
+        binding = next(node.value for node in ast.walk(function) if isinstance(node, ast.Assign)
+                       and any(name(target) == 'operations' for target in node.targets))
+        binding.args[0] = ast.parse('self.views.host.db').body[0].value
+        self.assertTrue(split_request_begin_failures({SPLIT_REQUEST_PATH: changed}))
 
     def test_product_code_cannot_construct_or_capture_split_views(self):
         self.assertEqual([(path, line) for path, tree in self.trees.items()

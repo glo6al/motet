@@ -402,6 +402,7 @@ class GeneratorTests(unittest.TestCase):
         ('duplum/src/duplum/owner_records.py', 'refusal'),        # SELECT from owner_refusals
         ('duplum/src/duplum/owner_records.py', 'identity_blob'),  # reads the identity companion
         ('duplum/src/duplum/owner_records.py', 'identity_exists'),
+        ('duplum/src/duplum/owner_records.py', 'historical_binding'),  # SELECT historical provenance
         ('duplum/src/duplum/namespace_records.py', '<module>'),   # the ID-space conflict lookups
         ('duplum/src/duplum/move_records.py', 'owner_admission_ids'),  # SELECT id FROM owner_admissions
         ('duplum/src/duplum/move_preflight.py', '<module>'),
