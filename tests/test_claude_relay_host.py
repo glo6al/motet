@@ -964,10 +964,12 @@ class RelayHostTests(unittest.TestCase):
                 self.gated_hold(on_enter=lambda: taken.append(1)):
             poller = self.background(self.poll)
             self.assertTrue(at_register.wait(5))
-            self.adapter.drain(.1)                           # cut short: no lease yet, one call still in flight
+            drained = self.background(lambda: self.adapter.drain(30))   # it waits for the call in flight
+            wait_for(lambda: not self.adapter._admission, message='admission closed')
             self.assertEqual(self.adapter._in_flight, 1)
-            go.set()
+            go.set()                                      # the call reaches its registration while the drain waits
             self.assertIsNone(self.ended(poller))
+            self.ended(drained)
         self.assertEqual(taken, [], 'no lease is taken after the drain')
         self.assertFalse(self.adapter._live)
         self.assertTrue(self.lease_free(request))
