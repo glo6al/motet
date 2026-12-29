@@ -190,7 +190,12 @@ The wire headers are `X-Dictation-Client-Nonce`, `X-Dictation-Server-Nonce`,
 The server nonce lifetime is ten seconds and the bounded replay fence holds
 at most 1,024 used challenges; a full fence refuses work rather than forgetting
 live entries. Header admission has an absolute two-second deadline and separate
-bounded capacity from authenticated recognition work.
+bounded capacity from authenticated recognition work. After a refusal is sent
+whole, the helper stops sending and discards what the client still sends until
+the client closes, for at most one second, 64 KiB and 64 reads per connection
+and 64 connections at once, so the client can read the refusal instead of a
+reset. Unauthenticated body bytes are never interpreted or used; delivery is
+best effort when a bound ends the wait.
 
 Host, Origin and authentication headers are checked for duplicates. Foreign
 origins, cross-site fetches, redirects in the status probe, ambiguous framing

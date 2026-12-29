@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Separately launched, owner-authenticated loopback dictation helper."""
 import argparse
+import collections
 import hashlib
 import http.client
 import hmac
@@ -61,6 +62,15 @@ class HelperServer(ThreadingHTTPServer):
     block_on_close = False
     HEADER_SECONDS = 2.0
     MAX_PENDING = 64
+    # After a refusal is written whole, the helper stops sending and discards what the client still sends until the
+    # client closes or one of these bounds is reached, then closes. Closing with request bytes unread would end the
+    # connection with a reset, and a Windows client then loses the refusal. Delivery is best effort once a bound cuts
+    # the wait short. Discarded bytes are never interpreted or used.
+    LINGER_SECONDS = 1.0
+    LINGER_BYTES = 64 * 1024
+    LINGER_READS = 64
+    LINGER_SOCKETS = 64
+    HANDOFFS_PER_PASS = REQUEST_CAPACITY
     allow_reuse_address = not WIN
 
     def server_bind(self):
@@ -83,6 +93,14 @@ class HelperServer(ThreadingHTTPServer):
         self.incoming = queue.Queue(maxsize=self.MAX_PENDING)
         self.admitted = {}
         self.admission_lock = threading.Lock()
+        # Refused sockets handed from workers to the admission thread, which alone owns them once queued.
+        self.handoffs = queue.Queue(maxsize=REQUEST_CAPACITY)
+        self.handoff_lock = threading.Lock()
+        self.accepting_handoffs = True
+        self.lingering = {}
+        self._selector = None
+        self.linger_counts = collections.Counter()  # Outcome names and byte totals only, never content.
+        self.linger_lock = threading.Lock()
         super().__init__(('127.0.0.1', port), HelperHandler)
         self.authentication = Authenticator(key, self.server_port)
         self.wake_read, self.wake_write = socket.socketpair()
@@ -116,14 +134,62 @@ class HelperServer(ThreadingHTTPServer):
             pass
 
     def _reject(self, request, code=403):
+        # Admission thread only; the socket is non-blocking, so a refusal that does not fit at once is not delivered.
         try:
             body = json.dumps({'schemaVersion': 1, 'error': {
                 'code': 'busy' if code == 503 else 'forbidden',
                 'message': 'The helper is busy.' if code == 503 else 'Helper authentication required.'}}).encode()
             request.sendall(('HTTP/1.1 %d Refused\r\nContent-Type: application/json\r\nContent-Length: %d\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src \'none\'\r\nConnection: close\r\n\r\n' % (code, len(body))).encode() + body)
+            request.shutdown(socket.SHUT_WR)
         except OSError:
-            pass
-        self.shutdown_request(request)
+            self.shutdown_request(request)
+            return
+        self._linger(request, time.monotonic() + self.LINGER_SECONDS)
+
+    def _count(self, name, amount=1):
+        with self.linger_lock:
+            self.linger_counts[name] += amount
+
+    def _linger(self, request, deadline):
+        """Admission thread only: keep a refused socket, whose answer was written whole and whose sending side is
+        shut, until the client closes or a bound is reached. A full set refuses the newcomer, never a lingering one."""
+        if len(self.lingering) >= self.LINGER_SOCKETS:
+            reason = 'refused_full'
+        elif time.monotonic() >= deadline:
+            reason = 'expired'
+        else:
+            try:
+                self._selector.register(request, selectors.EVENT_READ)
+            except (OSError, ValueError, KeyError):
+                reason = 'failed'
+            else:
+                self.lingering[request] = [deadline, 0, 0]
+                self._count('lingered')
+                return
+        self.close_request(request)
+        self._count(reason)
+
+    def _hand_over(self, request, deadline):
+        """Worker thread: pass a refused socket to the admission thread. On True the admission thread owns it and
+        alone closes it; on False the caller still owns it and must close it."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.setblocking(False)
+        except OSError:
+            return False
+        with self.handoff_lock:
+            try:
+                if not self.accepting_handoffs:
+                    raise queue.Full()
+                self.handoffs.put_nowait((request, deadline))
+            except queue.Full:
+                self._count('handover_refused')
+                return False
+        try:
+            self.wake_write.send(b'x')
+        except OSError:
+            pass  # The admission thread still owns it and sees the queue within one pass.
+        return True
 
     def _admit_headers(self, request, address, data):
         try:
@@ -169,18 +235,30 @@ class HelperServer(ThreadingHTTPServer):
             self._reject(request)
 
     def _admit(self):
-        pending = {}
-        selector = selectors.DefaultSelector()
-        selector.register(self.wake_read, selectors.EVENT_READ)
+        pending, lingering = {}, self.lingering
+        selector = None
+        # Discarded bytes land only in this buffer, private to this thread, and are overwritten by the next read: they
+        # reach no parser, log, error text or later request. Its tail can hold an earlier read until overwritten.
+        scratch = bytearray(4096)
         def drop(request):
             try:
                 selector.unregister(request)
             except (KeyError, ValueError):
                 pass
             pending.pop(request, None); self.shutdown_request(request)
+        def finish(request, reason):
+            lingering.pop(request, None)
+            try:
+                selector.unregister(request)
+            except (KeyError, ValueError):
+                pass
+            self.close_request(request); self._count(reason)
         try:
+            selector = self._selector = selectors.DefaultSelector()
+            selector.register(self.wake_read, selectors.EVENT_READ)
             while not self.stopped.is_set():
-                while True:
+                # Every stage of a pass is bounded, so an honest request waits at most one pass behind other clients.
+                for _ in range(self.MAX_PENDING):
                     try:
                         request, address, began = self.incoming.get_nowait()
                     except queue.Empty:
@@ -189,18 +267,48 @@ class HelperServer(ThreadingHTTPServer):
                         drop(next(iter(pending)))
                     pending[request] = [address, began, bytearray()]
                     selector.register(request, selectors.EVENT_READ)
+                for _ in range(self.HANDOFFS_PER_PASS):
+                    try:
+                        request, deadline = self.handoffs.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._linger(request, deadline)
                 now = time.monotonic()
                 for request, (_, began, _) in list(pending.items()):
                     if now - began >= self.HEADER_SECONDS:
                         drop(request)
+                for request, (deadline, _, _) in list(lingering.items()):
+                    if now >= deadline:
+                        finish(request, 'expired')
                 for key, _ in selector.select(.05):
                     request = key.fileobj
                     if request is self.wake_read:
+                        for _ in range(4):  # What is left wakes the next pass.
+                            try:
+                                if not self.wake_read.recv(4096):
+                                    break
+                            except OSError:
+                                break
+                        continue
+                    entry = lingering.get(request)
+                    if entry is not None:
+                        # The decision uses only the deadline, byte and read counts, end of stream and I/O errors.
+                        if time.monotonic() >= entry[0]:
+                            finish(request, 'expired'); continue
                         try:
-                            while self.wake_read.recv(4096):
-                                pass
+                            count = request.recv_into(scratch, min(len(scratch), self.LINGER_BYTES - entry[1]))
+                        except BlockingIOError:
+                            continue
                         except OSError:
-                            pass
+                            finish(request, 'failed'); continue
+                        if not count:
+                            finish(request, 'peer_closed'); continue
+                        entry[1] += count; entry[2] += 1
+                        self._count('discarded_bytes', count)
+                        if entry[1] >= self.LINGER_BYTES:
+                            finish(request, 'byte_cap')
+                        elif entry[2] >= self.LINGER_READS:
+                            finish(request, 'read_cap')
                         continue
                     if request not in pending:
                         continue
@@ -219,6 +327,16 @@ class HelperServer(ThreadingHTTPServer):
                     except Exception:
                         drop(request)
         finally:
+            with self.handoff_lock:
+                self.accepting_handoffs = False
+            while True:
+                try:
+                    request, _ = self.handoffs.get_nowait()
+                except queue.Empty:
+                    break
+                self.close_request(request); self._count('shutdown')
+            for request in list(lingering):
+                finish(request, 'shutdown')
             for request in list(pending):
                 drop(request)
             while True:
@@ -226,18 +344,26 @@ class HelperServer(ThreadingHTTPServer):
                     request, _, _ = self.incoming.get_nowait(); self.shutdown_request(request)
                 except queue.Empty:
                     break
-            selector.close()
+            if selector is not None:
+                selector.close()
 
     def process_request_thread(self, request, address):
         with self.admission_lock:
             record = self.admitted.get(request)
+        refused_at = None
         try:
-            super().process_request_thread(request, address)
+            # ThreadingMixIn.process_request_thread, keeping the handler to learn whether it wrote a whole refusal.
+            try:
+                refused_at = self.RequestHandlerClass(request, address, self).refused_at
+            except Exception:
+                self.handle_error(request, address)
         finally:
             with self.admission_lock:
                 self.admitted.pop(request, None)
             if record is not None:
                 record[2].release()
+            if refused_at is None or not self._hand_over(request, refused_at + self.LINGER_SECONDS):
+                self.shutdown_request(request)
 
     def handle_error(self, request, address):
         pass
@@ -265,6 +391,7 @@ class HelperHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     server_version = 'LocalDictation'
     sys_version = ''
+    refused_at = None  # When a refusal (status 400 or above) was written whole; then the socket lingers.
 
     def setup(self):
         super().setup()
@@ -276,6 +403,12 @@ class HelperHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def send_error(self, code, message=None, explain=None):
+        # Inherited final errors (501 for an unknown method, 431 or 400 from the worker's own header parse) bypass
+        # reply. An error raised while writing propagates, so only a whole answer is marked.
+        super().send_error(code, message, explain)
+        self.refused_at = time.monotonic()
 
     def reply(self, status, value):
         self.close_connection = True
@@ -291,7 +424,9 @@ class HelperHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+            return
+        if status >= 400:
+            self.refused_at = time.monotonic()
 
     def error(self, status, code, message):
         return self.reply(status, {'schemaVersion': PROTOCOL, 'error': {'code': code, 'message': message}})
