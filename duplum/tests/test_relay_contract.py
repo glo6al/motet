@@ -307,6 +307,11 @@ class ContractCase:
             actual = self.call('holds.lookup', {'request_id': request_id})
         else:
             actual = self.call(operation, args)
+        # Fixture issue 2 predates the two v1.2 refusal fields. Keep its
+        # published bytes and pin, and check the additional exact wire values.
+        if case['name'] == 'refused_one':
+            expected = dict(expected, receipt=dict(expected['receipt'],
+                refusal='protected_claude_conflict', refused_at=1767225600.0))
         self.verify(actual, self.resolve(expected))
         if operation == 'holds.unrecorded' and 'holds' in expected:
             self.test.assertLessEqual(len(encode(actual)), 278528)

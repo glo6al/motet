@@ -525,8 +525,11 @@ class Relay:
             if row:
                 stored = json.loads(row['body'])
                 receipt = {k: row[k] for k in ('request_id', 'attempt_id', 'ordinal', 'chat', 'enrollment')}
+                # Receipt columns use Unix seconds rounded to millisecond precision.
                 receipt.update(key=row['receipt_key'], committed_at=row['received_at'],
                                entry=stored['entry'], body=stored['event'])
+                if refused:
+                    receipt.update(refusal=row['refusal'], refused_at=row['refused_at'])
             page = {'receipt': receipt, 'next': cursor}
             if len(encode(page)) > OWNER_PAGE_BYTES:
                 raise RelayUnavailable()

@@ -871,6 +871,29 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.assertEqual(self.post(hold, key, 'first'), {'state': 'first'})
         self.assertEqual(self.relay.records.replay(request, key)['refused_at'], refused_at)
 
+    def test_refused_page_provides_exact_repair_in_wire_seconds(self):
+        self.now = 1200.125
+        hold = self.handout()
+        self.recorded(hold)
+        self.submit(self.completion(hold, 1))
+        pending, = self.pages()
+        self.assertFalse({'refusal', 'refused_at'} & pending.keys())
+        self.assertEqual(pending['committed_at'], 1200.125)
+        self.now = 1200.375
+        self.post(hold, pending['key'], 'refused')
+        refused, = self.pages(refused=True)
+        repair = {'refusal': refused['refusal'], 'refused_at': refused['refused_at']}
+        self.assertEqual(repair, {'refusal': REFUSAL, 'refused_at': 1200.375})
+        self.assertEqual(refused['committed_at'], pending['committed_at'])
+        expect = (hold['owner'], hold['request_id'], hold['attempt_id'], refused['key'], 'first', digest(refused['key']))
+        for stale in (pending['committed_at'], 1200375):
+            with self.subTest(stale=stale), self.assertRaises(RelayConflict):
+                self.relay.verdict(*expect, repairs=dict(repair, refused_at=stale))
+        self.assertEqual(self.relay.verdict(*expect, repairs=repair), {'state': 'first'})
+        self.assertEqual(list(self.pages(refused=True)), [])
+        saved = self.relay.records.replay(hold['request_id'], refused['key'])
+        self.assertEqual(saved['refused_at'], 1200.375)
+
     def test_owner_pages_and_enrollment_removal_keep_keys_private(self):
         hold = self.handout()
         request = hold['request_id']
