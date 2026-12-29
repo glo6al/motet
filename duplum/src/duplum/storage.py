@@ -847,3 +847,9 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
     finally:
         cohort['_offline_active'] = False
         stack.close()
+
+
+def restore_pending(state_dir):
+    """Read pending state without importing the restore writer or opening records."""
+    from duplum.restore_state import read_pending
+    return read_pending(state_dir)
