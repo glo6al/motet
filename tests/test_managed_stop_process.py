@@ -18,16 +18,18 @@ and for good once its group was not seen ending (the identities first seen havin
 Only the group signal is ever sent. No real Claude is started; fictional names only.
 
 No fixture outlives its test. The supervisors are detached, as the real one is, so nothing about the test process's
-end reaches them. Instead every process a test starts (supervisor, Claude, what Claude starts, bystanders) waits on
-the test's lifeline: a file the test process holds locked. The lock is released at the test's cleanup or when the test
-process ends in any way, killed or interrupted before its cleanups, and each of them then ends (Claude with its
-group). The class checks, when it finishes, that no process it started is still running; runs stopped in the middle
-of a test and at the end of each test, before its cleanups, are checked to leave none. (A run killed before its
-cleanups can still leave its folder, with no process in it.)
+end reaches them. Instead every process a test starts (Claude, what Claude starts, bystanders) waits on the test's
+lifeline: a file the test process holds locked. The lock is released at the test's cleanup or when the test process
+ends in any way, killed or interrupted before its cleanups, and each of them then ends (Claude with its own group); a
+lifeline already gone when a process comes to wait on it ends it too. A supervisor ends when its Claude does, as the
+real one does. Each of Claude, its child and its detached process also waits on a lock of its own, which the test
+releases to end that one process. Cleanup never signals a process by its number: direct children are ended through
+their handles, everything else through its lifeline, and anything still running is reported, not signalled. A
+focused run that starts every kind of process is stopped in each way, before and after its processes are waiting,
+and is checked to leave none. (A run killed before its cleanups can still leave its folder, with no process in it.)
 
 Run: python3 tests/test_managed_stop_process.py
 """
-import contextlib
 from contextlib import contextmanager
 import hashlib
 import http.client
@@ -59,13 +61,42 @@ from test_managed_windows_end_to_end import FICTIONAL_CLAUDE
 
 MAC = sys.platform == 'darwin'
 
-# A process that waits on a lifeline: it ends when the lock is released, or after its own time (SIGALRM).
-SLEEPER = ("import fcntl, os, signal, sys; signal.alarm(%d); "
-           "fcntl.flock(os.open(sys.argv[1], os.O_RDONLY), fcntl.LOCK_SH)")
+# How every process a test starts waits on a lifeline (no '%' here: the scripts below are %-formatted).
+WAIT_ON = r'''import fcntl, os, signal, sys, threading, time
 
 
-def sleeper(lifeline, seconds):
-    return [sys.executable, '-c', SLEEPER % seconds, str(lifeline)]
+def _lifeline_wait(path, then, ready=False):
+    """Block until this lifeline is released, then call then(); a lifeline already gone means its test has gone."""
+    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(path)), 'fictional-late')):
+        time.sleep(3)                                  # a process not yet waiting when its test ends
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        then()
+        return
+    if ready:                                          # beside the lifeline: this process is waiting on it
+        try:
+            os.close(os.open(path + '.ready.' + str(os.getpid()), os.O_WRONLY | os.O_CREAT, 0o600))
+        except OSError:
+            pass
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    then()
+'''
+
+# A process that waits: it ends when any of its lifelines is released or gone, or after its own time (SIGALRM).
+SLEEPER = WAIT_ON + r'''
+signal.alarm(int(sys.argv[1]))
+paths = sys.argv[2:sys.argv.index('--')] if '--' in sys.argv else sys.argv[2:]
+for n, path in enumerate(paths):
+    threading.Thread(target=_lifeline_wait, args=(path, lambda: os._exit(0)), kwargs=dict(ready=n == 0),
+                     daemon=True).start()
+threading.Event().wait()
+'''
+
+
+def sleeper(seconds, *lifelines, then=()):
+    """Its command line: the lifelines, then (after '--') anything it should also name."""
+    return [sys.executable, '-c', SLEEPER, str(seconds), *map(str, lifelines)] + (['--', *then] if then else [])
 
 
 class Lifeline:
@@ -88,15 +119,20 @@ GRANDCHILD = ("    grandchild = subprocess.Popen([sys.executable, '-c', 'import 
               "stderr=subprocess.DEVNULL)\n")
 RECORD = "'grandchild': grandchild.pid,"
 MAIN = "def main():\n"
-CLAUDE_LIFELINE = (
-    "def main():\n"
-    "    if os.path.exists('fictional-lifeline'):          # the test's: at its end, Claude and its group end\n"
-    "        import fcntl, signal, threading\n"
-    "        def lifeline():\n"
-    "            fcntl.flock(os.open('fictional-lifeline', os.O_RDONLY), fcntl.LOCK_SH)\n"
-    "            os.killpg(0, signal.SIGKILL)\n"
-    "        threading.Thread(target=lifeline, daemon=True).start()\n")
+CLAUDE_LIFELINE = WAIT_ON + (      # module level: main() makes 'signal' a local name of its own
+    "\n\ndef _end_group():\n"
+    "    os.killpg(0, signal.SIGKILL)\n"
+    "\n\ndef _end_self():\n"
+    "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    "\n\ndef main():\n"
+    "    # The test's lifeline ends Claude and its group; its own lock ends Claude alone.\n"
+    "    threading.Thread(target=_lifeline_wait, args=(os.path.abspath('fictional-lifeline'), _end_group),\n"
+    "                     kwargs=dict(ready=True), daemon=True).start()\n"
+    "    threading.Thread(target=_lifeline_wait, args=(os.path.abspath('fictional-end-claude'), _end_self),\n"
+    "                     daemon=True).start()\n")
 SLEEP_120 = "[sys.executable, '-c', 'import time; time.sleep(120)']"
+WAITS_120 = ("[sys.executable, '-c', %r, '120', os.path.abspath('fictional-lifeline'), "
+             "os.path.abspath('fictional-end-%s')]")
 LOOP_END = "                  'result': 'Fictional reply after ' + behavior + '.'})\n"
 
 
@@ -118,19 +154,15 @@ def fictional_claude():
         "    if os.path.exists('fictional-linger'):\n"
         "        import time\n"
         "        time.sleep(120)\n"))
-    assert source.count(SLEEP_120) == 2
-    return source.replace(SLEEP_120, repr(sleeper('fictional-lifeline', 120)).replace(
-        repr(sys.executable), 'sys.executable'))
+    assert source.count(SLEEP_120) == 2                # the grandchild's, then the detached one's
+    source = source.replace(SLEEP_120, WAITS_120 % (SLEEPER, 'grandchild'), 1)
+    return source.replace(SLEEP_120, WAITS_120 % (SLEEPER, 'detached'), 1)
 
 
-SUPERVISOR = r'''import fcntl, os, sys, threading
+SUPERVISOR = r'''import sys
 sys.path.insert(0, %r)
 import claude_managed_runner as runner
 runner.PINNED_SHA256 = sys.argv[2]
-def lifeline(path):                          # the test's: at its end the supervisor ends (its Claude ends itself)
-    fcntl.flock(os.open(path, os.O_RDONLY), fcntl.LOCK_SH)
-    os._exit(3)
-threading.Thread(target=lifeline, args=(os.environ.pop('FICTIONAL_LIFELINE'),), daemon=True).start()
 if sys.argv[3:] == ['legacy']:
     # A supervisor as an older Motet started it: it knows no 'stop', only 'shutdown' (SIGTERM to Claude alone).
     command = runner.Runner.command
@@ -161,19 +193,21 @@ def identities(pids):
     return [(pid, rows[pid].start) for pid in pids if pid in rows]
 
 
-def end_left(started, seconds=10):
-    """Wait, bounded, for these processes to end; SIGKILL any still running (by ID and start time); return those."""
+def named_identities(named):
+    rows = tree.table()
+    return {name: (pid, rows[pid].start) for name, pid in named.items() if pid in rows}
+
+
+def still_running(started, seconds=10):
+    """Wait, bounded, for these processes to end and return those still running. Nothing is signalled: a number
+    can name another process by the time a signal would reach it."""
     deadline = time.monotonic() + seconds
     while True:
         rows = tree.table()
         left = [identity for identity in started if running(identity, rows)]
         if not left or time.monotonic() > deadline:
-            break
+            return left
         time.sleep(.05)
-    for pid, _ in left:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
-    return left
 
 
 def gone(pid, seconds=10):
@@ -193,9 +227,13 @@ class MacStopTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        left = end_left(cls.everything)
+        """No process the class started still runs (reported, not signalled). Blind spots: start times are read to
+        the second, so a number taken by a new process within the same second is reported as still running; a
+        process that ended before it was recorded is not checked; only this class's processes are; and an
+        unreadable process table fails the check rather than passing it."""
+        left = still_running(cls.everything)
         if left:
-            raise AssertionError('processes the tests started outlived them (now ended): %r' % left)
+            raise AssertionError('processes the tests started outlived them: %r' % left)
 
     def setUp(self):
         # Short: the supervisor's socket path must stay under the Mac's 104 bytes.
@@ -212,6 +250,9 @@ class MacStopTests(unittest.TestCase):
         self.project = base / 'orchard'
         self.project.mkdir(mode=0o700)
         self.lifeline = Lifeline(self.project / 'fictional-lifeline')       # before any process starts
+        self.ends = {name: Lifeline(self.project / ('fictional-end-' + name)) for name in ('claude', 'grandchild',
+                                                                                           'detached')}
+        self.identity = {}
         self.exe = base / 'fictional-claude'
         content = fictional_claude().encode('utf-8')
         self.exe.write_bytes(content)
@@ -227,25 +268,26 @@ class MacStopTests(unittest.TestCase):
 
     def end_everything(self):
         try:
-            started = self.started or self.recorded()     # a test that failed in its start: what Claude recorded
-            self.everything.extend(identities(started.values()))
-            for pid in started.values():
-                if alive(pid):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(pid, signal.SIGKILL)      # the test's own fictional processes, which it started
+            if not self.identity:                          # a test that failed in its start: what Claude recorded
+                self.identity = named_identities(self.recorded())
+                self.everything.extend(self.identity.values())
         finally:
-            if hasattr(self, 'lifeline'):
-                self.lifeline.release()                    # everything still waiting on it ends
-            for process in self.supervisors:
+            for lifeline in [getattr(self, 'lifeline', None), *getattr(self, 'ends', {}).values()]:
+                if lifeline is not None:
+                    lifeline.release()                     # everything still waiting on it ends
+            for process in self.supervisors:               # direct children, ended through their handles
                 try:
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=30)
+        left = still_running(self.identity.values())
+        if left:
+            raise AssertionError('processes the test started outlived it: %r' % left)
 
     def bystander(self, *args):
         """A process of a session of its own that is not part of the run (``args`` follow its lifeline)."""
-        process = subprocess.Popen(sleeper(self.lifeline.path, 60) + list(args), stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(sleeper(60, self.lifeline.path, then=args), stdin=subprocess.DEVNULL,
                                    start_new_session=True)
         self.bystanders.append(process)
         self.everything.extend(identities([process.pid]))
@@ -263,18 +305,18 @@ class MacStopTests(unittest.TestCase):
         return {name: record[name] for name in ('claude', 'grandchild', 'detached') if record[name]}
 
     def end_ourselves(self, *names):
-        """The test ends its own fictional processes, as the owner would with the Terminal command."""
+        """The test ends its own fictional processes, as the owner would with the Terminal command: each ends itself
+        with SIGKILL when the test releases its own lock (never a signal by number from the test)."""
         for name in names:
-            if alive(self.started[name]):
-                os.kill(self.started[name], signal.SIGKILL)
-            self.assertTrue(gone(self.started[name]), name)
+            self.ends[name].release()
+        for name in names:
+            self.assertEqual(still_running([self.identity[name]]), [], name)
 
     def spawn(self, run_dir):
         """The supervisor's start as spawn_runner makes it (its own session, no inherited streams)."""
         process = subprocess.Popen([sys.executable, str(self.supervisor), str(run_dir), self.sha] + self.legacy,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, close_fds=True,
-                                   env=dict(os.environ, FICTIONAL_LIFELINE=str(self.lifeline.path)))
+                                   start_new_session=True, close_fds=True)
         self.supervisors.append(process)
         self.everything.extend(identities([process.pid]))
 
@@ -293,7 +335,9 @@ class MacStopTests(unittest.TestCase):
         native = manager.launch_once(run_id, self.folder, lambda *args: None)
         self.started = self.recorded()
         self.assertIn('claude', self.started, 'the fictional Claude recorded its start')
-        self.everything.extend(identities(self.started.values()))
+        self.identity = named_identities(self.started)
+        self.assertEqual(set(self.identity), set(self.started), 'every recorded process is running')
+        self.everything.extend(self.identity.values())
         for name, pid in self.started.items():
             self.assertTrue(alive(pid), name)
         claude = tree.table()[self.started['claude']]
@@ -445,27 +489,35 @@ class MacStopTests(unittest.TestCase):
         self.assertEqual((stop['outcome'], stop['claudeEnded']), ('unconfirmed', True))
 
 
-HELD = r'''import fcntl, json, os, shutil, sys, threading, time, unittest
+HELD = WAIT_ON + r'''
+import json, shutil, unittest
 sys.path.insert(0, %r)
 import test_managed_stop_process as fixture
-name, outer = sys.argv[1:]
+late, outer = sys.argv[1] == 'late', sys.argv[2]
 folders = []
-def lifeline():                               # the checking test's: if it ends, this run ends at once
-    fcntl.flock(os.open(outer, os.O_RDONLY), fcntl.LOCK_SH)
+def checker_gone():                           # the checking test has ended: remove the folder, then end at once
     for folder in folders:
         shutil.rmtree(folder, True)
-    os._exit(3)                               # and what it started, on this run's own lifeline
-threading.Thread(target=lifeline, daemon=True).start()
+    os._exit(3)                               # what this run started ends on this run's own lifeline
+threading.Thread(target=_lifeline_wait, args=(outer, checker_gone), daemon=True).start()
 class Held(fixture.MacStopTests):
     def setUp(self):
         super().setUp()
         folders.append(str(self.state.parent))
     def test_held(self):
-        if name == 'start':
-            self.start('fictional-linger')    # in the middle of a test, with a Claude that outlives its input
-        else:
-            getattr(fixture.MacStopTests, name)(self)     # at the end of a test, before any of its cleanups
-        processes = [process.pid for process in self.supervisors + self.bystanders] + list(self.recorded().values())
+        if late:                              # its processes are not yet waiting on their lifelines when stopped
+            (self.project / 'fictional-late').write_text('')
+        self.start('fictional-detach', 'fictional-linger')     # supervisor, Claude, its child, a detached one
+        self.bystander()
+        waiting = [process.pid for process in self.bystanders] + list(self.started.values())
+        processes = [process.pid for process in self.supervisors] + waiting
+        ready = str(self.lifeline.path) + '.ready.'
+        deadline = time.monotonic() + 30
+        while not late and {int(n.rsplit('.', 1)[1]) for n in map(str, self.project.iterdir())
+                            if n.startswith(ready)} != set(waiting):
+            if time.monotonic() > deadline:
+                raise SystemExit('fictional processes did not reach their lifelines')
+            time.sleep(.02)
         print(json.dumps(dict(base=str(self.state.parent), processes=processes)), flush=True)
         time.sleep(60)
 unittest.TextTestRunner().run(unittest.TestSuite([Held('test_held')]))
@@ -474,58 +526,56 @@ unittest.TextTestRunner().run(unittest.TestSuite([Held('test_held')]))
 
 @unittest.skipUnless(MAC, 'a real supervisor and the fictional Claude: macOS, where managed Claude runs on POSIX')
 class InterruptedRunTests(unittest.TestCase):
-    """Runs of the stop tests, held at a point and then interrupted (their cleanups skipped) or killed."""
+    '''A run that starts every kind of fictional process, stopped once in each way: interrupted (its cleanups
+    skipped), killed, or left behind by its own test's end (it removes its folder first), with its processes already
+    waiting on their lifelines or not yet.'''
+    CASES = (('ready', 'SIGINT'), ('ready', 'SIGKILL'), ('ready', 'checker'), ('late', 'SIGKILL'), ('late', 'checker'))
+
     def setUp(self):
-        folder = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, folder, True)
-        self.lifeline = Lifeline(Path(folder) / 'lifeline')
-        self.addCleanup(self.lifeline.release)
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.folder), True)
 
-    def test_a_run_stopped_in_the_middle_of_a_test_leaves_nothing_it_started_running(self):
-        self.stop_held(['start'], expected=3)          # supervisor, Claude and Claude's child
+    def test_a_run_stopped_in_any_way_leaves_nothing_it_started_running(self):
+        runs = [self.held(n, *case) for n, case in enumerate(self.CASES)]          # side by side
+        reached = [self.ready(run) for run in runs]
+        for (case, run, lifeline), _ in zip(runs, reached):
+            if case[1] == 'checker':
+                lifeline.release()
+            else:
+                os.killpg(run.pid, getattr(signal, case[1]))  # its session, led by an unreaped child of this test
+        for (case, run, _), (base, started) in zip(runs, reached):
+            run.wait(timeout=30)
+            with self.subTest(case=case):
+                self.assertEqual(len(started), 5, 'supervisor, Claude, its child, the detached one, a bystander')
+                self.assertEqual(still_running(started), [], 'a process the stopped run started outlived it')
+                if case[1] == 'checker':
+                    self.assertFalse(os.path.exists(base), 'the run removed its folder before it ended')
+            shutil.rmtree(base, True)                     # a stopped run cannot remove its folder
 
-    def test_a_run_stopped_at_the_end_of_any_test_before_its_cleanups_leaves_nothing_running(self):
-        self.stop_held(sorted(name for name in dir(MacStopTests) if name.startswith('test_')))
-
-    def stop_held(self, names, expected=None):
-        for number in (signal.SIGINT, signal.SIGKILL):
-            with self.subTest(signal=signal.Signals(number).name):
-                runs = [self.held(name) for name in names]                   # side by side
-                reached = [self.ready(run, expected) for run in runs]
-                for run in runs:
-                    os.killpg(run.pid, number)
-                for run in runs:
-                    run.wait(timeout=30)
-                left = end_left([identity for _, started in reached for identity in started])
-                for base, _ in reached:
-                    shutil.rmtree(base, True)                               # a stopped run cannot remove its folder
-                self.assertEqual(left, [], 'a process a stopped run started outlived it')
-
-    def held(self, name):
-        run = subprocess.Popen([sys.executable, '-c', HELD % str(HERE), name, str(self.lifeline.path)],
+    def held(self, n, mode, way):
+        lifeline = Lifeline(self.folder / ('lifeline-%d' % n))
+        self.addCleanup(lifeline.release)
+        run = subprocess.Popen([sys.executable, '-B', '-c', HELD % str(HERE), mode, str(lifeline.path)],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
         self.addCleanup(run.wait)
-        self.addCleanup(lambda: run.poll() is None and run.kill())
-        return run
+        self.addCleanup(lambda: run.poll() is None and run.kill())                  # through its handle
+        return (mode, way), run, lifeline
 
-    def ready(self, run, expected):
-        """What the held run started that is still running, once it reports it has reached its point."""
+    def ready(self, held):
+        '''What the held run started that is still running and names its own folder, once it reports.'''
+        _, run, _ = held
         with run.stdout:
             ready, _, _ = select.select([run.stdout], [], [], 120)
-            self.assertTrue(ready, 'a held run did not reach its point within 120 seconds')
+            self.assertTrue(ready, 'a held run did not start its processes within 120 seconds')
             line = run.stdout.readline()
-        self.assertTrue(line, 'a held run ended before it reached its point')
-        held = json.loads(line)
-        self.addCleanup(shutil.rmtree, held['base'], True)                 # if this check fails
+        self.assertTrue(line, 'a held run ended before it started its processes')
+        report = json.loads(line)
+        self.addCleanup(shutil.rmtree, report['base'], True)                 # if this check fails
         rows = tree.table()
-        ours = [pid for pid in held['processes'] if tree.alive(rows.get(pid))
-                and (held['base'] in rows[pid].command or 'fictional-lifeline' in rows[pid].command)]
-        started = [(pid, rows[pid].start) for pid in ours]
-        if expected is not None:
-            self.assertEqual(len(started), expected, held)
-        self.addCleanup(end_left, started, 0)                               # never leak, even when this fails
-        return held['base'], started
+        started = [(pid, rows[pid].start) for pid in report['processes']
+                   if tree.alive(rows.get(pid)) and report['base'] in rows[pid].command]
+        return report['base'], started
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX process groups and ps')
@@ -533,23 +583,25 @@ class ProcessTreeTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
+        self.waiting = []                                          # what must have ended once the lifeline goes
+        self.addCleanup(lambda: self.assertEqual(still_running(self.waiting), [], 'a process outlived its test'))
         self.lifeline = Lifeline(Path(folder) / 'lifeline')       # what the tests start waits on it
         self.addCleanup(self.lifeline.release)
 
     def test_the_group_signal_ends_the_group_and_a_process_of_its_own_session_is_only_reported(self):
-        waits = sleeper(self.lifeline.path, 60)
-        script = ("import fcntl, os, signal, subprocess, sys\n"
-                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                  "a = subprocess.Popen(%r)\n"
-                  "b = subprocess.Popen(%r, start_new_session=True)\n"
-                  "print(a.pid, b.pid, flush=True)\n"
-                  "signal.alarm(60)\n"
-                  "fcntl.flock(os.open(%r, os.O_RDONLY), fcntl.LOCK_SH)\n") % (waits, waits, str(self.lifeline.path))
+        waits = sleeper(60, self.lifeline.path)
+        script = WAIT_ON + ("import subprocess\n"
+                            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                            "a = subprocess.Popen(%r)\n"
+                            "b = subprocess.Popen(%r, start_new_session=True)\n"
+                            "print(a.pid, b.pid, flush=True)\n"
+                            "signal.alarm(60)\n"
+                            "_lifeline_wait(%r, lambda: os._exit(0))\n") % (waits, waits, str(self.lifeline.path))
         root = subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, start_new_session=True)
         self.addCleanup(root.wait)
         in_group, own_session = (int(pid) for pid in root.stdout.readline().split())
         root.stdout.close()
-        self.addCleanup(lambda: alive(own_session) and os.kill(own_session, signal.SIGKILL))
+        self.waiting += identities([own_session])        # ends with this test's lifeline, reported if it does not
 
         def group_signal(number):                   # as the supervisor does: only while root is unreaped
             if root.returncode is None:
@@ -578,11 +630,11 @@ class ProcessTreeTests(unittest.TestCase):
     def test_claude_already_reaped_its_tree_is_unknown_and_not_signalled(self):
         script = ("import subprocess, sys\n"
                   "a = subprocess.Popen(%r)\n"
-                  "print(a.pid, flush=True)\n") % (sleeper(self.lifeline.path, 60),)
+                  "print(a.pid, flush=True)\n") % (sleeper(60, self.lifeline.path),)
         claude = subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, start_new_session=True)
         child = int(claude.stdout.readline())
         claude.stdout.close()
-        self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))
+        self.waiting += identities([child])              # ends with this test's lifeline, reported if it does not
         claude.wait(timeout=10)                                         # ended and reaped before the stop
         transport = runner.NativeTransport({})
         transport.process = claude
