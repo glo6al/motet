@@ -54,7 +54,10 @@ def release_overdue(store, now=None):
 def open_waiting(store, data):
     """The owner's Open keeps the original lock across every check, launch and journal."""
     with _crossing_scope(store._storage_views), store.lock:
-        prepared = admin.prepare_open(store, data, admin._caught_up)
+        endpoint = store.bridge_host
+        def verifier(_endpoint, row, name):
+            return admin._caught_up(store, row, name)
+        prepared = admin.prepare_open(endpoint, data, verifier)
         if isinstance(prepared, dict):
             return prepared
         name, row = prepared.item['name'], prepared.item['row']
@@ -68,7 +71,7 @@ def open_waiting(store, data):
             ready = False
         if not ready:
             return dict(status='not_opened', message=f"Codex isn't running, so {name} wasn't opened.")
-        refusal = admin.verify_open(store, prepared, admin._caught_up)
+        refusal = admin.verify_open(endpoint, prepared, verifier)
         if refusal:
             return dict(status='not_opened', message=refusal)
         try:
@@ -76,7 +79,7 @@ def open_waiting(store, data):
         except Exception:
             return dict(status='not_opened', message=f"Motet couldn't open {name} in Codex.")
         try:
-            admin.record_opened(store, prepared)
+            admin.record_opened(endpoint, prepared)
         except (sqlite3.Error, RuntimeError, ValueError):
             pass      # the journal line is only a record; the open has already happened
         return dict(status='opened', message='')

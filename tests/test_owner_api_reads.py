@@ -51,7 +51,7 @@ class OwnerReadTests(unittest.TestCase):
         row = dict(request_id=identity, origin='owner')
         with patch.object(peer_admin, 'peer_ids', return_value={}) as read:
             self.assertTrue(self.store._ordinary_row(row))
-            read.assert_called_once_with(self.store, (identity,))
+            read.assert_called_once_with(self.store.bridge_host, (identity,))
         with patch.object(peer_admin, 'peer_ids', return_value={identity: {}}):
             self.assertFalse(self.store._ordinary_row(row))
         with patch.object(peer_admin, 'peer_ids', side_effect=peer_admin.ReadUnavailable('Fictional read unavailable.')):

@@ -948,7 +948,7 @@ class MessagingStore:
             raise
 
     def _ordinary_row(self, row):
-        return row.get('origin') != 'peer' and row['request_id'] not in peer_admin.peer_ids(self, (row['request_id'],))
+        return row.get('origin') != 'peer' and row['request_id'] not in peer_admin.peer_ids(self.bridge_host, (row['request_id'],))
 
     def _write_request(self, row, proof, observations=(), *, hold_observed=False):
         if self._attachment_reserved(row['request_id']):

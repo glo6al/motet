@@ -69,20 +69,20 @@ HOST_4D2_PARENTS = {
 # These shared policy/producer helpers do not repair inherited D-only parents
 # by first acquiring H beneath D. Their outer authority remains a named task.
 CLOSED_OWNER_SCOPES = {
-    (OWNER, 'inspect'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'held_state'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'retire'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'waiting_state'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'waiting_items'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'prepare_open'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'dismiss_waiting'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, 'release_due'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_automatic_retire'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_automatic_retire_in_transaction'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_selection'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_held_item'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_waiting'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
-    (OWNER, '_waiting_item'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'inspect'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'held_state'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'retire'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'waiting_state'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'waiting_items'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'prepare_open'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'dismiss_waiting'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, 'release_due'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_automatic_retire'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_automatic_retire_in_transaction'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_selection'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_held_item'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_waiting'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
+    (OWNER, '_waiting_item'): '4d1 O/OP component; 5a1 named local core routes use the lifetime endpoint, while native H capabilities and physical persistence remain explicit 5b/8.',
 }
 
 # These helpers inherit their caller's already-qualified region. A new local
@@ -102,21 +102,24 @@ OPEN_PARENTS = {
 }
 
 HOST_CLOSED_PARENTS = {
-    ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
-    ('peer_admin_host.py', 'held'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
-    ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
-    ('peer_admin_host.py', 'release_overdue'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
-    ('peer_admin_host.py', 'handle_http'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
+    ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
+    ('peer_admin_host.py', 'held'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
+    ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
+    ('peer_admin_host.py', 'release_overdue'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
+    ('peer_admin_host.py', 'handle_http'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
 }
 
 
-# Actual migrated local-page operations only. Open is intentionally absent until
-# its receiver-pinning behavior assertion is ruled; 5b persistence is not closed.
+# Exact migrated local-page operations, including the approved Open receiver
+# change. Native verification stays H-owned; 5b persistence is not closed.
 HOST_CLIENT_ROUTES = {
     ('peer_admin_host.py', 'held', 'admin.held_state'): ('store.bridge_host', 'data'),
     ('peer_admin_host.py', 'waiting', 'admin.waiting_state'): ('store.bridge_host', 'data'),
     ('peer_admin_host.py', 'release_overdue', 'admin.release_due'): ('store.bridge_host', 'store._owner_release_clock', 'now'),
     ('peer_admin_host.py', 'protected_record', 'admin.record'): ('store.bridge_host', 'transport_id'),
+    ('peer_admin_host.py', 'open_waiting', 'admin.prepare_open'): ('endpoint', 'data', 'verifier'),
+    ('peer_admin_host.py', 'open_waiting', 'admin.verify_open'): ('endpoint', 'prepared', 'verifier'),
+    ('peer_admin_host.py', 'open_waiting', 'admin.record_opened'): ('endpoint', 'prepared'),
 }
 
 
@@ -266,6 +269,9 @@ class CrossingAncestryTests(unittest.TestCase):
                 ('peer_admin_host.py', 'waiting', 'admin.waiting_state'),
                 ('peer_admin_host.py', 'release_overdue', 'admin.release_due'),
                 ('peer_admin_host.py', 'protected_record', 'admin.record'),
+                ('peer_admin_host.py', 'open_waiting', 'admin.prepare_open'),
+                ('peer_admin_host.py', 'open_waiting', 'admin.verify_open'),
+                ('peer_admin_host.py', 'open_waiting', 'admin.record_opened'),
             })
             for (path, owner, callee), arguments in HOST_CLIENT_ROUTES.items():
                 function = self.host_scopes[path][owner]
@@ -273,6 +279,15 @@ class CrossingAncestryTests(unittest.TestCase):
                           for node in ast.walk(function) if isinstance(node, ast.Call)
                           and ast.unparse(node.func) == callee]
                 self.assertEqual(actual, [arguments])
+            opened = self.host_scopes['peer_admin_host.py']['open_waiting']
+            region = regions(opened)[0]
+            self.assertEqual(sum(isinstance(node, ast.Assign) and any(call_name(target) == 'endpoint' for target in node.targets)
+                                 and call_name(node.value) == 'store.bridge_host' for node in region.body), 1)
+            verifier = [node for node in region.body if isinstance(node, ast.FunctionDef) and node.name == 'verifier']
+            self.assertEqual(len(verifier), 1)
+            self.assertEqual(calls(verifier[0]), ['admin._caught_up'])
+            call = next(node for node in ast.walk(verifier[0]) if isinstance(node, ast.Call))
+            self.assertEqual(tuple(ast.unparse(argument) for argument in call.args), ('store', 'row', 'name'))
             self.assertIn(('officer_wake.py', '_candidate'), HOST_WORKER_PARENTS)
             self.assertIn('4d3', HOST_WORKER_PARENTS['officer_wake.py', '_candidate'])
 

@@ -1,8 +1,8 @@
 """Owner-interface order on fixture files, with native actions recorded only.
 
-Product callers still pass the full host and use its connection. The explicit
-bridge/opening adapters below qualify the proposed order; they do not activate
-production split routing or qualify a provider delivery.
+Local core calls use the lifetime endpoint; native callbacks keep the host.
+The explicit bridge/opening adapters below qualify crossing order; they do not
+activate production split routing or qualify a provider delivery.
 """
 from contextlib import closing, contextmanager
 import json
@@ -293,17 +293,23 @@ class OwnerInterfaceOrderTests(unittest.TestCase):
     def test_click_keeps_one_issuer_and_proof_before_launch_and_journal(self):
         for split in (False, True):
             with self.subTest(split=split), owner_fixture(split, 'waiting') as f:
-                order, issued = [], []
-                verify, prepare, record = admin._caught_up, admin.prepare_open, admin.record_opened
+                order, issued, receivers = [], [], []
+                verify, prepare, recheck, record = admin._caught_up, admin.prepare_open, admin.verify_open, admin.record_opened
                 def checked(store, row, name):
                     self.assertIs(store, f.open_host)
                     self.locked(f)
                     order.append('verify')
                     return verify(store, row, name)
                 def prepared(store, data, verifier):
+                    self.assertIs(store, f.store.bridge_host)
+                    receivers.append(store)
                     result = prepare(store, data, verifier)
                     issued.append(result)
                     return result
+                def verified(store, preparation, verifier):
+                    self.assertIs(store, f.store.bridge_host)
+                    receivers.append(store)
+                    return recheck(store, preparation, verifier)
                 def running():
                     self.locked(f)
                     order.append('running')
@@ -315,19 +321,23 @@ class OwnerInterfaceOrderTests(unittest.TestCase):
                     f.opened.append(uri)
                 def recorded(store, preparation):
                     self.locked(f)
-                    self.assertIs(store, f.open_host)
+                    self.assertIs(store, f.owner)
+                    receivers.append(store)
                     self.assertIs(preparation, issued[0])
                     order.append('record')
                     return record(store, preparation)
                 f.store.codex_app_running, f.store.codex_open = running, launch
                 with patch.object(admin, '_caught_up', side_effect=checked), \
                         patch.object(admin, 'prepare_open', side_effect=prepared), \
+                        patch.object(admin, 'verify_open', side_effect=verified), \
                         patch.object(admin, 'record_opened', side_effect=recorded):
                     self.assertEqual(owner_action(f, 'OP01')(), {'status': 'opened', 'message': ''})
+                self.assertEqual(len(receivers), 3)
+                self.assertTrue(all(receiver is f.store.bridge_host for receiver in receivers))
                 self.assertEqual(order, ['verify', 'running', 'verify', 'launch', 'record'])
                 self.assertEqual(f.opened, ['codex://threads/' + f.row['agent'][2:]])
                 with self.assertRaises(peer_bridge.PeerError) as caught:
-                    admin.record_opened(f.open_host, issued[0])
+                    admin.record_opened(f.owner, issued[0])
                 self.assertEqual(caught.exception.status, 409)
                 self.unchanged_host(f)
 

@@ -208,9 +208,40 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
             with self.subTest(owner=owner):
                 self.assertEqual(call_arguments(self.page_functions[owner], callee), [arguments])
 
+    def test_open_uses_one_endpoint_under_the_original_scope_and_a_live_host_verifier(self):
+        function = self.page_functions['open_waiting']
+        regions = [node for node in function.body if isinstance(node, ast.With)]
+        self.assertEqual(len(regions), 1)
+        region = regions[0]
+        self.assertEqual(tuple(ast.unparse(item.context_expr) for item in region.items),
+                         ('_crossing_scope(store._storage_views)', 'store.lock'))
+        bindings = [node for node in ast.walk(function) if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == 'endpoint' for target in node.targets)]
+        self.assertEqual(len(bindings), 1)
+        self.assertIn(bindings[0], region.body)
+        self.assertEqual(ast.unparse(bindings[0].value), 'store.bridge_host')
+        verifiers = [node for node in region.body if isinstance(node, ast.FunctionDef) and node.name == 'verifier']
+        self.assertEqual(len(verifiers), 1)
+        verifier = verifiers[0]
+        expected = ast.parse('def verifier(_endpoint, row, name):\n    return admin._caught_up(store, row, name)').body[0]
+        self.assertEqual(ast.dump(verifier, include_attributes=False), ast.dump(expected, include_attributes=False))
+        expected_calls = {
+            'admin.prepare_open': ('endpoint', 'data', 'verifier'),
+            'admin.verify_open': ('endpoint', 'prepared', 'verifier'),
+            'admin.record_opened': ('endpoint', 'prepared'),
+        }
+        for callee, arguments in expected_calls.items():
+            with self.subTest(callee=callee):
+                self.assertEqual(call_arguments(function, callee), [arguments])
+                call = next(node for node in ast.walk(function) if isinstance(node, ast.Call)
+                            and ast.unparse(node.func) == callee)
+                self.assertLess(bindings[0].lineno, call.lineno)
+                self.assertLess(verifier.lineno, call.lineno)
+
     def test_only_the_named_metadata_reads_route_through_the_endpoint(self):
         expected = (
             (self.host_functions['MessagingStore._rows'], 'peer_admin.peer_ids'),
+            (self.host_functions['MessagingStore._ordinary_row'], 'peer_admin.peer_ids'),
             (self.host_functions['MessagingStore._reconcile_fulfillments'], 'peer_admin.launches'),
             (functions(self.wake)['_candidate'], 'peer_admin.waiting_items'),
         )
