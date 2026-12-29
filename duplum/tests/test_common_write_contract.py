@@ -177,6 +177,9 @@ CLOSED = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._policy_refusal'),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._prune_record'),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse'),
+    ('duplum/src/duplum/owner_protocol.py', 'save_in'),
+    ('duplum/src/duplum/owner_protocol.py', 'prune_in'),
+    ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'),
 })
 
 

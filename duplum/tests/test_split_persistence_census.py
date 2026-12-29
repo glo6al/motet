@@ -59,7 +59,9 @@ FAMILIES = {'1': ('5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
  '10a': ('5b2', 'src/officer_messaging.py', ('MessagingStore._worker_maintenance_scope',)),
  '10b': ('5b2', 'src/server.py', ('shared_directory_snapshot',)),
  '11': ('5b2', 'duplum/src/duplum/peer_progress.py', ('_store_observation', 'ensure', 'observe')),
- '12': ('5b2', 'duplum/src/duplum/owner_protocol.py', ('BridgeAdmissions.save', 'BridgeAdmissions.prune')),
+ '12': ('5b2',
+        'duplum/src/duplum/owner_protocol.py',
+        ('BridgeAdmissions.save', 'BridgeAdmissions.prune', 'save_in', 'prune_in')),
  '13': ('5b4', 'duplum/src/duplum/owner_api.py', ('enable_antigravity',)),
  '14': ('5b4',
         'duplum/src/duplum/antigravity_delivery.py',
@@ -234,11 +236,11 @@ WRITERS = {('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchang
  ('duplum/src/duplum/owner_api.py', 'release_due'): '5b2',
  ('duplum/src/duplum/owner_api.py', 'retire'): '5b2',
  ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._policy_refusal'): 'unchanged D',
- ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._prune_record'): 'unchanged D',
  ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse'): 'unchanged D',
  ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.admit'): 'unchanged D',
- ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.save'): '5b2',
  ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', 'save_in'): '5b2',
  ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_identity'): 'unchanged D',
  ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_request'): 'unchanged D',
  ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_accepted_admission'): 'unchanged D',
@@ -326,8 +328,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = 'ed9188ebe78953345eb6646b71acc1fdb9a50cf85ac1b322036d5c298eecb13f'
-WRITER_SIGNATURE = '809d54f6a301ae1c341a5e9b86ae32d321a5684afb494b3147968c0bdf1ce688'
+FAMILY_SIGNATURE = 'e6e8e9d1608e21b9519ef9bbb56c735110cbf75617190d91b7b9d6754a612c38'
+WRITER_SIGNATURE = '61fc6ecaa55f969d096b2b7195c66654defc8067f30d5074a3435bb81a2da046'
 PAIR_SIGNATURE = '3c5e8b531a1ee6375f10f8ec09531462bee41c82318df8a593b2d182d30ed9ae'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'

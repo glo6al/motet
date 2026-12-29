@@ -26,6 +26,10 @@ class ProtocolError(ValueError):
     """Invalid protocol data or a transaction that cannot be borrowed."""
 
 
+class WriterRequired(ProtocolError):
+    """A transaction-local delivery operation needs its caller's writer."""
+
+
 class AdmissionUnavailable(ProtocolError):
     """The records cannot prove an admission or a definitive refusal."""
 
@@ -226,6 +230,97 @@ def initialize(conn):
         raise
 
 
+def _record_in(conn, ident, digest):
+    binding = OwnerOperations(conn).binding(ident).fetchone()
+    if binding is not None:
+        try:
+            _key((ident, binding[0]))
+        except ProtocolError:
+            raise AdmissionUnavailable('The owner admission binding is unavailable.') from None
+        if (binding[1] not in ('accepted', 'refused') or not _timestamp(binding[2]) or type(binding[3]) is not int
+                or not (1 if binding[1] == 'accepted' else 0) <= binding[3] <= 9223372036854775807
+                or binding[1] == 'refused' and binding[3] != 0):
+            raise AdmissionUnavailable('The owner admission binding is unavailable.')
+    if not binding or binding[0] != digest or binding[1] != 'accepted':
+        return None
+    saved = OwnerOperations(conn).payload_blob(ident).fetchone()
+    row = None
+    if saved:
+        try:
+            row = json.loads(saved[0])
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
+                        row=None, reason='invalid_record')
+        try:
+            _validate_row_in(conn, ident, digest, row)
+        except RecordError:
+            return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
+                        row=None, reason='invalid_record')
+    return dict(request_id=ident, hash=digest, rev=binding[3], kind='update' if saved else 'delete', row=row)
+
+
+def _validate_row_in(conn, ident, digest, row):
+    saved = OwnerOperations(conn).identity_blob(ident).fetchone()
+    if saved is None:
+        raise RecordError('The immutable owner identity is unavailable.')
+    validate_row(row, ident)
+    try:
+        identity = Identity.load(json.loads(saved[0]))
+    except (ProtocolError, ValueError, TypeError, UnicodeError, RecursionError):
+        raise RecordError('The immutable owner identity is unavailable.') from None
+    keys = IDENTITY_FIELDS + ('runtime', 'transport')
+    if (identity.id != ident or identity.digest != digest or row.get('origin') not in (None, 'owner')
+            or _json({key: row.get(key) for key in keys}) != _json({key: identity.row.get(key) for key in keys})):
+        raise RecordError('Delivery updates cannot change the immutable owner identity.')
+
+
+def _prune_record_in(conn, ident, digest, binding):
+    body = OwnerOperations(conn).request_exists(ident).fetchone()
+    companion = OwnerOperations(conn).identity_exists(ident).fetchone()
+    if body or companion:
+        rev = binding[3] + 1
+        OwnerOperations(conn).delete_request(ident)
+        OwnerOperations(conn).delete_identity(ident)
+        OwnerOperations(conn).update_revision(rev, ident)
+        OwnerOperations(conn).insert_delete_change(ident, digest, rev)
+    return _record_in(conn, ident, digest)
+
+
+def save_in(conn, ident, digest, row, *, now=None):
+    """Join the caller's writer, preserving its original admission identity.
+
+    The expected digest is explicit: delivery cursor/path progress is not a new
+    admission identity. The retained original identity is validated before its
+    immutable fields are compared. This function owns no transaction boundary.
+    """
+    if not OwnerOperations(conn).transaction_active():
+        raise WriterRequired('An owner delivery writer is required.')
+    ident, digest = _key((ident, digest))
+    value = _copy(row)
+    binding = OwnerOperations(conn).binding(ident).fetchone()
+    if not binding or binding[:2] != (digest, 'accepted'):
+        raise ProtocolError('Only the original accepted owner admission can be saved.')
+    if OwnerOperations(conn).request_exists(ident).fetchone() is None:
+        raise ProtocolError('A pruned owner record cannot be recreated.')
+    _validate_row_in(conn, ident, digest, value)
+    rev = binding[3] + 1
+    OwnerOperations(conn).update_request(_json(value), ident)
+    OwnerOperations(conn).update_revision(rev, ident)
+    OwnerOperations(conn).insert_update_change(ident, digest, rev)
+    return _record_in(conn, ident, digest)
+
+
+def prune_in(conn, ident, digest, *, now=None):
+    """Join the caller's writer; body removal and its revision commit together."""
+    if not OwnerOperations(conn).transaction_active():
+        raise WriterRequired('An owner delivery writer is required.')
+    ident, digest = _key((ident, digest))
+    binding = OwnerOperations(conn).binding(ident).fetchone()
+    if not binding or binding[:2] != (digest, 'accepted'):
+        raise ProtocolError('Only the original accepted owner admission can be pruned.')
+    return _prune_record_in(conn, ident, digest, binding)
+
+
 class BridgeAdmissions:
     """Own bridge transactions without a host callback; supply a re-entrant lock."""
     def __init__(self, conn, lock, limits=None):
@@ -382,32 +477,7 @@ class BridgeAdmissions:
             return self._refuse(ident, digest, refusal, now, foreign=self._other_class(ident))
 
     def _record(self, ident, digest):
-        binding = self._binding(ident)
-        if binding is not None:
-            try:
-                _key((ident, binding[0]))
-            except ProtocolError:
-                raise AdmissionUnavailable('The owner admission binding is unavailable.') from None
-            if (binding[1] not in ('accepted', 'refused') or not _timestamp(binding[2]) or type(binding[3]) is not int
-                    or not (1 if binding[1] == 'accepted' else 0) <= binding[3] <= 9223372036854775807
-                    or binding[1] == 'refused' and binding[3] != 0):
-                raise AdmissionUnavailable('The owner admission binding is unavailable.')
-        if not binding or binding[0] != digest or binding[1] != 'accepted':
-            return None
-        saved = OwnerOperations(self.conn).payload_blob(ident).fetchone()
-        row = None
-        if saved:
-            try:
-                row = json.loads(saved[0])
-            except (ValueError, TypeError, UnicodeError, RecursionError):
-                return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
-                            row=None, reason='invalid_record')
-            try:
-                self._validate_row(ident, digest, row)
-            except RecordError:
-                return dict(request_id=ident, hash=digest, rev=binding[3], kind='invalid',
-                            row=None, reason='invalid_record')
-        return dict(request_id=ident, hash=digest, rev=binding[3], kind='update' if saved else 'delete', row=row)
+        return _record_in(self.conn, ident, digest)
 
     def record(self, ident, digest):
         ident, digest = _key((ident, digest))
@@ -415,53 +485,21 @@ class BridgeAdmissions:
             return self._record(ident, digest)
 
     def _validate_row(self, ident, digest, row):
-        saved = OwnerOperations(self.conn).identity_blob(ident).fetchone()
-        if saved is None:
-            raise RecordError('The immutable owner identity is unavailable.')
-        validate_row(row, ident)
-        try:
-            identity = Identity.load(json.loads(saved[0]))
-        except (ProtocolError, ValueError, TypeError, UnicodeError, RecursionError):
-            raise RecordError('The immutable owner identity is unavailable.') from None
-        keys = IDENTITY_FIELDS + ('runtime', 'transport')
-        if (identity.id != ident or identity.digest != digest or row.get('origin') not in (None, 'owner')
-                or _json({key: row.get(key) for key in keys}) != _json({key: identity.row.get(key) for key in keys})):
-            raise RecordError('Delivery updates cannot change the immutable owner identity.')
+        return _validate_row_in(self.conn, ident, digest, row)
 
     def save(self, ident, digest, row):
         ident, digest = _key((ident, digest))
         value = _copy(row)
         with self._transaction(write=True):
-            binding = self._binding(ident)
-            if not binding or binding[:2] != (digest, 'accepted'):
-                raise ProtocolError('Only the original accepted owner admission can be saved.')
-            if OwnerOperations(self.conn).request_exists(ident).fetchone() is None:
-                raise ProtocolError('A pruned owner record cannot be recreated.')
-            self._validate_row(ident, digest, value)
-            rev = binding[3] + 1
-            OwnerOperations(self.conn).update_request(_json(value), ident)
-            OwnerOperations(self.conn).update_revision(rev, ident)
-            OwnerOperations(self.conn).insert_update_change(ident, digest, rev)
-            return self._record(ident, digest)
+            return save_in(self.conn, ident, digest, value)
 
     def prune(self, ident, digest):
         ident, digest = _key((ident, digest))
         with self._transaction(write=True):
-            binding = self._binding(ident)
-            if not binding or binding[:2] != (digest, 'accepted'):
-                raise ProtocolError('Only the original accepted owner admission can be pruned.')
-            return self._prune_record(ident, digest, binding)
+            return prune_in(self.conn, ident, digest)
 
     def _prune_record(self, ident, digest, binding):
-        body = OwnerOperations(self.conn).request_exists(ident).fetchone()
-        companion = OwnerOperations(self.conn).identity_exists(ident).fetchone()
-        if body or companion:
-            rev = binding[3] + 1
-            OwnerOperations(self.conn).delete_request(ident)
-            OwnerOperations(self.conn).delete_identity(ident)
-            OwnerOperations(self.conn).update_revision(rev, ident)
-            OwnerOperations(self.conn).insert_delete_change(ident, digest, rev)
-        return self._record(ident, digest)
+        return _prune_record_in(self.conn, ident, digest, binding)
 
     def records(self, keys):
         if type(keys) not in (tuple, list) or len(keys) > BATCH:

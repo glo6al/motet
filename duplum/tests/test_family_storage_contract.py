@@ -212,6 +212,7 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.changes'),
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.refuse_missing'),
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.save'),
+            ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.prune'),
             ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'),
             ('duplum/src/duplum/owner_protocol.py', 'initialize'),
         })

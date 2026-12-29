@@ -27,7 +27,8 @@ EXPECTED_CLOSED = {'CLOSED_BOUNDARIES': {('duplum/src/duplum/owner_api.py', 'ena
                        ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.refuse_missing'),
                        ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.save'),
                        ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'),
-                       ('duplum/src/duplum/owner_protocol.py', 'initialize')},
+                       ('duplum/src/duplum/owner_protocol.py', 'initialize'),
+                    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.prune')},
  'CLOSED_READERS': {('duplum/src/duplum/owner_admission.py', 'admit'),
                     ('duplum/src/duplum/owner_api.py', '_held_candidates'),
                     ('duplum/src/duplum/owner_api.py', '_held_cursor'),
@@ -45,10 +46,15 @@ EXPECTED_CLOSED = {'CLOSED_BOUNDARIES': {('duplum/src/duplum/owner_api.py', 'ena
                     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._record'),
                     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._rows'),
                     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._tables'),
-                    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._validate_row')},
+                    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._validate_row'),
+                    ('duplum/src/duplum/owner_protocol.py', '_record_in'),
+                    ('duplum/src/duplum/owner_protocol.py', '_validate_row_in')},
  'CLOSED_WRITERS': {('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._policy_refusal'),
                     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._prune_record'),
-                    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse')}}
+                    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse'),
+                    ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'),
+                    ('duplum/src/duplum/owner_protocol.py', 'prune_in'),
+                    ('duplum/src/duplum/owner_protocol.py', 'save_in')}}
 
 EXPECTED_ROLES = {'OWNER_ADMIN_IMPLEMENTATION_READERS': {('duplum/src/duplum/owner_admin_records.py',
                                          'OwnerAdminOperations.held_anchor'),
@@ -121,7 +127,7 @@ class OwnerStorageContractTests(unittest.TestCase):
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
         self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
         self.assertTrue(all(name.startswith('host_remaining_') for name in access.REMAINING_FAMILIES))
-        self.assertEqual([len(EXPECTED_CLOSED[k]) for k in ('CLOSED_READERS','CLOSED_WRITERS','CLOSED_BOUNDARIES')], [18,3,9])
+        self.assertEqual([len(EXPECTED_CLOSED[k]) for k in ('CLOSED_READERS','CLOSED_WRITERS','CLOSED_BOUNDARIES')], [20,6,10])
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))
             self.assertFalse(keys & remaining)
