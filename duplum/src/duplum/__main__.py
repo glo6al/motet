@@ -25,6 +25,8 @@ def main(argv=None, *, service=None, repoint=None, production=None, online=None)
     actions = command.add_subparsers(dest='action', required=True)
     status = actions.add_parser('status', help='Inspect existing private records without changing them', allow_abbrev=False)
     status.add_argument('--state-dir', required=True)
+    from duplum.cli import storage_backup
+    storage_backup.add_parser(actions)
     command = commands.add_parser('service', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)
     for action in ('install', 'status', 'remove', 'stop', 'start'):
@@ -38,6 +40,8 @@ def main(argv=None, *, service=None, repoint=None, production=None, online=None)
     command.add_argument('--state-dir')
     command.add_argument('--port', type=int)
     args = parser.parse_args(argv)
+    if args.command == 'storage' and args.action == 'backup':
+        return storage_backup.run(args)
     if args.command != 'storage':
         from duplum.service_config import COMMAND_DISABLED
 
