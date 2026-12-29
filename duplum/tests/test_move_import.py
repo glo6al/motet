@@ -165,12 +165,16 @@ class MoveFixture(unittest.TestCase):
 
     def test_apply_keeps_exact_peer_and_owner_bytes_and_can_round_trip(self):
         self.seed_all()
+        admission, identity = self.seed_admitted(20)
+        previous = (uid(20), admission[1], 1000, 4000, 4, json.dumps(owner(20, reply='Earlier display')),
+                    json.dumps(dict(warnings=['Fictional warning'], opened=[])), 0)
+        self.db.execute('INSERT INTO main.owner_copies VALUES (?,?,?,?,?,?,?,?)', previous)
         self.db.commit()
         before = dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests'))
         with self.window() as token:
             plan = self.apply(token)
             moved = dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM duplum.requests'))
-            self.assertEqual(moved, {uid(number): before[uid(number)] for number in (1, 2, 3, 4)})
+            self.assertEqual(moved, {uid(number): before[uid(number)] for number in (1, 2, 3, 4, 20)})
             self.assertEqual(dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests')),
                              {uid(number): before[uid(number)] for number in (5, 6, 9)})
             bindings = {ident: json.loads(raw) for ident, raw in
@@ -180,17 +184,21 @@ class MoveFixture(unittest.TestCase):
                 self.assertTrue(historical_binding.is_canonical(ident, binding))
                 digest, rev = self.db.execute('SELECT hash,rev FROM main.owner_copies WHERE id=?', (ident,)).fetchone()
                 self.assertEqual((digest, rev), (binding['record_hash'], 0))
-            for table in ('owner_admissions', 'owner_changes', 'owner_record_identity'):
-                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.' + table).fetchone(), (0,))
+            self.assertEqual(self.db.execute('SELECT * FROM duplum.owner_admissions').fetchall(), [admission])
+            self.assertEqual(self.db.execute('SELECT * FROM duplum.owner_record_identity').fetchall(), [(uid(20), identity)])
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.owner_changes').fetchone(), (0,))
             for ident, _ in plan.inverse.requests:
                 self.db.execute('INSERT INTO main.requests SELECT * FROM duplum.requests WHERE id=?', (ident,))
                 self.db.execute('DELETE FROM duplum.requests WHERE id=?', (ident,))
             for ident, earlier in plan.inverse.copies:
-                self.assertIsNone(earlier)
                 self.db.execute('DELETE FROM main.owner_copies WHERE id=?', (ident,))
+                if earlier is not None:
+                    self.db.execute('INSERT INTO main.owner_copies VALUES (?,?,?,?,?,?,?,?)', earlier)
             for ident in plan.inverse.reservations:
                 self.db.execute('DELETE FROM duplum.foreign_ids WHERE id=?', (ident,))
             self.assertEqual(dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests')), before)
+            self.assertEqual(self.db.execute('SELECT * FROM main.owner_copies').fetchall(), [previous])
+            self.assertEqual(self.db.execute('SELECT * FROM main.owner_admissions').fetchall(), [admission])
             self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.foreign_ids').fetchone(), (0,))
 
     def test_kept_ids_trigger_all_delivery_columns_but_moved_id_and_peer_client_do_not(self):
@@ -307,6 +315,7 @@ class MoveFixture(unittest.TestCase):
 
     def test_verify_checks_payloads_bindings_memberships_and_both_frontiers(self):
         self.seed(owner(1))
+        self.db.execute('INSERT INTO main.requests VALUES (?,?)', (uid(9), 'Fictional masked bytes'))
         self.memberships = {uid(14): frozenset(('asks.id',))}
         self.db.commit()
         for change in (
@@ -315,6 +324,7 @@ class MoveFixture(unittest.TestCase):
             'DELETE FROM duplum.foreign_ids',
             'DELETE FROM main.owner_copies',
             'DELETE FROM main.owner_mirror_cursor',
+            'DELETE FROM main.requests',
             "UPDATE duplum.sqlite_sequence SET seq=0 WHERE name='owner_changes'",
         ):
             with self.subTest(change=change), self.window() as token:
@@ -433,3 +443,139 @@ class MoveFixture(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(dict(plan.summary.kinds), {'owner_codex': 1, 'unsent': 9999})
         self.assertEqual(plan.summary.reservations, 9999)
+
+    def write_snapshot(self):
+        tables = (
+            ('main', 'requests'), ('main', 'owner_copies'), ('main', 'owner_mirror_cursor'),
+            ('duplum', 'requests'), ('duplum', 'owner_admissions'), ('duplum', 'owner_record_identity'),
+            ('duplum', 'owner_historical_bindings'), ('duplum', 'foreign_ids'), ('duplum', 'sqlite_sequence'),
+        )
+        return tuple(tuple(self.db.execute(f'SELECT * FROM {schema}.{table} ORDER BY rowid'))
+                     for schema, table in tables)
+
+    def test_aborted_second_delete_restores_both_databases_inside_caller_writer(self):
+        self.seed(owner(1))
+        self.seed(owner(2))
+        self.db.execute(f'''CREATE TRIGGER main.fictional_abort BEFORE DELETE ON requests
+                       WHEN OLD.id='{uid(2)}' BEGIN SELECT RAISE(ABORT,'Fictional delete failure.'); END''')
+        self.db.commit()
+        with self.window() as token:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('INSERT INTO main.owner_mirror_cursor VALUES (1,845)')
+            plan = self.plan(token)
+            before = self.write_snapshot()
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                move_import.apply_import(self.db, plan)
+            self.assertTrue(self.db.in_transaction)
+            self.assertEqual(self.write_snapshot(), before)
+            self.db.commit()
+        self.assertEqual(self.write_snapshot(), before)
+
+    def test_locked_host_restores_bridge_writes_in_deferred_transaction(self):
+        self.seed(owner(1))
+        self.seed(owner(2))
+        self.db.commit()
+        self.db.execute('PRAGMA busy_timeout=0')
+        with self.window() as token, closing(sqlite3.connect(self.pair['host_text'], timeout=0)) as other:
+            plan = self.plan(token)
+            other.execute('BEGIN IMMEDIATE')
+            self.db.execute('BEGIN')
+            before = self.write_snapshot()
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                move_import.apply_import(self.db, plan)
+            self.assertTrue(self.db.in_transaction)
+            self.assertEqual(self.write_snapshot(), before)
+            other.rollback()
+            self.db.commit()
+        self.assertEqual(self.write_snapshot(), before)
+
+    def test_full_bridge_restores_both_sides(self):
+        for number in (1, 2, 3):
+            self.seed(owner(number, reply='F' * 60000))
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            pages, = self.db.execute('PRAGMA duplum.page_count').fetchone()
+            page_size, = self.db.execute('PRAGMA duplum.page_size').fetchone()
+            self.db.execute(f'PRAGMA duplum.max_page_count={pages + math.ceil(200000 / page_size)}')
+            self.db.execute('BEGIN IMMEDIATE')
+            before = self.write_snapshot()
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                move_import.apply_import(self.db, plan)
+            self.assertEqual(self.write_snapshot(), before)
+            self.db.commit()
+        self.assertEqual(self.write_snapshot(), before)
+
+    def test_pruned_owner_and_peer_ids_are_not_reserved_against_carried_bindings(self):
+        self.seed_admitted(1)
+        self.seed_peer()
+        self.db.execute('DELETE FROM main.requests')
+        self.db.execute('DELETE FROM main.owner_record_identity')
+        self.memberships = {
+            uid(1): frozenset(('owner_intents.id',)),
+            uid(4): frozenset(('asks.id',)),
+            uid(73): frozenset(('asks.id',)),
+        }
+        for table in ('owner_admissions', 'shared_bridge_requests', 'peer_execution', 'peer_execution_events'):
+            self.db.execute(f'INSERT INTO duplum.{table} SELECT * FROM main.{table}')
+        self.db.commit()
+        with self.window() as token:
+            plan = self.apply(token)
+            self.assertEqual(plan.inverse.reservations, (uid(73),))
+            self.db.execute('UPDATE duplum.owner_admissions SET rev=6 WHERE id=?', (uid(1),))
+            self.db.execute("UPDATE duplum.shared_bridge_requests SET preview='' WHERE transport_id=?", (uid(4),))
+            self.db.commit()
+
+    def assert_no_writes(self, plan, refused):
+        before = self.db.total_changes
+        with self.assertRaisesRegex(move_import.MoveImportRefused, '^' + refused + '$'):
+            move_import.apply_import(self.db, plan)
+        self.assertEqual(self.db.total_changes, before)
+
+    def test_fresh_plan_cannot_apply_to_the_populated_target(self):
+        self.seed(owner(1))
+        self.db.commit()
+        with self.window() as token:
+            self.apply(token)
+            self.db.commit()
+            fresh = self.plan(token)
+            self.db.execute('BEGIN IMMEDIATE')
+            self.assert_no_writes(fresh, 'target_already_populated')
+
+    def test_target_namespace_change_refuses(self):
+        self.seed(owner(1))
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'host_kept')", (uid(10),))
+            self.assert_no_writes(plan, 'target_namespace_changed')
+
+    def test_foreign_id_cannot_collide_with_moved_delivery(self):
+        self.seed(owner(1))
+        self.db.execute("INSERT INTO main.foreign_ids VALUES (?,'host_kept')", (uid(1),))
+        self.db.commit()
+        with self.window() as token, self.assertRaisesRegex(move_import.MoveImportRefused, '^foreign_delivery_collision$'):
+            self.plan(token)
+
+    def test_existing_binding_mismatch_refuses(self):
+        saved, identity = self.seed_admitted(1)
+        self.db.execute('INSERT INTO duplum.owner_admissions VALUES (?,?,?,?,?)', (*saved[:4], 6))
+        self.db.execute('INSERT INTO duplum.owner_record_identity VALUES (?,?)', (saved[0], identity))
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            self.db.execute('BEGIN IMMEDIATE')
+            self.assert_no_writes(plan, 'owner_binding_conflict')
+
+    def test_plan_digest_binds_original_revision_and_identity_bytes(self):
+        self.seed_admitted(1)
+        self.db.commit()
+        for change in ("UPDATE main.owner_admissions SET rev=6",
+                       "UPDATE main.owner_record_identity SET identity=identity||char(10)"):
+            with self.subTest(change=change), self.window() as token:
+                plan = self.plan(token)
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute(change)
+                self.assert_no_writes(plan, 'source_changed')
+                self.db.rollback()

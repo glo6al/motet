@@ -1,13 +1,14 @@
 """Dormant historical move planning for the coordinator's locked snapshot."""
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
 import math
 import sqlite3
 
-from duplum import move_preflight, owner_protocol, row_import
-from duplum.move_records import MoveBridgeOperations, MoveHostOperations
+from duplum import move_preflight, namespace, owner_protocol, row_import
+from duplum.move_records import MoveBridgeOperations, MoveHostOperations, MoveInspectionOperations
 
 
 _MOVED = row_import.OWNER_KINDS | {'peer'}
@@ -71,6 +72,15 @@ def _owner(ops, source, copies, has_admissions):
                 identity=identity[0] if identity else None, host_copy=host_copy)
 
 
+def _carried_ids(db, has_admissions):
+    inspection = MoveInspectionOperations(db)
+    ids = {ident for table, column in namespace.BRIDGE_COLUMNS
+           for ident, in inspection.column_ids(table, column)}
+    if has_admissions:
+        ids.update(ident for ident, in inspection.owner_admission_ids())
+    return ids
+
+
 def _plan(db, evidence, payload_sql, host_reader, now):
     quiet, (tables, source_rows, facts) = move_preflight.import_snapshot(
         db, evidence, payload_sql=payload_sql, host_reader=host_reader)
@@ -105,8 +115,9 @@ def _plan(db, evidence, payload_sql, host_reader, now):
         # An ended control wins ahead of a retained delivery. A reservation
         # on that ID would also prevent future updates of the moved row.
         raise MoveImportRefused('ended_delivery_collision')
+    carried_ids = _carried_ids(db, has_admissions)
     kept_ids = ((facts.memberships.keys() | {row.id for row in source_rows if row.kind in _KEPT})
-                - moved_ids)
+                - moved_ids - carried_ids)
     reservations = tuple(sorted(kept_ids - foreign.keys()))
     owners = tuple(_owner(ops, row, copies, has_admissions) for row in source_rows if row.kind in row_import.OWNER_KINDS)
     digest = hashlib.sha256()
@@ -120,7 +131,7 @@ def _plan(db, evidence, payload_sql, host_reader, now):
     for owner in owners:
         bridge = owner['bridge']
         add((bridge['admission'], bridge['identity']))
-    add((sorted((ident, sorted(kinds)) for ident, kinds in facts.memberships.items()), facts[1:4],
+    add((sorted(carried_ids), sorted((ident, sorted(kinds)) for ident, kinds in facts.memberships.items()), facts[1:4],
          sorted(facts.protected_ids), sorted(foreign.items()), sorted(copies.items()), mirror, cursor, frontier))
     inverse = InverseMap(tuple((ident, kind) for ident, kind, _ in moved),
                          tuple((owner['request_id'], copies.get(owner['request_id'])) for owner in owners),
@@ -201,6 +212,20 @@ def _original_bindings(bridge):
     return {row[0]: tuple(row) for row in bridge.admissions()}, dict(bridge.identities())
 
 
+@contextmanager
+def _import_writes(bridge):
+    bridge.hold_writes()
+    try:
+        yield
+        bridge.keep_writes()
+    except BaseException:
+        # A transaction-ending SQLite error may already have discarded the savepoint.
+        if bridge.transaction_active():
+            bridge.undo_writes()
+            bridge.keep_writes()
+        raise
+
+
 def apply_import(db, plan):
     """Write only inside the caller's attached writer. The caller rolls back on failure."""
     bridge = MoveBridgeOperations(db)
@@ -236,25 +261,26 @@ def apply_import(db, plan):
         active_copies.update(ident for ident, saved in copies.items() if saved[3] > now)
         if len(active_copies) > host.MAX_DISPLAY_COPIES:
             raise MoveImportRefused('host_mirror_capacity')
-        for ident, _, _ in current._rows:
-            if bridge.copy_request(ident).rowcount != 1:
-                raise MoveImportRefused('source_changed')
-            if ident in historical:
-                bridge.write_historical(ident, historical[ident])
-            if ident in missing:
-                bridge.write_imported_admission(ident)
-                bridge.write_imported_identity(ident)
-            if ident in copies:
-                host.write_copy(copies[ident])
-            if host.delete_moved(ident).rowcount != 1:
-                raise MoveImportRefused('source_changed')
-        for ident in current.inverse.reservations:
-            bridge.reserve_host_id(ident)
-        bridge.clear_frontier()
-        frontier = current.inverse.frontier
-        if frontier is not None:
-            bridge.write_frontier(frontier)
-        host.write_cursor(frontier if frontier is not None else 0)
+        with _import_writes(bridge):
+            for ident, _, _ in current._rows:
+                if bridge.copy_request(ident).rowcount != 1:
+                    raise MoveImportRefused('source_changed')
+                if ident in historical:
+                    bridge.write_historical(ident, historical[ident])
+                if ident in missing:
+                    bridge.write_imported_admission(ident)
+                    bridge.write_imported_identity(ident)
+                if ident in copies:
+                    host.write_copy(copies[ident])
+                if host.delete_moved(ident).rowcount != 1:
+                    raise MoveImportRefused('source_changed')
+            for ident in current.inverse.reservations:
+                bridge.reserve_host_id(ident)
+            bridge.clear_frontier()
+            frontier = current.inverse.frontier
+            if frontier is not None:
+                bridge.write_frontier(frontier)
+            host.write_cursor(frontier if frontier is not None else 0)
     except (sqlite3.Error, owner_protocol.ProtocolError, owner_protocol.RecordError, UnicodeError, OverflowError):
         raise MoveImportRefused('could_not_apply') from None
     object.__setattr__(plan, '_applied', True)

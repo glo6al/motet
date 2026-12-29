@@ -132,6 +132,15 @@ class MoveBridgeOperations:
     def transaction_active(self):
         return self.db.in_transaction
 
+    def hold_writes(self):
+        return self.db.execute('SAVEPOINT duplum_move_import')
+
+    def undo_writes(self):
+        return self.db.execute('ROLLBACK TO duplum_move_import')
+
+    def keep_writes(self):
+        return self.db.execute('RELEASE duplum_move_import')
+
     def requests(self):
         return self.db.execute('SELECT id,data FROM duplum.requests')
 

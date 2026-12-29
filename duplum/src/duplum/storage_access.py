@@ -3513,6 +3513,12 @@ MOVE_IMPLEMENTATION_WRITERS = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_cursor'),
 })
 
+MOVE_IMPLEMENTATION_BOUNDARIES = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.hold_writes'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.keep_writes'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.undo_writes'),
+})
+
 OFFLINE_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.credential_list'),
     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.credential_present'),

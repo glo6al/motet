@@ -432,7 +432,7 @@ class GeneratorTests(unittest.TestCase):
                     continue
                 cls.built[case] = fixtures.build(Path(cls.temporary.name) / case, case)
             # Record the offline writer against the same two-file fixture as
-            # its tests. This never writes an owner binding into the host file.
+            # its tests. Only the fixture seed writes a host owner binding.
             move_cases = runpy.run_path(str(ROOT / 'duplum' / 'tests' / 'test_move_import.py'))
             move = move_cases['MoveFixture']()
             try:
