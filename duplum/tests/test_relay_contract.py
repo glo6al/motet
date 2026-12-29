@@ -1,4 +1,4 @@
-"""Drive the v1.1 host/bridge fixture through a scratch relay database."""
+"""Drive the v1.2 host/bridge fixture through a scratch relay database."""
 from contextlib import closing
 from dataclasses import asdict
 import hashlib
@@ -307,11 +307,6 @@ class ContractCase:
             actual = self.call('holds.lookup', {'request_id': request_id})
         else:
             actual = self.call(operation, args)
-        # Fixture issue 2 predates the two v1.2 refusal fields. Keep its
-        # published bytes and pin, and check the additional exact wire values.
-        if case['name'] == 'refused_one':
-            expected = dict(expected, receipt=dict(expected['receipt'],
-                refusal='protected_claude_conflict', refused_at=1767225600.0))
         self.verify(actual, self.resolve(expected))
         if operation == 'holds.unrecorded' and 'holds' in expected:
             self.test.assertLessEqual(len(encode(actual)), 278528)
@@ -326,11 +321,11 @@ class RelayContractTests(unittest.TestCase):
     def test_fixture_has_one_pin_and_covers_the_contract(self):
         pin = runpy.run_path(str(Path(__file__).with_name('relay_contract_version.py')))
         self.assertEqual(hashlib.sha256(self.raw).hexdigest(), pin['RELAY_CONTRACT_SHA256'])
-        self.assertEqual(self.contract['version'], '1.1')
+        self.assertEqual(self.contract['version'], '1.2')
         self.assertEqual(set(self.contract['ops']), OPERATIONS)
         cases = self.contract['cases']
         self.assertEqual(len({case['name'] for case in cases}), len(cases))
-        self.assertEqual(len(cases), 70)
+        self.assertEqual(len(cases), 72)
         self.assertEqual({case['op'] for case in cases}, OPERATIONS | {'wire'})
         expected = {
             'starts.register': {('registered', None), ('refused', 'retired_start')},

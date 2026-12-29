@@ -1,12 +1,13 @@
 {
  "contract": "duplum-relay-bridge-host",
- "version": "1.1",
+ "version": "1.2",
  "rules": {
   "values": "A string starting with '$' names an entry of 'values'.",
   "any": "'<any:time>' a finite number; '<any:int>' an integer >= 0; '<any:digest>' 64 lowercase hex; '<any:object>' a JSON object; '<any:list-shorter-than:N>' a list of fewer than N holds.",
-  "computed": "'<digest-of:NAME>' is claude_delivery.digest(values[NAME]); '<ms-as-seconds:NAME>' is values[NAME] / 1000 computed in Python; '<receipt-key:N>' and '<refused-at:N>' are the key and refused_at of the N-th stored completion of this case, read back from the bridge; '<bytes-longer-than:N>' is any body longer than N bytes.",
+  "computed": "'<digest-of:NAME>' is claude_delivery.digest(values[NAME]); '<ms-as-seconds:NAME>' is values[NAME] / 1000 computed in Python; '<receipt-key:N>' and '<refused-at:N>' are the key and refused_at of the N-th stored completion of this case, read back from the bridge (refused_at in Unix seconds, exactly as the bridge stores it and the refused page gives it); '<bytes-longer-than:N>' is any body longer than N bytes.",
   "setup": "Steps run in order before 'args'. 'call' runs a contract operation and ignores its answer. 'clock_ms' sets the bridge clock. 'enroll' makes an active enrollment. 'reserve' gives the ID its permanent attachment reservation. 'handout' runs a poll whose callback answers a valid claim for the current offer. 'ask_live' leaves an ask live, paused inside its callback. 'ask_refused' runs a poll whose callback refuses. 'complete' stores an authenticated completion with a distinct answer per label. 'ordinary_blocked' makes the ordinary blocker true for the chat. 'bridge_lock_held' holds the D lock from another thread. 'many_holds' creates that many awaiting holds with facts of about that size. 'upkeep' runs upkeep.",
-  "host_side": "The host replays 'expect' through its stand-in bridge and checks its client: it accepts every valid answer, rejects every malformed one as unavailable, and builds exactly 'args'. Setup is the bridge's."
+  "host_side": "The host replays 'expect' through its stand-in bridge and checks its client: it accepts every valid answer, rejects every malformed one as unavailable, and builds exactly 'args'. Setup is the bridge's.",
+  "units": "v1.2: on a receipt page, committed_at and refused_at are Unix seconds truncated to millisecond precision, exactly as the bridge stores them; the receipt-page cases give them as exact values computed from the case's clock. Only receipts.refused carries refusal and refused_at; the host echoes both unchanged as repairs."
  },
  "values": {
   "owner": "11111111-1111-4111-8111-111111111111",
@@ -3010,7 +3011,7 @@
       "lifecycle_protocol": 2,
       "receipt_only": false
      },
-     "committed_at": "<any:time>",
+     "committed_at": 1767225600.0,
      "body": "<any:object>"
     },
     "next": "<any:int>"
@@ -3233,8 +3234,10 @@
       "lifecycle_protocol": 2,
       "receipt_only": false
      },
-     "committed_at": "<any:time>",
-     "body": "<any:object>"
+     "committed_at": 1767225600.0,
+     "body": "<any:object>",
+     "refusal": "protected_claude_conflict",
+     "refused_at": 1767225600.0
     },
     "next": "<any:int>"
    }
@@ -3786,6 +3789,220 @@
    },
    "expect": {
     "state": "first"
+   }
+  },
+  {
+   "name": "verdict_repair_from_refused_page",
+   "op": "receipts.verdict",
+   "setup": [
+    {
+     "clock_ms": 1767225600000
+    },
+    {
+     "enroll": {
+      "chat": "$chat",
+      "enrollment": "$enrollment",
+      "grant": "$grant",
+      "project": "$project",
+      "generation": "$generation",
+      "client": "$client"
+     }
+    },
+    {
+     "reserve": "$request"
+    },
+    {
+     "reserve": "$request_other"
+    },
+    {
+     "call": "starts.register",
+     "args": {
+      "start": "$start",
+      "port": "$port",
+      "key": "$key"
+     }
+    },
+    {
+     "call": "offers.put",
+     "args": {
+      "request_id": "$request",
+      "start": "$start",
+      "chat": "$chat",
+      "enrollment": "$enrollment",
+      "grant": "$grant",
+      "project": "$project",
+      "admission_digest": "$admission_digest",
+      "envelope_digest": "<digest-of:envelope>",
+      "created_ms": 1767225600000,
+      "expires_ms": 1767226500000
+     }
+    },
+    {
+     "handout": {
+      "call_id": "$call_1",
+      "attempt_id": "$attempt"
+     }
+    },
+    {
+     "call": "holds.recorded",
+     "args": {
+      "request_id": "$request",
+      "call_id": "$call_1",
+      "attempt_id": "$attempt",
+      "admission_digest": "$admission_digest",
+      "outcome": "recorded",
+      "code": null
+     }
+    },
+    {
+     "complete": {
+      "request_id": "$request",
+      "attempt_id": "$attempt",
+      "answer": "first"
+     }
+    },
+    {
+     "call": "receipts.verdict",
+     "args": {
+      "request_id": "$request",
+      "attempt_id": "$attempt",
+      "key": "<receipt-key:1>",
+      "outcome": "refused",
+      "witness": "protected_claude_conflict",
+      "repairs": null
+     }
+    },
+    {
+     "call": "receipts.refused",
+     "args": {
+      "after": 0,
+      "enrollment": null
+     }
+    },
+    {
+     "clock_ms": 1767225605000
+    }
+   ],
+   "args": {
+    "request_id": "$request",
+    "attempt_id": "$attempt",
+    "key": "<receipt-key:1>",
+    "outcome": "first",
+    "witness": "$witness_first",
+    "repairs": {
+     "refusal": "protected_claude_conflict",
+     "refused_at": 1767225600.0
+    }
+   },
+   "expect": {
+    "state": "first"
+   }
+  },
+  {
+   "name": "verdict_repair_stale_values_conflict",
+   "op": "receipts.verdict",
+   "setup": [
+    {
+     "clock_ms": 1767225600000
+    },
+    {
+     "enroll": {
+      "chat": "$chat",
+      "enrollment": "$enrollment",
+      "grant": "$grant",
+      "project": "$project",
+      "generation": "$generation",
+      "client": "$client"
+     }
+    },
+    {
+     "reserve": "$request"
+    },
+    {
+     "reserve": "$request_other"
+    },
+    {
+     "call": "starts.register",
+     "args": {
+      "start": "$start",
+      "port": "$port",
+      "key": "$key"
+     }
+    },
+    {
+     "call": "offers.put",
+     "args": {
+      "request_id": "$request",
+      "start": "$start",
+      "chat": "$chat",
+      "enrollment": "$enrollment",
+      "grant": "$grant",
+      "project": "$project",
+      "admission_digest": "$admission_digest",
+      "envelope_digest": "<digest-of:envelope>",
+      "created_ms": 1767225600000,
+      "expires_ms": 1767226500000
+     }
+    },
+    {
+     "handout": {
+      "call_id": "$call_1",
+      "attempt_id": "$attempt"
+     }
+    },
+    {
+     "call": "holds.recorded",
+     "args": {
+      "request_id": "$request",
+      "call_id": "$call_1",
+      "attempt_id": "$attempt",
+      "admission_digest": "$admission_digest",
+      "outcome": "recorded",
+      "code": null
+     }
+    },
+    {
+     "complete": {
+      "request_id": "$request",
+      "attempt_id": "$attempt",
+      "answer": "first"
+     }
+    },
+    {
+     "call": "receipts.verdict",
+     "args": {
+      "request_id": "$request",
+      "attempt_id": "$attempt",
+      "key": "<receipt-key:1>",
+      "outcome": "refused",
+      "witness": "protected_claude_conflict",
+      "repairs": null
+     }
+    },
+    {
+     "call": "receipts.refused",
+     "args": {
+      "after": 0,
+      "enrollment": null
+     }
+    },
+    {
+     "clock_ms": 1767225605000
+    }
+   ],
+   "args": {
+    "request_id": "$request",
+    "attempt_id": "$attempt",
+    "key": "<receipt-key:1>",
+    "outcome": "first",
+    "witness": "$witness_first",
+    "repairs": {
+     "refusal": "protected_claude_conflict",
+     "refused_at": 1767225600000
+    }
+   },
+   "expect": {
+    "error": "conflict"
    }
   },
   {
