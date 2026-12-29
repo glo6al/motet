@@ -1,18 +1,21 @@
 """The owner client and listener share the signed in-process fixture wire."""
 from contextlib import contextmanager
+from email.message import Message
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import runpy
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 from uuid import uuid4
 
 from duplum import private_storage
 from duplum.service_owner import (
-    AUTH, INVALID, NOT_READY, CREDENTIAL, HEADERS, PREFIX, Credential, OwnerChannel, OwnerClient,
+    AUTH, INVALID, NOT_READY, CREDENTIAL, HEADERS, PREFIX, REPLY_LIMIT, Credential, OwnerChannel, OwnerClient,
     OwnerIncompatible, OwnerUnavailable, owner_credential,
 )
 ORIGIN = 4711
@@ -30,9 +33,9 @@ class OwnerServiceTests(unittest.TestCase):
         self.channel = OwnerChannel(self.key, PORT, ORIGIN, lambda: self.snapshot,
                                     lambda: self.snapshot['ready'], {'fixture.read': self.rpc})
 
-    def client(self, *, origin=ORIGIN, connect=None, key=None):
+    def client(self, *, origin=ORIGIN, connect=None, key=None, clock=None):
         return OwnerClient(key or self.key, PORT, origin, connect or request_connection(self.channel),
-                           format_version=1, reader=1)
+                           format_version=1, reader=1, clock=clock or self.channel.clock)
 
     def test_private_first_start_key_publishes_once_and_does_not_replace_invalid_file(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -123,3 +126,111 @@ class OwnerServiceTests(unittest.TestCase):
         _, reply = client._request('rpc', {'method': 'fixture.read', 'params': {}})
         self.assertEqual(reply, {'done': True})
         self.rpc.assert_called_once_with({})
+
+    def test_authority_checks_reject_one_changed_fact(self):
+        for fault in ('signature', 'old_stamp', 'future_stamp', 'challenge_expired', 'wrong_start'):
+            with self.subTest(fault=fault):
+                self.channel.clock = lambda: 1000
+                ticks = [20]
+                self.channel.monotonic = lambda: ticks[0]
+                replies = []
+                recorded = request_connection(self.channel, lambda _, code, raw: replies.append((code, json.loads(raw))))
+
+                @contextmanager
+                def connect():
+                    with recorded() as exchange:
+                        def request(path, raw, headers):
+                            if path.endswith('/status'):
+                                if fault == 'signature':
+                                    headers = dict(headers)
+                                    value = headers[HEADERS[-1]]
+                                    headers[HEADERS[-1]] = ('0' if value[0] != '0' else '1') + value[1:]
+                                elif fault == 'challenge_expired':
+                                    ticks[0] += 10
+                                elif fault == 'wrong_start':
+                                    self.channel.boot = str(uuid4())
+                            return exchange(path, raw, headers)
+                        yield request
+
+                clock = lambda: {'old_stamp': 969, 'future_stamp': 1031}.get(fault, 1000)
+                with self.assertRaises(OwnerUnavailable):
+                    self.client(connect=connect, clock=clock).status()
+                self.assertEqual(replies[-1], (403, {'error': AUTH}))
+
+    def test_stamp_uses_current_wall_clock_and_replay_uses_monotonic_time(self):
+        wall, ticks = [10000], [10]
+        self.channel.clock = lambda: wall[0]
+        self.channel.monotonic = lambda: ticks[0]
+        self.assertFalse(self.client().status()['ready'])
+        wall[0] = 1000
+        ticks[0] += 1
+        self.assertFalse(self.client().status()['ready'])
+        self.assertFalse(self.client(clock=lambda: 970).status()['ready'])
+        self.assertFalse(self.client(clock=lambda: 1030).status()['ready'])
+
+        handled = []
+        wire = request_connection(self.channel, after_handle=lambda request: handled.append(request.owner_challenge))
+        client = self.client(connect=wire)
+        nonce = 'a' * 64
+        with wire() as exchange:
+            client._call(exchange, nonce, 'status', {})
+        self.assertIsNone(handled[-1])
+        wall[0] += 400
+        ticks[0] += 1
+        with wire() as exchange, self.assertRaises(OwnerUnavailable):
+            client._call(exchange, nonce, 'status', {})
+        ticks[0] += 120
+        with wire() as exchange:
+            client._call(exchange, nonce, 'status', {})
+
+    def test_owner_transport_refuses_host_origin_length_and_short_body(self):
+        raw = json.dumps({'credential_id': self.key.ident, 'nonce': 'a' * 64}).encode()
+        for headers, expected in (
+                ({'Host': 'fictional.invalid'}, 403),
+                ({'Origin': 'https://fictional.invalid'}, 403),
+                ({'Content-Length': '1025'}, 413),
+                ({'Content-Length': str(len(raw) + 1)}, 400)):
+            with self.subTest(headers=headers):
+                message = Message()
+                for key, value in dict({'Host': f'127.0.0.1:{PORT}', 'Content-Length': str(len(raw))}, **headers).items():
+                    message[key] = value
+                send = Mock()
+                self.channel.handle(SimpleNamespace(command='POST', path=PREFIX + 'challenge',
+                    server=SimpleNamespace(server_address=('127.0.0.1', PORT)), headers=message,
+                    connection=Mock(), rfile=BytesIO(raw), send=send))
+                code, body = send.call_args.args
+                self.assertEqual((code, json.loads(body)), (expected, {'error': AUTH if expected == 403 else INVALID}))
+
+    def test_owner_rejects_extra_signed_fields_and_does_not_send_overlarge_reply(self):
+        replies = []
+        wire = request_connection(self.channel, lambda path, code, raw: replies.append((path, code, json.loads(raw))))
+        with self.assertRaises(OwnerUnavailable):
+            self.client(connect=wire)._request('status', {'extra': True})
+        self.assertEqual(replies[-1], (PREFIX + 'status', 400, {'error': INVALID}))
+        self.snapshot.update(ready=True, state='ready')
+        self.rpc.return_value = 'x' * REPLY_LIMIT
+        replies.clear()
+        with self.assertRaises(OwnerUnavailable):
+            self.client(connect=wire)._request('rpc', {'method': 'fixture.read', 'params': {}})
+        self.assertEqual([path for path, _, _ in replies], [PREFIX + 'challenge'])
+
+    def test_client_stops_on_changed_challenge_proof(self):
+        requests = []
+
+        @contextmanager
+        def changed():
+            with request_connection(self.channel)() as exchange:
+                def call(path, body, headers):
+                    requests.append(path)
+                    status, raw, output = exchange(path, body, headers)
+                    if path.endswith('/challenge'):
+                        value = json.loads(raw)
+                        original = value['proof']
+                        value['proof'] = ('0' if original[0] != '0' else '1') + original[1:]
+                        raw = json.dumps(value).encode()
+                    return status, raw, output
+                yield call
+
+        with self.assertRaises(OwnerUnavailable):
+            self.client(connect=changed).status()
+        self.assertEqual(requests, [PREFIX + 'challenge'])

@@ -1,4 +1,5 @@
 """Checked storage, the signed service status and the two status commands."""
+import ast
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from email.message import Message
 from io import BytesIO, StringIO
@@ -13,7 +14,7 @@ from duplum import storage
 from duplum.__main__ import main
 from duplum.service_config import COMMAND_DISABLED, Release
 from duplum.service_health import ServiceHealth, WorkerSample
-from duplum.service_owner import Credential, OwnerClient, OwnerIncompatible, OwnerUnavailable, owner_credential
+from duplum.service_owner import Credential, OwnerChannel, OwnerClient, OwnerIncompatible, OwnerUnavailable, owner_credential
 from duplum.service_runtime import PreparedServe, RunningStatus, ServiceStop, open_owner
 from duplum.services import LiveStatus, Service
 
@@ -24,8 +25,27 @@ HELD = ('A Duplum that is not answering already holds the records, so this one d
 FIXTURES = Path(__file__).resolve().parent
 FixtureManager = runpy.run_path(str(FIXTURES / 'test_services.py'))['FixtureManager']
 
+_PREPARED_MODULES = {'service_health', 'service_listener', 'service_owner', 'service_runtime'}
 
-def request_connection(channel, on_send=None, flush=None):
+
+def prepared_references(source):
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            names = [node.module or ''] + [alias.name for alias in node.names]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and getattr(node.func, 'id', getattr(node.func, 'attr', None)) in ('__import__', 'import_module')
+              and isinstance(node.args[0].value, str)):
+            names = [node.args[0].value]
+        else:
+            continue
+        found.update(name.rsplit('.', 1)[-1] for name in names)
+    return found & _PREPARED_MODULES
+
+
+def request_connection(channel, on_send=None, flush=None, after_handle=None):
     @contextmanager
     def connect():
         handler = SimpleNamespace(command='POST', server=SimpleNamespace(server_address=('127.0.0.1', PORT)),
@@ -47,6 +67,8 @@ def request_connection(channel, on_send=None, flush=None):
             for name, value in dict(headers, Host=f'127.0.0.1:{PORT}', **{'Content-Length': str(len(raw))}).items():
                 handler.headers[name] = value
             channel.handle(handler)
+            if after_handle is not None:
+                after_handle(handler)
             result, = answer
             return result
 
@@ -56,6 +78,23 @@ def request_connection(channel, on_send=None, flush=None):
 
 
 class ServiceRuntimeTests(unittest.TestCase):
+    def test_daily_code_cannot_import_the_prepared_service(self):
+        root = FIXTURES.parents[1]
+        callers = {}
+        for folder in ('duplum/src', 'src', 'scripts'):
+            for candidate in (root / folder).rglob('*.py'):
+                references = prepared_references(candidate.read_text(encoding='utf-8'))
+                if references:
+                    callers[candidate.relative_to(root).as_posix()] = references
+        self.assertEqual(callers, {'duplum/src/duplum/service_runtime.py': {'service_owner'}})
+        for source, module in (
+                ('import duplum.service_health as service', 'service_health'),
+                ('from duplum import service_listener', 'service_listener'),
+                ('from .service_owner import OwnerClient', 'service_owner'),
+                ('importlib.import_module("duplum.service_runtime")', 'service_runtime')):
+            with self.subTest(source=source):
+                self.assertEqual(prepared_references(source), {module})
+
     def storage_fixture(self, state='split'):
         fixture_type = runpy.run_path(str(FIXTURES / 'test_storage.py'))['StorageTests']
         fixture = fixture_type()
@@ -248,3 +287,30 @@ class ServiceRuntimeTests(unittest.TestCase):
         self.assertFalse(status.stop())
         lock_held.return_value = False
         self.assertTrue(status.stop())
+
+    def test_failed_stop_reply_still_allows_teardown_after_one_attempt(self):
+        for failure in ('send', 'flush'):
+            with self.subTest(failure=failure):
+                lifecycle = ServiceStop()
+                credential = Credential('f6747cfa-5847-4a99-902f-18072d977354', '1' * 64)
+                channel = OwnerChannel(credential, PORT, 4711, Mock(), lambda: False, stop=lifecycle)
+                attempted = []
+                names = ('close_admission', 'settle', 'join_handlers', 'join_worker', 'close_records', 'release_lock')
+                teardown = {name: Mock() for name in names}
+
+                def fail_at(phase):
+                    attempted.append(phase)
+                    self.assertTrue(lifecycle.requested.is_set())
+                    self.assertFalse(lifecycle.finish(**teardown))
+                    if phase == failure:
+                        raise BrokenPipeError()
+
+                wire = request_connection(channel, lambda path, *_: fail_at('send') if path.endswith('/rpc') else None,
+                                          lambda: fail_at('flush'))
+                client = OwnerClient(credential, PORT, 4711, wire, format_version=1, reader=1)
+                with self.assertRaises(OwnerUnavailable):
+                    client.request_stop()
+                self.assertEqual(attempted, ['send'] if failure == 'send' else ['send', 'flush'])
+                self.assertTrue(lifecycle.finish(**teardown))
+                for step in teardown.values():
+                    step.assert_called_once_with()

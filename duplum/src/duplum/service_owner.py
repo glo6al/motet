@@ -117,7 +117,7 @@ class OwnerChannel:
         self.operations = dict(operations or {})
         self.stop = stop
         self.clock, self.monotonic = clock, monotonic
-        self._lock, self._nonces, self._latest = Lock(), {}, 0
+        self._lock, self._nonces = Lock(), {}
 
     @property
     def stop_requested(self):
@@ -133,11 +133,11 @@ class OwnerChannel:
                                                    stamp, nonce, boot, digest(raw)))):
             return None
         with self._lock:
-            self._latest = now = max(self._latest, self.clock())
-            self._nonces = {used: deadline for used, deadline in self._nonces.items() if deadline > now}
+            now, ticks = self.clock(), self.monotonic()
+            self._nonces = {used: deadline for used, deadline in self._nonces.items() if deadline > ticks}
             if abs(now - int(stamp)) > 30 or nonce in self._nonces or len(self._nonces) >= 4096:
                 return None
-            self._nonces[nonce] = now + 120
+            self._nonces[nonce] = ticks + 120
         return nonce
 
     def _dispatch(self, route, body):
@@ -221,10 +221,14 @@ class OwnerChannel:
             return  # An ambiguous RPC outcome must not become a false refusal.
         signature = _signed(self.credential, 'response', self.port, self.boot, nonce, status, digest(wire))
         handler.close_connection = True
-        handler.send(status, wire, extra=((HEADERS[-1], signature),))
-        if status == 200 and route == 'rpc' and body['method'] == 'service.stop':
-            handler.wfile.flush()
-            self.stop.acknowledged.set()
+        stopping = status == 200 and route == 'rpc' and body['method'] == 'service.stop'
+        try:
+            handler.send(status, wire, extra=((HEADERS[-1], signature),))
+            if stopping:
+                handler.wfile.flush()
+        finally:
+            if stopping:
+                self.stop.acknowledged.set()
 
 
 class OwnerClient:

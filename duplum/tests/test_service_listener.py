@@ -1,14 +1,19 @@
 """Compare the stand-alone route table with the handlers it delegates to."""
+from contextlib import closing, contextmanager
 from email.message import Message
 from functools import partial
+from http.client import HTTPConnection
 from io import BytesIO
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
+from uuid import uuid4
 
 from duplum import antigravity_delivery, claude_delivery, peer_bridge, peer_reply_delivery
-from duplum.service_listener import ROUTES, _ProductionHandler
+from duplum.service_listener import ROUTES, ProductionListener, _ProductionHandler
+from duplum.service_owner import Credential, OwnerChannel, OwnerClient, OwnerUnavailable
+from duplum.service_runtime import ServiceStop
 
 
 PORT = 9417
@@ -121,3 +126,58 @@ class ServiceListenerTests(unittest.TestCase):
         handler.server.owner.stop_requested = True
         handler.do_POST()
         handler.server.owner.handle.assert_called_once_with(handler)
+
+    def test_real_listener_keeps_owner_routes_after_admission_closes(self):
+        credential = Credential(str(uuid4()), '1' * 64)
+        stop = ServiceStop()
+        operation = Mock(return_value={})
+        handlers = {name: Mock(side_effect=AssertionError('Bridge admission is closed.'))
+                    for name in ('shared', 'claude', 'antigravity', 'reply')}
+        with ProductionListener(('127.0.0.1', 0), handlers, None, lambda: True) as listener:
+            port = listener.server_port
+            listener.owner = OwnerChannel(credential, port, 4711,
+                lambda: {'ready': True, 'state': 'ready'}, lambda: True, {'fixture.read': operation}, stop=stop)
+            finished = Event()
+            original = listener.process_request_thread
+
+            def handle_and_signal(*args):
+                try:
+                    original(*args)
+                finally:
+                    finished.set()
+
+            listener.process_request_thread = handle_and_signal
+
+            @contextmanager
+            def connect():
+                finished.clear()
+                try:
+                    with closing(HTTPConnection('127.0.0.1', port, timeout=2)) as connection:
+                        def exchange(path, raw, headers):
+                            connection.request('POST', path, body=raw, headers=headers)
+                            reply = connection.getresponse()
+                            return reply.status, reply.read(), reply.headers
+                        yield exchange
+                finally:
+                    self.assertTrue(finished.wait(2))
+
+            client = OwnerClient(credential, port, 4711, connect, format_version=1, reader=1)
+            worker = Thread(target=listener.serve_forever, kwargs={'poll_interval': 0.01})
+            worker.start()
+            try:
+                self.assertTrue(client._request('status', {})[1]['ready'])
+                listener.stop_admission()
+                with connect() as exchange:
+                    self.assertEqual(exchange('/claude-mod/poll', b'{}', {})[0], 503)
+                self.assertTrue(client.request_stop())
+                self.assertEqual(client._request('status', {})[1]['state'], 'stopping')
+                with self.assertRaises(OwnerUnavailable):
+                    client._request('rpc', {'method': 'fixture.read', 'params': {}})
+                operation.assert_not_called()
+                for handler in handlers.values():
+                    handler.assert_not_called()
+            finally:
+                listener.shutdown()
+                listener.close_handlers()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
