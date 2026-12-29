@@ -1104,12 +1104,18 @@ class Fixture(unittest.TestCase):
         self.assertFalse(self.manager.owner_capabilities('c:' + native)['actions']['queue']['available'])
 
     def test_the_seam_is_given_the_allowance_client_request_is_given(self):
-        """A stop waits STOP_SECONDS for the supervisor, in a test as in production; every other request 2 s."""
+        """The seam is given what client_request is given. The owner's stop waits STOP_SECONDS, and so does the
+        shutdown an older supervisor is sent in its place; Motet's ordinary shutdown of a run, like every other
+        request, waits 2 s."""
         run_id, native = self.start()
         self.manager.enqueue(run_id, uid(), 'owner', 'Before the stop.')
         self.manager.stop(run_id, uid(), 'c:' + native)
         self.assertIn(('stop', managed.STOP_SECONDS), self.allowances)
         self.assertEqual({seconds for command, seconds in self.allowances if command != 'stop'}, {2})
+        self.allowances.clear()
+        run_id, _ = self.start()
+        self.manager.shutdown(run_id, uid())                # the ordinary shutdown
+        self.assertEqual([item for item in self.allowances if item[0] in ('stop', 'shutdown')], [('shutdown', 2)])
         self.allowances.clear()
         self.refused_commands = {'stop'}                    # an older supervisor: its shutdown is the stop
         run_id, native = self.start()
