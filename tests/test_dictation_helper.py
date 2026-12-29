@@ -594,27 +594,67 @@ class HttpTests(unittest.TestCase):
             HelperServer(8793, self.key, self.service)
 
 
-@unittest.skipUnless(os.name == 'posix', 'Private native helper state requires POSIX')
+class FixtureClock:
+    """Discard deadlines move only when a test moves this clock, so a slow runner cannot reach one by accident."""
+    def __init__(self):
+        self.now, self.lock = time.monotonic(), threading.Lock()
+
+    def __call__(self):
+        with self.lock:
+            return self.now
+
+    def advance(self, seconds):
+        with self.lock:
+            self.now += seconds
+
+
 class RefusalCloseTests(unittest.TestCase):
     """After a refusal the helper stops sending and discards what still arrives, so the answer is not lost to a reset
     (WinError 10053 on Windows) when the body arrives after it. Assertions read the helper's own outcome counts."""
-    setUp, tearDown, request = HttpTests.setUp, HttpTests.tearDown, HttpTests.request
+    request = HttpTests.request
     JSON = {'Content-Type': 'application/json'}
+
+    def setUp(self):
+        self.key = 'a' * 64  # Fictional capability, never loaded from a user's home.
+        self.server, _ = self.start_server()
+        self.port = self.server.server_port
+
+    def start_server(self, **limits):
+        service = DictationService(lambda: Engine(), lambda: None)
+        service.load(); service.loading_thread.join(2)
+        server = HelperServer(0, self.key, service)
+        server.clock = FixtureClock()
+        for name, value in limits.items():
+            setattr(server, name, value)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+        thread.start()
+        self.addCleanup(self.stop, server, thread)
+        self.assertNotEqual(server.server_port, 8793)
+        return server, thread
+
+    def stop(self, server, thread):
+        if getattr(server, 'fixture_stopped', False):
+            return
+        server.fixture_stopped = True
+        stopper = threading.Thread(target=server.shutdown, daemon=True)
+        stopper.start(); stopper.join(5)
+        self.assertFalse(stopper.is_alive(), 'The helper did not stop serving within 5 s.')
+        server.server_close(); thread.join(5)
+        self.wait_for(lambda: not server.admission_thread.is_alive(), 'The admission thread did not exit within 5 s.', 5)
 
     def count(self, name, server=None):
         server = server or self.server
         with server.linger_lock:
             return server.linger_counts[name]
 
-    def wait_for(self, check, message, seconds=3):
+    def wait_for(self, check, message, seconds=10):
         give_up = time.monotonic() + seconds
         while not check():
             self.assertLess(time.monotonic(), give_up, message)
             time.sleep(.005)
 
-    def wait_count(self, name, target, seconds=3, server=None):
-        self.wait_for(lambda: self.count(name, server) >= target,
-                      'The helper did not record %s %d within %s s.' % (name, target, seconds), seconds)
+    def wait_count(self, name, target, server=None):
+        self.wait_for(lambda: self.count(name, server) >= target, 'The helper did not record %s %d within 10 s.' % (name, target))
 
     def proof(self, method, path, body, extra, key=None, port=None):
         port = port or self.port
@@ -640,27 +680,48 @@ class RefusalCloseTests(unittest.TestCase):
         proof = self.proof(method, path, body, extra, key, port)
         return self.head(method, path, [*{**proof, **(extra if sent is None else sent)}.items(), *lines], len(body), port), body
 
-    def read_to_end(self, connection):
-        answer = b''
-        while True:
-            chunk = connection.recv(65536)  # A reset raises here instead of ending cleanly.
-            if not chunk:
-                return answer
-            answer += chunk
+    def unauthenticated(self, length):
+        return self.head('POST', '/v1/start', list(self.JSON.items()), length)
 
-    def exchange(self, head, body, split, half_close=False):
-        """One request; when split, the body is sent only once the helper has refused and lingers, unread so far."""
+    def connect(self, port=None):
+        connection = socket.create_connection(('127.0.0.1', port or self.port), timeout=10)
+        self.addCleanup(connection.close)
+        return connection
+
+    def read_answer(self, connection, seconds=10):
+        """Read to the end of stream within an absolute deadline; a reset raises instead of ending cleanly."""
+        give_up, answer = time.monotonic() + seconds, b''
+        while True:
+            left = give_up - time.monotonic()
+            self.assertGreater(left, 0, 'The answer did not end within %s s.' % seconds)
+            connection.settimeout(left)
+            try:
+                chunk = connection.recv(65536)
+            except socket.timeout:
+                self.fail('The answer did not end within %s s.' % seconds)
+            if not chunk:
+                break
+            answer += chunk
+        head, _, body = answer.partition(b'\r\n\r\n')
+        length = re.search(rb'\r\nContent-Length: ([0-9]+)\r', head + b'\r', re.I)
+        self.assertIsNotNone(length, answer[:200])
+        self.assertEqual(len(body), int(length.group(1)), answer[:200])
+        return answer
+
+    def exchange(self, head, body, split):
+        """One request: in one write, or with the body sent only once the helper has refused and waits, unread."""
         lingered, closed, discarded = self.count('lingered'), self.count('peer_closed'), self.count('discarded_bytes')
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as connection:
+        connection = self.connect()
+        if split:
             connection.sendall(head)
-            if split:
-                self.wait_count('lingered', lingered + 1)
+            self.wait_count('lingered', lingered + 1)
             connection.sendall(body)
-            if half_close:
-                connection.shutdown(socket.SHUT_WR)
-            answer = self.read_to_end(connection)
-        self.wait_count('lingered', lingered + 1)
+        else:
+            connection.sendall(head + body)
+        answer = self.read_answer(connection)
+        connection.close()
         self.wait_count('peer_closed', closed + 1)
+        self.assertEqual(self.count('lingered') - lingered, 1)
         if split:
             self.assertEqual(self.count('discarded_bytes') - discarded, len(body))
         return re.sub(rb'\r\nDate: [^\r]*', b'', answer)
@@ -693,22 +754,25 @@ class RefusalCloseTests(unittest.TestCase):
                 self.assertEqual(self.exchange(*build(), split=True), together)
         self.assertEqual(self.count('failed') + self.count('expired') + self.count('refused_full'), 0)
 
-    def test_a_body_stalled_past_the_read_deadline_is_refused_and_still_ends_cleanly(self):
+    def test_a_body_stalled_past_the_read_deadline_is_refused_and_its_remainder_discarded(self):
         head, body = self.signed('POST', '/v1/start', b'{"intervalSeconds":0.25}', self.JSON)
-        lingered = self.count('lingered')
-        with socket.create_connection(('127.0.0.1', self.port), timeout=5) as connection:
-            connection.sendall(head + body[:4])
-            self.wait_count('lingered', lingered + 1, seconds=5)
-            connection.sendall(body[4:])
-            self.assertTrue(self.read_to_end(connection).startswith(b'HTTP/1.1 400 '))
+        lingered, closed, discarded = self.count('lingered'), self.count('peer_closed'), self.count('discarded_bytes')
+        connection = self.connect()
+        connection.sendall(head + body[:4])
+        self.wait_count('lingered', lingered + 1)  # After the worker's own two-second body deadline.
+        connection.sendall(body[4:])
+        self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 400 '))
+        connection.close()
+        self.wait_count('peer_closed', closed + 1)
+        self.assertEqual(self.count('discarded_bytes') - discarded, len(body) - 4)
 
     def test_wrong_key_changed_sequence_and_replay_end_the_same_way(self):
         audio, packet = self.audio(), b'\0' * 16
         events = json.dumps({'sessionId': audio['X-Dictation-Session'], 'after': 0}).encode()
         replay = self.signed('POST', '/v1/events', events, self.JSON)
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as connection:
-            connection.sendall(replay[0] + replay[1])  # The proof's one valid use.
-            self.assertTrue(self.read_to_end(connection).startswith(b'HTTP/1.1 200 '))
+        connection = self.connect()
+        connection.sendall(replay[0] + replay[1])  # The proof's one valid use.
+        self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 200 '))
         answers = {
             'wrong key': self.exchange(*self.signed('POST', '/v1/audio', packet, audio, key='b' * 64), split=True),
             'changed sequence': self.exchange(*self.signed('POST', '/v1/audio', packet, audio,
@@ -718,11 +782,24 @@ class RefusalCloseTests(unittest.TestCase):
         self.assertEqual(len(set(answers.values())), 1, answers)
         self.assertTrue(answers['replay'].startswith(b'HTTP/1.1 403 '))
 
-    def test_half_closed_and_one_write_clients_read_the_whole_refusal(self):
-        audio = self.audio()
-        build = lambda: self.signed('POST', '/v1/audio', b'\0' * 16, audio, {**audio, 'X-Dictation-Sequence': '1'})
-        self.assertTrue(self.exchange(*build(), split=False, half_close=True).startswith(b'HTTP/1.1 403 '))
-        self.assertTrue(self.exchange(*build(), split=False).startswith(b'HTTP/1.1 403 '))
+    def test_a_client_that_closes_its_side_before_the_answer_still_reads_all_of_it(self):
+        entered, release = threading.Event(), threading.Event()
+        original = HelperHandler.error
+        def held(handler, *args):
+            entered.set(); release.wait(10)
+            return original(handler, *args)
+        head, body = self.signed('POST', '/v1/unknown', b'{}', self.JSON)
+        closed = self.count('peer_closed')
+        with mock.patch.object(HelperHandler, 'error', held):
+            try:
+                connection = self.connect()
+                connection.sendall(head + body)
+                self.assertTrue(entered.wait(10), 'The worker did not reach its refusal within 10 s.')
+                connection.shutdown(socket.SHUT_WR)  # Before the helper answers.
+            finally:
+                release.set()
+            self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 404 '))
+        self.wait_count('peer_closed', closed + 1)
 
     def test_busy_refusals_end_cleanly_and_the_product_client_still_sees_busy(self):
         held = [self.server.slots.acquire(blocking=False) for _ in range(REQUEST_CAPACITY)]
@@ -745,144 +822,156 @@ class RefusalCloseTests(unittest.TestCase):
                 if acquired: self.server.public_slots.release()
         self.assertEqual(self.request()[0], 200)
 
-    def unauthenticated(self, length):
-        return self.head('POST', '/v1/start', list(self.JSON.items()), length)
-
-    def test_a_client_that_never_sends_its_body_lingers_until_the_deadline(self):
+    def test_a_client_that_never_sends_its_body_waits_until_the_discard_deadline(self):
         lingered, expired = self.count('lingered'), self.count('expired')
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as connection:
-            connection.sendall(self.unauthenticated(64000))
-            self.assertTrue(self.read_to_end(connection).startswith(b'HTTP/1.1 403 '))
-            began = time.monotonic()
-            self.wait_count('lingered', lingered + 1)
-            self.assertEqual(len(self.server.lingering), 1)
-            self.wait_count('expired', expired + 1, self.server.LINGER_SECONDS + 1)
-            self.assertGreater(time.monotonic() - began, self.server.LINGER_SECONDS / 2)
+        connection = self.connect()
+        connection.sendall(self.unauthenticated(64000))
+        self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 403 '))
+        self.wait_count('lingered', lingered + 1)
+        self.server.clock.advance(self.server.LINGER_SECONDS - .01)
+        time.sleep(.2)  # Several admission passes; a slow runner only makes this check weaker.
+        self.assertEqual((self.count('expired') - expired, len(self.server.lingering)), (0, 1))
+        self.server.clock.advance(.02)
+        self.wait_count('expired', expired + 1)
         self.assertEqual(len(self.server.lingering), 0)
 
     def test_a_client_that_sends_without_end_is_cut_at_the_exact_byte_cap(self):
         lingered, capped, discarded = self.count('lingered'), self.count('byte_cap'), self.count('discarded_bytes')
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as connection:
-            connection.sendall(self.unauthenticated(300000))
-            self.wait_count('lingered', lingered + 1)
-            def flood():
-                try:
-                    connection.sendall(b'\0' * 300000)
-                except OSError:
-                    pass
-            sender = threading.Thread(target=flood); sender.start()
-            self.wait_count('byte_cap', capped + 1)
-            sender.join(5); self.assertFalse(sender.is_alive(), 'The sending client did not stop within 5 s.')
+        connection = self.connect()
+        connection.sendall(self.unauthenticated(300000))
+        self.wait_count('lingered', lingered + 1)
+        def flood():
+            try:
+                connection.sendall(b'\0' * 300000)
+            except OSError:
+                pass
+        sender = threading.Thread(target=flood, daemon=True); sender.start()
+        self.wait_count('byte_cap', capped + 1)
+        sender.join(10); self.assertFalse(sender.is_alive(), 'The sending client did not stop within 10 s.')
         self.assertEqual(self.count('discarded_bytes') - discarded, self.server.LINGER_BYTES)
 
-    def test_short_reads_are_capped_by_count(self):
+    def test_receive_attempts_are_capped_whatever_they_return(self):
         self.server.LINGER_READS = 3
         lingered, capped, discarded = self.count('lingered'), self.count('read_cap'), self.count('discarded_bytes')
-        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as connection:
-            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            connection.sendall(self.unauthenticated(64))
-            self.wait_count('lingered', lingered + 1)
-            for sent in range(1, 4):
-                connection.sendall(b'x')
-                self.wait_count('discarded_bytes', discarded + sent)
-            self.wait_count('read_cap', capped + 1)
-        self.assertEqual(self.count('discarded_bytes') - discarded, 3)
+        connection = self.connect()
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        connection.sendall(self.unauthenticated(64))
+        self.wait_count('lingered', lingered + 1)
+        for _ in range(3):
+            seen = self.count('discarded_bytes') + self.count('read_cap')
+            connection.sendall(b'x')
+            self.wait_for(lambda: self.count('discarded_bytes') + self.count('read_cap') > seen,
+                          'The helper did not read the next byte within 10 s.')
+            if self.count('read_cap') > capped:
+                break
+        self.wait_count('read_cap', capped + 1)
+        self.assertLessEqual(self.count('discarded_bytes') - discarded, 3)
 
-    def test_a_full_lingering_set_closes_the_newcomer_and_keeps_the_others(self):
+    def test_a_full_set_closes_the_newcomer_and_keeps_the_others(self):
         self.server.LINGER_SOCKETS = 2
         lingered, full, expired = self.count('lingered'), self.count('refused_full'), self.count('expired')
-        clients = []
-        try:
-            for _ in range(3):
-                connection = socket.create_connection(('127.0.0.1', self.port), timeout=3); clients.append(connection)
-                connection.sendall(self.unauthenticated(64000))
-                self.assertTrue(self.read_to_end(connection).startswith(b'HTTP/1.1 403 '))
-            self.wait_count('refused_full', full + 1)
-            self.assertEqual((self.count('lingered') - lingered, len(self.server.lingering)), (2, 2))
-            self.wait_count('expired', expired + 2, self.server.LINGER_SECONDS + 1)
-        finally:
-            for connection in clients: connection.close()
+        for _ in range(3):
+            connection = self.connect()
+            connection.sendall(self.unauthenticated(64000))
+            self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 403 '))
+        self.wait_count('refused_full', full + 1)
+        self.assertEqual((self.count('lingered') - lingered, len(self.server.lingering)), (2, 2))
+        self.server.clock.advance(self.server.LINGER_SECONDS)
+        self.wait_count('expired', expired + 2)
+        self.assertEqual(len(self.server.lingering), 0)
 
     def test_many_refused_clients_do_not_hold_the_admission_thread(self):
         lingered, full, expired = self.count('lingered'), self.count('refused_full'), self.count('expired')
-        clients = []
-        try:
-            for _ in range(100):
-                connection = socket.create_connection(('127.0.0.1', self.port), timeout=3); clients.append(connection)
-                connection.sendall(self.unauthenticated(64000))
-            self.wait_for(lambda: self.count('lingered') - lingered + self.count('refused_full') - full >= 100,
-                          'Not every refused client was answered within 5 s.', 5)
-            self.assertLessEqual(len(self.server.lingering), self.server.LINGER_SOCKETS)
-            self.assertGreaterEqual(self.count('refused_full') - full, 1)
-            began = time.monotonic()
-            self.assertEqual(self.request()[0], 200)
-            self.assertLess(time.monotonic() - began, 1, 'An honest request waited behind the refused clients.')
-            self.wait_for(lambda: not self.server.lingering, 'The lingering set did not drain within 3 s.', 3)
-            self.assertEqual(self.count('expired') - expired, self.count('lingered') - lingered)
-            self.assertTrue(self.server.admission_thread.is_alive())
-        finally:
-            for connection in clients: connection.close()
+        answered = lambda: self.count('lingered') - lingered + self.count('refused_full') - full
+        for batch in range(1, 5):  # 25 at once, so no batch outgrows the 64 places for pending headers.
+            for _ in range(25):
+                self.connect().sendall(self.unauthenticated(64000))
+            self.wait_for(lambda: answered() >= 25 * batch, 'Not every refused client was answered within 10 s.')
+        self.assertEqual((self.count('lingered') - lingered, self.count('refused_full') - full), (64, 36))
+        self.assertEqual(len(self.server.lingering), self.server.LINGER_SOCKETS)
+        self.assertEqual(self.request()[0], 200)  # Served while the set is full.
+        self.assertTrue(self.server.admission_thread.is_alive())
+        self.server.clock.advance(self.server.LINGER_SECONDS)
+        self.wait_count('expired', expired + 64)
+        self.assertEqual(len(self.server.lingering), 0)
 
-    def fresh_server(self, **limits):
-        service = DictationService(lambda: Engine(), lambda: None)
-        service.load(); service.loading_thread.join(2)
-        server = HelperServer(0, self.key, service)
-        for name, value in limits.items():
-            setattr(server, name, value)
-        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-        return server, thread
-
-    def stop(self, server, thread):
-        server.shutdown(); server.server_close(); thread.join(3)
-        self.assertFalse(server.admission_thread.is_alive())
-        self.assertEqual((len(server.lingering), server.handoffs.qsize(), server.accepting_handoffs), (0, 0, False))
+    def assert_stopped(self, server):
+        self.assertEqual((len(server.lingering), server.handoffs.qsize(), server.incoming.qsize(), server.admission_open),
+                         (0, 0, 0, False))
 
     def test_shutdown_closes_lingering_and_queued_sockets(self):
         for queued in (False, True):
             with self.subTest(queued=queued):
-                server, thread = self.fresh_server(**({'HANDOFFS_PER_PASS': 0} if queued else {}))
-                clients = []
-                try:
-                    for _ in range(2):
-                        connection = socket.create_connection(('127.0.0.1', server.server_port), timeout=3)
-                        clients.append(connection)
-                        if queued:  # A worker refusal waits in the queue: this server takes none from it.
-                            connection.sendall(self.signed('GET', '/v1/unknown', b'', {}, port=server.server_port)[0])
-                        else:
-                            connection.sendall(self.head('POST', '/v1/start', [], 64000, server.server_port))
-                        self.assertTrue(self.read_to_end(connection).startswith(b'HTTP/1.1 40'))
-                    if queued:
-                        self.wait_for(lambda: server.handoffs.qsize() == 2, 'The handovers were not queued within 3 s.')
+                server, thread = self.start_server(**({'HANDOFFS_PER_PASS': 0} if queued else {}))
+                for _ in range(2):
+                    connection = self.connect(server.server_port)
+                    if queued:  # A worker refusal waits in the queue: this server takes none from it.
+                        connection.sendall(self.signed('GET', '/v1/unknown', b'', {}, port=server.server_port)[0])
                     else:
-                        self.wait_count('lingered', 2, server=server)
-                    self.stop(server, thread)
-                    self.assertEqual(self.count('shutdown', server), 2)
-                finally:
-                    for connection in clients: connection.close()
+                        connection.sendall(self.head('POST', '/v1/start', [], 64000, server.server_port))
+                    self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 40'))
+                if queued:
+                    self.wait_for(lambda: server.handoffs.qsize() == 2, 'The handovers were not queued within 10 s.')
+                else:
+                    self.wait_count('lingered', 2, server)
+                self.stop(server, thread)
+                self.assertEqual(self.count('shutdown', server), 2)
+                self.assert_stopped(server)
 
     def test_a_worker_that_hands_over_after_the_admission_thread_has_left_closes_its_own_socket(self):
-        server, thread = self.fresh_server()
+        server, thread = self.start_server()
         head = self.signed('GET', '/v1/unknown', b'', {}, port=server.server_port)[0]
-        entered, release, answers = threading.Event(), threading.Event(), []
+        entered, release = threading.Event(), threading.Event()
         original = HelperHandler.error
         def held(handler, *args):
-            entered.set(); release.wait(5)
+            entered.set(); release.wait(10)
             return original(handler, *args)
-        def client():
-            with socket.create_connection(('127.0.0.1', server.server_port), timeout=5) as connection:
-                connection.sendall(head); answers.append(self.read_to_end(connection))
         with mock.patch.object(HelperHandler, 'error', held):
-            worker = threading.Thread(target=client); worker.start()
-            self.assertTrue(entered.wait(3), 'The worker did not reach its refusal within 3 s.')
+            connection = self.connect(server.server_port)
+            connection.sendall(head)
+            self.assertTrue(entered.wait(10), 'The worker did not reach its refusal within 10 s.')
             try:
                 self.stop(server, thread)
             finally:
                 release.set()
-            worker.join(5); self.assertFalse(worker.is_alive(), 'The client did not see its connection end within 5 s.')
-        self.assertTrue(answers and answers[0].startswith(b'HTTP/1.1 404 '), answers)
-        self.assertEqual((self.count('handover_refused', server), len(server.lingering)), (1, 0))
+            self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 404 '))
+        self.wait_count('handover_refused', 1, server)
+        self.assert_stopped(server)
+
+    def test_a_connection_accepted_after_the_admission_thread_has_left_is_closed(self):
+        server, _ = self.start_server()
+        server.stopped.set()
+        try:
+            server.wake_write.send(b'x')
+        except OSError:
+            pass
+        self.wait_for(lambda: not server.admission_thread.is_alive(), 'The admission thread did not exit within 10 s.')
+        connection = self.connect(server.server_port)
+        connection.settimeout(10)
+        try:
+            self.assertEqual(connection.recv(1), b'')  # Closed on the accept thread, not left open with no deadline.
+        except socket.timeout:
+            self.fail('A connection accepted after the admission thread left stayed open for 10 s.')
+        self.assertEqual(server.incoming.qsize(), 0)
+
+    def test_bytes_after_the_blank_line_never_reach_the_header_parser(self):
+        from integrations.dictation import helper
+        seen, sentinel = [], b'fictional-unauthenticated-body'
+        class Recording(helper.BytesHeaderParser):
+            def parsebytes(self, text, *args, **kwargs):
+                seen.append(bytes(text))
+                return super().parsebytes(text, *args, **kwargs)
+        with mock.patch.object(helper, 'BytesHeaderParser', Recording):
+            for request in (b'POST /v1/start HTTP/1.1\r\n\r\n' + sentinel,
+                            self.unauthenticated(len(sentinel)) + sentinel):
+                connection = self.connect()
+                connection.sendall(request)
+                self.assertTrue(self.read_answer(connection).startswith(b'HTTP/1.1 403 '))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual([text for text in seen if sentinel in text], [])
 
 
+@unittest.skipUnless(os.name == 'posix', 'Private native helper state requires POSIX')
 class StateTests(unittest.TestCase):
     def test_empty_home_creates_private_dedicated_key_and_probe_maps_absent_service(self):
         with tempfile.TemporaryDirectory() as home:

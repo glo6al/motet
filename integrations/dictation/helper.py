@@ -66,10 +66,10 @@ class HelperServer(ThreadingHTTPServer):
     # client closes or one of these bounds is reached, then closes. Closing with request bytes unread would end the
     # connection with a reset, and a Windows client then loses the refusal. Delivery is best effort once a bound cuts
     # the wait short. Discarded bytes are never interpreted or used.
-    LINGER_SECONDS = 1.0
+    LINGER_SECONDS = 1.0  # Discard deadline, checked on admission passes; the close can follow it by one pass.
     LINGER_BYTES = 64 * 1024
-    LINGER_READS = 64
-    LINGER_SOCKETS = 64
+    LINGER_READS = 64  # Receive attempts per connection, counted whether or not they return bytes.
+    LINGER_SOCKETS = 64  # A refusal finding this many already waiting closes at once, without discarding.
     HANDOFFS_PER_PASS = REQUEST_CAPACITY
     allow_reuse_address = not WIN
 
@@ -93,10 +93,12 @@ class HelperServer(ThreadingHTTPServer):
         self.incoming = queue.Queue(maxsize=self.MAX_PENDING)
         self.admitted = {}
         self.admission_lock = threading.Lock()
-        # Refused sockets handed from workers to the admission thread, which alone owns them once queued.
+        # Refused sockets handed from workers to the admission thread, which alone owns them once queued. One lock
+        # gates both queues into the admission thread; it closes them before it drains them when it exits.
         self.handoffs = queue.Queue(maxsize=REQUEST_CAPACITY)
-        self.handoff_lock = threading.Lock()
-        self.accepting_handoffs = True
+        self.lifecycle_lock = threading.Lock()
+        self.admission_open = True
+        self.clock = time.monotonic  # For discard deadlines only.
         self.lingering = {}
         self._selector = None
         self.linger_counts = collections.Counter()  # Outcome names and byte totals only, never content.
@@ -117,17 +119,26 @@ class HelperServer(ThreadingHTTPServer):
         # Header sockets occupy one bounded selector, never authenticated workers.
         request.setblocking(False)
         item = (request, address, time.monotonic())
-        try:
-            self.incoming.put_nowait(item)
-        except queue.Full:
-            try:
-                old, _, _ = self.incoming.get_nowait(); self.shutdown_request(old)
-            except queue.Empty:
-                pass
-            try:
-                self.incoming.put_nowait(item)
-            except queue.Full:
-                self.shutdown_request(request)
+        closing = []
+        with self.lifecycle_lock:
+            if not self.admission_open:
+                closing.append(request)  # Nothing would read or time it out: close it here, on the accept thread.
+            else:
+                try:
+                    self.incoming.put_nowait(item)
+                except queue.Full:
+                    try:
+                        closing.append(self.incoming.get_nowait()[0])
+                    except queue.Empty:
+                        pass
+                    try:
+                        self.incoming.put_nowait(item)
+                    except queue.Full:
+                        closing.append(request)
+        for unqueued in closing:
+            self.shutdown_request(unqueued)
+        if request in closing:
+            return
         try:
             self.wake_write.send(b'x')
         except OSError:
@@ -144,7 +155,7 @@ class HelperServer(ThreadingHTTPServer):
         except OSError:
             self.shutdown_request(request)
             return
-        self._linger(request, time.monotonic() + self.LINGER_SECONDS)
+        self._linger(request, self.clock() + self.LINGER_SECONDS)
 
     def _count(self, name, amount=1):
         with self.linger_lock:
@@ -155,7 +166,7 @@ class HelperServer(ThreadingHTTPServer):
         shut, until the client closes or a bound is reached. A full set refuses the newcomer, never a lingering one."""
         if len(self.lingering) >= self.LINGER_SOCKETS:
             reason = 'refused_full'
-        elif time.monotonic() >= deadline:
+        elif self.clock() >= deadline:
             reason = 'expired'
         else:
             try:
@@ -177,9 +188,9 @@ class HelperServer(ThreadingHTTPServer):
             request.setblocking(False)
         except OSError:
             return False
-        with self.handoff_lock:
+        with self.lifecycle_lock:
             try:
-                if not self.accepting_handoffs:
+                if not self.admission_open:
                     raise queue.Full()
                 self.handoffs.put_nowait((request, deadline))
             except queue.Full:
@@ -191,13 +202,15 @@ class HelperServer(ThreadingHTTPServer):
             pass  # The admission thread still owns it and sees the queue within one pass.
         return True
 
-    def _admit_headers(self, request, address, data):
+    def _admit_headers(self, request, address, data, end):
         try:
-            line, rest = data.split(b'\r\n', 1)
+            # Only the bytes before the first blank line reach the parser; any body bytes that came with the headers
+            # stay in ``data`` for an admitted worker and are never parsed here.
+            line, _, fields = data[:end].partition(b'\r\n')
             method, path, version = line.decode('ascii').split(' ')
             if version not in ('HTTP/1.1', 'HTTP/1.0') or len(path) > 2048:
                 raise ValueError()
-            headers = BytesHeaderParser().parsebytes(rest.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n')
+            headers = BytesHeaderParser().parsebytes(fields + b'\r\n\r\n')
             local = ['127.0.0.1:%d' % self.server_port, 'localhost:%d' % self.server_port]
             hosts, origins, sites = (headers.get_all(name, []) for name in ('Host', 'Origin', 'Sec-Fetch-Site'))
             if (len(list(headers.keys())) > 64 or len(hosts) != 1 or hosts[0] not in local
@@ -257,7 +270,9 @@ class HelperServer(ThreadingHTTPServer):
             selector = self._selector = selectors.DefaultSelector()
             selector.register(self.wake_read, selectors.EVENT_READ)
             while not self.stopped.is_set():
-                # Every stage of a pass is bounded, so an honest request waits at most one pass behind other clients.
+                # Each pass does bounded work: at most MAX_PENDING new sockets, HANDOFFS_PER_PASS handovers, four
+                # wake reads and one receive per ready socket. A request is served once its headers arrive before the
+                # header deadline and MAX_PENDING newer sockets have not evicted it; sustained overload can prevent both.
                 for _ in range(self.MAX_PENDING):
                     try:
                         request, address, began = self.incoming.get_nowait()
@@ -277,6 +292,7 @@ class HelperServer(ThreadingHTTPServer):
                 for request, (_, began, _) in list(pending.items()):
                     if now - began >= self.HEADER_SECONDS:
                         drop(request)
+                now = self.clock()
                 for request, (deadline, _, _) in list(lingering.items()):
                     if now >= deadline:
                         finish(request, 'expired')
@@ -293,18 +309,20 @@ class HelperServer(ThreadingHTTPServer):
                     entry = lingering.get(request)
                     if entry is not None:
                         # The decision uses only the deadline, byte and read counts, end of stream and I/O errors.
-                        if time.monotonic() >= entry[0]:
+                        if self.clock() >= entry[0]:
                             finish(request, 'expired'); continue
+                        entry[2] += 1
                         try:
                             count = request.recv_into(scratch, min(len(scratch), self.LINGER_BYTES - entry[1]))
                         except BlockingIOError:
-                            continue
+                            count = None
                         except OSError:
                             finish(request, 'failed'); continue
-                        if not count:
+                        if count == 0:
                             finish(request, 'peer_closed'); continue
-                        entry[1] += count; entry[2] += 1
-                        self._count('discarded_bytes', count)
+                        if count:
+                            entry[1] += count
+                            self._count('discarded_bytes', count)
                         if entry[1] >= self.LINGER_BYTES:
                             finish(request, 'byte_cap')
                         elif entry[2] >= self.LINGER_READS:
@@ -323,12 +341,12 @@ class HelperServer(ThreadingHTTPServer):
                             drop(request); continue
                         if end >= 0:
                             selector.unregister(request); pending.pop(request)
-                            self._admit_headers(request, address, bytes(data))
+                            self._admit_headers(request, address, bytes(data), end)
                     except Exception:
                         drop(request)
         finally:
-            with self.handoff_lock:
-                self.accepting_handoffs = False
+            with self.lifecycle_lock:
+                self.admission_open = False
             while True:
                 try:
                     request, _ = self.handoffs.get_nowait()
@@ -360,10 +378,10 @@ class HelperServer(ThreadingHTTPServer):
         finally:
             with self.admission_lock:
                 self.admitted.pop(request, None)
-            if record is not None:
-                record[2].release()
             if refused_at is None or not self._hand_over(request, refused_at + self.LINGER_SECONDS):
                 self.shutdown_request(request)
+            if record is not None:
+                record[2].release()
 
     def handle_error(self, request, address):
         pass
@@ -408,7 +426,7 @@ class HelperHandler(BaseHTTPRequestHandler):
         # Inherited final errors (501 for an unknown method, 431 or 400 from the worker's own header parse) bypass
         # reply. An error raised while writing propagates, so only a whole answer is marked.
         super().send_error(code, message, explain)
-        self.refused_at = time.monotonic()
+        self.refused_at = self.server.clock()
 
     def reply(self, status, value):
         self.close_connection = True
@@ -426,7 +444,7 @@ class HelperHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         if status >= 400:
-            self.refused_at = time.monotonic()
+            self.refused_at = self.server.clock()
 
     def error(self, status, code, message):
         return self.reply(status, {'schemaVersion': PROTOCOL, 'error': {'code': code, 'message': message}})
