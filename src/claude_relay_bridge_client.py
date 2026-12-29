@@ -13,6 +13,7 @@ import uuid
 DEFAULT_TIMEOUT = 5.0
 MIN_TIMEOUT = 0.2
 PAGE = 50
+MAX_MS = 2 ** 53                 # a time is kept exactly as milliseconds in a float; anything larger is malformed
 CHECK = {('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'unchecked'), ('uncertain', None),
          ('blocked', None), ('refused', 'scope_changed')}
 PUT_REFUSALS = ('retired_start', 'expired', 'changed', 'not_protected', 'not_ready')
@@ -66,9 +67,17 @@ def _digest(value):
 def _time(value, *, none=False):
     if none and value is None:
         return value
-    if type(value) not in (int, float) or type(value) is bool or not math.isfinite(value) or value < 0:
-        _bad('time')
+    if type(value) not in (int, float) or not 0 <= value <= MAX_MS / 1000 or not math.isfinite(value):
+        _bad('time')                  # compared before isfinite, so an oversized integer is never converted
     return value
+
+
+def _pair(answer):
+    """A (state, reason) pair from the check table; anything else (a list-valued reason included) is malformed."""
+    pair = (answer['state'], answer['reason'])
+    if not all(value is None or type(value) is str for value in pair) or pair not in CHECK:
+        _bad('check')
+    return pair
 
 
 def _closed(answer, required, optional=()):
@@ -99,7 +108,7 @@ def offer_facts(value):
     _digest(offer['admission_digest'])
     _digest(offer['envelope_digest'])
     for key in ('created_ms', 'expires_ms'):
-        if type(offer[key]) is not int or offer[key] < 0:
+        if type(offer[key]) is not int or not 0 <= offer[key] <= MAX_MS:
             _bad('offer time')
     if offer['expires_ms'] != offer['created_ms'] + 900000:
         _bad('offer expiry')
@@ -145,10 +154,8 @@ class BridgeClient:
         timeout = DEFAULT_TIMEOUT if timeout is None else max(MIN_TIMEOUT, min(DEFAULT_TIMEOUT, timeout))
         try:
             answer = self._transport(operation, arguments, timeout)
-        except BridgeFailure:
-            raise
-        except Exception as error:     # any transport error, a timeout included, is "not known"
-            raise BridgeUnavailable(type(error).__name__) from None
+        except Exception as error:     # any transport error, a timeout or a raised conflict included, is "not known":
+            raise BridgeUnavailable(type(error).__name__) from None      # only the wire object is a conflict
         if answer == {'error': 'conflict'}:
             raise BridgeConflict(operation)
         if answer == {'error': 'unavailable'}:
@@ -166,9 +173,7 @@ class BridgeClient:
     def offers_check(self, chat, enrollment, grant, project, *, timeout=None):
         answer = _closed(self._call('offers.check', dict(chat=chat, enrollment=enrollment, grant=grant,
                                                          project=project), timeout), ('state', 'reason'))
-        if (answer['state'], answer['reason']) not in CHECK:
-            _bad('check')
-        return answer['state'], answer['reason']
+        return _pair(answer)
 
     def offers_put(self, *, request_id, chat, enrollment, grant, project, admission_digest, envelope_digest,
                    created_ms, expires_ms, timeout=None):
@@ -183,8 +188,7 @@ class BridgeClient:
         if type(answer) is dict and answer.get('state') == 'refused' and answer.get('reason') in PUT_REFUSALS:
             if answer['reason'] == 'not_ready':
                 _closed(answer, ('state', 'reason', 'check'))
-                check = _closed(answer['check'], ('state', 'reason'))
-                if (check['state'], check['reason']) not in CHECK or check['state'] == 'ready':
+                if _pair(_closed(answer['check'], ('state', 'reason')))[0] == 'ready':
                     _bad('put')
             else:
                 _closed(answer, ('state', 'reason'))
@@ -207,7 +211,8 @@ class BridgeClient:
         answer = self._call('holds.lookup', dict(request_id=request_id, call_id=call_id), timeout)
         if answer in ({'state': 'pending'}, {'state': 'none'}):
             return answer['state'], None
-        return answer.get('state') if type(answer) is dict else None, hold(answer, request_id)
+        held = hold(answer, request_id)
+        return held['state'], held
 
     def holds_unrecorded(self, after=0, *, limit=PAGE, timeout=None):
         answer = _closed(self._call('holds.unrecorded', dict(after=after, limit=limit), timeout), ('holds', 'next'))

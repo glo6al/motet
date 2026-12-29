@@ -144,6 +144,33 @@ class MalformedAnswerTests(unittest.TestCase):
             with self.subTest(answer=str(answer)[:40]), self.assertRaises(relay.BridgeUnavailable):
                 self.client(answer).holds_unrecorded(0)
 
+    def test_raised_conflicts_odd_reasons_and_oversized_times_are_unavailable(self):
+        rid, hold = VALUES['request'], concrete(case('lookup_handed_out')['expect'])
+        with self.assertRaises(relay.BridgeUnavailable):     # only the wire object is a conflict
+            self.client(BridgeConflict('raised by the transport')).holds_lookup(rid)
+        check = lambda answer: self.client(answer).offers_check(VALUES['chat'], VALUES['enrollment'], VALUES['grant'],
+                                                                VALUES['project'])
+        not_ready = lambda reason: self.client(dict(state='refused', reason='not_ready', check=dict(
+            state='busy', reason=reason))).offers_put(**{k: v for k, v in concrete(case('put_accepted')['args']).items()
+                                                         if k != 'start'})
+        huge = 10 ** 400
+        for name, attempt in (('a list as the check reason', lambda: check(dict(state='busy', reason=['hold']))),
+                              ('a list as the state', lambda: check(dict(state=['busy'], reason='hold'))),
+                              ("a list in a put's check", lambda: not_ready(['offer'])),
+                              ('a list as the refusal reason', lambda: self.client(dict(
+                                  state='refused', reason=['expired'])).offers_put(**{
+                                      k: v for k, v in concrete(case('put_accepted')['args']).items() if k != 'start'})),
+                              ('an oversized handout time', lambda: self.client(dict(
+                                  hold, handed_out_at=huge)).holds_lookup(rid)),
+                              ('an oversized release time', lambda: self.client(dict(
+                                  hold, released_at=huge)).holds_lookup(rid)),
+                              ('an oversized offer time', lambda: self.client(dict(hold, offer=dict(
+                                  hold['offer'], created_ms=huge, expires_ms=huge + 900000))).holds_lookup(rid)),
+                              ('an oversized float time', lambda: self.client(dict(
+                                  hold, handed_out_at=1e300)).holds_lookup(rid))):
+            with self.subTest(name), self.assertRaises(relay.BridgeUnavailable):
+                attempt()
+
     def test_errors_timeouts_and_deadlines(self):
         seen = []
         for error in (TimeoutError('fictional'), ConnectionError('fictional'), ValueError('fictional')):
@@ -711,6 +738,208 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
         restarted._enabled = False
 
+    def test_start_up_retries_its_clear_and_first_scan_then_the_page_scan_finds_the_handout(self):
+        self.bridge.lose.add('holds.recorded')              # the claim is written; its acknowledgement is lost
+        owner_id, _ = self.offered()
+        self.assertIsNotNone(self.poll())
+        wait_for(lambda: self.bridge.calls.count('holds.recorded') >= 1, message='first recorded attempt')
+        self.adapter.stop()
+        self.bridge.lose.clear()
+        self.bridge.holds[owner_id]['hold']['host_recording'] = 'awaiting'   # only the page scan can find it now
+        with self.f.owner.lock:
+            self.assertNotEqual(self.adapter._linked(owner_id)[0]['claim'], 'unclaimed')
+        restarted = self.mount(start=str(uuid.uuid4()))
+        faults = {'clear': iter([True]), 'scan': iter([True])}
+
+        def clear_once(arguments, timeout):
+            if next(faults['clear'], False):
+                raise ConnectionError('fictional bridge restart')
+        self.bridge.before['offers.clear'] = clear_once
+        profile_ids = relay._profile_ids
+
+        def scan_once(db):
+            if next(faults['scan'], False):
+                raise sqlite3.OperationalError('database is locked')
+            return profile_ids(db)
+        with mock.patch.object(relay, 'CADENCE', .05), mock.patch.object(relay, '_profile_ids', side_effect=scan_once), \
+                mock.patch.object(restarted, '_write_claim', side_effect=AssertionError('written twice')):
+            self.assertEqual(restarted.recover([self.start_id]), set())
+        self.assertEqual((next(faults['clear'], 'spent'), next(faults['scan'], 'spent')), ('spent', 'spent'))
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
+        self.assertTrue(restarted._admission)
+        restarted.stop()
+
+    def test_admission_stays_closed_while_start_up_retries(self):
+        restarted = self.mount(start=str(uuid.uuid4()))
+        at_retry, go = threading.Event(), threading.Event()
+        faults = iter([1, 2])
+
+        def clear_once(arguments, timeout):
+            attempt = next(faults, None)
+            if attempt == 2:                                 # the first failure has been handled: retrying now
+                at_retry.set()
+                go.wait(5)
+            if attempt is not None:
+                raise ConnectionError('fictional bridge restart')
+        self.bridge.before['offers.clear'] = clear_once
+        with mock.patch.object(relay, 'CADENCE', .05):
+            runner = threading.Thread(target=restarted.recover, args=([self.start_id],))
+            runner.start()
+            self.assertTrue(at_retry.wait(5))
+            self.assertFalse(restarted._admission)
+            self.assertTrue(restarted.fenced(str(uuid.uuid4())), 'fenced while recovery retries')
+            go.set()
+            runner.join(10)
+        self.assertTrue(restarted._admission)
+        restarted.stop()
+
+    def test_settling_an_earlier_call_reads_its_state_once(self):
+        gate = self.block('holds.lookup')                 # call 1's recorder is still waiting on the bridge
+        clock = Clock()
+        main = threading.get_ident()
+        adapter = self.adapter
+
+        class SettledJustAfterTheRead(relay._Ask):
+            """The recorder settles call 1 just after the first read of its state on this thread."""
+            def __getattribute__(self, name):
+                value = object.__getattribute__(self, name)
+                if name == 'state' and object.__getattribute__(self, 'armed') and threading.get_ident() == main:
+                    object.__setattr__(self, 'armed', False)
+                    held = object.__getattribute__(self, 'held')
+                    object.__setattr__(self, 'held', None)
+                    object.__setattr__(self, 'closing', True)
+                    held.__exit__(None, None, None)
+                    object.__getattribute__(self, 'released').set()
+                    object.__setattr__(self, 'state', 'done')
+                    adapter._asks.pop(object.__getattribute__(self, 'owner_id'), None)
+                    adapter._live.discard(self)
+                return value
+        settle = adapter._settle_earlier
+
+        def armed(earlier, call):
+            object.__setattr__(earlier, 'armed', True)
+            earlier.__class__ = SettledJustAfterTheRead
+            return settle(earlier, call)
+        with self.driven(clock):
+            owner_id, request = self.offered()
+            self.assertIsNone(self.poll(after_answer=lambda a: setattr(clock, 't', a['proof_expires_at'] + .001)))
+            clock.t += 1
+            with mock.patch.object(adapter, '_settle_earlier', side_effect=armed):
+                self.assertIsNotNone(self.poll(), 'poll 2 is not refused')
+        gate.set()
+        self.recorded(owner_id)
+        wait_for(lambda: self.lease_free(request), message='lease released')
+
+    def test_a_conflicting_acknowledgement_is_not_sent_again_and_stays_fenced(self):
+        sent = []
+
+        def conflicting(**arguments):
+            sent.append(arguments)
+            return {'error': 'conflict'}
+        self.bridge.holds_recorded = conflicting
+        owner_id, request = self.offered()
+        with mock.patch.object(relay, 'CADENCE', .05):
+            self.assertIsNotNone(self.poll())
+            wait_for(lambda: self.lease_free(request), message='let go once fenced')
+            self.assertTrue(self.adapter.fenced(owner_id))
+            for _ in range(3):
+                self.assertFalse(self.adapter._recover_one(owner_id), 'not settled')
+        self.assertEqual(len(sent), 1, 'never sent again with the same arguments')
+        self.assertTrue(self.adapter.fenced(owner_id))
+
+    # The lease, its owner lock and shutdown --------------------------------------------------------------------
+    def gated_hold(self, *, on_enter=None, on_exit=None):
+        """The resource lease, with a pause at its acquisition or release (each bounded)."""
+        hold = self.f.resources.hold
+
+        class Paused:
+            def __init__(self, keys, **kwargs):
+                self.inner = hold(keys, **kwargs)
+
+            def __enter__(self):
+                if on_enter is not None:
+                    on_enter()
+                return self.inner.__enter__()
+
+            def __exit__(self, *exc):
+                if on_exit is not None:
+                    on_exit()
+                return self.inner.__exit__(*exc)
+        return mock.patch.object(self.adapter._resources, 'hold', side_effect=Paused)
+
+    def test_a_drain_before_the_ask_is_registered_refuses_it_and_no_lease_is_taken(self):
+        owner_id, request = self.offered()
+        self.keys(request)
+        at_register, go, taken = threading.Event(), threading.Event(), []
+        resource_keys = self.adapter._requests.resource_keys
+
+        def paused(request_id):
+            keys = resource_keys(request_id)
+            at_register.set()
+            go.wait(5)
+            return keys
+        results = {}
+        with mock.patch.object(self.adapter._requests, 'resource_keys', side_effect=paused), \
+                self.gated_hold(on_enter=lambda: taken.append(1)):
+            poller = threading.Thread(target=lambda: results.update(claim=self.poll()))
+            poller.start()
+            self.assertTrue(at_register.wait(5))
+            self.adapter.drain(.1)                           # cut short: no lease yet, one call still in flight
+            self.assertEqual(self.adapter._in_flight, 1)
+            go.set()
+            poller.join(10)
+        self.assertIsNone(results['claim'])
+        self.assertEqual(taken, [], 'no lease is taken after the drain')
+        self.assertFalse(self.adapter._live)
+        self.assertTrue(self.lease_free(request))
+
+    def test_a_drain_during_acquisition_lets_the_lease_go_where_it_was_taken(self):
+        owner_id, request = self.offered()
+        self.keys(request)
+        acquiring, go = threading.Event(), threading.Event()
+
+        def pause():
+            acquiring.set()
+            go.wait(5)
+        results = {}
+        with self.gated_hold(on_enter=pause):
+            poller = threading.Thread(target=lambda: results.update(claim=self.poll()))
+            poller.start()
+            self.assertTrue(acquiring.wait(5))
+            ask = next(iter(self.adapter._live))
+            self.assertFalse(self.adapter.drain(.1), 'cut short: one lease being taken')
+            self.assertFalse(ask.released.is_set(), 'not yet released: it is still being taken')
+            go.set()
+            poller.join(10)
+        self.assertIsNone(results['claim'])
+        self.assertTrue(ask.released.is_set())
+        self.assertIsNone(ask.held, 'never published')
+        self.assertFalse(self.adapter._live)
+        self.assertTrue(self.lease_free(request))
+
+    def test_an_ask_is_done_only_once_another_threads_release_has_finished(self):
+        self.block('holds.lookup')
+        releasing, go = threading.Event(), threading.Event()
+
+        def pause():
+            releasing.set()
+            go.wait(5)
+        owner_id, request = self.offered()
+        with self.gated_hold(on_exit=pause):
+            self.assertIsNotNone(self.poll())
+            ask = self.adapter._asks[owner_id]
+            closer = threading.Thread(target=self.adapter._lease_bound, args=(ask,))
+            closer.start()
+            self.assertTrue(releasing.wait(5))
+            self.adapter._finish(ask)
+            self.assertNotEqual(ask.state, 'done', 'not done while the other thread is still releasing')
+            self.assertIn(owner_id, self.adapter._asks)
+            go.set()
+            closer.join(10)
+        self.assertEqual(ask.state, 'done')
+        self.assertNotIn(owner_id, self.adapter._asks)
+        self.assertTrue(self.lease_free(request))
+
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
         self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)
@@ -798,15 +1027,43 @@ class SharedFixtureTests(unittest.TestCase):
                          ('1.1', CONTRACT_OPS, ['conflict', 'unavailable']))
         self.assertEqual({c['op'] for c in SHARED}, set(CONTRACT_OPS) | {'wire'})
 
-    def test_every_state_and_reason_the_client_reads_appears(self):
-        expects = [(c['op'], c['expect']) for c in SHARED]
-        checks = {(e['state'], e['reason']) for op, e in expects if op == 'offers.check' and 'state' in e}
-        self.assertEqual(checks, relay_client.CHECK)
-        puts = {e['state'] if e['state'] != 'refused' else e['reason'] for op, e in expects if op == 'offers.put'
-                and 'state' in e}
-        self.assertEqual(puts, {'accepted', 'replayed', 'handed_out', *relay_client.PUT_REFUSALS})
-        lookups = {e['state'] for op, e in expects if op == 'holds.lookup' and 'state' in e}
-        self.assertEqual(lookups, {'none', 'pending', 'handed_out', 'released', 'compact'})
+    def test_every_state_and_reason_of_every_operation_appears(self):
+        found = {}
+        for c in SHARED:
+            e = c['expect']
+            if 'error' in e:
+                found.setdefault(c['op'], set()).add(('error', e['error']))
+            elif c['op'] in ('offers.check', 'starts.register') or 'reason' in e:
+                found.setdefault(c['op'], set()).add((e['state'], e.get('reason')))
+            elif c['op'] == 'holds.recorded':
+                found.setdefault(c['op'], set()).add((e['state'], e.get('code')))
+            elif c['op'] in ('holds.lookup', 'offers.put', 'offers.clear', 'receipts.verdict'):
+                found.setdefault(c['op'], set()).add((e['state'], None))
+            elif c['op'] == 'holds.unrecorded':
+                found.setdefault(c['op'], set()).add(('page', 'more' if e['next'] is not None else 'last'))
+            elif c['op'] in ('receipts.pending', 'receipts.refused'):
+                found.setdefault(c['op'], set()).add(('receipt', 'one' if e['receipt'] is not None else 'none'))
+            elif c['op'] == 'callback.claim':
+                found.setdefault(c['op'], set()).add((e['outcome'], None))
+            else:
+                found.setdefault(c['op'], set()).add(('client_error', e['client_error']))
+        conflict, unavailable = ('error', 'conflict'), ('error', 'unavailable')
+        self.assertEqual(found, {
+            'starts.register': {('registered', None), ('refused', 'retired_start'), conflict},
+            'offers.check': set(relay_client.CHECK) | {conflict},
+            'offers.put': {('accepted', None), ('replayed', None), ('handed_out', None), conflict,
+                           *(('refused', reason) for reason in relay_client.PUT_REFUSALS)},
+            'offers.clear': {('cleared', None), conflict},
+            'holds.lookup': {('none', None), ('pending', None), ('handed_out', None), ('released', None),
+                             ('compact', None), conflict},
+            'holds.unrecorded': {('page', 'more'), ('page', 'last'), conflict},
+            'holds.recorded': {('recorded', None), conflict,
+                               *(('refused', code) for code in relay_client.CONFLICT_CODES[:1])},
+            'receipts.pending': {('receipt', 'one'), ('receipt', 'none'), conflict},     # C2b.2's client reads these
+            'receipts.refused': {('receipt', 'one'), ('receipt', 'none')},
+            'receipts.verdict': {('first', None), ('collision', None), ('refused', None), conflict},
+            'callback.claim': {('handed_out', None), ('no_claim', None)},
+            'wire': {conflict, unavailable, ('client_error', 'unavailable')}})
 
     def call(self, case, seen):
         args = concrete(case['args'])
@@ -830,6 +1087,46 @@ class SharedFixtureTests(unittest.TestCase):
             return client.holds_unrecorded(args['after'], limit=args['limit'])
         return client.holds_recorded(**args)
 
+    @staticmethod
+    def returned(c):
+        """What the client gives back for a valid answer, from the fixture's answer alone."""
+        e, op = concrete(c['expect']), c['op']
+        if op == 'starts.register':
+            return e['state']
+        if op == 'offers.check':
+            return e['state'], e['reason']
+        if op == 'offers.put':
+            return e['state'], e.get('hold', e.get('reason'))
+        if op == 'offers.clear':
+            return e
+        if op == 'holds.lookup':
+            return (e['state'], None) if set(e) == {'state'} else (e['state'], e)
+        if op == 'holds.unrecorded':
+            return e['holds'], e['next']
+        return e['state']
+
+    def test_a_lookup_through_a_busy_writer_waits_and_answers_none(self):
+        """lookup_busy_not_in_flight_waits, through the stand-in: its writer held for 200 ms by another thread."""
+        c = case('lookup_busy_not_in_flight_waits')
+        bridge, args = standin.StandInBridge(), concrete(c['args'])
+        client = BridgeClient(bridge.transport, START)
+        put = concrete(next(step['args'] for step in c['setup'] if step.get('call') == 'offers.put'))
+        bridge.offers[put['request_id']] = put
+        taken, freed = threading.Event(), threading.Event()
+
+        def writer():
+            with bridge.writer:
+                taken.set()
+                freed.wait(.2)                             # bounded: the case's release_after_ms
+            freed.set()
+        held = threading.Thread(target=writer)
+        held.start()
+        self.assertTrue(taken.wait(5))
+        answer = client.holds_lookup(args['request_id'], args['call_id'])
+        self.assertTrue(freed.is_set(), 'answered only once the writer was let go')
+        self.assertEqual(answer, self.returned(c))
+        held.join(5)
+
     def test_every_case_the_client_makes(self):
         done = []
         for c in SHARED:
@@ -848,7 +1145,7 @@ class SharedFixtureTests(unittest.TestCase):
                     with self.assertRaises(relay.BridgeUnavailable):
                         self.call(c, seen)
                 else:
-                    self.call(c, seen)
+                    self.assertEqual(self.call(c, seen), self.returned(c), 'the value the client returned')
                 if seen:
                     self.assertEqual(seen, [(c['op'], concrete(c['args']))], "exactly the case's arguments")
                 done.append(c['name'])
@@ -884,6 +1181,11 @@ class SharedFixtureTests(unittest.TestCase):
                 self.assertEqual(parse_claim(raw)['entry']['receipt_only'], False)
                 host = mock.Mock()
                 host.claim.return_value = expect['answer'] if isinstance(expect['answer'], dict) else None
+                if c['name'] == 'callback_oversize':          # a short envelope, over the byte cap all the same
+                    valid = concrete(case('callback_valid')['expect'])['answer']
+                    host.claim.return_value = dict(valid, attempt_id=expect['answer'])
+                    self.assertLessEqual(len(valid['envelope']), 4000)
+                    self.assertGreater(len(json.dumps(host.claim.return_value).encode()), 32768)
                 body = handle_claim(host, 'k', 'k', raw)
                 if c['name'] == 'callback_valid':
                     self.assertEqual(json.loads(body), expect['answer'])

@@ -51,7 +51,10 @@ class StandInBridge:
         hook = self.before.get(operation)
         if hook is not None:
             hook(arguments, timeout)
-        answer = getattr(self, operation.replace('.', '_'))(**copy.deepcopy(arguments))
+        arguments = copy.deepcopy(arguments)
+        if operation == 'holds.lookup':
+            arguments['wait'] = timeout                      # a busy writer is waited for, within the call's deadline
+        answer = getattr(self, operation.replace('.', '_'))(**arguments)
         if operation in self.lose:
             raise ConnectionError('answer lost')
         return answer
@@ -109,14 +112,23 @@ class StandInBridge:
     def _hold(self, rid):
         return copy.deepcopy(self.holds[rid]['hold'])
 
-    def holds_lookup(self, request_id, call_id=None):
-        with self.lock:
-            if request_id in self.holds and (call_id is None or self.holds[request_id]['hold']['call_id'] == call_id):
-                return self._hold(request_id)
-            live = [call for call, ask in self.asks.items() if ask['request_id'] == request_id]
-            if call_id is None and live or call_id in live:
-                return dict(state='pending')
-            return dict(state='none')
+    def holds_lookup(self, request_id, call_id=None, wait=5.0):
+        """Read through the writer, as the bridge's lookup is: a busy writer is waited for, never 'unavailable'."""
+        if not self.writer.acquire(timeout=wait):
+            raise TimeoutError('fictional writer still busy at the deadline')
+        try:
+            with self.lock:
+                return self._lookup(request_id, call_id)
+        finally:
+            self.writer.release()
+
+    def _lookup(self, request_id, call_id):
+        if request_id in self.holds and (call_id is None or self.holds[request_id]['hold']['call_id'] == call_id):
+            return self._hold(request_id)
+        live = [call for call, ask in self.asks.items() if ask['request_id'] == request_id]
+        if call_id is None and live or call_id in live:
+            return dict(state='pending')
+        return dict(state='none')
 
     def holds_unrecorded(self, after=0, limit=50):
         with self.lock:
