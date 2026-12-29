@@ -86,7 +86,7 @@ class SettlementClosureTests(unittest.TestCase):
                         self.assertEqual(f.bridge_db.execute('SELECT count(*) FROM requests').fetchone(), (0,))
                         self.assertEqual(host.recover(f.bridge, now=NOW+2), [])
                     self.assertEqual(f.store.db.execute(query, (identity.id,)).fetchone(), raw)
-                    reports = host.mirror.reports(NOW+1); self.assertTrue(reports)
+                    reports = host.mirror.reports(NOW+1); self.assertEqual(len(reports), 1)
                     self.assertTrue(all(r['request_id'] == identity.id and r['hash'] == identity.digest and r['reason'] == 'invalid_record' for r in reports))
                     self.assertFalse(f.store.db.in_transaction)
 
@@ -101,11 +101,45 @@ class SettlementClosureTests(unittest.TestCase):
                         f.store.db.execute('UPDATE owner_intents SET hash=?,identity=? WHERE id=?', (digest, json.dumps(other.dump()), identity.id))
                     before = self.snapshot(f)
                     with patch.object(f.bridge, 'lookup', side_effect=AssertionError('Changed source reached bridge.')), patch.object(f.bridge, 'admit', side_effect=AssertionError('Changed source admitted.')):
-                        with self.assertRaises(ProtocolError):
-                            if route == 'recover': host.recover(f.bridge, now=NOW+1)
-                            elif route == 'settle': host.settle(identity.id, f.bridge, now=NOW+1)
-                            else: host.transport_failed(identity.id, now=NOW+1)
+                        if route == 'recover':
+                            with patch.object(host, 'transport_failed', side_effect=AssertionError('Invalid identity became a transport attempt.')):
+                                self.assertEqual(host.recover(f.bridge, now=NOW+1),
+                                    [dict(request_id=identity.id, error=admission.UNAPPLIED)])
+                        else:
+                            with self.assertRaises(ProtocolError):
+                                if route == 'settle': host.settle(identity.id, f.bridge, now=NOW+1)
+                                else: host.transport_failed(identity.id, now=NOW+1)
                     self.assertEqual(self.snapshot(f), before)
+
+    def test_invalid_stored_intent_is_unapplied_and_healthy_companion_settles(self):
+        for mismatch in ('id', 'hash'):
+            with self.subTest(mismatch=mismatch), fixture() as f:
+                host, broken, _ = f.prepare()
+                healthy = Identity(f.row(ident(3), 'Fictional healthy companion.'))
+                host.begin(healthy, now=NOW)
+                other = Identity(f.row(ident(8), 'Another fictional question.')) if mismatch == 'id' else broken
+                digest = other.digest if mismatch == 'id' else 'f' * 64
+                with f.store.lock, f.store.db:
+                    f.store.db.execute('UPDATE owner_intents SET hash=?,identity=? WHERE id=?',
+                        (digest, json.dumps(other.dump()), broken.id))
+                before = f.store.db.execute('SELECT * FROM owner_intents WHERE id=?', (broken.id,)).fetchone()
+                lookup, admit = f.bridge.lookup, f.bridge.admit
+                def checked_lookup(ident, digest):
+                    self.assertEqual(ident, healthy.id, 'Damaged identity reached bridge lookup.')
+                    return lookup(ident, digest)
+                def checked_admit(identity, **kwargs):
+                    self.assertEqual(identity.id, healthy.id, 'Damaged identity reached bridge admission.')
+                    return admit(identity, **kwargs)
+                with patch.object(f.bridge, 'lookup', side_effect=checked_lookup), patch.object(f.bridge, 'admit', side_effect=checked_admit), patch.object(host, 'transport_failed', side_effect=AssertionError('Invalid identity became a transport attempt.')):
+                    result = host.recover(f.bridge, now=NOW+1)
+                self.assertEqual(result[0], dict(request_id=broken.id, error=admission.UNAPPLIED))
+                self.assertEqual(result[1]['outcome'], 'accepted')
+                self.assertEqual(host._intent(healthy.id)['phase'], 'accepted')
+                self.assertEqual(f.store.db.execute('SELECT * FROM owner_intents WHERE id=?', (broken.id,)).fetchone(), before)
+                self.assertIsNone(lookup(broken.id, broken.digest))
+                self.assertEqual(lookup(healthy.id, healthy.digest)['outcome'], 'accepted')
+                self.assertFalse(f.store.db.in_transaction)
+                self.assertFalse(f.bridge_db.in_transaction)
 
     def test_whole_recovery_bound_and_exact_256(self):
         for count in (256, 257):

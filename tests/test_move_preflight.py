@@ -39,11 +39,22 @@ class HostFactsTests(cases.QuietTests):
             db.execute('CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT)')
             db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
             db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
+            db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
             db.execute("INSERT INTO owner_intents VALUES (?,NULL,'pending')", (uid(),))
             db.execute('INSERT INTO owner_copies VALUES (?,?)', (uid(), '{"state":"admitting"}'))
             db.commit()
             self.assertEqual(self.check(db, lock), dict(owner_intent_pending=1, owner_copy_admitting=1))
 
+
+    def test_report_table_is_part_of_the_complete_dormant_mirror_group(self):
+        with records() as (db, lock):
+            db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
+            db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
+            db.commit()
+            self.assertEqual(self.check(db, lock), dict(could_not_read=1))
+            db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
+            db.commit()
+            self.assertEqual(self.check(db, lock), {})
 
     def test_retry_reservation_is_not_just_an_old_unsent_message(self):
         with records() as (db, lock):
@@ -78,6 +89,7 @@ class HostFactsTests(cases.QuietTests):
             db.execute('CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT)')
             db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
             db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
+            db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
             db.execute('INSERT INTO owner_intents VALUES (?,?,?)', (intent, source, 'accepted'))
             db.execute('INSERT INTO owner_copies VALUES (?,?)', (copy_id, '{"state":"answered"}'))
             db.commit()
@@ -115,6 +127,7 @@ class HostReaderChecks(unittest.TestCase):
     def mirror(self, db):
         db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
         db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
+        db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
 
     def guard(self, db, *, absent=None):
         for table, declaration in (('owner_attachment_links', 'owner_request_id TEXT'),

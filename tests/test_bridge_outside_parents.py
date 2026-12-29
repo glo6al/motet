@@ -2816,6 +2816,8 @@ OUTSIDE_PARENTS = {
         ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError', 1):
         ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError()', 1):
         ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError()', 2):

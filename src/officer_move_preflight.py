@@ -31,7 +31,7 @@ def inspection_window(store, stopped_producers):
 
 
 _HOST_REQUEST_KINDS = frozenset(('attachment', 'legacy', 'unsent'))
-_MIRROR_TABLES = frozenset(('owner_copies', 'owner_mirror_cursor'))
+_MIRROR_TABLES = frozenset(('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'))
 _GUARD_TABLES = frozenset(('owner_attachment_links', 'owner_attachment_outcomes',
                            'owner_attachment_payload_permit'))
 

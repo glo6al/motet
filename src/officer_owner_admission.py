@@ -215,12 +215,15 @@ class HostAdmissions:
         if receipt['outcome'] not in allowed[meta['phase']]:
             raise ProtocolError('The receipt contradicts the settled owner intent.')
 
-    def _admitting_copy(self, ident, digest, now, proof):
+    def _admitting_copy(self, ident, digest, now, proof, *, report_rev=None):
         """A display failure is reportable; a metadata/hash error is not."""
         try:
             return self.mirror.admitting(ident, digest)
         except officer_owner_mirror.InvalidLocalCopy as error:
-            self.mirror.report(error.descriptor, now, proof=proof)
+            descriptor = error.descriptor
+            if report_rev is not None:
+                descriptor['rev'] = report_rev
+            self.mirror.report(descriptor, now, proof=proof)
             return False
 
     def _check_id(self, ident):
@@ -430,7 +433,7 @@ class HostAdmissions:
                         self._execute('UPDATE asks SET decision=? WHERE id=? AND decision=?',
                             (_json(source), current['source_id'], current['source_reserved']), proof)
                     if receipt['outcome'] == 'admitted_but_pruned':
-                        if self._admitting_copy(ident, meta['hash'], now, proof):
+                        if self._admitting_copy(ident, meta['hash'], now, proof, report_rev=record['rev']):
                             self.mirror.mark_unknown(ident, meta['hash'], UNCERTAIN, proof=proof)
                     try:
                         self.mirror.apply_record(record, now=now, proof=proof)
@@ -469,7 +472,12 @@ class HostAdmissions:
             raise ProtocolError('Owner recovery exceeds its retained bound.')
         results = []
         for ident, digest, raw in pending:
-            identity = self._bound_identity(ident, dict(hash=digest, phase='pending', identity=raw))
+            try:
+                identity = self._bound_identity(ident, dict(hash=digest, phase='pending', identity=raw))
+            except ProtocolError:
+                # A damaged local identity is not an attempted bridge operation.
+                results.append(dict(request_id=ident, error=UNAPPLIED))
+                continue
             try:
                 with self.store.lock, bridge.lock:
                     if self.store.db.in_transaction:

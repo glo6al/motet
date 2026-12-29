@@ -273,6 +273,26 @@ class MirrorReportTests(unittest.TestCase):
         with self.assertRaises(InvalidLocalCopy):
             self.mirror.copy(broken.id)
 
+    def test_report_reason_codes_are_the_exact_finite_set(self):
+        self.assertEqual(module.REPORT_REASONS, frozenset({'invalid_record', 'identity_mismatch'}))
+        self.assertIs(type(module.REPORT_REASONS), frozenset)
+
+    def test_report_with_text_expiry_is_removed_by_the_next_prune(self):
+        descriptor = self.descriptor()
+        with self.writer():
+            self.mirror.report(descriptor, NOW)
+            self.host.execute('UPDATE owner_mirror_reports SET expiry=?', ('untrusted',))
+        with self.assertRaises(MirrorError):
+            self.mirror.reports(NOW)
+        before = self.host.total_changes
+        with self.writer():
+            proof = OrdinaryChanges()
+            self.mirror._prune_reports(NOW, proof)
+            self.assertEqual(proof.changes, 1)
+        self.assertEqual(self.host.total_changes, before + 1)
+        self.assertEqual(self.mirror.reports(NOW), [])
+        self.assertFalse(self.host.in_transaction)
+
     def test_report_requires_exact_descriptor_finite_time_and_caller_transaction(self):
         descriptor = self.descriptor()
         with self.assertRaises(MirrorError):

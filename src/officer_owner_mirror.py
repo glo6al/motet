@@ -232,7 +232,8 @@ class HostMirror:
         return copy.deepcopy(value)
 
     def _prune_reports(self, now, proof=None):
-        return self._execute('DELETE FROM owner_mirror_reports WHERE expiry<=?', (now,), proof).rowcount
+        return self._execute('DELETE FROM owner_mirror_reports WHERE expiry<=? '
+                             "OR typeof(expiry) NOT IN ('integer','real')", (now,), proof).rowcount
 
     def report(self, descriptor, now, proof=None):
         """Keep bounded content-free evidence in the caller's existing H writer."""
