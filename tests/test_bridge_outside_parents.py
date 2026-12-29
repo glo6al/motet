@@ -235,7 +235,7 @@ def guard_declarations(tree, tables):
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b',
                       'open: later'})
 
@@ -1294,24 +1294,24 @@ OUTSIDE_PARENTS = {
         ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
     # src/peer_admin.py
     ('src/peer_admin.py', '_caught_up', 'call', 'owner_host.caught_up', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', '_waiting_public', 'call', 'owner_host.waiting_public', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', 'handle_http', 'call', 'owner_host.handle_http', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', 'held', 'call', 'owner_host.held', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', 'open_waiting', 'call', 'owner_host.open_waiting', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', 'release_overdue', 'call', 'owner_host.release_overdue', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin.py', 'waiting', 'call', 'owner_host.waiting', 1):
-        ('open: 4d1', 'Compatibility host wrapper reaches owner-page/Click Open O/OP calls with the full host; routing remains 5a.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     # src/peer_admin_host.py
     ('src/peer_admin_host.py', 'caught_up', 'call', 'owner.caught_up', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'caught_up', 'reference', 'owner._pinned_log', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'call', 'peer.PeerError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/peer_admin_host.py', 'handle_http', 'call', 'peer.PeerError', 2):
@@ -1329,39 +1329,39 @@ OUTSIDE_PARENTS = {
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.MAX_BODY', 2):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.dismiss_waiting', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.held', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.inspect', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.open_waiting', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.retire', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.waiting', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'handle_http', 'reference', 'peer.PeerError', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/peer_admin_host.py', 'held', 'call', 'owner._waiting_public', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'held', 'call', 'owner.held_state', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.prepare_open', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.record_opened', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.verify_open', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 2):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'release_overdue', 'call', 'owner.release_due', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner._waiting_public', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1):
-        ('open: 4d1', 'Owner page or Click Open parent of O01-O10; full-host arguments/proof-before-launch stay unchanged in 4d1.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     # src/server.py
     ('src/server.py', 'AntigravityTail.__init__', 'call', 'antigravity.identity', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
@@ -1372,7 +1372,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_GET', 'call', 'antigravity.status', 1):
         ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
     ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1):
-        ('open: 4d1', 'HTTP dispatch reaches full-host owner O/Click Open regions; body and response IO remain outside those regions.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_GET', 'relay', 'MessagingStore.snapshot', 1):
         ('open: 4d3', 'HTTP relay to snapshot/submission reaches U4/U2 and remains a checked parent through 4d3.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.configuration', 1):
@@ -1402,7 +1402,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1):
         ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1):
-        ('open: 4d1', 'HTTP dispatch reaches full-host owner O/Click Open regions; body and response IO remain outside those regions.'),
+        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.PeerError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.handle_http', 1):
@@ -1492,6 +1492,37 @@ OUTSIDE_PARENTS = {
 }
 
 
+QUALIFIED_4D1_PARENTS = frozenset({
+    ('src/peer_admin.py', '_caught_up', 'call', 'owner_host.caught_up', 1),
+    ('src/peer_admin.py', '_waiting_public', 'call', 'owner_host.waiting_public', 1),
+    ('src/peer_admin.py', 'handle_http', 'call', 'owner_host.handle_http', 1),
+    ('src/peer_admin.py', 'held', 'call', 'owner_host.held', 1),
+    ('src/peer_admin.py', 'open_waiting', 'call', 'owner_host.open_waiting', 1),
+    ('src/peer_admin.py', 'release_overdue', 'call', 'owner_host.release_overdue', 1),
+    ('src/peer_admin.py', 'waiting', 'call', 'owner_host.waiting', 1),
+    ('src/peer_admin_host.py', 'caught_up', 'call', 'owner.caught_up', 1),
+    ('src/peer_admin_host.py', 'caught_up', 'reference', 'owner._pinned_log', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.dismiss_waiting', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.held', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.inspect', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.open_waiting', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.retire', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.waiting', 1),
+    ('src/peer_admin_host.py', 'held', 'call', 'owner._waiting_public', 1),
+    ('src/peer_admin_host.py', 'held', 'call', 'owner.held_state', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.prepare_open', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.record_opened', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.verify_open', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 2),
+    ('src/peer_admin_host.py', 'release_overdue', 'call', 'owner.release_due', 1),
+    ('src/peer_admin_host.py', 'waiting', 'call', 'owner._waiting_public', 1),
+    ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1),
+    ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1),
+})
+
+
 class OutsideParentInventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1511,6 +1542,15 @@ class OutsideParentInventoryTests(unittest.TestCase):
         for status, reason in OUTSIDE_PARENTS.values():
             self.assertIn(status, STATUSES)
             self.assertTrue(reason.strip())
+
+    def test_owner_page_components_are_exactly_qualified_without_claiming_final_routing(self):
+        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 27)
+        self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d1'},
+                         QUALIFIED_4D1_PARENTS)
+        self.assertFalse(any(status == 'open: 4d1' for status, _ in OUTSIDE_PARENTS.values()))
+        for key in QUALIFIED_4D1_PARENTS:
+            self.assertIn('full host', OUTSIDE_PARENTS[key][1])
+            self.assertIn('5a', OUTSIDE_PARENTS[key][1])
 
     def test_bridge_table_names_follow_the_actual_table_map_without_a_fallback(self):
         self.assertEqual(self.tables, BRIDGE_TABLE_NAMES)

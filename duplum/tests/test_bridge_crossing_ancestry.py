@@ -1,4 +1,4 @@
-"""Pin the 4c2 entrances and the still-open producer ancestry.
+"""Pin qualified entrances and the still-open producer ancestry.
 
 This is a bounded source regression check, not Python flow analysis or a claim
 that the later worker, opener or independent-persistence cuts are qualified.
@@ -31,43 +31,72 @@ ENTRANCES = {
     (OWNER, 'held_acceptance', 1): ('store.reservation.host_scope()', 'store.lock'),
     (OWNER, 'release_eligible', 1): ('store.reservation.host_scope()', 'store.lock'),
     (PROGRESS, '_store_observation', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'inspect', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'held_state', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'retire', 1): ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'),
+    (OWNER, 'waiting_state', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'waiting_items', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'record_opened', 1): ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db)'),
+    (OWNER, 'dismiss_waiting', 1): ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'),
+    (OWNER, 'release_due', 1): ('store.reservation.host_scope()', 'store.lock'),
+    (OWNER, 'release_due', 2): ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'),
+    (OWNER, '_automatic_retire', 1): ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'),
+}
+
+HOST_ENTRANCES = {
+    ('peer_admin_host.py', 'open_waiting', 1): ('_crossing_scope(store._storage_views)', 'store.lock'),
 }
 
 # These shared policy/producer helpers do not repair inherited D-only parents
 # by first acquiring H beneath D. Their outer authority remains a named task.
+CLOSED_OWNER_SCOPES = {
+    (OWNER, 'inspect'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'held_state'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'retire'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'waiting_state'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'waiting_items'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'prepare_open'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'dismiss_waiting'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, 'release_due'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_automatic_retire'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_automatic_retire_in_transaction'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_selection'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_held_item'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_waiting'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+    (OWNER, '_waiting_item'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
+}
+
 OPEN_PARENTS = {
-    (OWNER, 'inspect'): '4d: direct owner inspection still owns its original D selection region.',
-    (OWNER, 'held_state'): '4d: held-page selection reaches _held_item and the protected record.',
-    (OWNER, 'retire'): '4d: owner retirement still owns its original writer transaction.',
-    (OWNER, 'waiting_state'): '4d: waiting-page selection reaches the protected record.',
-    (OWNER, 'waiting_items'): '4d: authoritative waiting read has host/opener callers.',
-    (OWNER, 'prepare_open'): '4d: Click Open and step-away preparation retain their outer proof interval.',
-    (OWNER, 'dismiss_waiting'): '4d: dismissal still owns its existing writer transaction.',
-    (OWNER, 'release_due'): '4d: tick release scan and automatic retirement remain outer callers.',
-    (OWNER, '_automatic_retire'): '4d: automatic retirement enters its existing D transaction.',
-    (OWNER, '_automatic_retire_in_transaction'): '4d: transaction-owned selection must inherit H first.',
-    (OWNER, '_selection'): '4d: shared selector called by both qualified reads and open owner transactions.',
-    (OWNER, '_held_item'): '4d: called under held_state, not a new independent H entrance.',
-    (OWNER, '_waiting'): '4d: called under waiting/held/opener parents, not a late H repair.',
-    (OWNER, '_waiting_item'): '4d: called by preparation/dismissal inside their existing authority.',
+    (OWNER, 'enable_antigravity'): '4d2: AG08/U5 supplied writer interval remains open.',
     (CLAUDE, 'ClaudeMod.__init__'): 'later: constructor normalization remains under startup exclusion.',
     (CLAUDE, 'ClaudeMod.maintain'): '4d/5b: worker calls retain their outer save/transaction qualification.',
     (ALONE, 'AloneStore._write_request'): 'shared proof only: no independent host view is activated.',
+}
+
+HOST_CLOSED_PARENTS = {
+    ('peer_admin_host.py', 'open_waiting'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
+    ('peer_admin_host.py', 'held'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
+    ('peer_admin_host.py', 'waiting'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
+    ('peer_admin_host.py', 'release_overdue'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
+    ('peer_admin_host.py', 'handle_http'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
 }
 
 HOST_OPEN_PARENTS = {
     ('officer_messaging.py', '_Requests.save'): '5b: host request writer forwards to the authoritative save closure.',
     ('officer_messaging.py', 'MessagingStore._save'): '5b: current host retry/ordinary writer must finish before an independent D commit.',
     ('officer_messaging.py', 'MessagingStore._write_request'): '5b: host payload/lifecycle/progress persistence is not split-qualified.',
-    ('officer_messaging.py', 'MessagingStore.tick'): '4d: initial maintenance, per-row saves and final reconciliation remain outer regions.',
+    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: initial maintenance, per-row saves and final reconciliation remain outer regions.',
     ('officer_messaging.py', 'MessagingStore.__init__'): 'later: startup retained-row normalization remains under construction exclusion.',
-    ('peer_admin_host.py', 'open_waiting'): '4d: Click Open keeps its existing proof-before-launch interval.',
-    ('peer_admin_host.py', 'held'): '4d: held-page wrapper reaches the open held-state reader.',
-    ('peer_admin_host.py', 'waiting'): '4d: waiting-page wrapper reaches the open waiting-state reader.',
-    ('peer_admin_host.py', 'release_overdue'): '4d: worker release wrapper reaches the open release_due parent.',
-    ('peer_admin_host.py', 'handle_http'): '4d: owner HTTP dispatch must preserve each inner authority region.',
-    ('officer_wake.py', '_candidate'): '4d: step-away selection reaches the authoritative waiting reader.',
-    ('officer_wake.py', 'tick'): '4d: reservation and final proof-before-launch retain separate existing regions.',
+    ('officer_wake.py', '_candidate'): '4d3: step-away selection reaches the authoritative waiting reader.',
+    ('officer_wake.py', 'tick'): '4d3: reservation and final proof-before-launch retain separate existing regions.',
+    ('officer_messaging.py', 'MessagingStore.submit'): '4d3: U2 prunes under the existing H owner-send parent.',
+    ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: U4 reaches the H-held setup read.',
+    ('officer_messaging.py', 'MessagingStore._unavailable_reason'): '4d3: U4 Claude setup read remains open.',
+    ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: U6 live completion reconciles under H and its transaction.',
+    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: U6 is live, not startup-only.',
+    ('server.py', 'shared_directory_snapshot'): '4d3: U1 maintenance remains under H and its transaction.',
+    ('attachments_claude_service.py', 'ClaudeAttachmentService._current'): '4d2: U3 reads attachment enrollment under H.',
+    ('attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send'): '4d2: attachment lifecycle refusal remains open.',
 }
 
 
@@ -101,7 +130,7 @@ def regions(node):
     def delivery(item):
         value = item.context_expr
         return (isinstance(value, ast.Attribute) and call_name(value) in ('store.lock', 'self.store.lock')
-                or isinstance(value, ast.Call) and call_name(value.func) == 'transaction')
+                or isinstance(value, ast.Call) and call_name(value.func).rsplit('.', 1)[-1] == 'transaction')
     return sorted((part for part in ast.walk(node)
                    if isinstance(part, ast.With) and any(delivery(item) for item in part.items)),
                   key=lambda part: part.lineno)
@@ -110,15 +139,15 @@ def regions(node):
 class CrossingAncestryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.scopes = {name: functions(ast.parse((PACKAGE / 'src' / 'duplum' / name).read_text()))
+        cls.scopes = {name: functions(ast.parse((PACKAGE / 'src' / 'duplum' / name).read_text(encoding='utf-8')))
                       for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE)}
         host = PACKAGE.parent / 'src'
-        cls.host_scopes = ({path: functions(ast.parse((host / path).read_text()))
-                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS})}
+        cls.host_scopes = ({path: functions(ast.parse((host / path).read_text(encoding='utf-8')))
+                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
                            if host.is_dir() else None)
 
-    def test_all_thirteen_entrances_precede_the_same_delivery_region(self):
-        self.assertEqual(len(ENTRANCES), 13)
+    def test_all_twenty_three_entrances_precede_the_same_delivery_region(self):
+        self.assertEqual(len(ENTRANCES), 23)
         expected_calls = Counter((path, owner) for path, owner, _ in ENTRANCES)
         actual_calls = Counter()
         for path in (PEER, OWNER, PROGRESS):
@@ -142,6 +171,23 @@ class CrossingAncestryTests(unittest.TestCase):
                 self.assertEqual(tuple(ast.unparse(item.context_expr) for item in sender[index].items),
                                  ('self.store.lock',))
                 self.assertIn('self.mods.readiness_cause', calls(sender[index]))
+
+    def test_click_parent_and_closed_owner_components_keep_exact_scope_and_routing_limits(self):
+        for (path, owner), reason in CLOSED_OWNER_SCOPES.items():
+            self.assertIn(owner, self.scopes[path])
+            self.assertIn('5a', reason)
+            if not any(file == path and name == owner for file, name, _ in ENTRANCES):
+                self.assertFalse(any(name.endswith('.reservation.host_scope') for name in calls(self.scopes[path][owner])))
+        self.assertEqual(len(HOST_ENTRANCES), 1)
+        if self.host_scopes is not None:
+            for (path, owner, index), expected in HOST_ENTRANCES.items():
+                statement = regions(self.host_scopes[path][owner])[index - 1]
+                self.assertEqual(tuple(ast.unparse(item.context_expr) for item in statement.items), expected)
+            for (path, owner), reason in HOST_CLOSED_PARENTS.items():
+                self.assertIn(owner, self.host_scopes[path])
+                self.assertIn('5a', reason)
+            self.assertIn(('officer_wake.py', '_candidate'), HOST_OPEN_PARENTS)
+            self.assertIn('4d3', HOST_OPEN_PARENTS['officer_wake.py', '_candidate'])
 
     def test_open_parents_do_not_add_a_late_first_host_entrance(self):
         for (path, owner), reason in OPEN_PARENTS.items():

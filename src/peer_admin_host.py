@@ -10,6 +10,7 @@ import urllib.parse
 
 import peer_admin as admin
 import peer_bridge
+from duplum.storage_views import _crossing_scope
 
 
 def waiting_public(items, store=None):
@@ -47,7 +48,7 @@ def release_overdue(store, now=None):
 
 def open_waiting(store, data):
     """The owner's Open keeps the original lock across every check, launch and journal."""
-    with store.lock:
+    with _crossing_scope(store._storage_views), store.lock:
         prepared = admin.prepare_open(store, data, admin._caught_up)
         if isinstance(prepared, dict):
             return prepared

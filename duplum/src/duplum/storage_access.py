@@ -2848,6 +2848,7 @@ CLOSED_CALLS = {
         'peer_bridge.transaction',
         'released.append',
         'time.time',
+        'store.reservation.host_scope',
     }),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._binding'): frozenset({
         'OwnerOperations',

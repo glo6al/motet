@@ -18,7 +18,7 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: later'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
@@ -365,33 +365,33 @@ HOLDERS = {
     ('duplum/src/duplum/namespace.py', 'Namespace.reserve', 'lock', 'self.lock', 1):
         ('open: later', 'Shared native namespace today; physical rebind, idle-host gate and epoch accounting remain later.'),
     ('duplum/src/duplum/owner_api.py', '_automatic_retire', 'context', 'transaction', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'dismiss_waiting', 'context', 'transaction', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1):
-        ('open: later', 'Installer caller supplies the request writer; split start/binding is not activated.'),
+        ('open: 4d', 'AG08/U5: existing Antigravity H writer and policy interval is the 4d2 caller closure; no commit point moves.'),
     ('duplum/src/duplum/owner_api.py', 'held_acceptance', 'lock', 'store.lock', 1):
         ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'held_state', 'lock', 'store.lock', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'inspect', 'lock', 'store.lock', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'record', 'lock', 'store.lock', 1):
         ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'record_opened', 'context', 'transaction', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'release_due', 'context', 'transaction', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'release_due', 'lock', 'store.lock', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'release_eligible', 'lock', 'store.lock', 1):
         ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'retire', 'context', 'transaction', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'waiting_items', 'lock', 'store.lock', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'waiting_state', 'lock', 'store.lock', 1):
-        ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
+        ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._transaction', 'lock', 'self.lock', 1):
         ('one-side, needs no H', 'Dormant bridge-owned protocol transaction; all host inputs are already plain values.'),
     ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.admit', 'context', '_transaction', 1):
@@ -526,7 +526,25 @@ HOLDERS = {
         ('ordered in 4c1', 'Existing 4b H-before-D observation; preserve both locks and masking.'),
     ('src/host_protection.py', 'HostProtection.point', 'lock', 'self.views.bridge.lock', 1):
         ('ordered in 4c1', 'Existing 4b H-before-D observation; preserve both locks and masking.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'context', '_crossing_scope', 1):
+        ('ordered in 4d1', 'OP01: bound H-then-D spans the unchanged Click Open proof/launch/journal; product full-host routing remains 5a.'),
 }
+
+# Exact new phase keys; existing R10-R12 keep their 4c2 classification.
+ORDERED_PHASES = {
+    ('duplum/src/duplum/owner_api.py', '_automatic_retire', 'context', 'transaction', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'dismiss_waiting', 'context', 'transaction', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'held_state', 'lock', 'store.lock', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'inspect', 'lock', 'store.lock', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'record_opened', 'context', 'transaction', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'release_due', 'context', 'transaction', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'release_due', 'lock', 'store.lock', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'retire', 'context', 'transaction', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'waiting_items', 'lock', 'store.lock', 1): 'ordered in 4d1',
+    ('duplum/src/duplum/owner_api.py', 'waiting_state', 'lock', 'store.lock', 1): 'ordered in 4d1',
+    ('src/peer_admin_host.py', 'open_waiting', 'context', '_crossing_scope', 1): 'ordered in 4d1',
+}
+OP01_ENTRANCE = ('src/peer_admin_host.py', 'open_waiting', 'context', '_crossing_scope', 1)
 
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
@@ -635,6 +653,9 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                                   isinstance(node, ast.Call) and name(node.func).rsplit('.', 1)[-1] == expression)
                                  for node in ast.walk(item.context_expr))), len(items))
             ordered = entrance is not None and entrance <= index
+            if key == OP01_ENTRANCE:
+                ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
+                    '_crossing_scope(store._storage_views)', 'store.lock')
             if path == 'duplum/src/duplum/storage_views.py':
                 if owner == '_host_scope':
                     ordered = items == ['views.host.lock']
@@ -647,7 +668,7 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                            and outer.body == [statement]
                            and [name(item.context_expr) for item in outer.items] == ['self.views.host.lock'])
             if status.startswith('ordered'):
-                wanted = 'ordered in 4c2' if path.endswith(('/peer_bridge.py', '/owner_api.py', '/peer_progress.py')) else 'ordered in 4c1'
+                wanted = ORDERED_PHASES.get(key, 'ordered in 4c2' if path.endswith(('/peer_bridge.py', '/owner_api.py', '/peer_progress.py')) else 'ordered in 4c1')
                 if not ordered or status != wanted:
                     failures.append((key, 'ordered entrance missing or misclassified'))
             elif ordered:
@@ -1131,6 +1152,31 @@ class BridgeLockHolderTests(unittest.TestCase):
         unknown = {'duplum/src/duplum/fictional.py': ast.parse(
             "def extra(conn):\n    conn.execute('BEGIN IMMEDIATE')\n")}
         self.assertNotEqual(raw_begin_sites(unknown), [])
+
+    def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
+        self.assertEqual(len(ORDERED_PHASES), 11)
+        self.assertEqual(set(ORDERED_PHASES.values()), {'ordered in 4d1'})
+        self.assertEqual(set(ORDERED_PHASES), {key for key, (status, _) in HOLDERS.items()
+                                             if status == 'ordered in 4d1'})
+        for owner in ('record', 'held_acceptance', 'release_eligible'):
+            key = ('duplum/src/duplum/owner_api.py', owner, 'lock', 'store.lock', 1)
+            self.assertEqual(HOLDERS[key][0], 'ordered in 4c2')
+            self.assertNotIn(key, ORDERED_PHASES)
+        key = ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1)
+        self.assertEqual(HOLDERS[key][0], 'open: 4d')
+        self.assertIn('4d2', HOLDERS[key][1])
+        path = 'duplum/src/duplum/owner_api.py'
+        extra = ast.parse('def extra(store):\n    with store.reservation.host_scope(), store.lock:\n        pass\n')
+        unqualified = (path, 'extra', 'lock', 'store.lock', 1)
+        self.assertTrue(ordered_entrance_failures({path: extra}, {
+            unqualified: ('ordered in 4d1', 'A different owner still needs an explicit phase key.')}))
+        path = 'src/peer_admin_host.py'
+        for contexts, wrong in (('_crossing_scope(store._storage_views), store.lock', False),
+                                ('store.lock, _crossing_scope(store._storage_views)', True)):
+            with self.subTest(contexts=contexts):
+                tree = ast.parse('def open_waiting(store):\n    with ' + contexts + ':\n        pass\n')
+                self.assertEqual(bool(ordered_entrance_failures(
+                    {path: tree}, {OP01_ENTRANCE: HOLDERS[OP01_ENTRANCE]})), wrong)
 
     def test_authorize_mod_claim_has_only_the_final_poll_caller(self):
         expected = [('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll')]

@@ -139,7 +139,7 @@ def _payload(transport_id, raw, meta, revision):
 
 def inspect(store, data):
     selector, require_hold = _hold_selector(data, set())
-    with store.lock:
+    with store.reservation.host_scope(), store.lock:
         tid, meta, record, raw, revision = _selection(store, selector, data[selector])
         try:
             row = _payload(tid, raw, meta, revision) if raw and (require_hold or revision or _candidate(meta, record)) else None
@@ -292,7 +292,7 @@ def _released_items(db, now):
 def held_state(store, data):
     if set(data) - {'cursor'} or 'cursor' in data and not isinstance(data['cursor'], str):
         raise peer_bridge.PeerError(400, 'Expected an optional Bridge held cursor.')
-    with store.lock:
+    with store.reservation.host_scope(), store.lock:
         now = time.time()
         if _time(now) is None:
             raise ValueError('Bridge clock is unavailable.')
@@ -319,7 +319,7 @@ def retire(store, data):
     if data.get('confirm') != CONFIRM or not isinstance(data.get('agent'), str):
         raise peer_bridge.PeerError(400, 'Exact owner retirement confirmation is required.')
     selector, require_hold = _hold_selector(data, {'agent', 'confirm'})
-    with peer_bridge.transaction(store.db, store.lock):
+    with store.reservation.host_scope(), peer_bridge.transaction(store.db, store.lock):
         db = store.db
         tid, meta, record, raw, revision = _selection(store, selector, data[selector])
         if data['agent'] != meta[0]:
@@ -398,7 +398,7 @@ def waiting_state(store, data):
     """Later pages, before the host adds its own opening notice."""
     if set(data) != {'cursor'} or not isinstance(data['cursor'], str):
         raise peer_bridge.PeerError(400, 'Expected one waiting message cursor.')
-    with store.lock:
+    with store.reservation.host_scope(), store.lock:
         items, more = _waiting(store, time.time(), _waiting_cursor(data['cursor']), WAITING_PAGE)
     return dict(waiting=items, next_cursor=more)
 
@@ -406,7 +406,7 @@ def waiting_state(store, data):
 def waiting_items(store, now, after=None, limit=None):
     """Authoritative waiting selection; retain the existing item/cursor pair."""
     try:
-        with store.lock:
+        with store.reservation.host_scope(), store.lock:
             return _waiting(store, now, after, limit)
     except sqlite3.OperationalError as error:
         if not str(error).startswith('no such table:'):
@@ -546,14 +546,14 @@ def record_opened(store, preparation):
     """Record an issued Open once, after launch; a failed journal never restores authority."""
     item = _prepared(store, preparation)
     del _preparations[preparation]
-    with peer_bridge.transaction(store.db):
+    with store.reservation.host_scope(), peer_bridge.transaction(store.db):
         lifecycle.record_event(store.db, item['transport_id'], 'owner_opened', 'owner_open_click',
                                'submitted', 'submitted')
 
 
 def dismiss_waiting(store, data):
     """The owner's Dismiss: the owner retire for this one waiting message. Nothing is resent."""
-    with peer_bridge.transaction(store.db, store.lock):
+    with store.reservation.host_scope(), peer_bridge.transaction(store.db, store.lock):
         item = _waiting_item(store, data)
         if item is None:
             return dict(status='not_dismissed', message=_NOT_WAITING)
@@ -584,7 +584,7 @@ def release_due(store, clock, now=None):
         return []
     clock.scanned_at = now
     released, due = [], []
-    with store.lock:
+    with store.reservation.host_scope(), store.lock:
         rows = _release_candidates(store.db)
     for tid, execution, raw in rows:
         try:
@@ -596,7 +596,7 @@ def release_due(store, clock, now=None):
         if lifecycle.release_clock(evidence) is None:
             # First seen by this version, or written by a path that does not reconcile: start its clock now.
             try:
-                with peer_bridge.transaction(store.db, store.lock):
+                with store.reservation.host_scope(), peer_bridge.transaction(store.db, store.lock):
                     record = lifecycle.get(store.db, tid)
                     if record and record['execution'] in lifecycle.OPEN:
                         current = dict(record['evidence'])
@@ -654,7 +654,7 @@ class _NotReleased(Exception):
 
 def _automatic_retire(store, tid, when):
     try:
-        with peer_bridge.transaction(store.db, store.lock):
+        with store.reservation.host_scope(), peer_bridge.transaction(store.db, store.lock):
             return _automatic_retire_in_transaction(store, tid, when)
     except _NotReleased:
         return False

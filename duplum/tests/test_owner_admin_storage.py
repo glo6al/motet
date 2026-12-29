@@ -338,7 +338,8 @@ class OwnerAdminCommitTests(unittest.TestCase):
                             self.rollbacks += 1
                             return db.rollback()
                     probe = Probe()
-                    store = SimpleNamespace(db=probe, lock=lock)
+                    store = SimpleNamespace(db=probe, lock=lock,
+                                            reservation=SimpleNamespace(host_scope=nullcontext))
                     if operation == 'enable':
                         @contextmanager
                         def writer(value):
