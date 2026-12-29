@@ -62,6 +62,8 @@ class BoundedRankedLock:
         self.depth[ident] -= 1
         self.events.append(('exit', self.name))
         self.raw.release()
+    def _is_owned(self):
+        return self.depth.get(threading.get_ident(), 0) > 0
     def __enter__(self):
         self.acquire()
         return self
@@ -214,11 +216,21 @@ class SplitRequestTests(unittest.TestCase):
     def test_public_paths_reject_a_parent_holding_only_d_before_h(self):
         identity, row = self.admit_owner()
         operations = (lambda: self.entry.owner(identity.id, row), self.entry.rows,
-                      lambda: self.entry.save(row), lambda: self.entry.write_in(row))
+                      lambda: self.entry.save(row))
         for operation in operations:
             with self.subTest(operation=operation), self.d:
                 with self.assertRaisesRegex(AssertionError, 'H before D'):
                     operation()
+        before = tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())
+        changes = self.store.db.total_changes, self.delivery.total_changes
+        transactions = self.store.db.in_transaction, self.delivery.in_transaction
+        with self.d, self.assertRaises(SplitNotReady) as refusal:
+            self.entry.write_in(row)
+        self.assertEqual(refusal.exception.status, 503)
+        self.assertEqual(str(refusal.exception), str(SplitNotReady()))
+        self.assertEqual((tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())), before)
+        self.assertEqual((self.store.db.total_changes, self.delivery.total_changes), changes)
+        self.assertEqual((self.store.db.in_transaction, self.delivery.in_transaction), transactions)
 
     def test_a_missing_d_namespace_read_is_unavailable_not_absence(self):
         _, row = self.admit_owner()
@@ -755,6 +767,99 @@ class SplitRequestTests(unittest.TestCase):
         self.assertIn(expected, observed)
         self.assertEqual(committed_row(self.f, identity.id), row)
         self.assertEqual(self.delivery.execute('SELECT rev FROM owner_admissions WHERE id=?', (identity.id,)).fetchone(), (1,))
+
+    def _assert_preowned_split_locks_refuse_before_waiting(self, held_side):
+        _, row = self.admit_owner()
+        before = tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())
+        h, d = threading.RLock(), threading.RLock()
+        old_lock = self.store.lock
+        self.store.lock = h
+        try:
+            views = StorageViews.split(self.store.db, h, self.delivery, d)
+            entry = SplitRequestStore(views, HostProtection(self.store, views))
+            held, blocked = (d, h) if held_side == 'D' else (h, d)
+            ready, proceed, done = threading.Event(), threading.Event(), threading.Event()
+            errors = []
+            def action():
+                try:
+                    with held:
+                        if held_side == 'D':
+                            self.delivery.execute('BEGIN IMMEDIATE')
+                        ready.set()
+                        if not proceed.wait(2):
+                            raise AssertionError('Split ownership probe did not receive its bounded start.')
+                        entry.write_in(dict(row, state='queued', launched=True))
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    if held_side == 'D' and self.delivery.in_transaction:
+                        self.delivery.rollback()
+                    done.set()
+            worker = threading.Thread(target=action, daemon=True)
+            promptly = False
+            try:
+                with blocked:
+                    if held_side == 'H':
+                        self.delivery.execute('BEGIN IMMEDIATE')
+                    worker.start()
+                    self.assertTrue(ready.wait(2), 'Split ownership probe failed to acquire its one lock.')
+                    proceed.set()
+                    promptly = done.wait(.5)
+                    if held_side == 'H' and self.delivery.in_transaction:
+                        self.delivery.rollback()
+            finally:
+                proceed.set()
+                worker.join(2)
+                if self.delivery.in_transaction:
+                    self.delivery.rollback()
+            self.assertFalse(worker.is_alive(), 'Split ownership probe did not unwind within its bound.')
+            self.assertTrue(promptly, 'write_in must refuse before waiting for an unowned split lock.')
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], SplitNotReady)
+            self.assertEqual((tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())), before)
+        finally:
+            self.store.lock = old_lock
+
+    def test_write_in_rejects_only_d_with_real_locks_before_waiting(self):
+        self._assert_preowned_split_locks_refuse_before_waiting('D')
+
+    def test_write_in_rejects_only_h_with_real_locks_before_waiting(self):
+        self._assert_preowned_split_locks_refuse_before_waiting('H')
+
+    def test_unrelated_damaged_overlap_does_not_block_a_healthy_save(self):
+        identity, row = self.admit_owner()
+        unrelated = uid()
+        with self.h, self.store.db:
+            self.store.db.execute('INSERT INTO requests VALUES (?,?)', (unrelated, '{damaged'))
+        with self.d, self.delivery:
+            self.delivery.execute('INSERT INTO requests VALUES (?,?)', (unrelated, '{damaged'))
+        updated = dict(row, state='queued', launched=True)
+        with patch.object(self.protection, 'classified_rows', side_effect=AssertionError('A save must not scan other rows.')):
+            self.assertEqual(self.entry.save(updated), 'saved')
+        self.assertEqual(committed_row(self.f, identity.id), updated)
+        self.assertEqual(self.store.db.execute('SELECT data FROM requests WHERE id=?', (unrelated,)).fetchone(), ('{damaged',))
+        self.assertEqual(self.delivery.execute('SELECT data FROM requests WHERE id=?', (unrelated,)).fetchone(), ('{damaged',))
+
+    def test_save_query_count_is_constant_when_unrelated_history_grows(self):
+        _, row = self.admit_owner()
+        def save_queries():
+            statements = []
+            self.store.db.set_trace_callback(lambda statement: statements.append(('H', statement)))
+            self.delivery.set_trace_callback(lambda statement: statements.append(('D', statement)))
+            try:
+                self.assertEqual(self.entry.save(dict(row, state='queued', launched=True)), 'saved')
+            finally:
+                self.store.db.set_trace_callback(None)
+                self.delivery.set_trace_callback(None)
+            return len(statements)
+        first = save_queries()
+        with self.d, self.delivery:
+            for _ in range(12):
+                unrelated = dict(row, request_id=uid())
+                self.delivery.execute('INSERT INTO requests VALUES (?,?)',
+                                      (unrelated['request_id'], json.dumps(unrelated)))
+        self.assertEqual(save_queries(), first,
+                         'A target save must use a fixed number of statements independent of retained history.')
 
 if __name__ == '__main__':
     unittest.main()

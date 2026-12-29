@@ -261,6 +261,7 @@ PRIVILEGED_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_request_result'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_service_policy'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_service_present'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_readiness_enrollment_ids'),
 })
 IMPLEMENTATION_READERS = DELIVERY_IMPLEMENTATION_READERS | JOINT_IMPLEMENTATION_READERS | PRIVILEGED_IMPLEMENTATION_READERS
 
@@ -389,6 +390,7 @@ IMPLEMENTATION_BOUNDARIES = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.progress_savepoint'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_tick_context'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_tick_rollback'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context'),
 })
 
 CLOSED_BOUNDARIES = frozenset({
@@ -443,6 +445,7 @@ CLOSED_BOUNDARIES = frozenset({
     # Dormant split entry; exact owners, not module-wide SQL authority.
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests'),
 })
 CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
@@ -496,6 +499,8 @@ CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'save_in'),
     # Dormant split entry; exact owners, not module-wide SQL authority.
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'),
+    ('src/officer_messaging.py', '_Requests.write_in'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put'),
 })
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
@@ -596,16 +601,24 @@ CLOSED_READERS = frozenset({
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._read_rows'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._reserved'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot_one'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.owner'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.rows'),
     ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'),
     ('duplum/src/duplum/split_requests.py', '_ProgressReservation.host_scope'),
     ('duplum/src/duplum/split_requests.py', '_ProgressReservation.reserved'),
     ('duplum/src/duplum/split_requests.py', '_ProgressStore.__init__'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.active_ids'),
+    ('src/officer_messaging.py', '_Requests.mode'),
 })
 # These compatibility wrappers may only compose named reads/writes and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    ('src/officer_messaging.py', '_Requests.mode'): frozenset({}),
+    ('src/officer_messaging.py', '_Requests.write_in'): frozenset({'RequestStorageError', 'SplitNotReady', 'self.__store._count_split_result', 'self.__store._split_requests.write_in', 'self.__store._split_unavailable', 'str', 'views.bridge.lock._is_owned', 'views.host.lock._is_owned'}),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests'): frozenset({'HostProtection', 'SplitNotReady', 'SplitRequestStore'}),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.active_ids'): frozenset({'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().claude_readiness_enrollment_ids', 'tuple'}),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put'): frozenset({'RequestStorageError', 'peer_lifecycle.reconcile', 'peer_progress.ensure', 'self.store.requests.put', 'self.store.requests.write_in'}),
     # Dormant split ownership and its finite progress adapter.
     ('duplum/src/duplum/split_requests.py', 'SplitNotReady.__init__'): frozenset({
         'super',
@@ -693,6 +706,16 @@ CLOSED_CALLS = {
         'set',
         'type',
     }),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot_one'): frozenset({
+        'OwnerOperations',
+        'OwnerOperations().request_exists',
+        'OwnerOperations().request_exists().fetchone',
+        'SplitNotReady',
+        'self.protection.point',
+        'set',
+        'type',
+        'len',
+    }),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.owner'): frozenset({
         'SplitNotReady',
         'self._provenance',
@@ -739,15 +762,16 @@ CLOSED_CALLS = {
         'row.get',
         'self._payload',
         'self._provenance',
-        'self._snapshot',
+        'self._snapshot_one',
+        'self.views.host.lock._is_owned',
+        'self.views.bridge.lock._is_owned',
         'type',
         'value.get',
         'peer_lifecycle.exact_admission',
         'row_classifier.classify_row',
         'owner_protocol._json',
     }),
-    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'): frozenset({
-    }),
+    ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'): frozenset({}),
     ('duplum/src/duplum/split_requests.py', '_ProgressReservation.host_scope'): frozenset({
         'nullcontext',
     }),
@@ -831,9 +855,7 @@ CLOSED_CALLS = {
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'): {
         'isinstance', 'TypeError', 'protection.classified_rows',
     },
-    ('src/officer_messaging.py', '_Requests.put'): frozenset({
-        'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().replace_request',
-        'json.dumps', 'str', 'RequestStorageError'}),
+    ('src/officer_messaging.py', '_Requests.put'): frozenset({'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().replace_request', 'RequestStorageError', 'json.dumps', 'self.write_in', 'str'}),
     ('duplum/src/duplum/peer_progress.py', '_write'): frozenset({
         'json.dumps', 'dict', 'ProgressError', 'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().replace_progress_evidence'}),
@@ -1547,39 +1569,7 @@ CLOSED_CALLS = {
         'self.put',
         'self.rows',
     }),
-    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll'): frozenset({
-        'DeliveryRecords._borrowed',
-        'DeliveryRecords._borrowed().claude_heartbeat',
-        'ValueError',
-        'agents.get',
-        'any',
-        'data.get',
-        'dict',
-        'isinstance',
-        'local_parent',
-        'peer_lifecycle.blockers',
-        'peer_lifecycle.is_terminal',
-        'peer_progress.observe',
-        'r.get',
-        'row.get',
-        'row.update',
-        'self._claim_folder',
-        'self.attachment_busy',
-        'self.note_pending_receipts',
-        'self.peer_row',
-        'self.put',
-        'self.recoverable_turns',
-        'self.released',
-        'self.rows',
-        'self.shared.authorize_mod_claim_in_transaction',
-        'self.statuses',
-        'self.store.owner_pin.check',
-        'self.validate_poll',
-        'sorted',
-        'str',
-        'time.time',
-        'uuid.uuid4',
-    }),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll'): frozenset({'DeliveryRecords._borrowed', 'DeliveryRecords._borrowed().claude_heartbeat', 'RequestStorageError', 'ValueError', 'agents.get', 'any', 'data.get', 'dict', 'isinstance', 'local_parent', 'peer_lifecycle.blockers', 'peer_lifecycle.is_terminal', 'peer_progress.observe', 'r.get', 'row.get', 'row.update', 'self._claim_folder', 'self.attachment_busy', 'self.note_pending_receipts', 'self.peer_row', 'self.put', 'self.recoverable_turns', 'self.released', 'self.rows', 'self.shared.authorize_mod_claim_in_transaction', 'self.statuses', 'self.store.owner_pin.check', 'self.validate_poll', 'sorted', 'str', 'time.time', 'uuid.uuid4'}),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.note_pending_receipts'): frozenset({
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_pending_evidence',
@@ -3639,6 +3629,7 @@ SPLIT_HOST_PROTECTION_CALLS = {
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._facts'): frozenset({'self.protection.classify_request_ids'}),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'): frozenset({'self.protection._captured'}),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'): frozenset({'self.protection.classified_rows'}),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot_one'): frozenset({'self.protection.point'}),
 }
 
 

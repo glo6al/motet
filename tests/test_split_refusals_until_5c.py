@@ -24,6 +24,8 @@ import test_managed_claude_http as managed_fixture
 import test_new_chat_http as http_fixture
 import test_peer_ordered_regions as peers
 import test_worker_wake_ordered_regions as worker
+from duplum import owner_protocol, row_import
+from split_fixture_support import split_partition, admit_fixture_owner_row
 from duplum.split_requests import SplitNotReady
 from duplum.storage_views import StorageViews
 
@@ -52,6 +54,19 @@ def refusal_fixture(*, region='W02', prepare=None):
         f.db = d
         f.d = peers.RankedLock('D-refusal', 2, f.held, f.events)
         f.views = StorageViews.split(f.store.db, f.h, d, f.d)
+        owner_protocol.initialize(d)
+        with d:
+            d.execute(row_import.HISTORICAL_SQL)
+        with f.h, f.d:
+            split_partition(f.store.db, d)
+            for ident, raw in d.execute('SELECT id,data FROM requests').fetchall():
+                retained = json.loads(raw)
+                prepared = dict(retained, state='sending', launched=False)
+                with d:
+                    d.execute('DELETE FROM requests WHERE id=?', (ident,))
+                identity = admit_fixture_owner_row(
+                    type(f)(views=f.views, now=prepared['created']), prepared)
+                owner_protocol.BridgeAdmissions(d, f.d).save(identity.id, identity.digest, retained)
         original = type(f.store)._storage_views
         stack.enter_context(patch.object(type(f.store), '_storage_views', property(
             lambda owner: f.views if owner is f.store else original.__get__(owner, type(owner)))))

@@ -1,5 +1,5 @@
 """Ordered real Claude entrances; separate files qualify order, not delivery commits."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ast
 import json
 import os
@@ -17,7 +17,7 @@ import officer_messaging as messaging
 import claude_attachment_adapter as native_adapter
 from claude_attachment_adapter import ClaudeAttachmentAdapter, VERSION
 import chat_directory
-from duplum import claude_delivery as adapter, delivery_records, peer_bridge
+from duplum import claude_delivery as adapter, delivery_records, peer_bridge, owner_protocol, row_import, namespace
 from duplum.storage_views import StorageViews, _crossing_scope
 
 NOW = 1_700_000_000.25
@@ -45,6 +45,12 @@ class RankedLock:
     @property
     def depth(self):
         return self.held.get((threading.get_ident(), self.name), 0)
+
+    def current_thread_is_owned(self):
+        return bool(self.depth)
+
+    def _is_owned(self):
+        return self.current_thread_is_owned()
 
     def __enter__(self):
         thread = threading.get_ident()
@@ -107,37 +113,74 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'claude_mod_%'")]
             for name in names:
                 self.host.db.execute('DELETE FROM ' + name)
+        with patch.object(adapter.time, 'time', return_value=NOW):
+            # Today's constructor runs before fixture-only split binding.
+            # Its unmodified no-acquisition assertion remains on that path.
+            service = adapter.ClaudeMod(self.host.bridge_host)
+        self.assertFalse(h.construction_exemption)
+        self.assertFalse(d.construction_exemption)
+        self.assertEqual(events, [], 'Construction unexpectedly acquired a live region lock.')
         with closing(sqlite3.connect(str(self.root / ('delivery-' + str(uuid.uuid4()) + '.sqlite3')),
-                                     timeout=.05, check_same_thread=False)) as separate:
+                                     timeout=.05, check_same_thread=False)) as separate, ExitStack() as stack:
             db = separate if split else self.host.db
             if split:
-                peer_bridge.schema(db)
-                peer_bridge.shared_schema(db)
-                db.commit()
+                self.host.db.backup(db)
+                owner_protocol.initialize(db)
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute(row_import.HISTORICAL_SQL)
+                    namespace.schema(db)
             views = (StorageViews.split(self.host.db, h, db, d) if split else
                      StorageViews.shared(self.host.db, h))
-            with patch.object(self.host, 'lock', h), \
-                    patch.object(type(self.host), '_storage_views', property(lambda instance: views)), \
-                    patch.object(adapter.time, 'time', return_value=NOW):
-                # Named construction-time exemption: no other thread can see
-                # this adapter until construction and its startup commit end.
-                # This does not qualify split startup or alter its lock trace.
-                h.construction_exemption = d.construction_exemption = True
-                try:
-                    service = adapter.ClaudeMod(self.host.bridge_host)
-                finally:
-                    h.construction_exemption = d.construction_exemption = False
-                self.assertFalse(h.construction_exemption)
-                self.assertFalse(d.construction_exemption)
-                self.assertEqual(events, [], 'Construction unexpectedly acquired a live region lock.')
-                project = str(self.project / 'child' if child else self.project)
-                agents = {AGENT: dict(runtime='Claude', cwd=project, name='Fictional chat')}
-                yield service, db, h, d, events, agents, project
-                if db.in_transaction:
-                    db.rollback()
-                if self.host.db.in_transaction:
-                    self.host.db.rollback()
-                self.host.attachments.bind(None)
+            stack.enter_context(patch.object(self.host, 'lock', h))
+            stack.enter_context(patch.object(type(self.host), '_storage_views', property(lambda instance: views)))
+            stack.enter_context(patch.object(adapter.time, 'time', return_value=NOW))
+            stack.enter_context(patch.object(self.host, 'mods', service))
+            stack.enter_context(patch.object(service, 'db', db))
+            if split:
+                stack.enter_context(patch.object(self.host.reply_delivery, 'db', db))
+                stack.enter_context(patch.object(self.host.shared.inbox, 'db', db))
+                stack.enter_context(patch.object(self.host, '_split_requests_entry', None))
+                # Bind the real participant before the named region trials.
+                self.host._split_requests
+                events.clear()
+            project = str(self.project / 'child' if child else self.project)
+            agents = {AGENT: dict(runtime='Claude', cwd=project, name='Fictional chat')}
+            yield service, db, h, d, events, agents, project
+            assert not db.in_transaction, 'The Claude fixture left D in a transaction.'
+            assert not self.host.db.in_transaction, 'The Claude fixture left H in a transaction.'
+            self.host.attachments.bind(None)
+
+    def test_split_constructor_routes_its_request_read_under_host_then_delivery_without_writing(self):
+        with self.bound(True) as (service, db, h, d, events, agents, project):
+            original = self.host._rows
+            observations = []
+            def rows():
+                before = (self.host.db.total_changes, db.total_changes,
+                          self.host.db.in_transaction, db.in_transaction)
+                events.clear()
+                value = original()
+                observations.append((tuple(events), before,
+                    (self.host.db.total_changes, db.total_changes,
+                     self.host.db.in_transaction, db.in_transaction)))
+                return value
+            with patch.object(self.host, '_rows', rows):
+                adapter.ClaudeMod(self.host.bridge_host)
+            self.assertEqual(len(observations), 1)
+            acquisitions, before, after = observations[0]
+            self.assertEqual(before, after, 'The constructor request read wrote or began a transaction.')
+            entered = [name for kind, name in acquisitions if kind == 'enter']
+            self.assertEqual(set(entered), {'H', 'D'})
+            self.assertEqual(entered[:2], ['H', 'D'])
+            balance = {'H': 0, 'D': 0}
+            for kind, name in acquisitions:
+                if kind == 'enter':
+                    if name == 'D':
+                        self.assertGreater(balance['H'], 0)
+                    balance[name] += 1
+                else:
+                    balance[name] -= 1
+            self.assertEqual(balance, {'H': 0, 'D': 0})
 
     def prepare(self, service, agents, project, action):
         if action in ('connect', 'enroll'):
@@ -185,12 +228,12 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                 original = delivery_records.DeliveryRecords.claude_connection_context
                 visits = []
                 @contextmanager
-                def checked(view):
+                def checked(view, mode='shared'):
                     self.assertIs(view.db, db)
                     self.assertGreater(h.depth, 0, label)
                     self.assertGreater(d.depth, 0, label)
                     visits.append(label)
-                    with original(view):
+                    with original(view, mode):
                         yield
                     self.assertGreater(h.depth, 0, 'H must span the original context exit.')
                 with patch.object(delivery_records.DeliveryRecords, 'claude_connection_context', checked):
@@ -198,7 +241,30 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                 expected = 2 if action in ('poll', 'register', 'connect', 'enroll') else 1
                 self.assertEqual(len(visits), expected)
                 self.assertGreaterEqual(len(visits), target)
-                self.assertEqual(events, [('enter', 'H'), ('enter', 'D'), ('exit', 'D'), ('exit', 'H')] * expected)
+                # A depth-zero acquisition/release defines the outer trace.
+                # Every re-entry is still validated; none is ignored by name.
+                depth = {'H': 0, 'D': 0}
+                outer = []
+                for kind, name in events:
+                    self.assertIn(name, depth)
+                    if kind == 'enter':
+                        if name == 'H' and depth['H'] == 0:
+                            self.assertEqual(depth['D'], 0, 'A first H acquisition occurred under D.')
+                        if name == 'D':
+                            self.assertGreater(depth['H'], 0, 'D was acquired without H.')
+                        if depth[name] == 0:
+                            outer.append((kind, name))
+                        depth[name] += 1
+                    else:
+                        self.assertEqual(kind, 'exit')
+                        self.assertGreater(depth[name], 0, 'An unmatched release occurred.')
+                        depth[name] -= 1
+                        if depth[name] == 0:
+                            if name == 'H':
+                                self.assertEqual(depth['D'], 0, 'H was released while D remained held.')
+                            outer.append((kind, name))
+                self.assertEqual(depth, {'H': 0, 'D': 0})
+                self.assertEqual(outer, [('enter', 'H'), ('enter', 'D'), ('exit', 'D'), ('exit', 'H')] * expected)
                 self.assertFalse(db.in_transaction)
                 self.assertFalse(self.host.db.in_transaction)
 
@@ -321,9 +387,9 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                 original_context = delivery_records.DeliveryRecords.claude_connection_context
                 visits = []
                 @contextmanager
-                def context(view):
+                def context(view, mode='shared'):
                     visits.append(view.db)
-                    with original_context(view):
+                    with original_context(view, mode):
                         yield
                 def busy(agent):
                     self.assertGreater(h.depth, 0, 'C09 busy read lost H.')
@@ -449,9 +515,9 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                                     wait(release, 'release the paused poll')
 
                             @contextmanager
-                            def context(view):
+                            def context(view, mode='shared'):
                                 number = len(visits) + 1
-                                with original_context(view):
+                                with original_context(view, mode):
                                     yield
                                 order.append(('poll-context-exit', number))
 

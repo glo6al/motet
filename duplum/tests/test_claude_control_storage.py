@@ -115,6 +115,8 @@ class Connection(sqlite3.Connection):
 
 
 class Requests:
+    mode = 'shared'
+
     def __init__(self):
         self.items = {}
         self.writes = []

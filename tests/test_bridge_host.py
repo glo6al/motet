@@ -126,7 +126,7 @@ class BridgeHostTests(unittest.TestCase):
         self.assertNotIn('antigravity', HOST_MEMBERS)
         self.assertNotIn('antigravity', SERVICE_MEMBERS)
         self.assertNotIn('mods', HOST_MEMBERS)
-        self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'put', 'writer'})
+        self.assertEqual(SERVICE_MEMBERS['requests'], {'rows', 'save', 'put', 'writer', 'mode', 'write_in'})
         self.assertEqual(SERVICE_MEMBERS['owner_pin'], {'prepare', 'check'})
         self.assertEqual(SERVICE_MEMBERS['attachments'], {'mount', 'bind', 'current', 'busy', 'event', 'poll'})
         self.assertEqual(HOST_CALLS, {'steered_turns'})
