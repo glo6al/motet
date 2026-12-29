@@ -12,17 +12,35 @@ from duplum.claude_attachment_callback import CALLBACK_BYTES, CallbackUnavailabl
 from duplum.claude_attachment_records import RelayRecords, RelayUnavailable, encode
 from duplum.delivery_records import DeliveryRecords
 from duplum.peer_bridge import transaction
+from duplum.storage import StorageOperations
 
 
 OFFER_LIFE, POLL_WINDOW, CALLBACK_BACKOFF = 900, 28, 10
 PENDING_BODY_BYTES = 262144
 CHAT_BODIES, CHAT_BYTES, TOTAL_BYTES = 4, 524288, 33554432
 CONFLICT_CODES = frozenset({'protected_claude_conflict', 'mirror_conflict'})
+REFUSAL_CODES = CONFLICT_CODES | {'claude_attachment_conflict'}
+REFUSED_KEYS, OWNER_PAGE_BYTES = 8, 278528
+EVENT_FIELDS = frozenset({'generation', 'client_id', 'native_id', 'request_id', 'attempt_id', 'kind'})
+EVENT_EXTRAS = {
+    'submitted': (), 'started': ('turn_id',), 'unknown': (), 'dropped': (),
+    'completed': ('turn_id', 'outcome', 'answer', 'event_id', 'occurred_at'),
+}
 
 
 class RelayConflict(ValueError):
     def __init__(self):
         super().__init__('This Claude attachment request does not match.')
+
+
+class ReceiptRejected(ValueError):
+    def __init__(self, status=409, code='receipt_rejected'):
+        self.status, self.code = status, code
+        super().__init__(code)
+
+
+class ReceiptDeferred(RelayUnavailable):
+    status = 503
 
 
 def _time(value):
@@ -39,6 +57,32 @@ def _ids(*values):
 
 def _chat(value):
     return isinstance(value, str) and value.startswith('c:') and _ids(value[2:])
+
+
+def _text(value, limit, *, empty=False):
+    return (type(value) is str and (empty or bool(value)) and len(value) <= limit
+            and '\x00' not in value and len(value.encode('utf-8')) <= 4 * limit)
+
+
+def _receipt(data):
+    kind = data.get('kind')
+    if (type(kind) is not str or kind not in EVENT_EXTRAS
+            or set(data) != EVENT_FIELDS.union(EVENT_EXTRAS[kind])
+            or not _ids(*(data[field] for field in ('request_id', 'attempt_id', 'native_id', 'generation', 'client_id')))):
+        raise ReceiptRejected()
+    try:
+        if kind in ('started', 'completed') and (
+                not _text(data['turn_id'], 128) or any(ord(char) < 32 for char in data['turn_id'])):
+            raise ReceiptRejected()
+        if kind == 'completed':
+            occurred, outcome, answer = data['occurred_at'], data['outcome'], data['answer']
+            if (not _ids(data['event_id']) or type(occurred) is not int or not 0 <= occurred < 2**53
+                    or outcome not in ('answered', 'unusable', 'aborted', 'withheld')
+                    or not _text(answer, 16000, empty=True) or (outcome != 'answered' and answer)):
+                raise ReceiptRejected()
+    except UnicodeError:
+        raise ReceiptRejected() from None
+    return {field: value for field, value in data.items() if field not in ('generation', 'client_id')}
 
 
 @dataclass(frozen=True)
@@ -140,6 +184,7 @@ class Relay:
         try:
             with transaction(self.db, self.lock):
                 self.records.schema(create=create)
+                StorageOperations(self.db).secure_delete_on()
                 yield
         except (sqlite3.Error, json.JSONDecodeError):
             raise RelayUnavailable() from None
@@ -150,7 +195,9 @@ class Relay:
 
     def upkeep(self):
         with self._writer():
-            self.records.upkeep(self.clock())
+            now = self.clock()
+            self.records.upkeep(now)
+            self.records.compact(now)
 
     def _protected(self, request_id):
         return DeliveryRecords._borrowed(self.db).foreign_class(request_id) == 'attachment'
@@ -181,7 +228,9 @@ class Relay:
                 raise RelayConflict()
             hold = self.records.hold(offer.request_id)
             if hold:
-                if hold['facts']['offer'] == facts:
+                saved = hold['facts']
+                if (saved.get('offer') == facts
+                        or saved.get('offer_fingerprint') == claude_delivery.digest(encode(facts))):
                     return 'handed_out'
                 raise RelayConflict()
             if not offer.created_at <= now < offer.expires_at or self.records.retired(offer.owner, offer.start):
@@ -328,3 +377,141 @@ class Relay:
             rows = self.records.unrecorded(owner, after)
             return [self.records.hold(request_id) for _, request_id in rows[:64]], (
                 rows[63][0] if len(rows) > 64 else None)
+
+    def event(self, token, data):
+        """Submit a protected event, or return None for an ordinary request."""
+        try:
+            with self._writer():
+                entry = self.authenticate(token)
+                if type(entry) is not Enrollment:
+                    raise ReceiptRejected(403, 'forbidden')
+                if type(data) is not dict or not _ids(data.get('request_id')):
+                    raise ReceiptRejected()
+                request_id = data['request_id']
+                hold = self.records.hold(request_id)
+                if hold is None:
+                    if self._protected(request_id):
+                        raise ReceiptRejected()
+                    return None
+                payload = _receipt(data)
+                original = hold['facts']['entry']
+                if (entry.binding()[:4] != tuple(original[field] for field in ('chat', 'enrollment', 'grant', 'project'))
+                        or (data['native_id'], data['attempt_id']) != (entry.chat[2:], hold['attempt_id'])):
+                    raise ReceiptRejected()
+                ack = {'request_id': request_id, 'state': 'unknown', 'turn_id': ''}
+                completed = payload['kind'] == 'completed'
+                key = claude_delivery.digest(encode(payload)) if completed else None
+                if completed and self.records.replay(request_id, key):
+                    return ack
+                now = self.clock()
+                if (type(entry.lifecycle) is not int or entry.lifecycle != 2
+                        or not _time(entry.last_seen) or not now - claude_delivery.LEASE < entry.last_seen <= now
+                        or (data['generation'], data['client_id']) != (entry.generation, entry.client)):
+                    raise ReceiptRejected()
+                if completed:
+                    self._store_completion(hold, key, entry, data, now)
+                return ack
+        except RelayUnavailable:
+            raise ReceiptDeferred() from None
+
+    def _store_completion(self, hold, key, entry, event, now):
+        accepted, pending, refused, first = self.records.tally(hold['request_id'])
+        if accepted >= 2 or refused >= REFUSED_KEYS:
+            raise ReceiptRejected()
+        # Each undecided body may need a refused replay key.
+        if accepted + pending >= (2 if first else 3) or refused + pending >= REFUSED_KEYS:
+            raise ReceiptDeferred()
+        body = encode({'entry': asdict(entry), 'event': event}).encode('ascii')
+        if len(body) > PENDING_BODY_BYTES:
+            raise ReceiptRejected()
+        count, local, total = self.records.budgets(hold['chat'])
+        reserve = hold['reserved_bytes']
+        adjustment = len(body) - reserve
+        if ((not reserve and count >= CHAT_BODIES)
+                or local + adjustment > CHAT_BYTES or total + adjustment > TOTAL_BYTES):
+            raise ReceiptDeferred()
+        self.records.store_receipt(hold, key, body, now)
+
+    def receipts(self, owner, after=0, *, refused=False, enrollment=None):
+        """Read one stored body for the authenticated owner, in commit order."""
+        if (not _ids(owner) or type(after) is not int or not 0 <= after < 2**63
+                or type(refused) is not bool or (enrollment is not None and not _ids(enrollment))):
+            raise RelayConflict()
+        with self._writer():
+            row, cursor = self.records.receipt_page(owner, after, refused, enrollment)
+            page = [dict(row, body=json.loads(row['body']))] if row else []
+            if len(encode((page, cursor)).encode('ascii')) > OWNER_PAGE_BYTES:
+                raise RelayUnavailable()
+            return page, cursor
+
+    def verdict(self, owner, request_id, attempt_id, key, outcome, witness):
+        if (not _ids(owner, request_id, attempt_id) or not _digest(key)
+                or outcome not in ('first', 'collision', 'refused')
+                or (not _digest(witness) if outcome != 'refused'
+                    else type(witness) is not str or witness not in REFUSAL_CODES)):
+            raise RelayConflict()
+        with self._writer():
+            hold = self.records.hold(request_id)
+            if (not hold or (hold['owner'], hold['attempt_id'], hold['host_recording'])
+                    != (owner, attempt_id, 'recorded')):
+                raise RelayConflict()
+            receipt = self.records.replay(request_id, key)
+            if receipt is None:
+                raise RelayConflict()
+            previous = receipt['verdict']
+            if previous == outcome and receipt['witness'] == witness:
+                return outcome
+            if outcome == 'refused' and receipt['refusal'] == witness:
+                return outcome
+            if (previous in ('first', 'collision') or not receipt['body_kept']
+                    or (outcome == 'refused' and previous is not None)
+                    or self.records.earlier_pending(request_id, receipt['ordinal'])):
+                raise RelayConflict()
+            accepted, _, refused, first = self.records.tally(request_id)
+            if ((outcome == 'first' and accepted)
+                    or (outcome == 'collision' and (not first or accepted >= 2))
+                    or (outcome == 'refused' and refused >= REFUSED_KEYS)):
+                raise RelayConflict()
+            self.records.decide_receipt(request_id, key, outcome, witness, self.clock())
+            return outcome
+
+    def ordinary_blocked_by_attachment(self, chat):
+        if not _chat(chat):
+            raise RelayConflict()
+        with self._writer():
+            return self.records.ordinary_busy(chat)
+
+    def move_check(self, chat, enrollment, from_project, to_project):
+        if (not _chat(chat) or not _ids(enrollment)
+                or not all(claude_delivery.project_text(p) for p in (from_project, to_project))):
+            raise RelayConflict()
+        with self._writer():
+            return from_project == to_project or not self.records.move_blocked(chat)
+
+    def status(self, chat):
+        if not _chat(chat):
+            raise RelayConflict()
+        with self._writer():
+            state = self._check(chat)
+            message = None
+            if state == 'blocked':
+                message = 'unknown, delivery unconfirmed'
+            elif self.records.unchecked(chat):
+                message = 'Finished. Motet has not read the reply yet.'
+            return {'state': state, 'message': message}
+
+    def remove_refused(self, owner, enrollment):
+        if not _ids(owner, enrollment):
+            raise RelayConflict()
+        with self._writer():
+            return self.records.remove_refused(owner, enrollment)
+
+    def prune(self, owner, request_id, *, retention_confirmed=False):
+        if not _ids(owner, request_id) or retention_confirmed is not True:
+            raise RelayConflict()
+        with self._writer():
+            return self.records.prune(owner, request_id)
+
+    def disk_copy_check(self):
+        with self._writer():
+            return self.records.disk_copy_allowed()

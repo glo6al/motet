@@ -3640,6 +3640,14 @@ RELAY_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.file_gate'),
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.budgets'),
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.unrecorded'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.ordinary_busy'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.unchecked'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.move_blocked'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.replay'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.tally'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.earlier_pending'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.receipt_page'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.disk_copy_allowed'),
 })
 
 RELAY_IMPLEMENTATION_WRITERS = frozenset({
@@ -3652,4 +3660,10 @@ RELAY_IMPLEMENTATION_WRITERS = frozenset({
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.refuse'),
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.handout'),
     ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.recorded'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.store_receipt'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.decide_receipt'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.trim_refused'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.compact'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.prune'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.remove_refused'),
 })

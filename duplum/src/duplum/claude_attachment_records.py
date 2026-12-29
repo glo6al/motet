@@ -1,4 +1,5 @@
 """Explicit fixture layout for the dormant Claude attachment relay."""
+from hashlib import sha256
 import json
 
 
@@ -7,6 +8,10 @@ ASKS = 'claude_attachment_asks'
 HOLDS = 'claude_attachment_holds'
 RECEIPTS = 'claude_attachment_receipts'
 RETIRED = 'claude_attachment_retired_starts'
+
+REFUSED_PER_CHAT = 2
+REFUSED_BYTES = 8388608
+COMPACT_AFTER = 86400
 
 TABLES = {
     OFFERS: f'''CREATE TABLE {OFFERS} (
@@ -21,11 +26,15 @@ TABLES = {
         state TEXT NOT NULL CHECK(state IN ('handed_out','released(ended)')), facts TEXT NOT NULL,
         handed_out_at REAL NOT NULL, released_at REAL, recorded_at REAL,
         host_recording TEXT NOT NULL CHECK(host_recording IN ('awaiting','recorded','refused')),
-        recording_code TEXT, reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes IN (0,262144)))''',
+        recording_code TEXT, reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes IN (0,262144)),
+        enrollment TEXT NOT NULL, compact_at REAL)''',
     RECEIPTS: f'''CREATE TABLE {RECEIPTS} (
-        request_id TEXT NOT NULL, receipt_key TEXT NOT NULL, chat TEXT NOT NULL, ordinal INTEGER NOT NULL,
-        body BLOB, body_bytes INTEGER NOT NULL CHECK(body_bytes BETWEEN 0 AND 262144),
-        verdict TEXT, PRIMARY KEY(request_id,receipt_key), UNIQUE(request_id,ordinal))''',
+        ordinal INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
+        receipt_key TEXT NOT NULL CHECK(length(receipt_key)=64), chat TEXT NOT NULL,
+        body BLOB, body_bytes INTEGER NOT NULL CHECK(body_bytes BETWEEN 0 AND 262144
+            AND body_bytes=coalesce(length(body),0)), received_at REAL NOT NULL,
+        verdict TEXT CHECK(verdict IN ('first','collision','refused')), verdict_at REAL,
+        witness TEXT, refused_at REAL, refusal TEXT, UNIQUE(request_id,receipt_key))''',
     RETIRED: f'''CREATE TABLE {RETIRED} (
         owner TEXT NOT NULL, start TEXT NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(owner,start))''',
 }
@@ -33,6 +42,8 @@ INDEXES = {
     'claude_attachment_one_busy': f'''CREATE UNIQUE INDEX claude_attachment_one_busy
         ON {HOLDS}(chat) WHERE state='handed_out' ''',
     'claude_attachment_asks_by_request': f'''CREATE INDEX claude_attachment_asks_by_request ON {ASKS}(request_id)''',
+    'claude_attachment_one_accepted_place': f'''CREATE UNIQUE INDEX claude_attachment_one_accepted_place
+        ON {RECEIPTS}(request_id,verdict) WHERE verdict IN ('first','collision')''',
 }
 
 
@@ -124,34 +135,49 @@ class RelayRecords:
 
     def hold(self, request_id):
         row = self.db.execute(f'''SELECT owner,chat,call_id,attempt_id,admission_digest,state,facts,
-            handed_out_at,released_at,recorded_at,host_recording,recording_code
+            handed_out_at,released_at,recorded_at,host_recording,recording_code,reserved_bytes,enrollment,compact_at
             FROM main.{HOLDS} WHERE request_id=?''', (request_id,)).fetchone()
         if row is None:
             return None
         keys = ('owner', 'chat', 'call_id', 'attempt_id', 'admission_digest', 'state', 'facts',
-                'handed_out_at', 'released_at', 'recorded_at', 'host_recording', 'recording_code')
+                'handed_out_at', 'released_at', 'recorded_at', 'host_recording', 'recording_code',
+                'reserved_bytes', 'enrollment', 'compact_at')
         return dict(zip(keys, row), request_id=request_id, facts=json.loads(row[6]))
 
     def handout(self, offer, call_id, attempt, facts, now):
         self.db.execute(f'''INSERT INTO main.{HOLDS} VALUES
-            (?,?,?,?,?,?,'handed_out',?,?,NULL,NULL,'awaiting',NULL,262144)''',
+            (?,?,?,?,?,?,'handed_out',?,?,NULL,NULL,'awaiting',NULL,262144,?,NULL)''',
                         (offer.request_id, offer.owner, offer.chat, call_id, attempt,
-                         offer.admission_digest, encode(facts), now))
+                         offer.admission_digest, encode(facts), now, offer.enrollment))
         self.clear_offer(offer.request_id)
 
     def recorded(self, request_id, outcome, code, now):
         self.db.execute(f'UPDATE main.{HOLDS} SET host_recording=?,recording_code=?,recorded_at=? WHERE request_id=?',
                         (outcome, code, now if outcome == 'recorded' else None, request_id))
 
+    def ordinary_busy(self, chat):
+        return self.db.execute(f'''SELECT 1 FROM main.{HOLDS}
+            WHERE chat=? AND state='handed_out' LIMIT 1''', (chat,)).fetchone() is not None
+
+    def unchecked(self, chat):
+        return self.db.execute(f'''SELECT 1 FROM main.{RECEIPTS}
+            WHERE chat=? AND verdict IS NULL LIMIT 1''', (chat,)).fetchone() is not None
+
     def file_gate(self, chat):
-        row = self.db.execute(f'''SELECT state,host_recording FROM main.{HOLDS} WHERE chat=?
-            AND (state='handed_out' OR host_recording='refused')
-            ORDER BY host_recording='refused' DESC LIMIT 1''', (chat,)).fetchone()
-        if row:
-            return 'blocked' if row[1] == 'refused' else 'busy'
-        if self.db.execute(f'SELECT 1 FROM main.{RECEIPTS} WHERE chat=? AND verdict IS NULL LIMIT 1', (chat,)).fetchone():
-            return 'busy'
-        return 'ready'
+        row = self.db.execute(f'''SELECT
+            EXISTS(SELECT 1 FROM main.{HOLDS} WHERE chat=? AND host_recording='refused'),
+            EXISTS(SELECT 1 FROM main.{RECEIPTS} WHERE request_id=h.request_id AND verdict='refused'),
+            EXISTS(SELECT 1 FROM main.{RECEIPTS} WHERE request_id=h.request_id AND verdict IN ('first','collision'))
+            FROM main.{HOLDS} AS h WHERE chat=? ORDER BY h.rowid DESC LIMIT 1''', (chat, chat)).fetchone()
+        if row and (row[0] or (row[1] and not row[2])):
+            return 'blocked'
+        return 'busy' if self.ordinary_busy(chat) or self.unchecked(chat) else 'ready'
+
+    def move_blocked(self, chat):
+        return self.db.execute(f'''SELECT 1 FROM main.{HOLDS} AS h WHERE chat=? AND (
+            state='handed_out' OR host_recording<>'recorded' OR NOT EXISTS (
+                SELECT 1 FROM main.{RECEIPTS} WHERE request_id=h.request_id AND verdict='first'))
+            LIMIT 1''', (chat,)).fetchone() is not None
 
     def budgets(self, chat):
         return self.db.execute(f'''SELECT count(CASE WHEN chat=? THEN 1 END),
@@ -165,3 +191,104 @@ class RelayRecords:
         return self.db.execute(f"""SELECT rowid,request_id FROM main.{HOLDS}
             WHERE owner=? AND rowid>? AND host_recording<>'recorded' ORDER BY rowid LIMIT 65""",
                                (owner, after)).fetchall()
+
+    def replay(self, request_id, key):
+        row = self.db.execute(f'''SELECT ordinal,verdict,verdict_at,witness,refused_at,refusal,body_bytes>0
+            FROM main.{RECEIPTS} WHERE request_id=? AND receipt_key=?''', (request_id, key)).fetchone()
+        fields = ('ordinal', 'verdict', 'verdict_at', 'witness', 'refused_at', 'refusal', 'body_kept')
+        return dict(zip(fields, row), body_kept=bool(row[-1])) if row else None
+
+    def tally(self, request_id):
+        accepted, pending, refused, first = self.db.execute(f'''SELECT
+            count(CASE WHEN verdict IN ('first','collision') THEN 1 END),
+            count(CASE WHEN verdict IS NULL THEN 1 END), count(refused_at),
+            count(CASE WHEN verdict='first' THEN 1 END) FROM main.{RECEIPTS} WHERE request_id=?''',
+            (request_id,)).fetchone()
+        return accepted, pending, refused, bool(first)
+
+    def earlier_pending(self, request_id, ordinal):
+        return self.db.execute(f'''SELECT 1 FROM main.{RECEIPTS}
+            WHERE request_id=? AND ordinal<? AND verdict IS NULL LIMIT 1''',
+            (request_id, ordinal)).fetchone() is not None
+
+    def store_receipt(self, hold, key, body, now):
+        request_id = hold['request_id']
+        self.db.execute(f'''INSERT INTO main.{RECEIPTS}
+            (request_id,receipt_key,chat,body,body_bytes,received_at) VALUES (?,?,?,?,?,?)''',
+            (request_id, key, hold['chat'], body, len(body), now))
+        self.db.execute(f'''UPDATE main.{HOLDS} SET state='released(ended)', reserved_bytes=0,
+            released_at=coalesce(released_at,?), compact_at=NULL WHERE request_id=?''', (now, request_id))
+
+    def receipt_page(self, owner, after, refused, enrollment=None):
+        # Fetch two ordinals for the cursor, but borrow only the first body.
+        row = self.db.execute(f'''WITH eligible AS (
+            SELECT r.ordinal FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
+            WHERE h.owner=? AND h.host_recording='recorded' AND (? IS NULL OR h.enrollment=?)
+            AND r.ordinal>? AND r.verdict IS ? AND r.body_bytes>0 ORDER BY r.ordinal LIMIT 2
+        )
+        SELECT r.ordinal,r.request_id,h.attempt_id,r.receipt_key,r.body,r.received_at,r.refused_at,r.refusal,
+            (SELECT count(*) FROM eligible) FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
+            WHERE r.ordinal=(SELECT min(ordinal) FROM eligible)''',
+            (owner, enrollment, enrollment, after, 'refused' if refused else None)).fetchone()
+        if row is None:
+            return None, None
+        fields = ('ordinal', 'request_id', 'attempt_id', 'receipt_key', 'body', 'received_at', 'refused_at', 'refusal')
+        return dict(zip(fields, row)), row[0] if row[-1] == 2 else None
+
+    def decide_receipt(self, request_id, key, outcome, witness, now):
+        if outcome == 'refused':
+            changed = self.db.execute(f'''UPDATE main.{RECEIPTS} SET verdict='refused',verdict_at=?,
+                refused_at=?,refusal=? WHERE request_id=? AND receipt_key=? AND verdict IS NULL''',
+                (now, now, witness, request_id, key))
+        else:
+            changed = self.db.execute(f'''UPDATE main.{RECEIPTS} SET verdict=?,verdict_at=?,witness=?,body=NULL,
+                body_bytes=0 WHERE request_id=? AND receipt_key=?
+                AND (verdict IS NULL OR (verdict='refused' AND body_bytes>0))''',
+                (outcome, now, witness, request_id, key))
+        if changed.rowcount != 1:
+            raise RelayUnavailable()
+        self.db.execute(f'UPDATE main.{HOLDS} SET compact_at=NULL WHERE request_id=?', (request_id,))
+        if outcome == 'refused':
+            self.trim_refused()
+
+    def trim_refused(self):
+        self.db.execute(f'''WITH per_chat AS (
+            SELECT ordinal,body_bytes,row_number() OVER (PARTITION BY chat ORDER BY ordinal DESC) AS place
+            FROM main.{RECEIPTS} WHERE verdict='refused' AND body_bytes>0
+        ), overall AS (
+            SELECT ordinal,sum(body_bytes) OVER (ORDER BY ordinal DESC) AS total
+            FROM per_chat WHERE place<=?
+        )
+        UPDATE main.{RECEIPTS} SET body=NULL,body_bytes=0 WHERE ordinal IN (
+            SELECT ordinal FROM per_chat WHERE place>? UNION ALL SELECT ordinal FROM overall WHERE total>?
+        )''', (REFUSED_PER_CHAT, REFUSED_PER_CHAT, REFUSED_BYTES))
+
+    def compact(self, now):
+        rows = self.db.execute(f'''SELECT request_id,facts FROM main.{HOLDS} AS h
+            WHERE state='released(ended)' AND host_recording='recorded' AND compact_at IS NULL
+            AND recorded_at<=? AND NOT EXISTS (SELECT 1 FROM main.{RECEIPTS}
+                WHERE request_id=h.request_id AND (verdict IS NULL OR verdict_at>?))''',
+            (now - COMPACT_AFTER, now - COMPACT_AFTER)).fetchall()
+        for request_id, saved in rows:
+            facts = json.loads(saved)
+            if 'offer' in facts:
+                entry = {key: facts['entry'][key] for key in ('chat', 'enrollment', 'grant', 'project')}
+                facts = {'entry': entry, 'offer_fingerprint': sha256(encode(facts['offer']).encode()).hexdigest()}
+            self.db.execute(f'UPDATE main.{HOLDS} SET compact_at=?,facts=? WHERE request_id=?',
+                            (now, encode(facts), request_id))
+
+    def prune(self, owner, request_id):
+        changed = self.db.execute(f'''DELETE FROM main.{HOLDS}
+            WHERE owner=? AND request_id=? AND compact_at IS NOT NULL''', (owner, request_id))
+        if changed.rowcount:
+            self.db.execute(f'DELETE FROM main.{RECEIPTS} WHERE request_id=?', (request_id,))
+        return changed.rowcount > 0
+
+    def remove_refused(self, owner, enrollment):
+        changed = self.db.execute(f'''UPDATE main.{RECEIPTS} SET body=NULL,body_bytes=0
+            WHERE verdict='refused' AND body_bytes>0 AND request_id IN (
+                SELECT request_id FROM main.{HOLDS} WHERE owner=? AND enrollment=?)''', (owner, enrollment))
+        return changed.rowcount
+
+    def disk_copy_allowed(self):
+        return self.db.execute(f'SELECT 1 FROM main.{RECEIPTS} WHERE body_bytes>0 LIMIT 1').fetchone() is None
