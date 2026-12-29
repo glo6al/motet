@@ -1,8 +1,9 @@
 """Bounded source contract for the existing owner endpoint and host capabilities.
 
-This refuses ordinary attribute/literal-getattr escape spellings and aliases;
-reflection, runtime-built names and arbitrary callable return inference are not
-an isolation claim. A bridge object's own ``self.store`` remains legitimate.
+Sensitive literal spellings, ordinary binding aliases and simple named-function
+returns are refused. Runtime-built names, arbitrary callable results and general
+reflection remain outside this bounded claim. A bridge object's own self.store
+and the exact proof-owned private initialization remain legitimate.
 """
 import ast
 from pathlib import Path
@@ -14,21 +15,35 @@ ROOT = PACKAGE.parent
 SERVICES = frozenset({'reservation', 'requests', 'attachments', 'owner_pin'})
 ESCAPES = frozenset({'__self__', '__closure__', '__wrapped__'})
 MANGLED_STORE = re.compile(r'^_[A-Za-z][A-Za-z0-9_]*__store$')
+# Exact H capability types in officer_messaging and claude_delivery_host.
+HOST_CLASS_NAMES = frozenset({'BridgeHost', '_Requests', '_Reservation', 'OwnerPin', 'Attachments'})
+REFLECTION_ESCAPES = frozenset({'getclosurevars', '__reduce__', '__reduce_ex__', '__func__'})
 
 
-def capability_escape_failures(tree):
-    """Follow finite assignments and named helper parameters, not dynamic code."""
-    aliases = {}
-    builtins = {'getattr', 'hasattr', 'setattr', 'delattr'}
+def capability_escape_failures(tree, *, path=None):
+    """Follow finite bindings/returns and literal names, not runtime-built names.
+
+    Tuple/list destructuring, for/with/walrus targets and simple named returns
+    are followed. Decorators, generators and arbitrary containers are not run.
+    The one proof-owned initialization is a point exception, never a module one.
+    """
+    nodes = tuple(ast.walk(tree))
+    parents = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+    aliases, containers, returned, store_names = {}, {}, {}, set()
+    builtins = {'getattr', 'hasattr', 'setattr', 'delattr', 'vars'}
+    reflective = {'attrgetter', '__getattribute__', 'getattr_static'}
     builtin_modules = {'builtins'}
     imported = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             builtin_modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'builtins')
+        elif isinstance(node, ast.ImportFrom) and node.module in ('operator', 'inspect'):
+            imported.update((alias.asname or alias.name, 'builtin:' + alias.name)
+                            for alias in node.names if alias.name in reflective)
         elif isinstance(node, ast.ImportFrom) and node.module == 'builtins':
             imported.update((alias.asname or alias.name, 'builtin:' + alias.name)
                             for alias in node.names if alias.name in builtins)
-    helpers = {node.name: node for node in ast.walk(tree)
+    helpers = {node.name: node for node in nodes
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def spelling(node):
@@ -38,6 +53,19 @@ def capability_escape_failures(tree):
             base = spelling(node.value)
             return base + '.' + node.attr if base else ''
         return ''
+
+    def helper(node):
+        function = helpers.get(spelling(node.func))
+        if function is None and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == 'self':
+            function = helpers.get(node.func.attr)
+        return function
+
+    def choose(values):
+        return 'service' if 'service' in values else sorted(values)[0] if values else None
+
+    def store_key(node):
+        return (isinstance(node, ast.Constant) and node.value == 'store'
+                or spelling(node) in store_names)
 
     def role(node):
         text = spelling(node)
@@ -49,51 +77,125 @@ def capability_escape_failures(tree):
             return 'builtin:' + node.attr
         if isinstance(node, ast.Name) and node.id in builtins:
             return 'builtin:' + node.id
+        if isinstance(node, ast.Attribute) and node.attr in reflective:
+            return 'builtin:' + node.attr
+        if isinstance(node, ast.Attribute) and node.attr == '__dict__' and role(node.value) == 'service':
+            return 'service_map'
         if isinstance(node, ast.Attribute) and node.attr in SERVICES:
             return 'service'
-        if isinstance(node, ast.Call) and len(node.args) >= 2:
-            if role(node.func) == 'builtin:getattr' and isinstance(node.args[1], ast.Constant):
-                if node.args[1].value in SERVICES:
-                    return 'service'
+        if isinstance(node, ast.NamedExpr): return role(node.value)
+        if isinstance(node, ast.Call):
+            if node.args and role(node.func) == 'builtin:vars' and role(node.args[0]) == 'service':
+                return 'service_map'
+            if node.args and role(node.func) == 'builtin:attrgetter' and store_key(node.args[0]):
+                return 'store_getter'
+            if len(node.args) >= 2 and role(node.func) == 'builtin:getattr' and isinstance(node.args[1], ast.Constant):
+                if node.args[1].value in SERVICES: return 'service'
+            function = helper(node)
+            if function is not None: return choose(returned.get(id(function), set()))
         return None
+
+    def container(node, seen=frozenset()):
+        name = spelling(node)
+        if name in containers and name not in seen:
+            return container(containers[name], seen | {name})
+        return node
+
+    def bind(target, value):
+        expanded = container(value)
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(expanded, (ast.Tuple, ast.List)) and len(target.elts) == len(expanded.elts):
+                for part, member in zip(target.elts, expanded.elts): bind(part, member)
+            else:
+                for part in target.elts: bind(part, value)
+        elif isinstance(target, ast.Starred): bind(target.value, value)
+        else:
+            name = spelling(target)
+            if name:
+                if store_key(value): store_names.add(name)
+                result = role(value)
+                if result: roles.setdefault(name, set()).add(result)
+                if isinstance(expanded, (ast.Tuple, ast.List)): containers[name] = expanded
+
+    def local_returns(function):
+        def visit(node):
+            if isinstance(node, ast.Return): yield node
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    yield from visit(child)
+        return tuple(visit(function))
+    returns = {id(function): local_returns(function) for function in helpers.values()}
 
     # A finite source unit has a finite number of assignment/parameter names.
     # Monotone union avoids an overwrite hiding a capability-bearing alias.
     roles = {}
-    for _ in range(len(tuple(ast.walk(tree))) + 1):
-        before = dict(aliases)
-        for node in ast.walk(tree):
+    for _ in range(len(nodes) + 1):
+        before = (dict(aliases), {key: set(value) for key, value in returned.items()}, dict(containers), frozenset(store_names))
+        for node in nodes:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                value = role(node.value)
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                if value:
-                    for target in targets:
-                        name = spelling(target)
-                        if name:
-                            roles.setdefault(name, set()).add(value)
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]: bind(target, node.value)
+            elif isinstance(node, ast.NamedExpr): bind(node.target, node.value)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                values = container(node.iter)
+                for member in values.elts if isinstance(values, (ast.Tuple, ast.List)) else (values,): bind(node.target, member)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None: bind(item.optional_vars, item.context_expr)
             if isinstance(node, ast.Call):
-                function = helpers.get(spelling(node.func))
-                if function is None and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == 'self':
-                    function = helpers.get(node.func.attr)
+                function = helper(node)
                 if function:
                     parameters = function.args.posonlyargs + function.args.args
                     if isinstance(node.func, ast.Attribute) and parameters and parameters[0].arg == 'self':
                         parameters = parameters[1:]
                     for parameter, argument in zip(parameters, node.args):
+                        if store_key(argument): store_names.add(parameter.arg)
                         value = role(argument)
                         if value:
                             roles.setdefault(parameter.arg, set()).add(value)
                     for keyword in node.keywords:
+                        if keyword.arg and store_key(keyword.value): store_names.add(keyword.arg)
                         value = role(keyword.value)
                         if keyword.arg and value:
                             roles.setdefault(keyword.arg, set()).add(value)
         # Service provenance wins an ambiguous alias; refusing is conservative.
-        aliases = {name: ('service' if 'service' in values else sorted(values)[0])
-                   for name, values in roles.items()}
-        if aliases == before:
-            break
-    failures = []
-    for node in ast.walk(tree):
+        aliases = {name: choose(values) for name, values in roles.items()}
+        for function in helpers.values():
+            for statement in returns[id(function)]:
+                value = role(statement.value)
+                if value: returned.setdefault(id(function), set()).add(value)
+        if before == (aliases, returned, containers, frozenset(store_names)): break
+
+    def host_class(node):
+        current = parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.ClassDef): return current.name in HOST_CLASS_NAMES
+            current = parents.get(id(current))
+        return False
+
+    def proof_ownership_literal(node):
+        if path != 'alone.py' or node.value != '_Host__store': return False
+        call = parents.get(id(node)); statement = parents.get(id(call))
+        function = parents.get(id(statement)); owner = parents.get(id(function))
+        return (isinstance(owner, ast.ClassDef) and owner.name == '_Host'
+                and isinstance(function, ast.FunctionDef) and function.name == '__init__'
+                and function.body == [statement] and isinstance(statement, ast.Expr)
+                and ast.unparse(call) == "object.__setattr__(self, '_Host__store', store)")
+
+    failures = set()
+    for node in nodes:
+        if isinstance(node, ast.Subscript) and role(node.value) == 'service_map' and store_key(node.slice):
+            failures.add((node.lineno, 'host service.store'))
+        if isinstance(node, ast.Call) and node.args:
+            if role(node.func) == 'store_getter' and role(node.args[0]) == 'service':
+                failures.add((node.lineno, 'host service.store'))
+            if (role(node.func) in {'builtin:getattr', 'builtin:__getattribute__', 'builtin:getattr_static'}
+                    and len(node.args) >= 2 and store_key(node.args[1]) and role(node.args[0]) == 'service'):
+                failures.add((node.lineno, 'host service.store'))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            value = node.value
+            service_store = any(value.endswith(service + '.store') and (value == service + '.store' or value[-len(service + '.store') - 1] == '.') for service in SERVICES)
+            if (value in ESCAPES | REFLECTION_ESCAPES or MANGLED_STORE.fullmatch(value) or service_store) and not proof_ownership_literal(node):
+                failures.add((node.lineno, value))
         member = None
         receiver = None
         if isinstance(node, ast.Attribute):
@@ -103,11 +205,15 @@ def capability_escape_failures(tree):
               and isinstance(node.args[1], ast.Constant)
               and isinstance(node.args[1].value, str)):
             member, receiver = node.args[1].value, node.args[0]
-        if member in ESCAPES or member and MANGLED_STORE.fullmatch(member):
-            failures.append((node.lineno, member))
+        if member in ESCAPES | REFLECTION_ESCAPES or member and MANGLED_STORE.fullmatch(member):
+            failures.add((node.lineno, member))
+        elif member == '__store' and host_class(node): failures.add((node.lineno, '__store'))
         elif member == 'store' and role(receiver) == 'service':
-            failures.append((node.lineno, 'host service.store'))
-    return failures
+            failures.add((node.lineno, 'host service.store'))
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in REFLECTION_ESCAPES: failures.add((node.lineno, alias.name))
+    return sorted(failures)
 
 
 class OwnerClientSourceTests(unittest.TestCase):
@@ -116,7 +222,7 @@ class OwnerClientSourceTests(unittest.TestCase):
         for path in sorted((PACKAGE / 'src' / 'duplum').rglob('*.py')):
             tree = ast.parse(path.read_text(encoding='utf-8'))
             failures.extend((path.relative_to(PACKAGE).as_posix(), line, reason)
-                            for line, reason in capability_escape_failures(tree))
+                            for line, reason in capability_escape_failures(tree, path=path.relative_to(PACKAGE / 'src' / 'duplum').as_posix()))
         self.assertEqual(failures, [])
 
     def test_each_refused_escape_spelling_is_checked_independently(self):
@@ -140,6 +246,112 @@ class OwnerClientSourceTests(unittest.TestCase):
         for source in cases:
             with self.subTest(source=source):
                 self.assertEqual([reason for _, reason in capability_escape_failures(ast.parse(source))], ['host service.store'])
+
+    def test_sensitive_literal_names_are_refused_independently_of_lookup_syntax(self):
+        members = (*sorted(ESCAPES), '_BridgeHost__store', '_Requests__store',
+                   'requests.store', 'store.attachments.store', 'reservation.store', 'owner_pin.store')
+        for member in members:
+            sources = (
+                'name = ' + repr(member),
+                'name = ' + repr(member) + '\nresult = vars(callback)[name]',
+                'name = ' + repr(member) + '\nresult = callback.__dict__[name]',
+                'from operator import attrgetter\nresult = attrgetter(' + repr(member) + ')(callback)',
+                'result = object.__getattribute__(callback, ' + repr(member) + ')',
+                'import inspect\nresult = inspect.getattr_static(callback, ' + repr(member) + ')',
+                'def read(value, name):\n    return getattr(value, name)\nresult = read(callback, ' + repr(member) + ')',
+            )
+            for source in sources:
+                with self.subTest(member=member, source=source):
+                    self.assertIn(member, [reason for _, reason in capability_escape_failures(ast.parse(source))])
+
+    def test_ordinary_binding_forms_preserve_each_service_alias(self):
+        for service in SERVICES:
+            expression = 'store.' + service
+            sources = (
+                'service, other = ' + expression + ', 1\nresult = service.store',
+                '[other, service] = [1, ' + expression + ']\nresult = service.store',
+                'pair = (' + expression + ', 1)\nservice, other = pair\nresult = service.store',
+                'other, (service, last) = 1, (' + expression + ', 2)\nresult = service.store',
+                'for service in [' + expression + ']:\n    result = service.store',
+                'for service, other in [(' + expression + ', 1)]:\n    result = service.store',
+                'with ' + expression + ' as service:\n    result = service.store',
+                'if (service := ' + expression + '):\n    result = service.store',
+            )
+            for source in sources:
+                with self.subTest(service=service, source=source):
+                    self.assertEqual([reason for _, reason in capability_escape_failures(ast.parse(source))], ['host service.store'])
+
+    def test_literal_reflection_on_service_receivers_is_refused(self):
+        for service in SERVICES:
+            value = 'store.' + service
+            cases = (
+                "result = vars(" + value + ")['store']",
+                "result = " + value + ".__dict__['store']",
+                "field = 'store'\nresult = vars(" + value + ")[field]",
+                "from operator import attrgetter as read\ngetter = read('store')\nresult = getter(" + value + ")",
+                "result = object.__getattribute__(" + value + ", 'store')",
+                "import inspect\nresult = inspect.getattr_static(" + value + ", 'store')",
+                "def read(value, field):\n    return vars(value)[field]\nresult = read(" + value + ", 'store')",
+                "def read(value, field):\n    return getattr(value, field)\nresult = read(" + value + ", 'store')",
+            )
+            for source in cases:
+                with self.subTest(service=service, source=source):
+                    self.assertIn('host service.store', [reason for _, reason in capability_escape_failures(ast.parse(source))])
+        self.assertEqual(capability_escape_failures(ast.parse("result = vars(plain)['store']")), [])
+        self.assertEqual(capability_escape_failures(ast.parse("result = getattr(plain, 'store')")), [])
+
+    def test_simple_named_return_chains_preserve_service_provenance(self):
+        sources = (
+            'def read(owner):\n    return owner.requests\nresult = read(store).store',
+            'def first(owner):\n    return owner.attachments\ndef second(owner):\n    return first(owner)\nresult = second(store).store',
+            'class Reader:\n    def service(self):\n        return self.store.owner_pin\n    def read(self):\n        return self.service().store',
+            'def identity(value):\n    return value\nresult = identity(store.reservation).store',
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual([reason for _, reason in capability_escape_failures(ast.parse(source))], ['host service.store'])
+
+    def test_host_named_private_store_reads_and_writes_are_refused(self):
+        for name in HOST_CLASS_NAMES:
+            for statement in ('result = held.__store', 'held.__store = value'):
+                source = 'class ' + name + ':\n    def use(self, held, value):\n        ' + statement
+                with self.subTest(name=name, statement=statement):
+                    self.assertEqual([reason for _, reason in capability_escape_failures(ast.parse(source))], ['__store'])
+        self.assertEqual(capability_escape_failures(ast.parse('class LocalProof:\n    def use(self):\n        return self.__store')), [])
+
+    def test_exact_proof_ownership_write_is_not_a_private_read_exemption(self):
+        source = "class _Host:\n    def __init__(self, store):\n        object.__setattr__(self, '_Host__store', store)\n"
+        self.assertEqual(capability_escape_failures(ast.parse(source), path='alone.py'), [])
+        self.assertTrue(capability_escape_failures(ast.parse(source), path='fictional.py'))
+        self.assertTrue(capability_escape_failures(ast.parse(source + "name = '_Host__store'\n"), path='alone.py'))
+        self.assertTrue(capability_escape_failures(ast.parse(source.replace('        object.', '        pass\n        object.')), path='alone.py'))
+
+    def test_fixed_reflection_routes_do_not_need_an_escape_constant(self):
+        for source in ('import inspect\ninspect.getclosurevars(callback)',
+                       'from inspect import getclosurevars as inspect_callback\ninspect_callback(callback)',
+                       'callback.__reduce__()', 'callback.__reduce_ex__(4)', 'result = callback.__func__'):
+            with self.subTest(source=source):
+                self.assertTrue(capability_escape_failures(ast.parse(source)))
+
+    def test_runtime_built_names_remain_an_explicit_limit(self):
+        self.assertEqual(capability_escape_failures(ast.parse("result = getattr(callback, '__se' + 'lf__')")), [])
+        self.assertEqual(capability_escape_failures(ast.parse('own = vars(plain)')), [])
+
+    @unittest.skipUnless((ROOT / 'src' / 'officer_messaging.py').is_file(), 'host capability source is outside the isolated package')
+    def test_host_capability_class_names_match_the_existing_store_holders(self):
+        expected = {
+            'officer_messaging.py': {'BridgeHost', '_Requests', '_Reservation'},
+            'claude_delivery_host.py': {'OwnerPin', 'Attachments'},
+        }
+        found = set()
+        for file, names in expected.items():
+            tree = ast.parse((ROOT / 'src' / file).read_text(encoding='utf-8'))
+            actual = {node.name for node in tree.body if isinstance(node, ast.ClassDef)
+                      and any(isinstance(part, ast.Attribute) and isinstance(part.value, ast.Name)
+                              and part.value.id == 'self' and part.attr in ('store', '__store') for part in ast.walk(node))}
+            self.assertEqual(actual, names)
+            found.update(actual)
+        self.assertEqual(found, HOST_CLASS_NAMES)
 
     def test_a_bridge_object_own_store_and_normal_service_calls_stay_valid(self):
         source = ('class Bridge:\n    def read(self):\n        own = self.store\n'

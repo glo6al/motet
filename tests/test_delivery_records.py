@@ -49,7 +49,7 @@ class HostReadCases(unittest.TestCase):
         row = dict(request_id=ident, origin='owner')
         with patch.object(peer_admin, 'peer_ids', return_value={}) as read:
             self.assertTrue(self.store._ordinary_row(row))
-            read.assert_called_once_with(self.store, (ident,))
+            read.assert_called_once_with(self.store.bridge_host, (ident,))
         with patch.object(peer_admin, 'peer_ids', return_value={ident: {}}):
             self.assertFalse(self.store._ordinary_row(row))
         error = peer_admin.ReadUnavailable('Fictional admission read unavailable.')
