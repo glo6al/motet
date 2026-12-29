@@ -49,7 +49,7 @@ outcome must not create a second message or consume an unused retry.
 - **Downgrade.** Downgrading is unsafe against the current ledger. Do not run an older build on it.
 - **Receipt discard.** The receipt-discard command is not built, and timed automatic clear is off.
 - **Sender connections.** Sender MCP connections must reconnect to get new guidance.
-- **Older managed supervisor.** A managed Claude chat started by an older Motet refuses messages that Motet words. Those messages stay unresolved, and 32 of them fill that chat's unresolved allowance until it restarts. See `docs/MESSAGING.md`.
+- **Older managed supervisor.** A managed Claude chat started by an older Motet refuses messages that Motet words. Those messages stay unresolved, and 32 of them fill that chat's unresolved allowance until it restarts. See [the rollback note for managed Claude chats](MESSAGING.md#managed-claude-rollback).
 - **Windows.** Tested by CI only so far. Codex recipients, offline recovery and the clear command stay off there.
 - **Repeated rules in several copies.** Wrapper matching and folder comparison live in more than one place and have drifted before. Record size now has one shared limit.
 - **Timing in tests.** Tests that guess machine speed turned the development branch red three times.
