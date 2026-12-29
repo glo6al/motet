@@ -13,6 +13,7 @@ from uuid import uuid4
 from duplum import private_storage as storage
 from duplum.peer_bridge import HEX, MAX_SHARED_RPC, digest, is_uuid, mac
 from duplum.peer_inbox import strict_json
+from duplum.service_config import RELEASE_VERSION
 
 
 CREDENTIAL = 'owner-credential.json'
@@ -26,6 +27,7 @@ HEADERS = ('X-Duplum-Owner', 'X-Duplum-Time', 'X-Duplum-Nonce', 'X-Duplum-Run', 
 OTHER_KEYS = ('Authorization', 'X-Watch-Bridge', 'X-Watch-Endpoint', 'X-Live-Room-Key')
 REPLY_LIMIT = 278528 + len(b'{"result":}')  # Owner record pages plus their wire envelope.
 STATUS_FIELDS = {'release', 'ready', 'state', 'format', 'min_reader', 'records', 'origin', 'protocol', 'boot'}
+RECORD_FIELDS = {'state', 'origin_match', 'origin', 'reader', 'host_reader', 'duplum_reader'}
 
 
 class OwnerUnavailable(OSError):
@@ -281,10 +283,18 @@ class OwnerClient:
                 or type(result['origin']) is not int or type(result['protocol']) is not int
                 or type(result['format']) is not int or type(result['min_reader']) is not int
                 or not 1 <= result['min_reader'] <= 255 or type(result['records']) is not dict
-                or type(result['release']) is not str or result['state'] not in ('starting', 'ready', 'stopping', 'failed')
+                or type(result['release']) is not str or not RELEASE_VERSION.fullmatch(result['release'])
+                or result['state'] not in ('starting', 'ready', 'stopping', 'failed')
                 or result['ready'] != (result['state'] == 'ready')):
             raise OwnerUnavailable()
         if ((result['origin'], result['protocol'], result['boot'], result['format'])
                 != (self.origin, self.protocol, boot, self.format_version) or result['min_reader'] > self.reader):
             raise OwnerIncompatible(INCOMPATIBLE)
+        records = result['records']
+        if (set(records) != RECORD_FIELDS or records['state'] != 'split' or type(records['origin']) is not int
+                or records['origin'] != self.origin or records['origin_match'] is not None
+                or records['host_reader'] is not None or type(records['reader']) is not int
+                or type(records['duplum_reader']) is not int or records['duplum_reader'] != result['min_reader']
+                or records['reader'] < records['duplum_reader']):
+            raise OwnerUnavailable()
         return result

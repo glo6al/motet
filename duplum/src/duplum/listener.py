@@ -155,6 +155,8 @@ class Listener(ThreadingHTTPServer):
     block_on_close = True
     allow_reuse_address = not _WINDOWS
     connection_limit = 64
+    handler_class = _Handler
+    stop_connections_on_admission_stop = True
 
     def __init__(self, address, bridge):
         if (not isinstance(address, tuple) or len(address) != 2 or address[0] != '127.0.0.1'
@@ -163,7 +165,7 @@ class Listener(ThreadingHTTPServer):
         self.bridge = bridge
         self.admission_stopped = threading.Event()
         self._connections, self._connections_lock = set(), threading.Lock()
-        super().__init__(address, _Handler)
+        super().__init__(address, self.handler_class)
 
     def server_bind(self):
         if _WINDOWS:
@@ -173,7 +175,8 @@ class Listener(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         with self._connections_lock:
-            if self.admission_stopped.is_set() or len(self._connections) >= self.connection_limit:
+            stopped = self.stop_connections_on_admission_stop and self.admission_stopped.is_set()
+            if stopped or len(self._connections) >= self.connection_limit:
                 self.shutdown_request(request)
                 return
             self._connections.add(request)
