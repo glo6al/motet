@@ -9,6 +9,8 @@ import _duplum_path
 from duplum.owner_protocol import IDENTITY_FIELDS, RecordError, validate_row
 
 MAX_RETAINED, MAX_PAGE, RETENTION = 256, 64, 86400
+REPORT_REASONS = frozenset(('invalid_record', 'identity_mismatch'))
+_JSON_ENCODINGS = {'UTF-8': 'utf-8', 'UTF-16le': 'utf-16-le', 'UTF-16be': 'utf-16-be'}
 _MAX_INT = 9223372036854775807
 _STATES = frozenset(('admitting', 'sending', 'queued', 'awaiting_reply', 'quarantined',
                      'unknown', 'expired', 'failed', 'answered'))
@@ -18,6 +20,9 @@ _DDL = {
         'annotations TEXT NOT NULL, local_unknown INTEGER NOT NULL CHECK(local_unknown IN (0,1)))',
     'owner_mirror_cursor': 'CREATE TABLE owner_mirror_cursor (singleton INTEGER PRIMARY KEY '
         'CHECK(singleton=1), cursor INTEGER NOT NULL)',
+    'owner_mirror_reports': 'CREATE TABLE owner_mirror_reports (id TEXT NOT NULL, hash TEXT NOT NULL, '
+        'rev INTEGER NOT NULL, reason TEXT NOT NULL, first_at REAL NOT NULL, expiry REAL NOT NULL, '
+        'PRIMARY KEY(id,hash,rev,reason))',
 }
 
 
@@ -35,6 +40,12 @@ class InvalidMirrorRecord(MirrorError):
     @property
     def descriptor(self):
         return copy.deepcopy(self._descriptor)
+
+
+class InvalidLocalCopy(InvalidMirrorRecord):
+    """Display content is damaged, after its local binding was validated."""
+    def __init__(self, binding):
+        super().__init__(dict(request_id=binding['id'], hash=binding['hash'], rev=binding['rev']))
 
 
 def _integer(value, minimum=0):
@@ -133,37 +144,129 @@ class HostMirror:
             proof.record(cursor)
         return cursor
 
-    def _raw(self, ident):
-        found = self.conn.execute('SELECT id,hash,created,expiry,rev,data,annotations,local_unknown '
+    @staticmethod
+    def _metadata(saved):
+        _key(saved['id'], saved['hash'])
+        if (not _time(saved['created']) or not _time(saved['expiry']) or saved['expiry'] < saved['created']
+                or not _integer(saved['rev']) or type(saved['local_unknown']) is not int
+                or saved['local_unknown'] not in (0, 1)):
+            raise MirrorError('The owner mirror binding is unavailable.')
+        return dict(id=saved['id'], hash=saved['hash'], created=saved['created'], expiry=saved['expiry'],
+                    rev=saved['rev'], local_unknown=bool(saved['local_unknown']))
+
+    def _binding(self, ident):
+        found = self.conn.execute('SELECT id,hash,created,expiry,rev,local_unknown '
                                   'FROM owner_copies WHERE id=?', (ident,)).fetchone()
         if found is None:
             return None
-        saved = dict(zip(('id', 'hash', 'created', 'expiry', 'rev', 'data', 'annotations', 'local_unknown'), found))
+        return self._metadata(dict(zip(('id', 'hash', 'created', 'expiry', 'rev', 'local_unknown'), found)))
+
+    def binding(self, ident):
+        """Read the validated local authority without decoding display content."""
+        with self.lock:
+            return self._binding(ident)
+
+    def _raw(self, ident):
+        found = self.conn.execute('SELECT id,hash,created,expiry,rev,CAST(data AS BLOB),'
+                                  'CAST(annotations AS BLOB),local_unknown,typeof(data),typeof(annotations) '
+                                  'FROM owner_copies WHERE id=?',
+                                  (ident,)).fetchone()
+        if found is None:
+            return None
+        saved = dict(zip(('id', 'hash', 'created', 'expiry', 'rev', 'data', 'annotations', 'local_unknown'), found[:8]))
+        binding = self._metadata(saved)
+        kinds = dict(zip(('data', 'annotations'), found[8:]))
+        encoding = None
+        if 'text' in kinds.values():
+            declared = self.conn.execute('PRAGMA encoding').fetchone()[0]
+            if type(declared) is not str or declared not in _JSON_ENCODINGS:
+                raise MirrorError('The owner mirror encoding is unavailable.')
+            encoding = _JSON_ENCODINGS[declared]
         try:
-            _key(saved['id'], saved['hash'])
-            saved['data'] = _row(json.loads(saved['data']), saved['id'])
-            saved['annotations'] = json.loads(saved['annotations'])
-        except (TypeError, ValueError, KeyError) as error:
-            raise MirrorError('The owner mirror record is unavailable.') from error
+            for field, kind in kinds.items():
+                value = saved[field]
+                if kind == 'text':
+                    value = value.decode(encoding)
+                elif kind != 'blob':
+                    raise TypeError('A JSON storage cell is required.')
+                saved[field] = json.loads(value)
+            saved['data'] = _row(saved['data'], saved['id'])
+        except (TypeError, ValueError, KeyError, UnicodeError, RecursionError):
+            raise InvalidLocalCopy(binding) from None
         annotations = saved['annotations']
-        if (not _time(saved['created']) or not _time(saved['expiry']) or saved['expiry'] < saved['created']
-                or saved['data']['created'] != saved['created']
-                or not _integer(saved['rev']) or type(saved['local_unknown']) is not int
-                or saved['local_unknown'] not in (0, 1) or type(annotations) is not dict
+        if (saved['data']['created'] != saved['created'] or type(annotations) is not dict
                 or set(annotations) != {'warnings', 'opened'} or type(annotations['warnings']) is not list
                 or any(type(item) is not str for item in annotations['warnings'])
                 or type(annotations['opened']) is not list):
-            raise MirrorError('The owner mirror record is unavailable.')
+            raise InvalidLocalCopy(binding)
         for item in annotations['opened']:
             if (type(item) is not dict or set(item) != {'at', 'outcome'} or not _time(item['at'])
                     or item['outcome'] not in ('attempted', 'opened')):
-                raise MirrorError('The owner mirror annotations are unavailable.')
+                raise InvalidLocalCopy(binding)
         saved['local_unknown'] = bool(saved['local_unknown'])
         return saved
 
     def raw(self, ident):
         with self.lock:
             return self._raw(ident)
+
+    def admitting(self, ident, digest):
+        """A local hash conflict is authority failure, never damaged display."""
+        _key(ident, digest)
+        with self.lock:
+            binding = self._binding(ident)
+            if binding is None:
+                return False
+            if binding['hash'] != digest:
+                raise MirrorError('The owner copy belongs to another admission.')
+            saved = self._raw(ident)
+            return saved['rev'] == 0 and saved['data']['state'] == 'admitting'
+
+    @staticmethod
+    def _descriptor(value):
+        if (type(value) is not dict or set(value) != {'request_id', 'hash', 'rev', 'reason'}
+                or not _integer(value.get('rev')) or type(value.get('reason')) is not str
+                or value['reason'] not in REPORT_REASONS):
+            raise MirrorError('Invalid owner mirror report.')
+        _key(value['request_id'], value['hash'])
+        return copy.deepcopy(value)
+
+    def _prune_reports(self, now, proof=None):
+        return self._execute('DELETE FROM owner_mirror_reports WHERE expiry<=?', (now,), proof).rowcount
+
+    def report(self, descriptor, now, proof=None):
+        """Keep bounded content-free evidence in the caller's existing H writer."""
+        if not _time(now) or not _time(now + RETENTION):
+            raise MirrorError('Invalid owner mirror report time.')
+        descriptor = self._descriptor(descriptor)
+        with self.lock:
+            if not self.conn.in_transaction:
+                raise MirrorError('Recording a report requires the caller\'s host transaction.')
+            self._prune_reports(now, proof)
+            self._execute('INSERT OR IGNORE INTO owner_mirror_reports VALUES (?,?,?,?,?,?)',
+                (descriptor['request_id'], descriptor['hash'], descriptor['rev'], descriptor['reason'],
+                 now, now + RETENTION), proof)
+            self._execute('DELETE FROM owner_mirror_reports WHERE rowid IN '
+                '(SELECT rowid FROM owner_mirror_reports ORDER BY first_at DESC,id DESC,hash DESC,rev DESC,reason DESC '
+                'LIMIT -1 OFFSET ?)', (MAX_RETAINED,), proof)
+
+    def reports(self, now):
+        """Read retained validated reports; observing them never refreshes expiry."""
+        if not _time(now):
+            raise MirrorError('Invalid owner mirror report time.')
+        with self.lock:
+            rows = self.conn.execute('SELECT id,hash,rev,reason,first_at,expiry FROM owner_mirror_reports '
+                'ORDER BY first_at,id,hash,rev,reason LIMIT ?', (MAX_RETAINED + 1,)).fetchall()
+            if len(rows) > MAX_RETAINED:
+                raise MirrorError('Owner mirror reports exceed their bound.')
+            result = []
+            for ident, digest, rev, reason, first, expiry in rows:
+                descriptor = self._descriptor(dict(request_id=ident, hash=digest, rev=rev, reason=reason))
+                if (not _time(first) or expiry != first + RETENTION):
+                    raise MirrorError('The owner mirror report is unavailable.')
+                if expiry > now:
+                    result.append(dict(descriptor, first_at=first, expiry=expiry))
+            return result
 
     def copy(self, ident, digest=None):
         with self.lock:
@@ -262,9 +365,10 @@ class HostMirror:
             if not self.conn.in_transaction:
                 raise MirrorError('Applying a record requires the caller\'s host transaction.')
             record = self._record(incoming)
-            saved = self._raw(record['request_id'])
-            if saved is not None and saved['hash'] != record['hash']:
+            binding = self._binding(record['request_id'])
+            if binding is not None and binding['hash'] != record['hash']:
                 raise MirrorError('The bridge change belongs to another admission.')
+            saved = self._raw(record['request_id'])
             if record['kind'] == 'invalid':
                 raise InvalidMirrorRecord(record)
             if record['kind'] == 'delete':
@@ -296,12 +400,23 @@ class HostMirror:
 
     def _apply_records(self, records, now, proof=None):
         self._prune(now, proof)
+        self._prune_reports(now, proof)
         bad = []
         for incoming in records:
+            record = self._record(incoming)
+            binding = self._binding(record['request_id'])
+            if binding is not None and binding['hash'] != record['hash']:
+                descriptor = dict(request_id=record['request_id'], hash=record['hash'], rev=record['rev'],
+                                  reason='identity_mismatch')
+                self.report(descriptor, now, proof)
+                bad.append(descriptor)
+                continue
             try:
-                self.apply_record(incoming, now, proof)
+                self.apply_record(record, now, proof)
             except InvalidMirrorRecord as error:
-                bad.append(error.descriptor)
+                descriptor = error.descriptor
+                self.report(descriptor, now, proof)
+                bad.append(descriptor)
         return bad
 
     def mark_unknown(self, ident, digest, reason, proof=None):

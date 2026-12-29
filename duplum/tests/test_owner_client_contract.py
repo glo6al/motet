@@ -6,6 +6,7 @@ reflection remain outside this bounded claim. A bridge object's own self.store
 and the exact proof-owned private initialization remain legitimate.
 """
 import ast
+from functools import lru_cache
 from pathlib import Path
 import re
 import unittest
@@ -18,6 +19,14 @@ MANGLED_STORE = re.compile(r'^_[A-Za-z][A-Za-z0-9_]*__store$')
 # Exact H capability types in officer_messaging and claude_delivery_host.
 HOST_CLASS_NAMES = frozenset({'BridgeHost', '_Requests', '_Reservation', 'OwnerPin', 'Attachments'})
 REFLECTION_ESCAPES = frozenset({'getclosurevars', '__reduce__', '__reduce_ex__', '__func__'})
+
+
+@lru_cache(maxsize=1)
+def product_trees():
+    """One immutable source fixture per process; plants run in fresh processes."""
+    return {path: ast.parse(path.read_text(encoding='utf-8'))
+            for folder in (ROOT / 'src', PACKAGE / 'src' / 'duplum')
+            for path in sorted(folder.rglob('*.py'))}
 
 
 def capability_escape_failures(tree, *, path=None):
@@ -219,8 +228,9 @@ def capability_escape_failures(tree, *, path=None):
 class OwnerClientSourceTests(unittest.TestCase):
     def test_no_bridge_module_reads_hidden_host_capabilities(self):
         failures = []
-        for path in sorted((PACKAGE / 'src' / 'duplum').rglob('*.py')):
-            tree = ast.parse(path.read_text(encoding='utf-8'))
+        for path, tree in product_trees().items():
+            if PACKAGE not in path.parents:
+                continue
             failures.extend((path.relative_to(PACKAGE).as_posix(), line, reason)
                             for line, reason in capability_escape_failures(tree, path=path.relative_to(PACKAGE / 'src' / 'duplum').as_posix()))
         self.assertEqual(failures, [])
@@ -359,6 +369,70 @@ class OwnerClientSourceTests(unittest.TestCase):
         self.assertEqual(capability_escape_failures(ast.parse(source)), [])
 
 
+
+DORMANT_HOST_MODULES = frozenset({'officer_owner_admission', 'officer_owner_mirror'})
+DORMANT_ENTRIES = frozenset({'officer_owner_admission.initialize', 'officer_owner_admission.HostAdmissions',
+                             'officer_owner_mirror.initialize', 'officer_owner_mirror.HostMirror'})
+
+
+def dormant_host_entries(tree, path):
+    """Literal module imports and finite assignment/getattr entry aliases only."""
+    aliases, imported = {}, []
+    nodes = tuple(ast.walk(tree))
+    parents = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+    def owner(node):
+        names, current = [], parents.get(id(node))
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(current.name)
+            current = parents.get(id(current))
+        return '.'.join(reversed(names)) or '<module>'
+    module = Path(path).stem
+    if module in DORMANT_HOST_MODULES:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                aliases[node.name] = module + '.' + node.name
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                if item.name in DORMANT_HOST_MODULES:
+                    imported.append((path, owner(node), item.name))
+                    aliases[item.asname or item.name] = item.name
+        elif isinstance(node, ast.ImportFrom) and node.module in DORMANT_HOST_MODULES:
+            imported.append((path, owner(node), node.module))
+            aliases.update((item.asname or item.name, node.module + '.' + item.name) for item in node.names)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))
+              and (node.func.id if isinstance(node.func, ast.Name) else node.func.attr) in ('__import__', 'import_module')
+              and node.args and isinstance(node.args[0], ast.Constant)
+              and node.args[0].value in DORMANT_HOST_MODULES):
+            imported.append((path, owner(node), node.args[0].value))
+    def value(node):
+        if isinstance(node, ast.Name): return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute): return value(node.value) + '.' + node.attr
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'getattr'
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)):
+            return value(node.args[0]) + '.' + node.args[1].value
+        if (isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))
+                and (node.func.id if isinstance(node.func, ast.Name) else node.func.attr) in ('__import__', 'import_module')
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value in DORMANT_HOST_MODULES):
+            return node.args[0].value
+        return ''
+    assignments = [node for node in nodes if isinstance(node, (ast.Assign, ast.AnnAssign))]
+    for _ in range(len(assignments) + 1):
+        before = dict(aliases)
+        for node in assignments:
+            resolved = value(node.value)
+            if resolved.split('.', 1)[0] in DORMANT_HOST_MODULES:
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    if isinstance(target, ast.Name): aliases[target.id] = resolved
+        if aliases == before: break
+    calls = [(path, owner(node), value(node.func)) for node in nodes
+             if isinstance(node, ast.Call) and value(node.func) in DORMANT_ENTRIES]
+    return imported, calls
+
+
 def functions(tree):
     found = {}
     def visit(node, prefix=''):
@@ -381,11 +455,74 @@ def call_arguments(function, callee):
 class OwnerClientRoutingSourceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.host = ast.parse((ROOT / 'src' / 'officer_messaging.py').read_text(encoding='utf-8'))
-        cls.page = ast.parse((ROOT / 'src' / 'peer_admin_host.py').read_text(encoding='utf-8'))
-        cls.wake = ast.parse((ROOT / 'src' / 'officer_wake.py').read_text(encoding='utf-8'))
+        cls.trees = product_trees()
+        cls.host = cls.trees[ROOT / 'src' / 'officer_messaging.py']
+        cls.page = cls.trees[ROOT / 'src' / 'peer_admin_host.py']
+        cls.wake = cls.trees[ROOT / 'src' / 'officer_wake.py']
         cls.host_functions = functions(cls.host)
         cls.page_functions = functions(cls.page)
+
+    def test_dormant_host_modules_have_only_the_named_internal_import_and_entrypoints(self):
+        imports, calls = [], []
+        for folder, prefix in ((ROOT / 'src', 'src/'), (PACKAGE / 'src' / 'duplum', 'duplum/src/duplum/')):
+            for path in sorted(folder.rglob('*.py')):
+                relative = prefix + path.relative_to(folder).as_posix()
+                found_imports, found_calls = dormant_host_entries(self.trees[path], relative)
+                imports.extend(found_imports)
+                calls.extend(found_calls)
+        self.assertEqual(sorted(imports), [('src/officer_owner_admission.py', '<module>', 'officer_owner_mirror')])
+        self.assertEqual(sorted(calls), [
+            ('src/officer_owner_admission.py', 'HostAdmissions.__init__', 'officer_owner_mirror.HostMirror'),
+            ('src/officer_owner_admission.py', 'initialize', 'officer_owner_mirror.initialize'),
+        ])
+
+    def test_dormant_entrypoint_aliases_are_recorded_without_granting_a_live_caller(self):
+        cases = (
+            'import officer_owner_admission as dormant\nentry = dormant.initialize\nentry(store)',
+            'from officer_owner_admission import initialize as start\nstart(store)',
+            'import officer_owner_admission as dormant\ngetattr(dormant, "initialize")(store)',
+            'dormant = __import__("officer_owner_admission")\ndormant.initialize(store)',
+        )
+        for source in cases:
+            with self.subTest(source=source):
+                imports, calls = dormant_host_entries(ast.parse(source), 'src/fictional.py')
+                self.assertEqual(imports, [('src/fictional.py', '<module>', 'officer_owner_admission')])
+                self.assertEqual(calls, [('src/fictional.py', '<module>', 'officer_owner_admission.initialize')])
+        for entry in sorted(DORMANT_ENTRIES):
+            _, calls = dormant_host_entries(ast.parse(entry + '(store)'), 'src/fictional.py')
+            self.assertEqual(calls, [('src/fictional.py', '<module>', entry)])
+
+    def test_report_statement_owners_are_host_only_and_all_writes_use_counted_execute(self):
+        path = ROOT / 'src' / 'officer_owner_mirror.py'
+        tree = self.trees[path]
+        owners = functions(tree)
+        ddl = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == '_DDL' for target in node.targets))
+        declarations = ast.literal_eval(ddl)
+        self.assertIn('owner_mirror_reports', declarations)
+        self.assertEqual(declarations['owner_mirror_reports'],
+                         'CREATE TABLE owner_mirror_reports (id TEXT NOT NULL, hash TEXT NOT NULL, '
+                         'rev INTEGER NOT NULL, reason TEXT NOT NULL, first_at REAL NOT NULL, expiry REAL NOT NULL, '
+                         'PRIMARY KEY(id,hash,rev,reason))')
+        actual = []
+        for owner, function in owners.items():
+            for node in ast.walk(function):
+                if (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str) and 'owner_mirror_reports' in node.args[0].value):
+                    actual.append((owner, ast.unparse(node.func), node.args[0].value.split()[0]))
+                    if node.args[0].value.split()[0] != 'SELECT':
+                        self.assertEqual(ast.unparse(node.func), 'self._execute')
+                        self.assertEqual(len(node.args), 3)
+                        self.assertEqual(ast.unparse(node.args[2]), 'proof')
+        self.assertEqual(sorted(actual), [
+            ('HostMirror._prune_reports', 'self._execute', 'DELETE'),
+            ('HostMirror.report', 'self._execute', 'DELETE'),
+            ('HostMirror.report', 'self._execute', 'INSERT'),
+            ('HostMirror.reports', 'self.conn.execute', 'SELECT'),
+        ])
+        self.assertEqual(call_arguments(owners['HostMirror._execute'], 'self.conn.execute'), [('sql', 'parameters')])
+        self.assertEqual(call_arguments(owners['HostMirror._execute'], 'proof.record'), [('cursor',)])
+        self.assertEqual(call_arguments(owners['initialize'], 'conn.execute').count(('declaration',)), 1)
 
     def test_endpoint_is_bound_once_without_reading_a_connection_during_construction(self):
         assignments = [node for node in ast.walk(self.host) if isinstance(node, ast.Assign)
@@ -482,6 +619,53 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
         })
         self.assertEqual(call_arguments(function, 'bridge_operations[handler.path]'), [('store.bridge_host', 'data')])
         self.assertEqual(call_arguments(function, 'host_operations[handler.path]'), [('store', 'data')])
+
+    def test_admission_record_has_one_settlement_caller_and_borrows_only_its_existing_region(self):
+        path = ROOT / 'src' / 'officer_owner_admission.py'
+        tree = self.trees[path]
+        scopes = functions(tree)
+        wrapper = scopes['HostAdmissions.admission_record']
+        body = wrapper.body[1:] if isinstance(wrapper.body[0], ast.Expr) and isinstance(wrapper.body[0].value, ast.Constant) else wrapper.body
+        self.assertEqual(len(body), 2)
+        self.assertIsInstance(body[0], ast.If)
+        self.assertEqual(ast.unparse(body[0].test), 'self.store.db.in_transaction')
+        self.assertEqual(len(body[0].body), 1)
+        self.assertIsInstance(body[0].body[0], ast.Raise)
+        self.assertIsInstance(body[0].body[0].exc, ast.Call)
+        self.assertEqual(ast.unparse(body[0].body[0].exc.func), 'ProtocolError')
+        self.assertEqual(body[0].orelse, [])
+        self.assertIsInstance(body[1], ast.Return)
+        self.assertEqual(ast.unparse(body[1].value), 'bridge.record(ident, digest)')
+        self.assertFalse(any(isinstance(node, (ast.With, ast.AsyncWith)) for node in ast.walk(wrapper)))
+        references = []
+        for folder in (ROOT / 'src', PACKAGE / 'src' / 'duplum'):
+            for source in sorted(folder.rglob('*.py')):
+                parsed = self.trees[source]
+                for node in ast.walk(parsed):
+                    if isinstance(node, ast.Attribute) and node.attr == 'admission_record':
+                        references.append((source, ast.unparse(node)))
+                    elif isinstance(node, ast.Constant) and node.value == 'admission_record':
+                        references.append((source, 'literal lookup'))
+        self.assertEqual(references, [(path, 'self.admission_record')])
+        settle = scopes['HostAdmissions.settle']
+        calls = [node for node in ast.walk(settle) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == 'self.admission_record']
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(tuple(ast.unparse(argument) for argument in call.args), ('ident', "meta['hash']", 'bridge'))
+        parents = {id(child): parent for parent in ast.walk(settle) for child in ast.iter_child_nodes(parent)}
+        current, regions = call, []
+        while id(current) in parents:
+            current = parents[id(current)]
+            if isinstance(current, ast.With): regions.append(current)
+        self.assertEqual([tuple(ast.unparse(item.context_expr) for item in region.items) for region in regions],
+                         [('self.store.lock', 'bridge.lock')])
+        outer = regions[0]
+        record_statement = next(index for index, statement in enumerate(outer.body) if call in tuple(ast.walk(statement)))
+        writer_statement = next(index for index, statement in enumerate(outer.body) if isinstance(statement, ast.With)
+                                and any(ast.unparse(item.context_expr) == 'self._writer()' for item in statement.items))
+        self.assertLess(record_statement, writer_statement)
+        self.assertEqual(call_arguments(settle, 'bridge.record'), [])
 
     def test_protected_read_is_not_an_admission_receipt_or_the_host_wake_journal(self):
         wrapper = self.page_functions['protected_record']

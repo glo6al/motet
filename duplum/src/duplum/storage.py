@@ -68,7 +68,7 @@ _OWNER_PROTOCOL_TABLES = frozenset({
     'owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes',
 })
 _HOST_TABLES = frozenset({'controls', 'expired_controls', 'asks', 'request_fulfillments'})
-_HOST_OWNER_TABLES = frozenset({'owner_intents', 'owner_copies', 'owner_mirror_cursor'})
+_HOST_OWNER_TABLES = frozenset({'owner_intents', 'owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'})
 _HOST_ATTACHMENT_TABLES = frozenset({
     'owner_attachment_links', 'owner_attachment_outcomes', 'owner_attachment_payload_permit',
     'owner_attachment_namespace_identity',
@@ -101,7 +101,7 @@ _AUTO_INDEX_COUNTS = {
     'peer_reply_deliveries': 2, 'requests': 1,
     **{name: 1 for name in _HOST_TABLES},
     'owner_admissions': 1, 'owner_refusals': 1, 'owner_record_identity': 1,
-    'owner_intents': 1, 'owner_copies': 1,
+    'owner_intents': 1, 'owner_copies': 1, 'owner_mirror_reports': 1,
     'owner_historical_bindings': 1,
     'owner_attachment_links': 1, 'owner_attachment_outcomes': 1,
     'owner_claude_attachment_claims': 1, 'motet_codex_opens': 1,

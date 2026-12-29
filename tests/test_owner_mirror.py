@@ -309,16 +309,19 @@ class OwnerMirrorTests(unittest.TestCase):
         self.assertEqual(proofs, [0, 1])
         self.assertFalse(self.host.in_transaction)
 
-    def test_changed_hash_rolls_back_earlier_copy_and_cursor_updates(self):
+    def test_changed_hash_is_isolated_while_earlier_copy_and_cursor_commit(self):
         first, second = self.admitted(), self.admitted()
         changed = self.saved(first, state='answered', reply='Fictional answer.')
         other = self.bridge.record(second.id, second.digest)
         old = self.mirror.raw(first.id)
         batch = dict(changes=[dict(changed, seq=1), dict(other, hash='f' * 64, seq=2)], cursor=2, gap=False)
-        with self.assertRaises(MirrorError):
-            self.mirror.apply(batch, NOW)
-        self.assertEqual(self.mirror.raw(first.id), old)
-        self.assertEqual(self.cursor(), 0)
+        self.assertEqual(self.mirror.apply(batch, NOW), 2)
+        self.assertEqual(self.mirror.raw(first.id)['data'], changed['row'])
+        self.assertGreater(self.mirror.raw(first.id)['rev'], old['rev'])
+        self.assertEqual(self.mirror.raw(second.id)['rev'], 0)
+        self.assertEqual(self.cursor(), 2)
+        self.assertEqual(self.mirror.bad_records,
+                         [dict(request_id=second.id, hash='f' * 64, rev=other['rev'], reason='identity_mismatch')])
 
     def test_refusal_or_changed_message_is_not_a_delivery_revision(self):
         identity = self.admitted()
@@ -664,11 +667,16 @@ class OwnerMirrorTests(unittest.TestCase):
         healthy = self.saved(first, state='answered', reply='Fictional healthy answer.')
         before = self.mirror.raw(first.id)
         changes = [dict(healthy, seq=1), dict(invalid, hash='f' * 64, seq=2)]
-        with self.assertRaises(MirrorError):
-            self.mirror.apply(dict(changes=changes, cursor=2, gap=False), NOW)
-        self.assertEqual(self.cursor(), 0)
-        self.assertEqual(self.mirror.raw(first.id), before)
-        self.assertEqual(self.mirror.bad_records, [])
+        self.assertEqual(self.mirror.apply(dict(changes=changes, cursor=2, gap=False), NOW), 2)
+        self.assertEqual(self.cursor(), 2)
+        self.assertEqual(self.mirror.raw(first.id)['data'], healthy['row'])
+        self.assertGreater(self.mirror.raw(first.id)['rev'], before['rev'])
+        self.assertEqual(self.mirror.bad_records,
+                         [dict(request_id=second.id, hash='f' * 64, rev=1, reason='identity_mismatch')])
+        # Restore only this later fixture's cursor; its malformed gap-response
+        # assertions below remain the original, independent fail-closed case.
+        with self.writer():
+            self.host.execute('UPDATE owner_mirror_cursor SET cursor=0 WHERE singleton=1')
         self.bridge.trim_changes(3)
         wrong = dict(invalid, request_id=str(uuid.uuid4()))
         with patch.object(self.bridge, 'records', return_value=[wrong]):

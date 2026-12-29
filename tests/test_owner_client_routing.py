@@ -153,8 +153,10 @@ class OwnerClientRoutingTests(unittest.TestCase):
                 self.assertEqual(store._rows(), [row])
             self.assertEqual(calls, [(store.bridge_host, (identity,))])
             tables = {name for name, in store.db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-            self.assertTrue(tables.isdisjoint({'owner_admissions', 'owner_intents', 'owner_copies',
-                                              'owner_mirror_cursor', 'owner_mirror_reports'}))
+            self.assertTrue(tables.isdisjoint({'owner_admissions', 'owner_refusals', 'owner_changes',
+                                              'owner_record_identity', 'owner_historical_bindings',
+                                              'owner_intents', 'owner_copies', 'owner_mirror_cursor',
+                                              'owner_mirror_reports'}))
 
     def test_actual_http_dispatch_selects_endpoint_for_core_and_host_for_host_routes(self):
         operations = ('inspect', 'retire', 'held', 'waiting', 'open_waiting', 'dismiss_waiting')

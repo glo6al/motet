@@ -559,6 +559,9 @@ jobs:
           python tests/test_owner_admission_routes.py
           python tests/test_owner_intents.py
           python tests/test_owner_mirror.py
+          python tests/test_owner_receipts.py
+          python tests/test_owner_mirror_reports.py
+          python tests/test_owner_settlement_closure.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
       - name: Check delivery storage read boundary

@@ -955,6 +955,62 @@ BRIDGE_TABLE_NAMES = frozenset({
 })
 
 OUTSIDE_PARENTS = {
+    ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed transaction-refusal error value at the dormant record boundary; no SQL, scope or compensation. The actual receipt lookup remains separately inventoried and unselected by daily ingress.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'call', 'owner_client.record', 1):
+        ('open: 5a', "Dormant admission_record forwards the unchanged receipt-body lookup once, under settlement's existing H-then-D region and before its host writer. No ordinary ingress, independent persistence or mirror/public wiring is selected; those remain 5b/5c/5d."),
+    ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed transaction-refusal error value at the dormant record boundary; no SQL, scope or compensation. The actual receipt lookup remains separately inventoried and unselected by daily ingress.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 2):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 3):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.Identity.load', 1):
+        ('one-side', 'Pure immutable identity validation from retained metadata only; no SQL or bridge attempt. Physical persistence remains 5b and ordinary ingress/recovery selection remains 5c.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 2):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 3):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._receipt_phase', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._receipt_phase', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 5):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 6):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_protocol.ProtocolError', 5):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_protocol.ProtocolError', 6):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', '_receipt_key', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', '_receipt_key', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'project_receipt', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'project_receipt', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 2):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 3):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.Refusal()', 1):
+        ('one-side', 'Pure immutable refusal-profile validation/value only; no SQL or compensation. It does not create a durable business refusal or select ordinary ingress.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 1):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 2):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 3):
+        ('one-side', 'Pure fixed error construction or value at this site; no SQL, lock, callback or compensation. The enclosing host transaction/ingress is not qualified by this value and remains dormant.'),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.Refusal', 1):
+        ('one-side', 'Pure immutable refusal-profile validation/value only; no SQL or compensation. It does not create a durable business refusal or select ordinary ingress.'),
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'argument', 'bridge_host.<object>', 1):
         ('open: 5b', 'This declared metadata read now uses the lifetime endpoint, but the mixed-row ownership decision and authoritative physical persistence remain 5b; no storage qualification is claimed.'),
     ('src/peer_admin_host.py', 'open_waiting', 'argument', 'bridge_host.<object>', 1):
@@ -1879,8 +1935,6 @@ OUTSIDE_PARENTS = {
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'call', 'owner_client.lookup', 1):
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
-    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'call', 'owner_protocol.Identity.load', 1):
-        ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'call', 'owner_protocol.ProtocolError', 1):
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'call', 'owner_protocol.ProtocolError', 2):
@@ -1890,8 +1944,6 @@ OUTSIDE_PARENTS = {
     ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'reference', 'owner_client.lock', 1):
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_client.lookup', 1):
-        ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
-    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_client.record', 1):
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_protocol.ProtocolError', 1):
         ('open: 5a', 'Dormant owner client/settlement fixtures: no product importer. Activation and ordinary ingress remain 5a.'),
@@ -2871,6 +2923,38 @@ OUTSIDE_PARENTS = {
 }
 
 
+
+# Exact new value/validation sites; this does not close a dormant host writer.
+DORMANT_VALIDATION_SITES = frozenset({
+    ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 2),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'appearance', 'owner_protocol.ProtocolError()', 3),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.Identity.load', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 2),
+    ('src/officer_owner_admission.py', 'HostAdmissions._bound_identity', 'call', 'owner_protocol.ProtocolError', 3),
+    ('src/officer_owner_admission.py', 'HostAdmissions._receipt_phase', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions._receipt_phase', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 5),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 6),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_protocol.ProtocolError', 5),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'call', 'owner_protocol.ProtocolError', 6),
+    ('src/officer_owner_admission.py', '_receipt_key', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', '_receipt_key', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'project_receipt', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', 'project_receipt', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 1),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 2),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.ProtocolError()', 3),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'appearance', 'owner_protocol.Refusal()', 1),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 1),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 2),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.ProtocolError', 3),
+    ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.Refusal', 1),
+})
+
 # Reachable H authority that the ordinary object-call census cannot fully name.
 # These are finite source facts, not permission to inspect their internals.
 RETAINED_FULL_HOST_ARGUMENTS = {
@@ -3689,6 +3773,25 @@ class OutsideParentInventoryTests(unittest.TestCase):
             self.assertIn(status, STATUSES)
             self.assertTrue(reason.strip())
 
+    def test_new_dormant_validation_sites_are_exact_values_not_protocol_activation(self):
+        self.assertEqual(len(DORMANT_VALIDATION_SITES), 27)
+        actual = {key for key, _ in self.rows}
+        allowed = {'owner_protocol.ProtocolError', 'owner_protocol.ProtocolError()',
+                   'owner_protocol.Refusal', 'owner_protocol.Refusal()', 'owner_protocol.Identity.load'}
+        for key in DORMANT_VALIDATION_SITES:
+            with self.subTest(key=key):
+                self.assertIn(key, actual)
+                self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
+                self.assertIn(key[3], allowed)
+        owners = ('_receipt_key', 'validate_receipt', 'project_receipt',
+                  'HostAdmissions._bound_identity', 'HostAdmissions._receipt_phase')
+        for owner in owners:
+            function = source_functions(self.trees['src/officer_owner_admission.py'])[owner]
+            calls = [dotted(node.func).rsplit('.', 1)[-1] for node in ast.walk(function) if isinstance(node, ast.Call)]
+            with self.subTest(owner=owner):
+                self.assertFalse(set(calls) & {'execute', 'executemany', 'executescript', 'commit', 'rollback',
+                                               'admit', 'lookup', 'record', 'report', 'remove'})
+
     def test_dormant_owner_admission_stays_unimported_by_product_code(self):
         imports = []
         mirror_imports = []
@@ -3709,7 +3812,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
         self.assertEqual(mirror_imports, ['src/officer_owner_admission.py'])
         for key, (status, reason) in OUTSIDE_PARENTS.items():
             if key[0] in ('src/officer_owner_admission.py', 'src/officer_owner_mirror.py'):
-                self.assertEqual(status, 'open: 5a')
+                self.assertEqual(status, 'one-side' if key in DORMANT_VALIDATION_SITES else 'open: 5a')
             if key[0] == 'src/officer_move_preflight.py':
                 self.assertEqual(status, 'open: later')
 

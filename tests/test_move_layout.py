@@ -68,7 +68,9 @@ class LayoutManifestTests(unittest.TestCase):
         actual = {name for kind, name, _, _ in before if kind == 'table'}
         self.assertEqual(actual, storage.BRIDGE_TABLES | {
             'requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments'})
-        self.assertFalse(actual & {'owner_admissions', 'owner_changes', 'owner_intents', 'owner_copies'})
+        self.assertFalse(actual & {'owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes',
+                                  'owner_historical_bindings', 'owner_intents', 'owner_copies',
+                                  'owner_mirror_cursor', 'owner_mirror_reports'})
 
     def test_explicit_owner_protocol_schema_and_its_namespace_triggers_are_fully_named(self):
         self.owner_tables()
