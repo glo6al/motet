@@ -198,6 +198,17 @@ class MalformedAnswerTests(unittest.TestCase):
             with self.subTest(wrong=wrong['outcome']), self.assertRaises(ValueError):
                 self.client({'state': wrong['outcome']}).receipts_verdict(**wrong)
 
+    def test_the_refusal_comes_only_on_the_refused_page(self):
+        good = concrete(case('refused_one')['expect'])
+        r = good['receipt']
+        self.assertEqual(self.client(good).receipts_refused(0)[0]['refused_at'], r['refused_at'])
+        for broken in ({k: v for k, v in r.items() if k != 'refused_at'}, {k: v for k, v in r.items() if k != 'refusal'},
+                       dict(r, refusal='later'), dict(r, refusal=['mirror_conflict']), dict(r, refused_at=10 ** 400)):
+            with self.subTest(broken=str(broken)[:60]), self.assertRaises(relay.BridgeUnavailable):
+                self.client(dict(good, receipt=broken)).receipts_refused(0)
+        with self.assertRaises(relay.BridgeUnavailable):                # the pending page has neither key
+            self.client(good).receipts_pending(0)
+
     def test_errors_timeouts_and_deadlines(self):
         seen = []
         for error in (TimeoutError('fictional'), ConnectionError('fictional'), ValueError('fictional')):
@@ -1113,6 +1124,54 @@ class RelayHostTests(unittest.TestCase):
         next(t for t in threads if t is not None).join(10)
         self.assertNotIn(owner_id, self.adapter._recorders, 'and it can start again once that one has ended')
 
+    def refused_receipt(self):
+        owner_id, request, claim = self.handed()
+        key = self.completed(owner_id, claim)
+        with mock.patch.object(self.adapter, 'event', side_effect=relay.LedgerError('claude_attachment_conflict')):
+            self.assertEqual(self.adapter.verdicts(), 1)
+        self.assertEqual(self.verdict(key), ('refused', 'claude_attachment_conflict'))
+        return owner_id, request, key
+
+    def test_repair_turns_a_kept_refusal_into_first_echoing_the_refusal_it_saw(self):
+        owner_id, request, key = self.refused_receipt()
+        stored = next(r for r in self.bridge.receipts if r['key'] == key)
+        refused_at = stored['refused_at']
+        sent = []
+        verdict = self.bridge.receipts_verdict
+
+        def seen(**arguments):
+            sent.append(arguments['repairs'])
+            return verdict(**arguments)
+        self.bridge.receipts_verdict = seen
+        self.assertEqual(self.adapter.repair(), 1)
+        self.assertEqual(sent, [dict(refusal='claude_attachment_conflict', refused_at=refused_at)])
+        self.assertEqual(self.verdict(key)[0], 'first')
+        self.assertEqual(stored['refused_at'], refused_at, 'the refusal stays as an earlier observation')
+        self.assertEqual(self.adapter.observe(request['id'])['reply'], 'Fictional answer.')
+
+    def test_repair_of_a_body_refused_again_sends_nothing(self):
+        owner_id, _, key = self.refused_receipt()
+        sent = []
+        self.bridge.receipts_verdict = lambda **arguments: sent.append(arguments) or {'state': arguments['outcome']}
+        with mock.patch.object(self.adapter, 'event', side_effect=relay.LedgerError('claude_attachment_conflict')):
+            self.assertEqual(self.adapter.repair(), 0)
+        self.assertEqual(sent, [])
+
+    def test_start_up_repairs_kept_refusals_before_it_admits_an_ask(self):
+        owner_id, _, key = self.refused_receipt()
+        restarted = self.mount(start=str(uuid.uuid4()))
+        self.adapter.stop()
+        seen, repair = [], restarted.repair
+
+        def watched():
+            seen.append(restarted._admission)
+            return repair()
+        with mock.patch.object(restarted, 'repair', side_effect=watched), mock.patch.object(relay, 'CADENCE', 60):
+            restarted.recover([self.start_id])
+        self.assertEqual(seen, [False], 'once, before admission opens')
+        self.assertEqual(self.verdict(key)[0], 'first')
+        restarted.stop()
+
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
         self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)
@@ -1190,14 +1249,14 @@ NEVER_SENT = {'clear_empty_conflict', 'recorded_bad_code_conflict', 'pending_bad
 
 
 class SharedFixtureTests(unittest.TestCase):
-    """Contract v1.1's shared fixture, replayed through the host's client: it builds exactly each case's arguments,
+    """Contract v1.2's shared fixture, replayed through the host's client: it builds exactly each case's arguments,
     accepts each valid answer and maps each error. The receipt operations are C2b.2's."""
 
     def test_the_fixture_is_the_pinned_one_and_names_the_contracts_operations(self):
         pin = re.search(r'"([0-9a-f]{64})"', (ROOT / 'duplum/tests/relay_contract_version.py').read_text()).group(1)
         self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(), pin)
         self.assertEqual((CONTRACT['version'], CONTRACT['ops'], CONTRACT['errors']),
-                         ('1.1', CONTRACT_OPS, ['conflict', 'unavailable']))
+                         ('1.2', CONTRACT_OPS, ['conflict', 'unavailable']))
         self.assertEqual({c['op'] for c in SHARED}, set(CONTRACT_OPS) | {'wire'})
 
     def test_every_state_and_reason_of_every_operation_appears(self):

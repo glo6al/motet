@@ -147,9 +147,14 @@ def hold(value, request_id=None):
     return value
 
 
-def receipt(value):
-    """Section 1, a stored completion: one per page, its entry facts in section 3's projection."""
-    r = _closed(value, RECEIPT_KEYS)
+def receipt(value, *, refused=False):
+    """Section 1, a stored completion: one per page, its entry facts in section 3's projection. On the refused page
+    it also carries the refusal it holds (v1.2), which a repair echoes unchanged."""
+    r = _closed(value, RECEIPT_KEYS | ({'refusal', 'refused_at'} if refused else set()))
+    if refused and (r['refusal'] not in REFUSAL_CODES or type(r['refusal']) is not str):
+        _bad('refusal')
+    if refused:
+        _time(r['refused_at'])
     for key in ('request_id', 'attempt_id', 'enrollment'):
         _id(r[key])
     _digest(r['key'])
@@ -242,20 +247,20 @@ class BridgeClient:
 
     def receipts_pending(self, after=0, *, timeout=None):
         """('receipt' or None, next): completions without a verdict, one per page, in the bridge's order."""
-        return self._receipts('receipts.pending', dict(after=after), after, timeout)
+        return self._receipts('receipts.pending', dict(after=after), after, timeout, False)
 
     def receipts_refused(self, after=0, enrollment=None, *, timeout=None):
         """Completions whose latest verdict is refused and whose body is kept (repair)."""
-        return self._receipts('receipts.refused', dict(after=after, enrollment=enrollment), after, timeout)
+        return self._receipts('receipts.refused', dict(after=after, enrollment=enrollment), after, timeout, True)
 
-    def _receipts(self, operation, arguments, after, timeout):
+    def _receipts(self, operation, arguments, after, timeout, refused):
         if type(after) is not int or after < 0:
             raise ValueError('after')
         answer = _closed(self._call(operation, arguments, timeout), ('receipt', 'next'))
         if (answer['next'] is not None and (type(answer['next']) is not int or answer['next'] <= after)
                 or (answer['receipt'] is None) != (answer['next'] is None)):
             _bad('receipts')
-        return None if answer['receipt'] is None else receipt(answer['receipt']), answer['next']
+        return None if answer['receipt'] is None else receipt(answer['receipt'], refused=refused), answer['next']
 
     def receipts_verdict(self, *, request_id, attempt_id, key, outcome, witness, repairs=None, timeout=None):
         if outcome not in VERDICTS or (witness in REFUSAL_CODES) != (outcome == 'refused'):
