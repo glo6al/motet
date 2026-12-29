@@ -67,7 +67,7 @@ class StandInBridge:
     def _check(self, chat):
         if any(h['hold']['chat'] == chat and h['hold']['state'] == 'handed_out' for h in self.holds.values()):
             return dict(state='busy', reason='hold')
-        if any(o['chat'] == chat and o['expires_at'] > self.clock() for o in self.offers.values()):
+        if any(o['chat'] == chat and o['expires_ms'] > self.clock() * 1000 for o in self.offers.values()):
             return dict(state='busy', reason='offer')
         return dict(state='ready', reason=None)
 
@@ -82,9 +82,9 @@ class StandInBridge:
                 return dict(state='handed_out', hold=self._hold(rid))
             if offer['start'] in self.retired:
                 return dict(state='refused', reason='retired_start')
-            if offer['expires_at'] != _ms(offer['created_at'] + 900):
-                raise ValueError('conflict: expires_at')
-            if not offer['created_at'] <= self.clock() < offer['expires_at']:
+            if offer['expires_ms'] != offer['created_ms'] + 900000:
+                return dict(error='conflict')                  # v1.1: an integer comparison
+            if not offer['created_ms'] <= int(self.clock() * 1000) < offer['expires_ms']:
                 return dict(state='refused', reason='expired')
             if rid in self.offers:
                 return dict(state='replayed') if self.offers[rid] == offer else dict(state='refused', reason='changed')
@@ -131,12 +131,22 @@ class StandInBridge:
             hold = self.holds[request_id]['hold']
             if (hold['call_id'], hold['attempt_id'], hold['admission_digest']) != (call_id, attempt_id,
                                                                                    admission_digest):
-                raise ValueError('conflict: recorded does not match the hold')
+                return dict(error='conflict')
             if outcome == 'refused' and hold['host_recording'] == 'recorded':
-                raise ValueError('conflict: refused after recorded')
+                return dict(error='conflict')
             hold.update(host_recording=outcome, recording_code=code,
                         recorded_at=_ms(self.clock()) if outcome == 'recorded' else hold['recorded_at'])
             return dict(state='recorded') if outcome == 'recorded' else dict(state='refused', code=code)
+
+    @staticmethod
+    def claim_ok(answer, offer, entry):
+        """Section 2's checks of the host's answer, before the handout transaction's own."""
+        return (type(answer) is dict and set(answer) == ANSWER_KEYS and offer is not None
+                and answer['request_id'] == offer['request_id'] and answer['native_id'] == entry['agent'][2:]
+                and answer['generation'] == entry['generation'] and answer['lifecycle_protocol'] == 2
+                and answer['expires_at'] == offer['expires_ms'] / 1000 and type(answer['envelope']) is str
+                and 0 < len(answer['envelope']) <= 4000 and '\0' not in answer['envelope']
+                and hashlib.sha256(answer['envelope'].encode('utf-8')).hexdigest() == offer['envelope_digest'])
 
     # The poll (the bridge's own; section 2 is its call into the host) -------------------------------------------
     def poll(self, host, key, entry, *, received=None, after_answer=None):
@@ -144,7 +154,7 @@ class StandInBridge:
         entry = dict(entry, receipt_only=False)                # the section 3 projection
         with self.lock:
             offer = next((o for o in self.offers.values() if o['chat'] == entry['agent']
-                          and o['enrollment'] == entry['id'] and o['expires_at'] > self.clock()), None)
+                          and o['enrollment'] == entry['id'] and o['expires_ms'] > self.clock() * 1000), None)
             if (offer is None or offer['request_id'] in self.holds
                     or any(ask['request_id'] == offer['request_id'] for ask in self.asks.values())):
                 return None                                    # one live ask per request
@@ -165,10 +175,8 @@ class StandInBridge:
             if self.marks is not None:
                 self.marks.append(mark)
             live = self.offers.get(offer['request_id'])
-            if (ask is None or not answer or set(answer) != ANSWER_KEYS or now >= ask['cutoff']
-                    or now > answer['proof_expires_at'] or not now - LEASE < entry['last_seen'] <= now
-                    or live is None or answer['expires_at'] != live['expires_at']
-                    or hashlib.sha256(answer['envelope'].encode('utf-8')).hexdigest() != live['envelope_digest']):
+            if (ask is None or not self.claim_ok(answer, live, entry) or now >= ask['cutoff']
+                    or now > answer['proof_expires_at'] or not now - LEASE < entry['last_seen'] <= now):
                 return None                                  # refused, committed before "no claim"
             saved = copy.deepcopy((self.offers, self.asks, self.holds))
             del self.offers[offer['request_id']]
@@ -178,7 +186,7 @@ class StandInBridge:
                 return None
             self.order += 1
             self.holds[offer['request_id']] = dict(order=self.order, hold=dict(
-                state='handed_out', call_id=call, attempt_id=answer['attempt_id'],
+                request_id=offer['request_id'], state='handed_out', call_id=call, attempt_id=answer['attempt_id'],
                 admission_digest=offer['admission_digest'], chat=entry['agent'], enrollment=entry['id'],
                 handed_out_at=_ms(now), released_at=None, recorded_at=None, host_recording='awaiting',
                 recording_code=None, offer=copy.deepcopy(offer), entry=copy.deepcopy(entry)))

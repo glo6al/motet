@@ -16,11 +16,11 @@ PAGE = 50
 CHECK = {('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'unchecked'), ('uncertain', None),
          ('blocked', None), ('refused', 'scope_changed')}
 PUT_REFUSALS = ('retired_start', 'expired', 'changed', 'not_protected', 'not_ready')
-CONFLICT_CODES = ('protected_claude_conflict', 'mirror_conflict', 'claude_attachment_conflict')
-HOLD_KEYS = frozenset(('state', 'call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
+CONFLICT_CODES = ('protected_claude_conflict', 'mirror_conflict')     # the two the bridge accepts (B3)
+HOLD_KEYS = frozenset(('request_id', 'state', 'call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
                        'released_at', 'recorded_at', 'host_recording', 'recording_code', 'offer', 'entry'))
 OFFER_KEYS = frozenset(('request_id', 'start', 'chat', 'enrollment', 'grant', 'project', 'admission_digest',
-                        'envelope_digest', 'created_at', 'expires_at'))
+                        'envelope_digest', 'created_ms', 'expires_ms'))
 ENTRY_KEYS = frozenset(('id', 'agent', 'project', 'grant_id', 'generation', 'client_id', 'last_seen', 'active',
                         'lifecycle_protocol', 'receipt_only'))
 
@@ -98,8 +98,11 @@ def offer_facts(value):
     _chat(offer['chat'])
     _digest(offer['admission_digest'])
     _digest(offer['envelope_digest'])
-    _time(offer['created_at'])
-    _time(offer['expires_at'])
+    for key in ('created_ms', 'expires_ms'):
+        if type(offer[key]) is not int or offer[key] < 0:
+            _bad('offer time')
+    if offer['expires_ms'] != offer['created_ms'] + 900000:
+        _bad('offer expiry')
     return offer
 
 
@@ -109,9 +112,10 @@ def hold(value, request_id=None):
         _bad('hold')
     compact = value['state'] == 'compact'
     _closed(value, HOLD_KEYS - ({'offer', 'entry'} if compact else set()))
-    _id(value['call_id'])
-    _id(value['attempt_id'])
-    _id(value['enrollment'])
+    for key in ('request_id', 'call_id', 'attempt_id', 'enrollment'):
+        _id(value[key])
+    if request_id is not None and value['request_id'] != request_id:
+        _bad('hold')
     _digest(value['admission_digest'])
     _chat(value['chat'])
     _time(value['handed_out_at'])
@@ -125,7 +129,7 @@ def hold(value, request_id=None):
         offer_facts(value['offer'])
         entry_facts(value['entry'])
         if (value['offer']['admission_digest'] != value['admission_digest'] or value['entry']['agent'] != value['chat']
-                or value['offer']['request_id'] != (request_id or value['offer']['request_id'])):
+                or value['offer']['request_id'] != value['request_id']):
             _bad('hold')
     return value
 
@@ -167,11 +171,11 @@ class BridgeClient:
         return answer['state'], answer['reason']
 
     def offers_put(self, *, request_id, chat, enrollment, grant, project, admission_digest, envelope_digest,
-                   created_at, expires_at, timeout=None):
+                   created_ms, expires_ms, timeout=None):
         answer = self._call('offers.put', dict(
             request_id=request_id, start=self.start, chat=chat, enrollment=enrollment, grant=grant, project=project,
-            admission_digest=admission_digest, envelope_digest=envelope_digest, created_at=created_at,
-            expires_at=expires_at), timeout)
+            admission_digest=admission_digest, envelope_digest=envelope_digest, created_ms=created_ms,
+            expires_ms=expires_ms), timeout)
         if answer in ({'state': 'accepted'}, {'state': 'replayed'}):
             return answer['state'], None
         if type(answer) is dict and answer.get('state') == 'handed_out' and set(answer) == {'state', 'hold'}:
@@ -200,8 +204,7 @@ class BridgeClient:
 
     def holds_lookup(self, request_id, call_id=None, *, timeout=None):
         """('pending' | 'none', None), or (state, hold) for a hold in any state."""
-        arguments = dict(request_id=request_id) if call_id is None else dict(request_id=request_id, call_id=call_id)
-        answer = self._call('holds.lookup', arguments, timeout)
+        answer = self._call('holds.lookup', dict(request_id=request_id, call_id=call_id), timeout)
         if answer in ({'state': 'pending'}, {'state': 'none'}):
             return answer['state'], None
         return answer.get('state') if type(answer) is dict else None, hold(answer, request_id)
