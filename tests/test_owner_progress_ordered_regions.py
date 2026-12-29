@@ -14,13 +14,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
 import test_peer_progress as progress_fixture
 import test_native_ordered_regions as locks
-from duplum import owner_api, peer_bridge, peer_progress
+from duplum import owner_api, peer_bridge, peer_progress, owner_protocol, row_import, namespace
 from duplum.storage_views import StorageViews
 from host_protection import HostProtection
 
 
 class AttemptLock(locks.RankedLock):
     attempt = None
+
+    def current_thread_is_owned(self):
+        return self._is_owned()
 
     def acquire(self, blocking=True, timeout=-1):
         if self.attempt is not None:
@@ -55,9 +58,14 @@ class OwnerProgressOrderTests(unittest.TestCase):
         h = AttemptLock('H' if split else 'L', 1, held, events)
         d = AttemptLock('D', 2, held, events) if split else h
         db = self.delivery if split else self.host.db
+        if split and not db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_admissions'").fetchone():
+            owner_protocol.initialize(db)
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute(row_import.HISTORICAL_SQL)
+                namespace.schema(db)
         for connection in (self.host.db, self.delivery):
-            if connection.in_transaction:
-                connection.rollback()
+            assert not connection.in_transaction, 'The progress fixture started with an unfinished transaction.'
             with connection:
                 for table in ('requests', 'peer_execution_events', 'peer_execution', 'peer_reply_admissions',
                               'shared_bridge_requests', 'peer_requests'):
@@ -72,8 +80,7 @@ class OwnerProgressOrderTests(unittest.TestCase):
                 yield self.host.bridge_host, row, views, h, d, events
             finally:
                 for connection in (self.host.db, self.delivery):
-                    if connection.in_transaction:
-                        connection.rollback()
+                    assert not connection.in_transaction, 'The progress fixture left an unfinished transaction.'
 
     def test_record_and_both_selection_parents_enter_host_before_protected_body(self):
         for split in (False, True):

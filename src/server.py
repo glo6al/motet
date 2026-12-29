@@ -8193,7 +8193,10 @@ def shared_directory_snapshot(store):
     with store._worker_delivery_scope(), store.lock, store.db:
         with store._worker_maintenance_scope():
             store.mods.maintain()
-        entries = [store.mods.get(row[0]) for row in store.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1')]
+        if store._storage_views.mode == 'split':
+            entries = [store.mods.get(ident) for ident in store.mods.active_ids()]
+        else:
+            entries = [store.mods.get(row[0]) for row in store.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1')]
         for entry in entries:
             aid = entry['agent']
             item = active.get(aid)

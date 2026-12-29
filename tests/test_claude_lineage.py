@@ -223,6 +223,8 @@ class ClaudeLineageTests(unittest.TestCase):
         store = SimpleNamespace(available=False, codex_available=False, worker_failed=False,
                                 lock=threading.RLock(), db=db, mods=mods,
                                 _worker_delivery_scope=nullcontext, _worker_maintenance_scope=nullcontext)
+        from duplum.storage_views import StorageViews
+        store._storage_views = StorageViews.shared(db, store.lock)
         mods.store = store
         server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
         self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')

@@ -24,7 +24,8 @@ EXPECTED = {
         'SplitRequestStore._facts', 'SplitRequestStore._historical',
         'SplitRequestStore._payload', 'SplitRequestStore._provenance',
         'SplitRequestStore._read_rows', 'SplitRequestStore._reserved',
-        'SplitRequestStore._snapshot', 'SplitRequestStore.owner', 'SplitRequestStore.rows',
+        'SplitRequestStore._snapshot', 'SplitRequestStore._snapshot_one',
+        'SplitRequestStore.owner', 'SplitRequestStore.rows',
         '_ProgressReservation.__init__', '_ProgressReservation.host_scope',
         '_ProgressReservation.reserved', '_ProgressStore.__init__',
     }),
@@ -34,6 +35,7 @@ EXPECTED = {
 EXPECTED_HOST = {
     (UNIT, 'SplitRequestStore._facts'): frozenset({'self.protection.classify_request_ids'}),
     (UNIT, 'SplitRequestStore._snapshot'): frozenset({'self.protection.classified_rows'}),
+    (UNIT, 'SplitRequestStore._snapshot_one'): frozenset({'self.protection.point'}),
     (UNIT, 'SplitRequestStore._payload'): frozenset({'self.protection._captured'}),
 }
 
@@ -68,8 +70,12 @@ def capture_sites(sources):
 # Error-only imports do not select or construct the dormant ownership unit.
 SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
 SPLIT_ERROR_CONSTRUCTORS = {
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None),
+    ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
     ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
-    ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'),
     ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
     ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
@@ -77,7 +83,75 @@ SPLIT_ERROR_CONSTRUCTORS = {
     ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
     ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
     ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
 }
+
+
+SPLIT_PRIVATE_ERROR_SHAPES = {
+    '_Requests.write_in': '''def write_in(self, row, *, observations=(), hold_observed=False):
+        try:
+            views = self.__store._storage_views
+            if not views.host.lock._is_owned() or not views.bridge.lock._is_owned():
+                raise SplitNotReady()
+            result = self.__store._split_requests.write_in(row, observations=observations,
+                                                          hold_observed=hold_observed)
+            return self.__store._count_split_result(result)
+        except SplitNotReady:
+            raise self.__store._split_unavailable() from None
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None''',
+    'MessagingStore._split_requests': '''@property
+def _split_requests(self):
+        """One explicitly split participant, bound lazily for this store's life."""
+        views = self._storage_views
+        if views.mode != 'split':
+            raise SplitNotReady()
+        with views.host.lock, views.bridge.lock:
+            entry = self._split_requests_entry
+            if entry is None:
+                from duplum.split_requests import SplitRequestStore
+                from host_protection import HostProtection
+                entry = SplitRequestStore(views, HostProtection(self, views))
+                self._split_requests_entry = entry
+            elif (entry.views.host.db is not views.host.db
+                    or entry.views.host.lock is not views.host.lock
+                    or entry.views.bridge.db is not views.bridge.db
+                    or entry.views.bridge.lock is not views.bridge.lock):
+                raise SplitNotReady()
+            return entry''',
+    'MessagingStore._count_split_result': '''def _count_split_result(self, result):
+        """Fixed operation counts only; never IDs or record content."""
+        if result not in ('saved', 'pruned', 'unchanged', 'not_saved', 'refused', 'prune_skipped', 'unavailable'):
+            raise SplitNotReady()
+        counts = self._split_request_counts
+        counts[result] = counts.get(result, 0) + 1
+        return result''',
+    'MessagingStore._split_unavailable': '''def _split_unavailable(self):
+        self._count_split_result('unavailable')
+        return peer_admin.ReadUnavailable(str(SplitNotReady()))''',
+}
+
+SPLIT_ERROR_CATCHES = {
+    ('src/officer_messaging.py', '_Requests.write_in'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._rows'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._save'): 1,
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
+}
+
+
+
+@lru_cache(maxsize=None)
+def _scope_nodes(tree):
+    result = {}
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+            result[owner] = node
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    return result
 
 
 def split_error_permissions(tree, path):
@@ -90,7 +164,7 @@ def split_error_permissions(tree, path):
             for node in ast.walk(tree)):
         return set(), []
     parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    imports = []; constructors = {}; bad = []
+    imports = []; constructors = {}; catches = {}; bad = []
     def split_guard(node, receiver):
         child = node; parent = parents.get(id(child))
         while parent is not None:
@@ -107,7 +181,8 @@ def split_error_permissions(tree, path):
     def visit(node, owner=''):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owner = owner + '.' + node.name if owner else node.name
-        if isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests':
+        if (isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests'
+                and any(item.name == 'SplitNotReady' for item in node.names)):
             imports.append((owner, node))
         if isinstance(node, ast.Name) and node.id == 'SplitNotReady' and isinstance(node.ctx, ast.Load):
             parent = parents.get(id(node)); key = (path, owner or '<module>')
@@ -115,6 +190,8 @@ def split_error_permissions(tree, path):
                 if (isinstance(parent, ast.Call) and parent.func is node
                         and not parent.args and not parent.keywords):
                     constructors.setdefault(key, []).append(parent)
+                elif isinstance(parent, ast.ExceptHandler) and parent.type is node:
+                    catches[key] = catches.get(key, 0) + 1
                 else:
                     bad.append((key, 'error type capture or changed constructor arity'))
         for child in ast.iter_child_nodes(node): visit(child, owner)
@@ -133,9 +210,85 @@ def split_error_permissions(tree, path):
         bad.append(((path, '<constructors>'), 'error constructor owner set changed'))
     for key, (count, receiver) in required.items():
         nodes = constructors.get(key, [])
-        if len(nodes) != count or not all(split_guard(node, receiver) for node in nodes):
+        if receiver is None:
+            methods = _scope_nodes(tree)
+            actual = methods.get(key[1])
+            expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES[key[1]]).body[0]
+            valid = actual is not None and ast.dump(actual, include_attributes=False) == ast.dump(expected, include_attributes=False)
+        else:
+            valid = all(split_guard(node, receiver) for node in nodes)
+        if len(nodes) != count or not valid:
             bad.append((key, 'error constructor count or split guard changed'))
+    expected_catches = {key: count for key, count in SPLIT_ERROR_CATCHES.items() if key[0] == path}
+    if catches != expected_catches:
+        bad.append(((path, '<catches>'), 'error catch owner or count changed'))
     return allowed, bad
+
+
+
+SPLIT_FACTORY_READS = {
+    ('src/officer_messaging.py', '_Requests.write_in'): ('self.__store', 'write_in'),
+    ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
+}
+
+
+def split_factory_reader_failures(tree, path):
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = {}; bad = []
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+        if isinstance(node, ast.Attribute) and node.attr == '_split_requests':
+            key = path, owner; found[key] = found.get(key, 0) + 1
+            wanted = SPLIT_FACTORY_READS.get(key)
+            member = parents.get(id(node)); call = parents.get(id(member))
+            if (wanted is None or ast.unparse(node.value) != wanted[0]
+                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
+                    or not isinstance(call, ast.Call) or call.func is not member):
+                bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner != '_Requests.write_in':
+                condition = "views.mode == 'split'" if owner == 'MessagingStore.delivery_record' else "self._storage_views.mode == 'split'"
+                child = node; parent = parents.get(id(child)); guarded = False
+                while parent is not None:
+                    if isinstance(parent, ast.If) and child in parent.body and ast.unparse(parent.test) == condition:
+                        guarded = True
+                    child = parent; parent = parents.get(id(child))
+                if not guarded: bad.append((owner, 'split factory read lost its explicit mode branch'))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'hasattr')
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == '_split_requests'):
+            bad.append((owner, 'split factory obtained through reflection'))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    if found != {key: 1 for key in SPLIT_FACTORY_READS if key[0] == path}:
+        bad.append(('<factory readers>', 'split factory caller set or count changed'))
+    return bad
+
+
+def split_factory_permissions(tree, path):
+    if path != 'src/officer_messaging.py':
+        return set(), set()
+    methods = _scope_nodes(tree)
+    actual = methods.get('MessagingStore._split_requests')
+    expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES['MessagingStore._split_requests']).body[0]
+    if actual is None or ast.dump(actual, include_attributes=False) != ast.dump(expected, include_attributes=False):
+        return set(), set()
+    imports = {id(node) for node in ast.walk(actual) if isinstance(node, ast.ImportFrom)
+               and node.module == 'duplum.split_requests' and node.level == 0
+               and [(item.name, item.asname) for item in node.names] == [('SplitRequestStore', None)]}
+    constructors = {id(node) for node in ast.walk(actual) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name) and node.func.id == 'SplitRequestStore'}
+    # IDs must refer to the caller's tree, not the source_facts copy.
+    original = next((node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                     and node.name == '_split_requests'), None)
+    if len(imports) != 1 or len(constructors) != 1 or original is None:
+        return set(), set()
+    return ({id(node) for node in ast.walk(original) if isinstance(node, ast.ImportFrom)
+             and node.module == 'duplum.split_requests'},
+            {id(node) for node in ast.walk(original) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == 'SplitRequestStore'})
 
 
 @lru_cache(maxsize=None)
@@ -149,6 +302,9 @@ def _activation_reasons(source, path=''):
     failures = set()
     dormant = {'split_requests', 'split_fixture_support'}
     allowed, errors = split_error_permissions(_tree(source), path)
+    factory_imports, factory_calls = split_factory_permissions(_tree(source), path)
+    if split_factory_reader_failures(_tree(source), path): failures.add('factory_value')
+    allowed |= factory_imports
     if errors: failures.add('error_value')
     for node in ast.walk(_tree(source)):
         imports = []
@@ -160,7 +316,7 @@ def _activation_reasons(source, path=''):
             failures.add('import')
         if isinstance(node, ast.Call):
             callee = checker._call_name(node.func) or ''
-            if callee.rsplit('.', 1)[-1] == 'SplitRequestStore':
+            if callee.rsplit('.', 1)[-1] == 'SplitRequestStore' and id(node) not in factory_calls:
                 failures.add('construct')
     return frozenset(failures)
 
@@ -261,16 +417,8 @@ class SplitRequestContractTests(unittest.TestCase):
 
     def test_error_only_imports_and_values_have_exact_callers_counts_and_arity(self):
         self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
-        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
-         ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
-         ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
-         ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
-         ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
-        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 10)
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None), ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None), ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None), ('src/officer_messaging.py', '_Requests.write_in'): (1, None), ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'), ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'), ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'), ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'), ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self')})
+        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 17)
         self.assertEqual(activation_sites(self.product_sources), set())
         path = 'src/officer_messaging.py'
         original = self.product_sources[path]
@@ -284,7 +432,7 @@ class SplitRequestContractTests(unittest.TestCase):
             changed = dict(self.product_sources); changed['src/fictional.py'] = body+'\n'
             self.assertTrue(activation_sites(changed), body)
 
-    def test_unit_imports_no_host_and_no_product_path_selects_it(self):
+    def test_unit_imports_no_host_and_only_the_explicit_lazy_factory_can_select_it(self):
         imports = []
         for node in ast.parse(self.source).body:
             if isinstance(node, ast.Import):
@@ -295,7 +443,8 @@ class SplitRequestContractTests(unittest.TestCase):
         self.assertTrue(all(name in {'contextlib', 'copy', 'json'} or name.startswith('duplum.')
                             or name == 'duplum' for name in imports), imports)
         self.assertEqual(activation_sites(self.product_sources), set())
-        for body in ('import duplum.split_requests', 'from duplum import split_requests',
+        for body in ('def other(store): return store._split_requests.rows()',
+                     'import duplum.split_requests', 'from duplum import split_requests',
                      'from duplum.split_requests import SplitRequestStore as Entry',
                      'import split_fixture_support', 'SplitRequestStore(views, protection)',
                      'entry.SplitRequestStore(views, protection)'):

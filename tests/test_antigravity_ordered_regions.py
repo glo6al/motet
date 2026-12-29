@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 import test_antigravity_messages as native
 import test_peer_ordered_regions as peers
-from duplum import antigravity_delivery as delivery, delivery_records, owner_api
+from duplum import antigravity_delivery as delivery, delivery_records, owner_api, owner_protocol, row_import
 from duplum.storage_views import StorageViews
+from split_fixture_support import split_partition, admit_fixture_owner_row
 
 REGIONS = ('AG01', 'AG02', 'AG03', 'AG04', 'AG05', 'AG06', 'AG07', 'U5')
 
@@ -20,6 +21,9 @@ def antigravity_fixture(split=False, region='AG01'):
     try:
         case.setUp()
         ident = case.queue()
+        # Capture the real queue builder's unlaunched input before a claimed
+        # fixture advances it. Only the split fixture needs admission evidence.
+        prepared = case.row(ident) if split else None
         claim = None
         if region in ('AG04', 'AG07'):
             claim = case.claim(ident)
@@ -32,6 +36,10 @@ def antigravity_fixture(split=False, region='AG01'):
                 separate = stack.enter_context(closing(sqlite3.connect(str(case.f.home / 'delivery.sqlite3'),
                     timeout=.05, check_same_thread=False)))
                 case.store.db.backup(separate)
+                owner_protocol.initialize(separate)
+                with separate:
+                    separate.execute(row_import.HISTORICAL_SQL)
+                split_partition(case.store.db, separate)
             f = SimpleNamespace(case=case, store=case.store, service=case.service, root=case.f.home,
                 ident=ident, claim=claim, db=separate or case.store.db, events=[], held={}, region=region)
             f.h = peers.RankedLock('H' if split else 'L', 1, f.held, f.events, case.store.lock)
@@ -41,14 +49,26 @@ def antigravity_fixture(split=False, region='AG01'):
             stack.enter_context(patch.object(type(case.store), '_storage_views', property(lambda store: f.views)))
             if split:
                 stack.enter_context(peers.bind_bridge_fixture_connections(case.store, f.db))
+                # The existing row's bytes and mutable state are retained. Its
+                # original prepared identity is admitted by the real protocol,
+                # rather than accepted merely because the fixture copied it.
+                current = json.loads(f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
+                with f.h, f.d:
+                    with f.db:
+                        f.db.execute('DELETE FROM requests WHERE id=?', (ident,))
+                    identity = admit_fixture_owner_row(
+                        SimpleNamespace(views=f.views, now=prepared['created']), prepared)
+                    owner_protocol.BridgeAdmissions(f.db, f.d).save(identity.id, identity.digest, current)
             # Legacy test setup uses a standalone adapter. Bind the real host
             # factory here; the separately tested composition supplies it itself.
             stack.enter_context(patch.object(f.service, '_delivery_scope', case.store._antigravity_delivery_scope))
-            initial = case.store.db.execute('SELECT id,data FROM requests').fetchall()
+            initial = [(db, lock, db.execute('SELECT id,data FROM requests').fetchall())
+                       for db, lock in (((case.store.db, f.h), (f.db, f.d)) if split else ((case.store.db, f.h),))]
             def restore():
-                with f.h, case.store.db:
-                    case.store.db.execute('DELETE FROM requests')
-                    case.store.db.executemany('INSERT INTO requests VALUES (?,?)', initial)
+                for db, lock, rows in initial:
+                    with lock, db:
+                        db.execute('DELETE FROM requests')
+                        db.executemany('INSERT INTO requests VALUES (?,?)', rows)
                 f.events.clear()
             f.restore = restore
             if region in ('AG01', 'AG02'):
@@ -449,7 +469,7 @@ class AntigravityOrderTests(unittest.TestCase):
                                     outer.locked(fixture)
                                     outer.assertFalse(fixture.store.db.in_transaction)
                                     outer.assertTrue(original.in_transaction)
-                                    path = Path(fixture.store.state_dir) / 'officer-messages.sqlite3'
+                                    path = fixture.root / 'delivery.sqlite3'
                                     with closing(sqlite3.connect(str(path), timeout=.05)) as observer:
                                         saved = json.loads(observer.execute('SELECT data FROM requests WHERE id=?',
                                                                            (fixture.ident,)).fetchone()[0])
@@ -497,6 +517,10 @@ def attachment_fixture(test, split=False):
                 db = stack.enter_context(closing(sqlite3.connect(str(case.home / 'delivery.sqlite3'),
                     timeout=.05, check_same_thread=False)))
                 case.messaging.db.backup(db)
+                owner_protocol.initialize(db)
+                with db:
+                    db.execute(row_import.HISTORICAL_SQL)
+                split_partition(case.messaging.db, db)
             f = SimpleNamespace(case=case, store=case.messaging, service=service, db=db,
                                 held={}, events=[], region='U3_current')
             f.h = peers.RankedLock('H' if split else 'L', 1, f.held, f.events, case.messaging.lock)
@@ -512,10 +536,18 @@ def attachment_fixture(test, split=False):
             f.body = dict(revision=row['revision'], fingerprint=intent['fingerprint'])
             saved = service.store.db.execute('SELECT cap_hash,error FROM attachment_requests WHERE id=?',
                                             (f.request_id,)).fetchone()
+            partitions = [(connection, lock, connection.execute('SELECT id,data FROM requests').fetchall())
+                          for connection, lock in (((case.messaging.db, f.h), (db, f.d)) if split
+                                                   else ((case.messaging.db, f.h),))]
             def restore():
                 with service.store._gate(), service.store._transaction(reclaim=True):
                     service.store.db.execute('UPDATE attachment_requests SET cap_hash=?,error=? WHERE id=?',
                                              (saved[0], saved[1], f.request_id))
+                if split:
+                    for connection, lock, rows in partitions:
+                        with lock, connection:
+                            connection.execute('DELETE FROM requests')
+                            connection.executemany('INSERT INTO requests VALUES (?,?)', rows)
                 f.events.clear()
             f.restore = restore
             def select(region):

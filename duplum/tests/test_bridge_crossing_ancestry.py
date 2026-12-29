@@ -95,13 +95,17 @@ INHERITED_CALLERS = {
 }
 
 
+QUALIFIED_MAINTENANCE = {(CLAUDE, 'ClaudeMod.maintain'): '5b2: exact worker/readiness parents own one D transaction; shared behavior is unchanged.'}
+
 OPEN_PARENTS = {
     (CLAUDE, 'ClaudeMod.__init__'): 'later: constructor normalization remains under startup exclusion.',
-    (CLAUDE, 'ClaudeMod.maintain'): '5b: the two 4d3 worker/readiness parents are ordered; physical shared persistence is unchanged.',
     (ALONE, 'AloneStore._write_request'): 'shared proof only: no independent host view is activated.',
 }
 
 HOST_CLOSED_PARENTS = {
+    ('officer_messaging.py', '_Requests.save'): '5a lifetime request service; 5b2 split save owns one D commit after the host writer is idle; shared saves keep their original path.',
+    ('officer_messaging.py', 'MessagingStore._save'): '5a lifetime request service; 5b2 split D save and counted outcome precede history; shared commits are unchanged.',
+    ('officer_messaging.py', 'MessagingStore._write_request'): '5a host service boundary; 5b2 shared/native host writer only, with every split delivery save bypassing this path.',
     ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'held'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
@@ -124,9 +128,6 @@ HOST_CLIENT_ROUTES = {
 
 
 HOST_OPEN_PARENTS = {
-    ('officer_messaging.py', '_Requests.save'): '5b: authoritative save remains on the existing connection.',
-    ('officer_messaging.py', 'MessagingStore._save'): '5b: retry/ordinary writer finishes before an independent D commit.',
-    ('officer_messaging.py', 'MessagingStore._write_request'): '5b: payload/lifecycle/progress physical persistence is not split-qualified.',
     ('officer_messaging.py', 'MessagingStore.__init__'): 'later: startup retained-row normalization remains under construction exclusion.',
 }
 
@@ -150,8 +151,8 @@ WORKER_ENTRANCES = {
     ('server.py', 'shared_directory_snapshot', 1): ('store._worker_delivery_scope()', 'store.lock', 'store.db'),
 }
 HOST_WORKER_PARENTS = {
-    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: six exact H-first worker windows; detached provider calls remain outside them, physical persistence is 5b.',
-    ('officer_messaging.py', 'MessagingStore._worker_current'): '4d3: exact current-row observation window; physical read routing remains 5b.',
+    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: six exact H-first worker windows; detached provider calls remain outside them, split persistence is qualified in 5b2; shared paths remain exact.',
+    ('officer_messaging.py', 'MessagingStore._worker_current'): '4d3: exact current-row observation window; split current-body routing is qualified in 5b2.',
     ('officer_messaging.py', 'MessagingStore.submit'): '4d3: only the prune expression is crossed; owner client routing remains 5a and native preparation stays outside D.',
     ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: its original H scope reaches the single crossed setup read; full snapshot client routing remains 5a.',
     ('officer_messaging.py', 'MessagingStore._unavailable_reason'): '4d3: exact setup read only, inherited H from snapshot; client routing remains 5a.',
@@ -160,7 +161,7 @@ HOST_WORKER_PARENTS = {
     ('officer_wake.py', '_candidate'): '4d3: exact three tick callers inherit their entered scope; owner client routing stays 5a.',
     ('officer_wake.py', '_ready'): '4d3: exact two tick callers retain the existing bounded readiness interval; client routing stays 5a.',
     ('officer_wake.py', 'tick'): '4d3: exact three snapshot/reservation/proof regions; journal remains host-owned.',
-    ('server.py', 'shared_directory_snapshot'): '4d3: exact maintenance/readiness scope; direct table routing remains physical 5b.',
+    ('server.py', 'shared_directory_snapshot'): '4d3: exact maintenance/readiness scope; split enrollment reads use the declared D operation in 5b2.',
 }
 
 
@@ -290,6 +291,14 @@ class CrossingAncestryTests(unittest.TestCase):
             self.assertEqual(tuple(ast.unparse(argument) for argument in call.args), ('store', 'row', 'name'))
             self.assertIn(('officer_wake.py', '_candidate'), HOST_WORKER_PARENTS)
             self.assertIn('4d3', HOST_WORKER_PARENTS['officer_wake.py', '_candidate'])
+
+    def test_split_maintenance_has_one_exact_positive_qualification(self):
+        self.assertEqual(set(QUALIFIED_MAINTENANCE), {(CLAUDE, 'ClaudeMod.maintain')})
+        for (path, owner), reason in QUALIFIED_MAINTENANCE.items():
+            self.assertIn(owner, self.scopes[path])
+            self.assertIn('5b2', reason)
+            self.assertNotIn((path, owner), OPEN_PARENTS)
+            self.assertFalse(any(name.endswith('.reservation.host_scope') for name in calls(self.scopes[path][owner])))
 
     def test_open_parents_do_not_add_a_late_first_host_entrance(self):
         for (path, owner), reason in OPEN_PARENTS.items():

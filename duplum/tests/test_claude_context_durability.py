@@ -39,7 +39,7 @@ def fixture(db, project, action):
     peer_bridge.schema(db)
     peer_bridge.shared_schema(db)
     host = SimpleNamespace(db=db, lock=threading.RLock(), worker_failed=False,
-        requests=SimpleNamespace(rows=lambda: []),
+        requests=SimpleNamespace(mode='shared', rows=lambda: []),
         attachments=SimpleNamespace(busy=lambda agent: False, bind=lambda value: None, mount=lambda: None),
         reservation=SimpleNamespace(host_scope=nullcontext))
     service = adapter.ClaudeMod(host)
@@ -113,9 +113,9 @@ class ContextDurabilityTests(unittest.TestCase):
                                 checked.append(label)
                                 pending[0] = False
 
-                        def context(view):
+                        def context(view, mode='shared'):
                             committed()
-                            return real_context(view)
+                            return real_context(view, mode)
 
                         def after_write():
                             self.assertTrue(db.in_transaction)

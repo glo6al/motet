@@ -13,6 +13,8 @@ from duplum import claude_delivery as delivery, peer_bridge, peer_lifecycle, pee
 
 
 class Requests:
+    mode = 'shared'
+
     def __init__(self, db, order):
         self.db, self.order = db, order
 

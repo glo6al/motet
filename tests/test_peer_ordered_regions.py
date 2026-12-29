@@ -15,7 +15,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
-from duplum import peer_bridge as bridge, delivery_records, owner_api, peer_lifecycle
+from duplum import peer_bridge as bridge, delivery_records, owner_api, peer_lifecycle, owner_protocol, row_import
+from split_fixture_support import split_partition
 from duplum.storage_views import StorageViews
 
 REGIONS = (
@@ -75,6 +76,12 @@ class RankedLock:
     def depth(self):
         return self.depths.get(threading.get_ident(), 0)
 
+    def current_thread_is_owned(self):
+        return bool(self.depth)
+
+    def _is_owned(self):
+        return self.current_thread_is_owned()
+
     def acquire(self, blocking=True, timeout=-1):
         ident = threading.get_ident()
         current = self.held.setdefault(ident, {})
@@ -85,6 +92,8 @@ class RankedLock:
         bound = 3 if timeout < 0 else min(timeout, 3)
         acquired = self.inner.acquire(blocking, bound) if blocking else self.inner.acquire(False)
         if not acquired:
+            if not blocking:
+                return False
             raise AssertionError('Bounded peer-region lock wait expired.')
         self.depths[ident] = self.depth + 1
         current[self.name] = self.rank
@@ -177,8 +186,10 @@ def peer_fixture(split=False, seed=None):
                 if split:
                     separate = sqlite3.connect(str(root / 'delivery.sqlite3'), timeout=.05, check_same_thread=False)
                     store.db.backup(separate)
-                    with store.lock, store.db:
-                        store.db.execute('DELETE FROM requests')
+                    owner_protocol.initialize(separate)
+                    with separate:
+                        separate.execute(row_import.HISTORICAL_SQL)
+                    split_partition(store.db, separate)
                 f.db = separate if split else store.db
                 f.db_path = root / 'delivery.sqlite3' if split else root / 'host' / 'officer-messages.sqlite3'
                 f.h = RankedLock('H' if split else 'L', 1, f.held, f.events, store.lock)

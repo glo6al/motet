@@ -11,13 +11,14 @@ import json
 
 from duplum import historical_binding, owner_protocol, peer_lifecycle, peer_progress, row_classifier
 from duplum.delivery_records import DeliveryRecords
+from duplum.host import REQUEST_LAYOUT_UNAVAILABLE
 from duplum.namespace import Namespace
 from duplum.owner_records import OwnerOperations
 from duplum.protection import HostProtectionOperation
 from duplum.storage_views import StorageViews
 
 
-_MESSAGE = 'agent messaging is not ready for this record layout'
+_MESSAGE = REQUEST_LAYOUT_UNAVAILABLE
 _ENCODINGS = {'UTF-8': 'utf-8', 'UTF-16le': 'utf-16-le', 'UTF-16be': 'utf-16-be'}
 
 
@@ -107,6 +108,30 @@ class SplitRequestStore:
             values[ident] = (body, verdict)
         if set(values) != host | bridge:
             raise SplitNotReady()
+        return host, bridge, values
+
+    def _snapshot_one(self, ident):
+        """Observe only this ID through the canonical masked point read.
+
+        This is not a two-file transaction snapshot. The caller holds H then
+        D, and the host operation classifies the exact body it returns.
+        """
+        host = {ident} if OwnerOperations(self.views.host.db).request_exists(ident).fetchone() else set()
+        bridge = {ident} if OwnerOperations(self.views.bridge.db).request_exists(ident).fetchone() else set()
+        if host & bridge:
+            raise SplitNotReady()
+        status, body = self.protection.point(ident)
+        if status not in ('clear', 'uncertain', 'conflict'):
+            raise SplitNotReady()
+        if body is not None and (status != 'clear' or type(body) is not tuple
+                                 or len(body) != 1 or type(body[0]) is not str):
+            raise SplitNotReady()
+        values = {}
+        if host or bridge:
+            if status == 'clear' and body is None:
+                raise SplitNotReady()
+            values[ident] = (body[0] if body is not None else None,
+                             {'clear': 0, 'uncertain': 2, 'conflict': 1}[status])
         return host, bridge, values
 
     def _historical(self, ident):
@@ -234,6 +259,8 @@ class SplitRequestStore:
             raise SplitNotReady() from None
 
     def write_in(self, row, *, observations=(), hold_observed=False):
+        if not self.views.host.lock._is_owned() or not self.views.bridge.lock._is_owned():
+            raise SplitNotReady()
         with self.views.host.lock, self.views.bridge.lock:
             if (OwnerOperations(self.views.host.db).transaction_active()
                     or not OwnerOperations(self.views.bridge.db).transaction_active()):
@@ -246,7 +273,7 @@ class SplitRequestStore:
                     and OwnerOperations(self.views.bridge.db).request_exists(ident).fetchone()):
                 return 'refused'
             try:
-                snapshot = self._snapshot()
+                snapshot = self._snapshot_one(ident)
                 owner = self._provenance(ident, row, snapshot)
             except Exception:
                 raise SplitNotReady() from None

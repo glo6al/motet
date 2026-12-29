@@ -1,11 +1,16 @@
 """Named delivery operations on the caller's existing connection and lock.
 
-No opener, lock acquisition or independent commit is introduced. Schema statements
-and savepoint boundaries run only where the caller already invoked them. Operations
+No opener or lock acquisition is introduced. Shared boundaries return the original
+connection unchanged. An explicitly selected split Claude boundary owns its D writer;
+schema statements and savepoints retain their caller-owned placement. Operations
 borrow the caller's current serialization. Compatibility functions that only
 receive a connection use a private borrowed view; they do not invent a lock.
 Namespace keeps its existing lock region around its one indexed read.
 """
+
+from contextlib import contextmanager
+
+from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 
 
 class DeliveryRecords:
@@ -256,9 +261,26 @@ class DeliveryRecords:
         return self.db.execute(peer_inbox._SELECT + peer_inbox._JOIN + where + ' ORDER BY r.created_at DESC,r.request_id DESC LIMIT ?',
                                (now, *params, limit)).fetchall()
 
-    def claude_connection_context(self):
-        """Return the original connection context, with its exact enter/exit rules."""
-        return self.db
+    def claude_connection_context(self, mode='shared'):
+        """Shared borrows the exact context; explicit split owns one D writer."""
+        if mode == 'shared':
+            return self.db
+        if mode != 'split':
+            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+        return self._claude_split_context()
+
+    @contextmanager
+    def _claude_split_context(self):
+        # Refuse before entering SQLite's context: an existing writer belongs
+        # to another caller and this boundary must not commit or undo it.
+        if self.db.in_transaction:
+            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            yield self.db
+
+    def claude_readiness_enrollment_ids(self):
+        return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1')
 
     def claude_delete_expired_pairs(self, now):
         return self.db.execute('DELETE FROM claude_mod_pairs WHERE expires<=?', (now,))

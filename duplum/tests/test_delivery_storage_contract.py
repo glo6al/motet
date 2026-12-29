@@ -199,6 +199,23 @@ def _opaque_operations(source):
 
 
 def _connection_context_shape(node):
+    if (isinstance(node, ast.FunctionDef) and node.name == 'claude_connection_context'
+            and len(node.args.args) == 2):
+        expected = ast.parse("""def claude_connection_context(self, mode='shared'):
+    if mode == 'shared':
+        return self.db
+    if mode != 'split':
+        raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+    return self._claude_split_context()
+""").body[0]
+        body = list(node.body)
+        if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            body = body[1:]
+        return (not node.decorator_list
+                and ast.dump(node.args, include_attributes=False) == ast.dump(expected.args, include_attributes=False)
+                and [ast.dump(part, include_attributes=False) for part in body]
+                == [ast.dump(part, include_attributes=False) for part in expected.body])
     if (not isinstance(node, ast.FunctionDef) or node.decorator_list
             or any(isinstance(part, ast.Call) for part in ast.walk(node))
             or ast.dump(node.args, include_attributes=False) != ast.dump(

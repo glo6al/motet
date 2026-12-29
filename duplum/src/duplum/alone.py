@@ -119,6 +119,13 @@ class _Mods:
 
 
 class _Requests:
+    @property
+    def mode(self):
+        return 'shared'
+
+    def write_in(self, row, *, observations=(), hold_observed=False):
+        raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
+
     def rows(self):
         raise AloneError('Additional delivery is unavailable in the Duplum proof window.')
 

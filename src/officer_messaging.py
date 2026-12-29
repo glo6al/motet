@@ -361,6 +361,23 @@ class _Requests:
     def __init__(self, store):
         self.__store = store
 
+    @property
+    def mode(self):
+        return self.__store._storage_views.mode
+
+    def write_in(self, row, *, observations=(), hold_observed=False):
+        try:
+            views = self.__store._storage_views
+            if not views.host.lock._is_owned() or not views.bridge.lock._is_owned():
+                raise SplitNotReady()
+            result = self.__store._split_requests.write_in(row, observations=observations,
+                                                          hold_observed=hold_observed)
+            return self.__store._count_split_result(result)
+        except SplitNotReady:
+            raise self.__store._split_unavailable() from None
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None
+
     def rows(self):
         try:
             return self.__store._rows()
@@ -374,6 +391,8 @@ class _Requests:
             raise RequestStorageError(str(error)) from None
 
     def put(self, row):
+        if self.mode == 'split':
+            return self.write_in(row)
         try:
             return DeliveryRecords._borrowed(self.__store.db).replace_request(row['request_id'], json.dumps(row))
         except OwnerGuardError as error:
@@ -434,6 +453,38 @@ class MessagingStore:
             raise AttributeError('Storage is not open.')
         return StorageViews.shared(db, lock)
 
+    @property
+    def _split_requests(self):
+        """One explicitly split participant, bound lazily for this store's life."""
+        views = self._storage_views
+        if views.mode != 'split':
+            raise SplitNotReady()
+        with views.host.lock, views.bridge.lock:
+            entry = self._split_requests_entry
+            if entry is None:
+                from duplum.split_requests import SplitRequestStore
+                from host_protection import HostProtection
+                entry = SplitRequestStore(views, HostProtection(self, views))
+                self._split_requests_entry = entry
+            elif (entry.views.host.db is not views.host.db
+                    or entry.views.host.lock is not views.host.lock
+                    or entry.views.bridge.db is not views.bridge.db
+                    or entry.views.bridge.lock is not views.bridge.lock):
+                raise SplitNotReady()
+            return entry
+
+    def _count_split_result(self, result):
+        """Fixed operation counts only; never IDs or record content."""
+        if result not in ('saved', 'pruned', 'unchanged', 'not_saved', 'refused', 'prune_skipped', 'unavailable'):
+            raise SplitNotReady()
+        counts = self._split_request_counts
+        counts[result] = counts.get(result, 0) + 1
+        return result
+
+    def _split_unavailable(self):
+        self._count_split_result('unavailable')
+        return peer_admin.ReadUnavailable(str(SplitNotReady()))
+
     def _antigravity_delivery_scope(self):
         return _crossing_scope(self._storage_views)
 
@@ -447,8 +498,11 @@ class MessagingStore:
         if views.mode == 'shared':
             yield
         else:
-            with views.bridge.db:
-                yield
+            try:
+                with DeliveryRecords._borrowed(views.bridge.db).claude_connection_context('split'):
+                    yield
+            except SplitNotReady:
+                raise self._split_unavailable() from None
 
     @property
     def _release_scanned_at(self):
@@ -505,6 +559,8 @@ class MessagingStore:
     def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
         self._owner_release_clock = peer_admin.ReleaseClock()
+        self._split_requests_entry = None
+        self._split_request_counts = {}
         self.bridge_host = BridgeHost(self)
         self.codex = codex_delivery.CodexDelivery(self.bridge_host)
         self.state_dir = os.path.abspath(state_dir)
@@ -878,6 +934,11 @@ class MessagingStore:
         return [json.loads(raw) for (raw,) in self.db.execute(f'SELECT data FROM controls WHERE {unreserved}')]
 
     def _rows(self):
+        if self._storage_views.mode == 'split':
+            try:
+                return self._split_requests.rows()
+            except SplitNotReady:
+                raise self._split_unavailable() from None
         rows = []
         if self._attachment_guard is None:
             state = self._uninstalled_payload_state('requests.data')
@@ -927,6 +988,18 @@ class MessagingStore:
     def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):
         if not commit and self._storage_views.mode == 'split':
             raise SplitNotReady()
+        if self._storage_views.mode == 'split':
+            try:
+                if admission is not None:
+                    raise SplitNotReady()
+                result = self._split_requests.save(row, observations=observations,
+                                                   hold_observed=hold_observed)
+                self._count_split_result(result)
+                if result == 'saved':
+                    self._history_outcome(row)
+                return result
+            except SplitNotReady:
+                raise self._split_unavailable() from None
         runtime = self._native_owner_runtime
         progress = {'observations': observations} if observations else {}
         if hold_observed:
@@ -1706,12 +1779,33 @@ class MessagingStore:
         anything; an unknown author is never the owner."""
         if not valid_uuid(request_id):
             return None
-        if not self.lock.acquire(blocking=False):
-            return False
-        try:
-            row = next((r for r in self._rows() if r.get('request_id') == request_id), None)
-        finally:
-            self.lock.release()
+        views = self._storage_views
+        if views.mode == 'split':
+            if not views.host.lock.acquire(blocking=False):
+                return False
+            try:
+                if not views.bridge.lock.acquire(blocking=False):
+                    return False
+                try:
+                    # Acquire both before the cold factory: its binding checks
+                    # may re-enter them but must never wait behind D's owner.
+                    rows = self._split_requests.rows(nonblocking=True)
+                    if rows is False:
+                        return False
+                    row = next((r for r in rows if r.get('request_id') == request_id), None)
+                except SplitNotReady:
+                    raise self._split_unavailable() from None
+                finally:
+                    views.bridge.lock.release()
+            finally:
+                views.host.lock.release()
+        else:
+            if not self.lock.acquire(blocking=False):
+                return False
+            try:
+                row = next((r for r in self._rows() if r.get('request_id') == request_id), None)
+            finally:
+                self.lock.release()
         if row is None:
             return None
         origin = 'peer' if row.get('origin') == 'peer' else 'owner'
@@ -1922,6 +2016,9 @@ class MessagingStore:
                 break
 
     def _prune(self, rows, now, *, ordinary_only=False):
+        if self._storage_views.mode == 'split':
+            self._count_split_result('prune_skipped')
+            return rows
         runtime = self._native_owner_runtime
         if runtime is not None and not self.db.in_transaction:
             with runtime.ledger.ordinary_writer() as proof:
@@ -2105,6 +2202,19 @@ class MessagingStore:
         with self._worker_delivery_scope(), self.lock:
             if self._attachment_reserved(row['request_id']):
                 return False
+            if self._storage_views.mode == 'split':
+                from peer_admin_host import protected_record
+                try:
+                    state, raw = protected_record(self, row['request_id'])
+                    if state != 'clear' or raw is None:
+                        return False
+                    try:
+                        current = json.loads(raw[0])
+                    except (ValueError, TypeError, UnicodeError, RecursionError):
+                        raise SplitNotReady() from None
+                    return current == row
+                except SplitNotReady:
+                    raise self._split_unavailable() from None
             if self._attachment_guard is None:
                 return True
             raw = self.db.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone()
@@ -2132,7 +2242,8 @@ class MessagingStore:
                 with self.db:
                     with self._worker_maintenance_scope():
                         self.mods.maintain()
-                    peer_inbox.cleanup(self.db)
+                        views = self._storage_views
+                        peer_inbox.cleanup(views.bridge.db if views.mode == 'split' else self.db)
                 rows = self._prune(self._rows(), time.time())
             except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
                 self.db.rollback()

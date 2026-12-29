@@ -73,6 +73,7 @@ PRIVILEGED = frozenset({
     'claude_pair_count',
     'claude_peer_target',
     'claude_recent_connected',
+    'claude_readiness_enrollment_ids',
     'claude_registration_grant',
     'claude_setup_code',
     'claude_setup_code_count',
@@ -141,6 +142,7 @@ PRIVILEGED = frozenset({
 WRITES = frozenset('create_antigravity_claims antigravity_launch antigravity_insert_claim antigravity_record_result inbox_schema cleanup_inbox inbox_insert_request inbox_insert_payload inbox_claim_update inbox_answer_payload inbox_reply_update'.split())
 BOUNDARY_METHODS = frozenset({
     'claude_connection_context',
+    '_claude_split_context',
     'claude_startup_commit',
     'peer_begin',
     'peer_commit',
@@ -217,6 +219,7 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/owner_protocol.py', 'initialize'),
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'),
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
+            ('src/officer_messaging.py', 'MessagingStore._split_requests'),
         })
         self.assertFalse(owners & remaining)
         self.assertTrue(owners <= set(access.CLOSED_CALLS))
@@ -227,7 +230,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (100, 110, 10))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (101, 110, 11))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)

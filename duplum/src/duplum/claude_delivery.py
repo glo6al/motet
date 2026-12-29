@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from duplum.delivery_records import DeliveryRecords
-from duplum.host import RequestStorageError
+from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 from duplum.readiness import readiness_reason, readiness_refusal
 from duplum.claude_receipts import EmptyReplyError, ModError, ReceiptError, reply_text, turn_id
 
@@ -352,9 +352,18 @@ class ClaudeMod:
         return bool(ledger and ledger[0] == row.get('agent') and ident(row.get('mod_enrollment')))
 
     def put(self, row, *, hold_observed=False):
+        if self.store.requests.mode == 'split':
+            outcome = self.store.requests.write_in(row, hold_observed=hold_observed)
+            if outcome not in ('saved', 'unchanged', 'pruned'):
+                raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+            return outcome
         peer_lifecycle.reconcile(self.db, row, hold_observed=hold_observed)
         self.store.requests.put(row)
         peer_progress.ensure(self.store, row)
+
+    def active_ids(self):
+        """Read-only enrollment IDs; the caller owns the delivery lock."""
+        return tuple(row[0] for row in DeliveryRecords._borrowed(self.db).claude_readiness_enrollment_ids())
 
     def bind_bridges(self, *, shared, peers, reply_delivery):
         self.shared, self.peers, self.reply_delivery = shared, peers, reply_delivery
@@ -398,7 +407,7 @@ class ClaudeMod:
         if not eligible(agent, item) or not project(item['cwd']):
             raise ModError(400, 'Choose an existing local parent Claude chat with a known project.')
         code, expiry = secrets.token_urlsafe(24), time.time() + PAIR_TTL
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             if DeliveryRecords._borrowed(self.db).claude_pair_count().fetchone()[0] >= 32:
                 raise ModError(429, 'Too many pending Claude pairing codes.')
@@ -428,7 +437,7 @@ class ClaudeMod:
         if type(peer_receive) is not bool:
             raise ModError(400, 'Invalid Claude peer receiving consent.')
         code, expiry = secrets.token_urlsafe(24), time.time() + PAIR_TTL
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             if DeliveryRecords._borrowed(self.db).claude_setup_code_count().fetchone()[0] >= 32:
                 raise ModError(429, 'Too many pending Claude setup codes.')
@@ -440,7 +449,7 @@ class ClaudeMod:
         return bool(DeliveryRecords._borrowed(self.db).claude_setup_presence().fetchone())
 
     def setup_status(self, agents=None):
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             grant = DeliveryRecords._borrowed(self.db).claude_active_grant_receive().fetchone()
             authorized = bool(grant)
@@ -494,7 +503,7 @@ class ClaudeMod:
         DeliveryRecords._borrowed(self.db).claude_delete_setup_codes()
 
     def revoke(self):
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self._revoke()
         return dict(version=1, revoked=True)
 
@@ -809,7 +818,7 @@ class ClaudeMod:
         return ''
 
     def capability(self, agent, item=None, *, preview=False):
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
@@ -828,7 +837,7 @@ class ClaudeMod:
         return self.get(row[0]) if row else None
 
     def peer_capability(self, agent, item):
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
@@ -836,7 +845,7 @@ class ClaudeMod:
             return not cause, entry, readiness_refusal(cause)
 
     def any_ready(self):
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             return not self.store.worker_failed and bool(DeliveryRecords._borrowed(self.db).claude_recent_connected(time.time()-LEASE).fetchone())
 
@@ -1011,7 +1020,7 @@ class ClaudeMod:
     def poll_call(self, data, token, agents):
         # Preparation can read files/directory, so it cannot run under our SQLite
         # lock or transaction. It conveys evidence, never permission to dispatch.
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             entry = self.authenticate(token)
             self.connection_decision(entry)
@@ -1052,7 +1061,7 @@ class ClaudeMod:
         if (new_rows and project_text(reported) and reported != entry['project']
                 and _textually_inside(reported, entry['project']) and not _network(reported)):
             observed = (reported, entry['project'], RESOLVER.revalidate(reported, entry['project']))
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             snapshot = agents() if callable(agents) else agents  # pure current room vetoes
             snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
             if entry['agent'] not in snapshot and proof and self.shared.metadata_current(proof):
@@ -1124,7 +1133,9 @@ class ClaudeMod:
                 attempt = str(uuid.uuid4())
                 row.update(launched=True, state='queued', mod_attempt_id=attempt, mod_generation=entry['generation'],
                            lifecycle_protocol=entry['lifecycle_protocol'], error='')
-                self.put(row)
+                saved = self.put(row)
+                if self.store.requests.mode == 'split' and saved != 'saved':
+                    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
                 claim = dict(request_id=row['request_id'], attempt_id=attempt, native_id=entry['agent'][2:], generation=entry['generation'], envelope=row['envelope'], expires_at=row['created']+TTL, lifecycle_protocol=entry['lifecycle_protocol'])
                 if row.get('origin') == 'peer':
                     claim['origin'] = 'peer'
@@ -1319,11 +1330,11 @@ class ClaudeMod:
         if method == 'poll':
             return self.poll_call(data, token, agents)
         if method == 'decision':
-            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
                 return self.decision_call(data, token)
         if method == 'register':
-            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
                 self.registration_access(data, token)
                 aid = 'c:' + data['native_id']
@@ -1357,7 +1368,7 @@ class ClaudeMod:
                 # An enrollment made from a subfolder by an earlier plugin names that subfolder; the plugin now
                 # names the chat's project root. Prove the root is the launch folder before moving the enrollment.
                 proof = proof or self._launch_proof(aid, data['project'])
-            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
                 current = agents() if callable(agents) else agents  # pure room snapshot only
                 return self.register(data, token, current, proof)
@@ -1371,7 +1382,7 @@ class ClaudeMod:
         if method == 'connect':
             # Authenticate before any discovery. Only a genuine move of this manual pairing to a folder holding its
             # own is proved, off the lock; the pinned enrollment is checked again before anything changes.
-            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
                 pinned = self.authenticate(token)
             if (not pinned['grant_id'] and isinstance(data, dict) and isinstance(data.get('project'), str)
@@ -1381,13 +1392,13 @@ class ClaudeMod:
         proof, canonical = None, False
         if method == 'enroll':
             # Check the one-time code first; prove a wider project only when the pairing folder differs from it.
-            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+            with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
                 pair = self._pair(data)
             canonical = project(data['project'])
             if canonical and pair[1] != data['project'] and _textually_inside(pair[1], data['project']):
                 proof = self._launch_proof(pair[0], data['project'])
-        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context():
+        with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
             self.maintain()
             if method == 'enroll':
                 return self.enroll(data, proof, canonical)

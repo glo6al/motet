@@ -131,6 +131,8 @@ WRITERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.update_delivery_request'),
 })
 CLOSED = frozenset({
+    ('src/officer_messaging.py', '_Requests.write_in'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put'),
     ('duplum/src/duplum/alone.py', 'AloneStore._write_request'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'),

@@ -45,7 +45,8 @@ def package_modules(root):
 
 MODULES=dict(package_modules(ROOT))
 OBJECTS={'mods':'claude','peers':'peer','shared':'shared','antigravity':'antigravity',
- 'reply_delivery':'reply','codex':'codex','bridge':'owner_client','bridge_host':'bridge_host','namespace':'namespace'}
+ 'reply_delivery':'reply','codex':'codex','bridge':'owner_client','bridge_host':'bridge_host','namespace':'namespace',
+ '_split_requests':'package.split_requests'}
 # Named host relays that can carry bridge work despite having no D-looking name.
 RELAYS=frozenset({'_prune','_prune_rows','_unavailable_reason','snapshot','submit','owner_action',
  '_rows','_save','_write_request','_send','_poll','_hold_pruned_codex','_ordinary_row',
@@ -451,7 +452,7 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'closed: 5b2',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b', 'open: 5c', 'open: 5d',
                       'open: later'})
 
@@ -494,7 +495,7 @@ WORKER_EVIDENCE = (
  ('src/officer_wake.py','tick',1,('store._worker_delivery_scope()','store.lock'),(('store._rows',1),('_candidate',1))),
  ('src/officer_wake.py','tick',2,('store._worker_delivery_scope()','_writer(store)'),(('store._rows',1),('_candidate',1),('_ready',1))),
  ('src/officer_wake.py','tick',3,('store._worker_delivery_scope()','store.lock'),(('store._rows',1),('_candidate',1),('_ready',1),('store.codex_wake_open',1))),
- ('src/server.py','shared_directory_snapshot',1,('store._worker_delivery_scope()','store.lock','store.db'),(('store.mods.maintain',1),('store.mods.get',1),('store.mods.readiness_cause',1))),
+ ('src/server.py','shared_directory_snapshot',1,('store._worker_delivery_scope()','store.lock','store.db'),(('store.mods.maintain',1),('store.mods.get',2),('store.mods.active_ids',1),('store.mods.readiness_cause',1))),
 )
 WORKER_CALLERS = {
  ('src/officer_messaging.py','self._reconcile_fulfillments'): {'MessagingStore.__init__':1,'MessagingStore.submit_control':1},
@@ -604,7 +605,10 @@ def worker_component_failures(trees):
  for path,owner,prefix in ((host,'MessagingStore.tick','self'),(server,'shared_directory_snapshot','store')):
   tree=trees[path];parents=worker_parent_index(tree)
   found=[part for part in local(scopes[path][owner]) if isinstance(part,ast.With) and tuple(ast.unparse(item.context_expr) for item in part.items)==(prefix+'._worker_maintenance_scope()',)]
-  if len(found)!=1 or [ast.unparse(part) for part in found[0].body]!=[prefix+'.mods.maintain()']:
+  expected = ([prefix+'.mods.maintain()', 'views = self._storage_views',
+               "peer_inbox.cleanup(views.bridge.db if views.mode == 'split' else self.db)"]
+              if path==host else [prefix+'.mods.maintain()'])
+  if len(found)!=1 or [ast.unparse(part) for part in found[0].body]!=expected:
    failures.append((owner,'maintenance semantic body changed'));continue
   parent=parents.get(id(found[0]))
   if path==host:
@@ -618,7 +622,7 @@ def worker_component_failures(trees):
  if [ast.unparse(part) for part in factory.body]!=['return _crossing_scope(self._storage_views)']:failures.append('worker factory binding changed')
  helper=scopes[host]['MessagingStore._worker_maintenance_scope']
  body=helper.body[1:] if helper.body and isinstance(helper.body[0],ast.Expr) and isinstance(helper.body[0].value,ast.Constant) and isinstance(helper.body[0].value.value,str) else helper.body
- expected_body=ast.parse("views = self._storage_views\nif views.mode == 'shared':\n    yield\nelse:\n    with views.bridge.db:\n        yield\n").body
+ expected_body=ast.parse("views = self._storage_views\nif views.mode == 'shared':\n    yield\nelse:\n    try:\n        with DeliveryRecords._borrowed(views.bridge.db).claude_connection_context('split'):\n            yield\n    except SplitNotReady:\n        raise self._split_unavailable() from None\n").body
  if [ast.dump(part) for part in body]!=[ast.dump(part) for part in expected_body]:failures.append('maintenance Shared-inert/split-D body changed')
  tick=scopes[host]['MessagingStore.tick'];parentmap=worker_parent_index(tick)
  # Slow provider calls and initial AG loop stay outside every crossing context.
@@ -1017,7 +1021,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.Refusal', 1):
         ('one-side', 'Pure immutable refusal-profile validation/value only; no SQL or compensation. It does not create a durable business refusal or select ordinary ingress.'),
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'argument', 'bridge_host.<object>', 1):
-        ('open: 5b', 'This declared metadata read now uses the lifetime endpoint, but the mixed-row ownership decision and authoritative physical persistence remain 5b; no storage qualification is claimed.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/peer_admin_host.py', 'open_waiting', 'argument', 'bridge_host.<object>', 1):
         ('ordered: 4d1', 'Open binds the lifetime endpoint once inside its original H-then-D scope and passes it to prepare, verify and record. The separate verifier retains H explicitly; physical persistence remains 5b.'),
     ('src/peer_admin_host.py', 'open_waiting', 'argument', 'bridge_host.<object>', 2):
@@ -1029,7 +1033,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'argument', 'bridge_host.<object>', 1):
         ('ordered: 4d3', 'The exact worker/wake component and caller ancestry remain ordered; 5a1 routes this read through the lifetime endpoint only. Physical persistence remains 5b.'),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1):
-        ('open: 5b', '5a1 routes this metadata argument through the lifetime endpoint; the mixed H/D request scan and physical persistence remain 5b, with no independent storage qualification.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_wake.py', '_candidate', 'argument', 'bridge_host.<object>', 1):
         ('ordered: 4d3', 'The exact worker/wake component and caller ancestry remain ordered; 5a1 routes this read through the lifetime endpoint only. Physical persistence remains 5b.'),
     ('src/peer_admin_host.py', 'handle_http', 'argument', 'bridge_host.<object>', 1):
@@ -1418,11 +1422,11 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 2):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'codex.valid_uuid', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'codex.valid_uuid', 2):
@@ -1440,7 +1444,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._metadata', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload', 'call', 'joint.JointRecords', 1):
         ('ordered: 4b', 'Joint protected lookup retains its shared snapshot/patch route and explicit split H-before-D observation.'),
     ('src/officer_messaging.py', 'MessagingStore._peer_payload', 'call', 'joint.protected_payload', 1):
@@ -1540,15 +1544,15 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'codex.valid_uuid', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'owner.peer_ids', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._run', 'reference', 'owner.ReadUnavailable', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 2):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._send', 'reference', 'claude.TRANSPORT', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._tail_key', 'call', 'codex.CodexDelivery._tail_key', 1):
@@ -1562,39 +1566,39 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._withhold_codex_peer_end', 'call', 'codex.CodexDelivery._withhold_codex_peer_end', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.get', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 2):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.reconcile', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.ensure', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.observe', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 2):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_changed_request', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_request', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'reference', 'lifecycle.CODEX_RETENTION_HOLD', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._ordinary_row', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 2):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.check_owner_request_namespace', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'call', 'codex.MessagingError', 1):
@@ -1642,7 +1646,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'codex.valid_uuid', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'relay', 'MessagingStore._rows', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'call', 'antigravity.owner_target', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'call', 'antigravity.target', 1):
@@ -1854,25 +1858,25 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._rows', 2):
         ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 4):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._send', 1):
         ('one-side', 'Detached native provider send; the worker crossing scopes end before this provider/subprocess interval.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._send', 2):
         ('one-side', 'Detached native provider send; the worker crossing scopes end before this provider/subprocess interval.'),
     ('src/officer_messaging.py', '_Requests.put', 'call', 'records.DeliveryRecords._borrowed', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', '_Requests.rows', 'relay', 'MessagingStore._rows', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', '_Requests.writer', 'call', 'peer.transaction', 1):
         ('ordered: 4d2', 'Inherited AG poll/report/setup writer callers supply H then D; constructor stays exclusive, and independent delivery commit remains 5b.'),
     ('src/officer_messaging.py', '_Reservation.lookup', 'call', 'namespace.Namespace', 1):
@@ -2082,21 +2086,21 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'call', 'claude.ModError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.pair', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.revoke', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 2):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 3):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_code', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1):
-        ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1):
         ('ordered: 4d2', 'U5 setup policy writer has an explicit H-then-D entrance with its current transaction unchanged; final routing remains 5b.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1):
@@ -2186,7 +2190,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.recorded_parent', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1):
-        ('open: 5b', 'U1 selects a bridge table through H; order is 4d3, storage ownership is 5b and cannot be repaired by a lock.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/antigravity.py', '__getattr__', 'argument', 'package.antigravity.<object>', 1):
         ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
     ('src/antigravity_messages.py', '__getattr__', 'argument', 'antigravity.<object>', 1):
@@ -2334,9 +2338,9 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'reply.ReplyDelivery()', 1):
         ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 1):
-        ('open: 5b', 'Host writer hands its bridge-host service to progress persistence; independent authoritative save/commit remains 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 2):
-        ('open: 5b', 'Host writer hands its bridge-host service to progress persistence; independent authoritative save/commit remains 5b.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/officer_messaging.py', 'MessagingStore._row_classification_count', 'call', 'package.row_classifier.classify_row', 1):
         ('one-side', 'Pure row classifier consumes already-read values; no database or provider program is opened by it.'),
     ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'argument', 'claude.ClaudeMod()', 1):
@@ -2444,7 +2448,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'argument', 'antigravity.<object>', 1):
         ('ordered: 4d2', 'HTTP passes Antigravity to its exact ordered poll/report dispatcher; physical record routing remains 5b.'),
     ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1):
-        ('open: 5b', 'Existing full-host Claude HTTP remains shared-file until persistence wiring; internal C regions are ordered.'),
+        ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'argument', 'reply.<object>', 1):
         ('one-side', 'Separate D-only reply dispatcher or directory-cache handoff, with no H request callback.'),
     ('src/server.py', 'H.do_POST', 'argument', 'shared.<object>', 1):
@@ -2625,8 +2629,6 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/officer_messaging.py', 'MessagingStore._worker_delivery_scope', 'call', 'package.storage_views._crossing_scope', 1):
         ('one-side', 'Return the lazy typed crossing factory only; the separately enumerated consuming With statements acquire its locks.'),
-    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'appearance', 'binding.bridge.db', 1):
-        ('ordered: 4d3', 'D connection context is inherited only from the exact two ordered worker/readiness callers; Shared is inert and this helper is not a generic H entrance.'),
     ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'reference', 'binding.bridge.db', 1):
         ('ordered: 4d3', 'D connection context is inherited only from the exact two ordered worker/readiness callers; Shared is inert and this helper is not a generic H entrance.'),
     ('src/officer_messaging.py', 'MessagingStore.antigravity', 'appearance', 'antigravity.setter', 1):
@@ -2995,6 +2997,116 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6):
         ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
+
+    # Exact C2 source-classified entries; no module-wide permission.
+    ('src/officer_messaging.py', 'MessagingStore._count_split_result', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._count_split_result', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.split_requests.SplitNotReady()', 2):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.SplitNotReady', 2):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.db', 2):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 2):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 3):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitNotReady()', 2):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitRequestStore()', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitRequestStore()', 2):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.views.host.db', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.views.host.lock', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'call', 'package.split_requests.SplitNotReady', 2):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'call', 'package.split_requests.SplitRequestStore', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.db', 2):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 2):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 3):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'package.split_requests.views.host.db', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'package.split_requests.views.host.lock', 1):
+        ('ordered: 5b2', 'Exact explicitly split lazy factory: binding comparisons and the sole unit construction occur under H then D; shared mode constructs nothing.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable', 'appearance', 'owner.ReadUnavailable()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable', 'call', 'owner.ReadUnavailable', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'call', 'owner_host.protected_record', 1):
+        ('ordered: 5b2', 'The current split body uses the protected-record wrapper inside the existing H-before-D worker scope; shared lookup remains unchanged.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'argument', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'The exact two already-ordered maintenance parents select the named D split context, which refuses an existing writer before entering SQLite.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'call', 'records.DeliveryRecords._borrowed', 1):
+        ('ordered: 5b2', 'The exact two already-ordered maintenance parents select the named D split context, which refuses an existing writer before entering SQLite.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'call', 'records.claude_connection_context', 1):
+        ('ordered: 5b2', 'The exact two already-ordered maintenance parents select the named D split context, which refuses an existing writer before entering SQLite.'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'binding.bridge.lock.acquire', 1):
+        ('ordered: 5b2', 'Exact nonblocking H-first/D-second read; both acquisitions precede the cold factory and release in reverse order.'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'binding.bridge.lock.release', 1):
+        ('ordered: 5b2', 'Exact nonblocking H-first/D-second read; both acquisitions precede the cold factory and release in reverse order.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'Inbox cleanup borrows D only inside the existing ordered maintenance transaction; shared statement order remains unchanged.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'reference', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'Inbox cleanup borrows D only inside the existing ordered maintenance transaction; shared statement order remains unchanged.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'appearance', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'call', 'binding.bridge.lock._is_owned', 1):
+        ('one-side', 'Read-only ownership observation before the factory; acquires nothing and refuses unless the caller already owns both H and D.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Fixed unavailable exception type, construction or translation only; this value grants no body access, write, transaction or lock acquisition.'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.active_ids', 1):
+        ('ordered: 5b2', 'Readiness uses the declared D IDs in explicit split mode; both enrollment-read alternatives retain the same ordered readiness window.'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.get', 2):
+        ('ordered: 5b2', 'Readiness uses the declared D IDs in explicit split mode; both enrollment-read alternatives retain the same ordered readiness window.'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b2', 'Exact participant service: both ownership observations precede factory access, and the caller retains H and D through the existing D transaction.'),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'Explicit split row read through the typed lifetime unit; its factory and the unit acquire H then D, with no shared fallback.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.save', 1): ('ordered: 5b2', 'Explicit split save owns one D transaction with H idle; the result is counted and history follows saved only.'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'Exact nonblocking split read after acquiring H and D; the cold factory cannot wait behind a delivery lock holder.'),
 }
 
 
@@ -3122,76 +3234,96 @@ RETAINED_HOST_REACH = {
 }
 
 
-# The 66 physical-persistence keys remaining after the exact 5c/5d deferrals;
-# independent of status tags, with no physical storage qualification.
-EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
-    ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'argument', 'bridge_host.<object>', 1),
-    ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1),
-    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1),
-    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 2),
-    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.begin_hold_episode', 1),
-    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.exact_admission', 1),
-    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution', 1),
-    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution,requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 2),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.exact_admission', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.get', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 2),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.valid_payload', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._attachment_reserved', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._hold_pruned_codex', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 2),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'owner.peer_ids', 1),
-    ('src/officer_messaging.py', 'MessagingStore._rows', 'sql', 'requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1),
-    ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 2),
-    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'relay', 'MessagingStore._attachment_reserved', 1),
-    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'sql', 'requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 2),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.get', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 2),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.reconcile', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.ensure', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.observe', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 2),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_changed_request', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_request', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._attachment_reserved', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._ordinary_row', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 2),
-    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'relay', 'MessagingStore._rows', 1),
-    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1),
-    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2),
-    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3),
-    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 4),
-    ('src/officer_messaging.py', '_Requests.put', 'call', 'records.DeliveryRecords._borrowed', 1),
-    ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1),
-    ('src/officer_messaging.py', '_Requests.rows', 'relay', 'MessagingStore._rows', 1),
-    ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1),
-    ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.pair', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.revoke', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 2),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 3),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.setup_code', 1),
-    ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1),
-    ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1),
-})
+# The exact 19 retained-pruning obligations remain for 5b3.
+# All 47 other former 5b keys have their own positive 5b2 qualification below.
+EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.begin_hold_episode', 1),
+ ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.exact_admission', 1),
+ ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution', 1),
+ ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution,requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.exact_admission', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.get', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.valid_payload', 1),
+ ('src/officer_messaging.py',
+  'MessagingStore._prune_rows',
+  'relay',
+  'MessagingStore._attachment_reserved',
+  1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._hold_pruned_codex', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1)})
+
+
+QUALIFIED_5B2_PERSISTENCE_KEYS = frozenset({('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1),
+ ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 2),
+ ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'argument', 'bridge_host.<object>', 1),
+ ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1),
+ ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1),
+ ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'owner.peer_ids', 1),
+ ('src/officer_messaging.py', 'MessagingStore._rows', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1),
+ ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 2),
+ ('src/officer_messaging.py',
+  'MessagingStore._worker_current',
+  'relay',
+  'MessagingStore._attachment_reserved',
+  1),
+ ('src/officer_messaging.py', 'MessagingStore._worker_current', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 2),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.get', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 2),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.reconcile', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.ensure', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.observe', 1),
+ ('src/officer_messaging.py',
+  'MessagingStore._write_request',
+  'call',
+  'records.DeliveryRecords._borrowed',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore._write_request',
+  'call',
+  'records.DeliveryRecords._borrowed',
+  2),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_changed_request', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_request', 1),
+ ('src/officer_messaging.py',
+  'MessagingStore._write_request',
+  'relay',
+  'MessagingStore._attachment_reserved',
+  1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._ordinary_row', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 2),
+ ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'relay', 'MessagingStore._rows', 1),
+ ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1),
+ ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2),
+ ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3),
+ ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 4),
+ ('src/officer_messaging.py', '_Requests.put', 'call', 'records.DeliveryRecords._borrowed', 1),
+ ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1),
+ ('src/officer_messaging.py', '_Requests.rows', 'relay', 'MessagingStore._rows', 1),
+ ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1),
+ ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.pair', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.revoke', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 2),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 3),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.setup_code', 1),
+ ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1),
+ ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1)})
 
 
 # Exact deferrals, not completed storage owners. No other key changes phase.
@@ -3382,7 +3514,6 @@ ORDERED_EVIDENCE = {
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'argument', 'claude.ClaudeMod()', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1): ('ordered: 4d3', 'worker.windows'),
-    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'appearance', 'binding.bridge.db', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'reference', 'binding.bridge.db', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'call', 'claude.any_ready', 1): ('ordered: 4c1', 'claude.ready'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1): ('ordered: 4d3', 'worker.windows'),
@@ -3416,6 +3547,66 @@ ORDERED_EVIDENCE = {
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.get', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1): ('ordered: 4d3', 'worker.windows'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_cause', 1): ('ordered: 4d3', 'worker.windows'),
+
+    # Exact C2 source-classified entries; no module-wide permission.
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.db', 2):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 2):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'binding.bridge.lock', 3):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitRequestStore()', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.SplitRequestStore()', 2):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.views.host.db', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'appearance', 'package.split_requests.views.host.lock', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'call', 'package.split_requests.SplitRequestStore', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.db', 2):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 2):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'binding.bridge.lock', 3):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'package.split_requests.views.host.db', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'reference', 'package.split_requests.views.host.lock', 1):
+        ('ordered: 5b2', 'split.factory'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'call', 'owner_host.protected_record', 1):
+        ('ordered: 5b2', 'split.current'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'argument', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'call', 'records.DeliveryRecords._borrowed', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'call', 'records.claude_connection_context', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'binding.bridge.lock.acquire', 1):
+        ('ordered: 5b2', 'split.nonblocking'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'binding.bridge.lock.release', 1):
+        ('ordered: 5b2', 'split.nonblocking'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'reference', 'binding.bridge.db', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.active_ids', 1):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.get', 2):
+        ('ordered: 5b2', 'worker.windows'),
+    ('src/officer_messaging.py', '_Requests.write_in', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b2', 'split.participant'),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'split.rows'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.save', 1): ('ordered: 5b2', 'split.save'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'split.nonblocking'),
 }
 
 E_OWNER = 'duplum/src/duplum/owner_api.py'
@@ -3440,10 +3631,17 @@ EVIDENCE_ROUTES = {
  'ag.setup': ('ag.entries', 'ag.setup', 'ag.binding', 'ag.writer'),
  'attachment.target': ('attachment.target',), 'attachment.refuse': ('attachment.refuse',),
  'native.event': ('native.event',), 'worker.windows': ('worker.windows',), 'worker.release': ('worker.windows','owner.entries','owner.pagecalls'), 'worker.ag': ('worker.windows','ag.entries','ag.binding'), 'claude.ready': ('claude.ready',),
+
+ 'split.factory': ('split.factory',),
+ 'split.nonblocking': ('split.nonblocking',),
+ 'split.current': ('split.current', 'owner.record', 'owner.protected'),
+ 'split.participant': ('split.participant', 'split.factory'),
+ 'split.rows': ('split.rows', 'split.factory'),
+ 'split.save': ('split.save', 'split.factory'),
 }
 EVIDENCE_SCOPES = (
  ('owner.record', E_OWNER, 'record', ('store.reservation.host_scope()', 'store.lock'), 1),
- ('claude.ready', E_CLAUDE, 'ClaudeMod.any_ready', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
+ ('claude.ready', E_CLAUDE, 'ClaudeMod.any_ready', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode)'), 1),
  ('native.event', 'src/claude_delivery_host.py', 'Attachments.event', ('_crossing_scope(self.store._storage_views)', 'self.store.lock'), 1),
  ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), 1),
  ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), 1),
@@ -3468,13 +3666,16 @@ EVIDENCE_SCOPES = (
  ('peer.entries', E_PEER, 'PeerBridge.send', ('self.store.reservation.host_scope()', 'transaction(db, self.store.lock)'), 1),
  ('peer.entries', E_PEER, 'SharedBridge.send', ('self.store.reservation.host_scope()', 'self.store.lock'), 1),
  ('peer.entries', E_PEER, 'SharedBridge.send', ('self.store.reservation.host_scope()', 'transaction(self.store.db, self.store.lock)'), 1),
- ('claude.entries', E_CLAUDE, 'ClaudeMod.capability', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
- ('claude.entries', E_CLAUDE, 'ClaudeMod.setup_status', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
+ ('claude.entries', E_CLAUDE, 'ClaudeMod.capability', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode)'), 1),
+ ('claude.entries', E_CLAUDE, 'ClaudeMod.setup_status', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode)'), 1),
  ('protected.facts', E_PROTECTION, 'HostProtection.classify_request_ids', ('self.views.host.lock',), 1),
  ('protected.wrapper', E_HOST, 'MessagingStore._peer_payload', ('self.lock',), 1),
  ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('self.messaging.lock',), 1),
  ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('_crossing_scope(self.messaging._storage_views)',), 1),
  ('attachment.refuse', E_ATTACHMENT, 'ClaudeAttachmentService._refuse_blocked_send', ('_crossing_scope(self.messaging._storage_views)', 'self.messaging.lock'), 1),
+
+ ('split.factory', 'src/officer_messaging.py', 'MessagingStore._split_requests', ('views.host.lock', 'views.bridge.lock'), 1),
+ ('split.current', 'src/officer_messaging.py', 'MessagingStore._worker_current', ('self._worker_delivery_scope()', 'self.lock'), 1),
 )
 
 
@@ -3507,6 +3708,9 @@ EVIDENCE_CALLS = (
  ('peer.http', E_PEER, 'handle_http', 'bridge.rpc', 1),
  ('peer.http', E_PEER, 'handle_shared_http', 'bridge.rpc', 1),
  ('protected.wrapper', E_HOST, '_Reservation.payload', 'self.__store._peer_payload', 1),
+
+ ('split.rows', 'src/officer_messaging.py', 'MessagingStore._rows', 'self._split_requests.rows', 1),
+ ('split.save', 'src/officer_messaging.py', 'MessagingStore._save', 'self._split_requests.save', 1),
 )
 EVIDENCE_CONTAINED_CALLS = (
  ('owner.record', E_OWNER, 'record', ('store.reservation.host_scope()', 'store.lock'), 'store.reservation.payload', 1),
@@ -3526,6 +3730,8 @@ EVIDENCE_CONTAINED_CALLS = (
  ('protected.wrapper', E_HOST, 'MessagingStore._peer_payload', ('self.lock',), 'self.host_protection.point', 1),
  ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('_crossing_scope(self.messaging._storage_views)',), 'self.messaging.mods.attachment_entry', 1),
  ('attachment.refuse', E_ATTACHMENT, 'ClaudeAttachmentService._refuse_blocked_send', ('_crossing_scope(self.messaging._storage_views)', 'self.messaging.lock'), 'peer_lifecycle.blockers', 1),
+
+ ('split.current', 'src/officer_messaging.py', 'MessagingStore._worker_current', ('self._worker_delivery_scope()', 'self.lock'), 'protected_record', 1),
 )
 
 
@@ -3542,6 +3748,11 @@ EVIDENCE_BODIES = (
  ('owner.verifier', E_PAGE, 'open_waiting.verifier', 'return admin._caught_up(store, row, name)'),
  ('ag.binding', E_HOST, 'MessagingStore._antigravity_delivery_scope', 'return _crossing_scope(self._storage_views)'),
  ('ag.writer', E_AG, 'writer', 'with store.requests.writer() as proof:\n    schema(store)\n    yield proof'),
+
+ ('split.factory', 'src/officer_messaging.py', 'MessagingStore._split_requests', '"One explicitly split participant, bound lazily for this store\'s life."\nviews = self._storage_views\nif views.mode != \'split\':\n    raise SplitNotReady()\nwith views.host.lock, views.bridge.lock:\n    entry = self._split_requests_entry\n    if entry is None:\n        from duplum.split_requests import SplitRequestStore\n        from host_protection import HostProtection\n        entry = SplitRequestStore(views, HostProtection(self, views))\n        self._split_requests_entry = entry\n    elif entry.views.host.db is not views.host.db or entry.views.host.lock is not views.host.lock or entry.views.bridge.db is not views.bridge.db or (entry.views.bridge.lock is not views.bridge.lock):\n        raise SplitNotReady()\n    return entry'),
+ ('split.nonblocking', 'src/officer_messaging.py', 'MessagingStore.delivery_record', '"Read-only: Motet\'s own record of a request a delivered envelope names, for labelling only.\\n\\n        Returns origin (\'owner\' route or \'peer\'), author (\'owner\', \'motet\' or \'unknown\'), agent, name, the time\\n        Motet recorded the request (created) and the SHA-256 of the exact envelope Motet sent, so a caller can confirm the words match; None when Motet holds no\\n        such request; False when the ledger was busy (it never waits behind delivery work). It never grants\\n        anything; an unknown author is never the owner."\nif not valid_uuid(request_id):\n    return None\nviews = self._storage_views\nif views.mode == \'split\':\n    if not views.host.lock.acquire(blocking=False):\n        return False\n    try:\n        if not views.bridge.lock.acquire(blocking=False):\n            return False\n        try:\n            rows = self._split_requests.rows(nonblocking=True)\n            if rows is False:\n                return False\n            row = next((r for r in rows if r.get(\'request_id\') == request_id), None)\n        except SplitNotReady:\n            raise self._split_unavailable() from None\n        finally:\n            views.bridge.lock.release()\n    finally:\n        views.host.lock.release()\nelse:\n    if not self.lock.acquire(blocking=False):\n        return False\n    try:\n        row = next((r for r in self._rows() if r.get(\'request_id\') == request_id), None)\n    finally:\n        self.lock.release()\nif row is None:\n    return None\norigin = \'peer\' if row.get(\'origin\') == \'peer\' else \'owner\'\nsent = outgoing_message(row)\nreturn {\'origin\': origin, \'author\': \'unknown\' if origin == \'peer\' else message_author(row), \'agent\': str(row.get(\'agent\') or \'\'), \'name\': str(row.get(\'name\') or \'\')[:120], \'created\': row[\'created\'] if self._timestamp(row.get(\'created\')) else None, \'envelope_sha256\': hashlib.sha256(sent.encode(\'utf-8\', \'surrogatepass\')).hexdigest() if isinstance(sent, str) else \'\'}'),
+
+ ('split.participant', 'src/officer_messaging.py', '_Requests.write_in', 'try:\n    views = self.__store._storage_views\n    if not views.host.lock._is_owned() or not views.bridge.lock._is_owned():\n        raise SplitNotReady()\n    result = self.__store._split_requests.write_in(row, observations=observations, hold_observed=hold_observed)\n    return self.__store._count_split_result(result)\nexcept SplitNotReady:\n    raise self.__store._split_unavailable() from None\nexcept OwnerGuardError as error:\n    raise RequestStorageError(str(error)) from None'),
 )
 EVIDENCE_ORDERED_CALLS = (
  ('owner.entries', E_PAGE, 'open_waiting', ('_crossing_scope(store._storage_views)', 'store.lock'),
@@ -3558,11 +3769,19 @@ EVIDENCE_NESTED_ARGUMENTS = frozenset({
 
 
 
-# Error-only imports do not select or construct the dormant ownership unit.
+@lru_cache(maxsize=None)
+def _tree(source):
+    return ast.parse(source)
+
 SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+
 SPLIT_ERROR_CONSTRUCTORS = {
+    ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None),
+    ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
     ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
-    ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'),
     ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
     ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
@@ -3570,8 +3789,72 @@ SPLIT_ERROR_CONSTRUCTORS = {
     ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
     ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
     ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
 }
 
+SPLIT_PRIVATE_ERROR_SHAPES = {
+    '_Requests.write_in': '''def write_in(self, row, *, observations=(), hold_observed=False):
+        try:
+            views = self.__store._storage_views
+            if not views.host.lock._is_owned() or not views.bridge.lock._is_owned():
+                raise SplitNotReady()
+            result = self.__store._split_requests.write_in(row, observations=observations,
+                                                          hold_observed=hold_observed)
+            return self.__store._count_split_result(result)
+        except SplitNotReady:
+            raise self.__store._split_unavailable() from None
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None''',
+    'MessagingStore._split_requests': '''@property
+def _split_requests(self):
+        """One explicitly split participant, bound lazily for this store's life."""
+        views = self._storage_views
+        if views.mode != 'split':
+            raise SplitNotReady()
+        with views.host.lock, views.bridge.lock:
+            entry = self._split_requests_entry
+            if entry is None:
+                from duplum.split_requests import SplitRequestStore
+                from host_protection import HostProtection
+                entry = SplitRequestStore(views, HostProtection(self, views))
+                self._split_requests_entry = entry
+            elif (entry.views.host.db is not views.host.db
+                    or entry.views.host.lock is not views.host.lock
+                    or entry.views.bridge.db is not views.bridge.db
+                    or entry.views.bridge.lock is not views.bridge.lock):
+                raise SplitNotReady()
+            return entry''',
+    'MessagingStore._count_split_result': '''def _count_split_result(self, result):
+        """Fixed operation counts only; never IDs or record content."""
+        if result not in ('saved', 'pruned', 'unchanged', 'not_saved', 'refused', 'prune_skipped', 'unavailable'):
+            raise SplitNotReady()
+        counts = self._split_request_counts
+        counts[result] = counts.get(result, 0) + 1
+        return result''',
+    'MessagingStore._split_unavailable': '''def _split_unavailable(self):
+        self._count_split_result('unavailable')
+        return peer_admin.ReadUnavailable(str(SplitNotReady()))''',
+}
+
+SPLIT_ERROR_CATCHES = {
+    ('src/officer_messaging.py', '_Requests.write_in'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._rows'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._save'): 1,
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
+}
+
+@lru_cache(maxsize=None)
+def _scope_nodes(tree):
+    result = {}
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+            result[owner] = node
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    return result
 
 def split_error_permissions(tree, path):
     """Exact import/type/value sites; no module, alias or store permission."""
@@ -3583,7 +3866,7 @@ def split_error_permissions(tree, path):
             for node in ast.walk(tree)):
         return set(), []
     parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    imports = []; constructors = {}; bad = []
+    imports = []; constructors = {}; catches = {}; bad = []
     def split_guard(node, receiver):
         child = node; parent = parents.get(id(child))
         while parent is not None:
@@ -3600,7 +3883,8 @@ def split_error_permissions(tree, path):
     def visit(node, owner=''):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owner = owner + '.' + node.name if owner else node.name
-        if isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests':
+        if (isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests'
+                and any(item.name == 'SplitNotReady' for item in node.names)):
             imports.append((owner, node))
         if isinstance(node, ast.Name) and node.id == 'SplitNotReady' and isinstance(node.ctx, ast.Load):
             parent = parents.get(id(node)); key = (path, owner or '<module>')
@@ -3608,6 +3892,8 @@ def split_error_permissions(tree, path):
                 if (isinstance(parent, ast.Call) and parent.func is node
                         and not parent.args and not parent.keywords):
                     constructors.setdefault(key, []).append(parent)
+                elif isinstance(parent, ast.ExceptHandler) and parent.type is node:
+                    catches[key] = catches.get(key, 0) + 1
                 else:
                     bad.append((key, 'error type capture or changed constructor arity'))
         for child in ast.iter_child_nodes(node): visit(child, owner)
@@ -3626,17 +3912,91 @@ def split_error_permissions(tree, path):
         bad.append(((path, '<constructors>'), 'error constructor owner set changed'))
     for key, (count, receiver) in required.items():
         nodes = constructors.get(key, [])
-        if len(nodes) != count or not all(split_guard(node, receiver) for node in nodes):
+        if receiver is None:
+            methods = _scope_nodes(tree)
+            actual = methods.get(key[1])
+            expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES[key[1]]).body[0]
+            valid = actual is not None and ast.dump(actual, include_attributes=False) == ast.dump(expected, include_attributes=False)
+        else:
+            valid = all(split_guard(node, receiver) for node in nodes)
+        if len(nodes) != count or not valid:
             bad.append((key, 'error constructor count or split guard changed'))
+    expected_catches = {key: count for key, count in SPLIT_ERROR_CATCHES.items() if key[0] == path}
+    if catches != expected_catches:
+        bad.append(((path, '<catches>'), 'error catch owner or count changed'))
     return allowed, bad
+
+SPLIT_FACTORY_READS = {
+    ('src/officer_messaging.py', '_Requests.write_in'): ('self.__store', 'write_in'),
+    ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
+}
+
+def split_factory_reader_failures(tree, path):
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = {}; bad = []
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+        if isinstance(node, ast.Attribute) and node.attr == '_split_requests':
+            key = path, owner; found[key] = found.get(key, 0) + 1
+            wanted = SPLIT_FACTORY_READS.get(key)
+            member = parents.get(id(node)); call = parents.get(id(member))
+            if (wanted is None or ast.unparse(node.value) != wanted[0]
+                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
+                    or not isinstance(call, ast.Call) or call.func is not member):
+                bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner != '_Requests.write_in':
+                condition = "views.mode == 'split'" if owner == 'MessagingStore.delivery_record' else "self._storage_views.mode == 'split'"
+                child = node; parent = parents.get(id(child)); guarded = False
+                while parent is not None:
+                    if isinstance(parent, ast.If) and child in parent.body and ast.unparse(parent.test) == condition:
+                        guarded = True
+                    child = parent; parent = parents.get(id(child))
+                if not guarded: bad.append((owner, 'split factory read lost its explicit mode branch'))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('getattr', 'hasattr')
+                and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == '_split_requests'):
+            bad.append((owner, 'split factory obtained through reflection'))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    if found != {key: 1 for key in SPLIT_FACTORY_READS if key[0] == path}:
+        bad.append(('<factory readers>', 'split factory caller set or count changed'))
+    return bad
+
+def split_factory_permissions(tree, path):
+    if path != 'src/officer_messaging.py':
+        return set(), set()
+    methods = _scope_nodes(tree)
+    actual = methods.get('MessagingStore._split_requests')
+    expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES['MessagingStore._split_requests']).body[0]
+    if actual is None or ast.dump(actual, include_attributes=False) != ast.dump(expected, include_attributes=False):
+        return set(), set()
+    imports = {id(node) for node in ast.walk(actual) if isinstance(node, ast.ImportFrom)
+               and node.module == 'duplum.split_requests' and node.level == 0
+               and [(item.name, item.asname) for item in node.names] == [('SplitRequestStore', None)]}
+    constructors = {id(node) for node in ast.walk(actual) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name) and node.func.id == 'SplitRequestStore'}
+    # IDs must refer to the caller's tree, not the source_facts copy.
+    original = next((node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                     and node.name == '_split_requests'), None)
+    if len(imports) != 1 or len(constructors) != 1 or original is None:
+        return set(), set()
+    return ({id(node) for node in ast.walk(original) if isinstance(node, ast.ImportFrom)
+             and node.module == 'duplum.split_requests'},
+            {id(node) for node in ast.walk(original) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == 'SplitRequestStore'})
 
 
 def dormant_split_imports(trees):
-    """Only three exact error-type imports leave the ownership unit dormant."""
+    """Exact errors and the single guarded lazy factory; no other unit import."""
     found = []
     for path, tree in trees.items():
         allowed, errors = split_error_permissions(tree, path)
-        if errors:
+        factory_imports, _ = split_factory_permissions(tree, path)
+        allowed |= factory_imports
+        if errors or split_factory_reader_failures(tree, path):
             found.append(path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -3700,7 +4060,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
             ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1),
         }
         for key in expected:
-            self.assertEqual(OUTSIDE_PARENTS[key][0], 'open: 5b')
+            self.assertEqual(OUTSIDE_PARENTS[key][0], 'closed: 5b2')
         cache = ('src/server.py', 'configure_shared_directory', 'appearance', 'shared.readiness_snapshot', 1)
         self.assertEqual(OUTSIDE_PARENTS[cache][0], 'one-side')
         self.assertNotIn(cache, ORDERED_EVIDENCE)
@@ -3790,8 +4150,16 @@ class OutsideParentInventoryTests(unittest.TestCase):
             self.assertTrue(reason.strip())
 
     def test_persistence_obligations_keep_the_exact_finite_key_set(self):
-        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 66)
+        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 19)
         self.assertEqual(persistence_phase_keys(OUTSIDE_PARENTS), EXPECTED_PERSISTENCE_PHASE_KEYS)
+
+    def test_forty_seven_persistence_sites_close_exactly_in_5b2(self):
+        self.assertEqual(len(QUALIFIED_5B2_PERSISTENCE_KEYS), 47)
+        self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'closed: 5b2'},
+                         QUALIFIED_5B2_PERSISTENCE_KEYS)
+        self.assertFalse(QUALIFIED_5B2_PERSISTENCE_KEYS & EXPECTED_PERSISTENCE_PHASE_KEYS)
+        self.assertEqual({key[1] for key in EXPECTED_PERSISTENCE_PHASE_KEYS},
+                         {'MessagingStore._prune', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex'})
 
     def test_exact_ingress_and_projection_deferrals_keep_their_later_owners(self):
         self.assertEqual(len(DEFERRED_5C_REFUSAL_KEYS), 14)
@@ -3983,7 +4351,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
     def test_u1_to_u6_and_transitive_host_relays_keep_their_named_builds(self):
         cases = (
             ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1, 'ordered: 4d3'),
-            ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1, 'open: 5b'),
+            ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1, 'closed: 5b2'),
             ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1, 'ordered: 4d3'),
             ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1, 'ordered: 4d2'),
             ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1, 'ordered: 4d2'),
@@ -4088,14 +4456,19 @@ class OutsideParentInventoryTests(unittest.TestCase):
     def test_split_guard_error_imports_and_values_have_only_exact_authorities(self):
         self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
         self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
-         ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
-         ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
-         ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
-         ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
-         ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
+ ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None),
+ ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+ ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
+ ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+ ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+ ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
         self.assertEqual(len(SPLIT_REFUSAL_VALUE_SITES), 20)
         for path in SPLIT_ERROR_IMPORT_PATHS:
             self.assertEqual(split_error_permissions(self.trees[path], path)[1], [])

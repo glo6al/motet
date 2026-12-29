@@ -28,12 +28,14 @@ import server
 import test_antigravity_ordered_regions as ag
 import test_peer_ordered_regions as peers
 from duplum.storage_views import StorageViews
+from duplum import owner_protocol, row_import
+from split_fixture_support import split_partition, committed_row, admit_fixture_owner_row
 
 WORKER_REGIONS = ('W02', 'W03', 'W04', 'W05', 'W07', 'W08', 'W11', 'W12', 'W13', 'U1', 'U2', 'U4', 'U6-rows', 'U6-launches')
 
 
 @contextmanager
-def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=False, known_unsafe=False):
+def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=False, created=None):
     """The shared oracle may set instrument=False for the actual RLock.
 
     Detached send/poll are declared transport seams; the row is built and saved
@@ -52,7 +54,7 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
         agents = {agent: dict(runtime='Codex', name='Fictional delivery', cwd=str(root))}
         question = 'Pause your work.' if region.startswith('U6') else 'Describe the fictional parser.'
         row = store._queue_row(agent, agents, ident, question, 'Fictional delivery',
-            now - 2, [], 'owner', transport=dict(runtime='codex', path=str(path), inode=st.st_ino,
+            now - 2 if created is None else created, [], 'owner', transport=dict(runtime='codex', path=str(path), inode=st.st_ino,
             device=st.st_dev, cursor=st.st_size, current_turn='', bound_turn='', final=''))
         if region not in ('W03', 'W04'):
             row.update(state='queued', launched=True)
@@ -75,10 +77,15 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
         if split:
             d = stack.enter_context(closing(sqlite3.connect(str(root / 'delivery.sqlite3'), timeout=.05, check_same_thread=False)))
             raw.backup(d)
+            owner_protocol.initialize(d)
+            with d:
+                d.execute(row_import.HISTORICAL_SQL)
+            split_partition(raw, d)
         f = SimpleNamespace(root=root, store=store, db=d, row=copy.deepcopy(row), agents=agents,
             ident=ident, region=region, events=[], held={}, detached=[], restore_lock=store.lock,
             now=now, enrolled_agents=enrolled_agents, registration=registration,
-            claude_client=client_id if enrollment else None)
+            claude_client=client_id if enrollment else None,
+            claude_grant=grant if enrollment else None)
         if instrument:
             f.h = peers.RankedLock('H' if split else 'L', 1, f.held, f.events, store.lock)
             f.d = peers.RankedLock('D', 2, f.held, f.events) if split else f.h
@@ -90,6 +97,14 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
                 raise ValueError('Split order fixtures require ranked locks.')
             f.views = StorageViews.split(raw, f.h, d, f.d)
             stack.enter_context(patch.object(type(store), '_storage_views', property(lambda owner: f.views)))
+            # The split fixture admits the original prepared record through
+            # the real protocol, then advances only its mutable delivery state.
+            # No copy of an accepted owner's body remains in H.
+            prepared = dict(row, state='sending', launched=False)
+            with d:
+                d.execute('DELETE FROM requests WHERE id=?', (ident,))
+            identity = admit_fixture_owner_row(SimpleNamespace(views=f.views, now=prepared['created']), prepared)
+            owner_protocol.BridgeAdmissions(d, f.d).save(identity.id, identity.digest, row)
             # These three objects cache the connection at construction. Every
             # other listed bridge object resolves it through BridgeHost. These
             # are fixture bindings, never activated product request routing.
@@ -108,6 +123,15 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
             if name in cached:
                 assert component.db is d, name
         f.bridge_components = components
+        if split:
+            # Bind the explicit fixture participant before tests wrap a raw
+            # connection solely to observe its rollback. The product factory
+            # stays lazy; cold construction has separate routing proofs.
+            fixture_protection = store._split_requests.protection
+            # The fixture's connection proxy observes rollback only. Keep the
+            # real typed operation bound to the original physical H/D views.
+            stack.enter_context(patch.object(type(store), 'host_protection',
+                property(lambda owner: fixture_protection)))
         f.service = SimpleNamespace()
         if instrument:
             f.service._delivery_scope = store._worker_delivery_scope
@@ -128,11 +152,12 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
         stack.enter_context(patch.object(store, '_poll', poll))
         if region == 'W03':
             stack.enter_context(patch.object(store, 'directory_owner_target', target))
-        initial = raw.execute('SELECT id,data FROM requests').fetchall()
+        initial = [(db, lock, db.execute('SELECT id,data FROM requests').fetchall())
+                   for db, lock in (((raw, f.h), (d, f.d)) if split else ((raw, f.h),))]
         def restore():
-            for db, lock in ((raw, f.h), (d, f.d)) if split else ((raw, f.h),):
+            for db, lock, rows in initial:
                 with lock, db:
-                    db.execute('DELETE FROM requests'); db.executemany('INSERT INTO requests VALUES (?,?)', initial)
+                    db.execute('DELETE FROM requests'); db.executemany('INSERT INTO requests VALUES (?,?)', rows)
             f.detached.clear(); f.events.clear()
         f.restore = restore
         if region == 'W11':
@@ -162,9 +187,8 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
             yield f
         finally:
             try:
-                # A normal qualification may not hide an unsettled connection.
-                # Only the explicit 5b known-unsafe regression permits H here.
-                assert known_unsafe or not raw.in_transaction, 'The worker fixture left H in a transaction.'
+                # Every qualification must leave both connections settled.
+                assert not raw.in_transaction, 'The worker fixture left H in a transaction.'
                 assert d is raw or not d.in_transaction, 'The worker fixture left D in a transaction.'
             finally:
                 if d.in_transaction: d.rollback()
@@ -172,7 +196,7 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
 
 
 def plugin_request(f, *, state='sending', launched=False):
-    """Real row builder/writer, deliberately retaining today's H request owner."""
+    """Real builder; a split owner row is admitted into D without an H copy."""
     if not f.registration or len(f.enrolled_agents) != 1:
         raise AssertionError('The real plugin fixture has no unique enrollment.')
     agent, item = next(iter(f.enrolled_agents.items()))
@@ -182,8 +206,13 @@ def plugin_request(f, *, state='sending', launched=False):
         row = f.store._queue_row(agent, f.enrolled_agents, ident, 'Describe the fictional plugin result.',
             item['name'], f.now - 5, [], 'owner', transport=dict(runtime='claude',
             transport=messaging.claude_mod.TRANSPORT, mod_enrollment=entry['id'], mod_project=str(f.root)))
-        row.update(state=state, launched=launched)
-        f.store._save(row)
+        if f.h is not f.d:
+            identity = admit_fixture_owner_row(SimpleNamespace(views=f.views, now=row['created']), row)
+            row.update(state=state, launched=launched)
+            owner_protocol.BridgeAdmissions(f.db, f.d).save(identity.id, identity.digest, row)
+        else:
+            row.update(state=state, launched=launched)
+            f.store._save(row)
     def claim():
         return f.store.mods.poll_call(dict(generation=f.registration['generation'], native_id=agent[2:],
             project=str(f.root), accept=True, client_id=f.claude_client),
@@ -192,6 +221,8 @@ def plugin_request(f, *, state='sending', launched=False):
 
 
 def committed_plugin_row(f, ident):
+    if f.h is not f.d:
+        return committed_row(f, ident)
     path = Path(f.store.state_dir) / 'officer-messages.sqlite3'
     with closing(sqlite3.connect(str(path), timeout=.05)) as other:
         return json.loads(other.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
@@ -316,80 +347,191 @@ class WorkerOrderTests(unittest.TestCase):
                 self.assertFalse(db.in_transaction)
                 self.assertEqual(db.execute('SELECT value FROM fictional_unfinished_probe').fetchall(), [])
 
-    def test_known_split_claim_leaves_host_pending_and_can_be_handed_out_twice_until_5b(self):
-        # Deliberately pins an unsafe state, not an expectedFailure that could
-        # silently pass. Slice 5b must replace these assertions with its repair.
-        for split in (False, True):
-            with self.subTest(split=split), worker_fixture(split, enrollment=True,
-                                                          known_unsafe=split) as f:
-                request = plugin_request(f)
-                first = request.claim()
-                self.assertEqual(first['request_id'], request.ident)
-                self.assertEqual(f.store.db.in_transaction, split,
-                                 'The known pending-H claim state changed; qualify the 5b repair deliberately.')
-                self.assertFalse(f.db.in_transaction)
-                disk = committed_plugin_row(f, request.ident)
-                self.assertEqual(disk['launched'], not split)
-                if split:
-                    with patch.object(wake.sys, 'platform', 'darwin'), \
-                            self.assertRaisesRegex(RuntimeError, 'Unexpected existing peer transaction'):
-                        wake.tick(f.store)
-                with f.h:
-                    f.store.db.rollback()
-                second = request.claim()
-                if split:
-                    self.assertEqual(second['request_id'], request.ident,
-                                     'The known second handout changed; qualify the 5b repair deliberately.')
-                    self.assertTrue(f.store.db.in_transaction)
-                else:
-                    self.assertIsNone(second)
-                    self.clean(f)
+    def test_owner_claim_commits_delivery_before_every_later_host_rollback(self):
+        from duplum.delivery_records import DeliveryRecords
+        from duplum.owner_records import OwnerOperations
 
-    def test_known_split_maintenance_loses_host_update_after_delivery_commit_until_5b(self):
-        # Both real fault sites leave D's generation retired but undo H's row.
-        # This is an activation blocker, not a qualified two-file maintenance.
+        for split in (False, True):
+            for later in ('W02', 'U1', 'W06', 'W09', 'H rollback'):
+                with self.subTest(split=split, later=later), worker_fixture(split, enrollment=True) as f:
+                    request = plugin_request(f)
+                    path = f.root / 'delivery.sqlite3' if split else Path(f.store.state_dir) / 'officer-messages.sqlite3'
+                    with closing(sqlite3.connect(str(path), timeout=.05)) as observer:
+                        def observed():
+                            raw = observer.execute('SELECT data FROM requests WHERE id=?', (request.ident,)).fetchone()
+                            row = json.loads(raw[0]) if raw else None
+                            if split:
+                                binding = observer.execute('SELECT hash,rev FROM owner_admissions WHERE id=?',
+                                                           (request.ident,)).fetchone()
+                                change = observer.execute('SELECT hash,rev,kind FROM owner_changes WHERE id=? '
+                                                          'ORDER BY seq DESC LIMIT 1', (request.ident,)).fetchone()
+                            else:
+                                binding = change = None
+                            return row, binding, change
+
+                        before = observed()
+                        unpublished = []
+                        original = OwnerOperations.insert_update_change
+                        def update_change(operations, ident, digest, rev):
+                            result = original(operations, ident, digest, rev)
+                            if ident == request.ident:
+                                # The body and revision are still private together,
+                                # even after their last statement has executed.
+                                self.assertEqual(observed(), before)
+                                unpublished.append(rev)
+                            return result
+                        with patch.object(OwnerOperations, 'insert_update_change', update_change):
+                            first = request.claim()
+                        self.assertEqual(first['request_id'], request.ident)
+                        self.assertFalse(f.store.db.in_transaction, 'A claim left H pending.')
+                        self.assertFalse(f.db.in_transaction, 'A claim left D pending.')
+                        disk, binding, change = observed()
+                        self.assertTrue(disk['launched'])
+                        self.assertEqual((disk['state'], disk['mod_attempt_id'], disk['mod_generation']),
+                                         ('queued', first['attempt_id'], first['generation']))
+                        self.assertEqual(first['expires_at'], disk['created'] + messaging.claude_mod.TTL)
+                        if split:
+                            self.assertEqual(len(unpublished), 1)
+                            self.assertGreater(binding[1], before[1][1])
+                            self.assertEqual(change, (binding[0], binding[1], 'update'))
+                            self.assertIsNone(f.store.db.execute('SELECT 1 FROM requests WHERE id=?',
+                                                               (request.ident,)).fetchone())
+                            # Ordinary owner claims have no agents' progress
+                            # record; A2 qualifies progress for admitted peers.
+                            self.assertIsNone(observer.execute('SELECT 1 FROM peer_execution WHERE request_id=?',
+                                                               (request.ident,)).fetchone())
+                        else:
+                            self.assertEqual(unpublished, [])
+
+                        fault = sqlite3.OperationalError('Fictional later host rollback.')
+                        reached = []
+                        def transient(*args, **kwargs):
+                            reached.append(later)
+                            raise fault
+                        if later == 'W02':
+                            f.store.tick()
+                        elif later == 'U1':
+                            with patch.object(server, 'AGENTS', f.enrolled_agents), \
+                                    patch.object(server, 'codex_desktop_running', return_value=False):
+                                server.shared_directory_snapshot(f.store)
+                        elif later == 'W06':
+                            with patch.object(f.store, '_poll', transient):
+                                f.store.tick()
+                            self.assertTrue(reached, 'The real W06 rollback path was not reached.')
+                        elif later == 'W09':
+                            def waited(timeout):
+                                self.assertEqual(timeout, 1)
+                                self.assertEqual(reached, ['W09'])
+                                f.store.stop.set()
+                                return True
+                            with patch.object(f.store, 'tick', transient), patch.object(f.store.stop, 'wait', waited):
+                                f.store._run()
+                            f.store.stop.clear()
+                        else:
+                            with f.h:
+                                f.store.db.rollback()
+                        self.assertFalse(f.store.worker_failed)
+                        self.assertFalse(f.store.db.in_transaction)
+                        self.assertFalse(f.db.in_transaction)
+                        self.assertIsNone(request.claim(), 'A committed claim was handed out twice.')
+                        self.assertIsNone(request.claim(), 'A second recovery handed the request out again.')
+                        after, binding, change = observed()
+                        self.assertEqual((after['mod_attempt_id'], after['mod_generation'], after['created']),
+                                         (first['attempt_id'], first['generation'], disk['created']))
+                        if split:
+                            self.assertEqual(change, (binding[0], binding[1], 'update'))
+                            self.assertEqual(f.store._split_request_counts.get('unavailable', 0), 0)
+                        # The actual wake writer can begin and settle H after
+                        # every claim and rollback, without launching anything.
+                        with wake._writer(f.store):
+                            self.assertTrue(f.store.db.in_transaction)
+                        self.clean(f)
+
+    def test_maintenance_keeps_generation_and_body_atomic_across_faults_and_lost_acknowledgement(self):
+        from duplum.delivery_records import DeliveryRecords
+
+        reason = 'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.'
         for split in (False, True):
             for site in ('cleanup', 'readiness'):
-                with self.subTest(split=split, site=site), worker_fixture(split, enrollment=True) as f:
-                    request = plugin_request(f, state='queued', launched=True)
-                    with f.h, f.d, f.db:
-                        f.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?',
-                                     (f.now - messaging.claude_mod.LEASE - 60, request.entry['id']))
-                    fault = sqlite3.OperationalError('Fictional transient maintenance interruption.')
-                    if site == 'cleanup':
-                        action = f.store.tick
-                        with patch.object(messaging.peer_inbox, 'cleanup', side_effect=fault):
-                            action()
-                    else:
-                        action = lambda: server.shared_directory_snapshot(f.store)
-                        with patch.object(server, 'AGENTS', f.enrolled_agents), \
-                                patch.object(server, 'codex_desktop_running', return_value=False), \
-                                patch.object(f.store.mods, 'get', side_effect=fault), \
-                                self.assertRaises(sqlite3.OperationalError) as caught:
-                            action()
-                        self.assertIs(caught.exception, fault)
-                    self.assertEqual(committed_plugin_row(f, request.ident)['state'], 'queued')
-                    generation = f.db.execute('SELECT generation FROM claude_mod_enrollments WHERE id=?',
-                                              (request.entry['id'],)).fetchone()[0]
-                    self.assertEqual(generation is None, split)
-                    self.clean(f)
-                    with patch.object(server, 'AGENTS', f.enrolled_agents), \
-                            patch.object(server, 'codex_desktop_running', return_value=False):
-                        action()
-                        action()
-                    saved = committed_plugin_row(f, request.ident)
-                    self.assertEqual(saved['state'], 'queued' if split else 'unknown',
-                                     'The known half-applied maintenance changed; qualify the 5b repair deliberately.')
-                    self.assertEqual(saved['error'], '' if split else
-                                     'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
-                    with patch('time.time', return_value=f.now + messaging.claude_mod.TTL + 10):
-                        f.store.tick()
-                    saved = committed_plugin_row(f, request.ident)
-                    self.assertEqual(saved['state'], 'expired' if split else 'unknown')
-                    self.assertEqual(saved['error'],
-                                     'No matching reply yet. Native input may still run; Motet will not resubmit.'
-                                     if split else 'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
-                    self.clean(f)
+                for stage in ('before', 'inside', 'site', 'lost acknowledgement'):
+                    with self.subTest(split=split, site=site, stage=stage), worker_fixture(split, enrollment=True) as f:
+                        request = plugin_request(f, state='queued', launched=True)
+                        with f.h, f.d, f.db:
+                            f.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?',
+                                         (f.now - messaging.claude_mod.LEASE - 60, request.entry['id']))
+                        path = f.root / 'delivery.sqlite3' if split else Path(f.store.state_dir) / 'officer-messages.sqlite3'
+                        with closing(sqlite3.connect(str(path), timeout=.05)) as observer:
+                            def observed():
+                                raw = observer.execute('SELECT data FROM requests WHERE id=?',
+                                                       (request.ident,)).fetchone()
+                                generation = observer.execute('SELECT generation FROM claude_mod_enrollments WHERE id=?',
+                                                              (request.entry['id'],)).fetchone()[0]
+                                return json.loads(raw[0]), generation
+                            before = observed()
+                            original_scope = f.store._worker_maintenance_scope
+                            original_expire = DeliveryRecords.claude_expire_generation
+                            seen = []
+                            fault = sqlite3.OperationalError('Fictional maintenance interruption.')
+                            @contextmanager
+                            def interrupted_scope():
+                                if stage == 'before':
+                                    raise fault
+                                with original_scope():
+                                    yield
+                                    if stage == 'inside':
+                                        raise fault
+                                if stage == 'lost acknowledgement':
+                                    raise fault
+                            def expire(operations, enrollment_id):
+                                result = original_expire(operations, enrollment_id)
+                                if enrollment_id == request.entry['id']:
+                                    self.assertEqual(observed(), before,
+                                                     'One half of maintenance became visible before its commit.')
+                                    seen.append(enrollment_id)
+                                return result
+                            action = f.store.tick if site == 'cleanup' else lambda: server.shared_directory_snapshot(f.store)
+                            with ExitStack() as faults:
+                                faults.enter_context(patch.object(server, 'AGENTS', f.enrolled_agents))
+                                faults.enter_context(patch.object(server, 'codex_desktop_running', return_value=False))
+                                faults.enter_context(patch.object(f.store, '_worker_maintenance_scope', interrupted_scope))
+                                faults.enter_context(patch.object(DeliveryRecords, 'claude_expire_generation', expire))
+                                if stage == 'site':
+                                    target, name = ((messaging.peer_inbox, 'cleanup') if site == 'cleanup'
+                                                    else (f.store.mods, 'get'))
+                                    faults.enter_context(patch.object(target, name, side_effect=fault))
+                                if site == 'readiness':
+                                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                                        action()
+                                    self.assertIs(caught.exception, fault)
+                                else:
+                                    action()  # The worker retries transient database failures.
+                            self.assertEqual(len(seen), 0 if stage == 'before' else 1)
+                            row, generation = observed()
+                            committed = split and (stage == 'lost acknowledgement'
+                                                   or stage == 'site' and site == 'readiness')
+                            self.assertEqual((row['state'], generation),
+                                             ('unknown', None) if committed else ('queued', before[1]))
+                            self.assertEqual(row['error'], reason if committed else '')
+                            self.assertEqual(row['created'], before[0]['created'])
+                            self.clean(f)
+                            # The same real action runs twice after the fault is
+                            # removed; neither repetition changes the deadline
+                            # or creates a second attempt.
+                            with patch.object(server, 'AGENTS', f.enrolled_agents), \
+                                    patch.object(server, 'codex_desktop_running', return_value=False):
+                                action()
+                                action()
+                            row, generation = observed()
+                            self.assertEqual((row['state'], row['error'], generation), ('unknown', reason, None))
+                            self.assertEqual((row['created'], row.get('mod_attempt_id')),
+                                             (before[0]['created'], before[0].get('mod_attempt_id')))
+                            with self.assertRaises(messaging.claude_mod.ModError) as stale:
+                                request.claim()
+                            self.assertEqual(stale.exception.code, 'stale_connection')
+                            self.assertEqual(observed()[0]['created'], before[0]['created'])
+                            if split:
+                                self.assertEqual(f.store._split_request_counts.get('unavailable', 0), 0)
+                            self.clean(f)
 
     def assert_split_refused_until_5c(self, f):
         connections = (f.store.db, f.db)
@@ -400,10 +542,34 @@ class WorkerOrderTests(unittest.TestCase):
         self.assertEqual(str(refusal.exception), str(messaging.SplitNotReady()))
         self.assertEqual([(tuple(db.iterdump()), db.total_changes, db.in_transaction) for db in connections], before)
 
+    def assert_split_prune_is_deferred_until_5b3(self, f):
+        original = f.store._prune
+        visited = []
+        def skipped(rows, now, **kwargs):
+            self.locked(f)
+            before = tuple((tuple(db.iterdump()), db.total_changes, db.in_transaction)
+                           for db in (f.store.db, f.db))
+            count = f.store._split_request_counts.get('prune_skipped', 0)
+            result = original(rows, now, **kwargs)
+            self.assertIs(result, rows)
+            self.assertEqual(f.store._split_request_counts.get('prune_skipped', 0), count + 1)
+            self.assertEqual(tuple((tuple(db.iterdump()), db.total_changes, db.in_transaction)
+                                  for db in (f.store.db, f.db)), before)
+            visited.append(True)
+            return result
+        with patch.object(f.store, '_prune', skipped), \
+                patch.object(f.store, '_hold_pruned_codex', side_effect=AssertionError('Split pruning ran before 5b3.')):
+            f.action()
+        self.assertEqual(visited, [True])
+
     def test_each_real_worker_region_keeps_the_declared_order(self):
         for split in (False, True):
             for region in WORKER_REGIONS:
                 with self.subTest(split=split, region=region), worker_fixture(split, region) as f:
+                    if split and region == 'W12':
+                        self.assert_split_prune_is_deferred_until_5b3(f)
+                        self.clean(f)
+                        continue
                     if split and region in ('U2', 'U6-rows', 'U6-launches'):
                         self.assert_split_refused_until_5c(f)
                         self.clean(f)
@@ -420,7 +586,9 @@ class WorkerOrderTests(unittest.TestCase):
             with self.subTest(region=region), worker_fixture(True, region) as f:
                 for iteration in range(20):
                     with self.subTest(iteration=iteration):
-                        if region in ('U2', 'U6-rows', 'U6-launches'):
+                        if region == 'W12':
+                            f.restore(); self.assert_split_prune_is_deferred_until_5b3(f)
+                        elif region in ('U2', 'U6-rows', 'U6-launches'):
                             f.restore(); self.assert_split_refused_until_5c(f)
                         else:
                             f.restore(); self.host_first(f)
@@ -668,7 +836,7 @@ class WorkerOrderTests(unittest.TestCase):
                     result = original.execute(sql, params)
                     if sql.startswith('UPDATE officer_entries SET updated='):
                         try:
-                            with closing(sqlite3.connect(str(Path(f.store.state_dir) / 'officer-messages.sqlite3'), timeout=.05)) as observer:
+                            with closing(sqlite3.connect(str(f.root / 'delivery.sqlite3'), timeout=.05)) as observer:
                                 saved = json.loads(observer.execute('SELECT data FROM requests WHERE id=?', (f.ident,)).fetchone()[0])
                             with closing(sqlite3.connect(history.path, timeout=.05)) as observer:
                                 retained = observer.execute('SELECT payload FROM officer_entries WHERE request_id=?', (f.ident,)).fetchone()[0]
@@ -728,13 +896,10 @@ def wake_fixture(split=False, region='OP02', *, instrument=True, real_ready=Fals
     The separate real-ready proof runs native index/pin/readiness code with only
     the existing bounded system probes replaced by fictional process results.
     """
-    with worker_fixture(split, 'W05', instrument=instrument) as f, ExitStack() as stack:
+    with worker_fixture(split, 'W05', instrument=instrument, created=2_000_000_000.25 - 902) as f, ExitStack() as stack:
         f.region, f.opened, f.readiness, f.idle = region, [], [], []
         f.row.update(created=2_000_000_000.25 - 902, codex_accepted_at=2_000_000_000.25 - 901)
         f.store._save(f.row)
-        if split:
-            with f.d, f.db:
-                f.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(f.row), f.ident))
         stack.enter_context(patch.object(wake.sys, 'platform', 'darwin'))
         wake.initialize(f.store)
         def idle():
@@ -750,11 +915,13 @@ def wake_fixture(split=False, region='OP02', *, instrument=True, real_ready=Fals
             f.opened.append(uri)
             return True
         stack.enter_context(patch.object(f.store, 'codex_wake_open', opened, create=True))
+        initial = [(db, lock, db.execute('SELECT id,data FROM requests').fetchall())
+                   for db, lock in (((f.store.db, f.h), (f.db, f.d)) if split else ((f.store.db, f.h),))]
         def restore():
-            for db, lock in ((f.store.db, f.h), (f.db, f.d)) if split else ((f.store.db, f.h),):
+            for db, lock, rows in initial:
                 with lock, db:
                     db.execute('DELETE FROM requests')
-                    db.execute('INSERT INTO requests VALUES (?,?)', (f.ident, json.dumps(f.row)))
+                    db.executemany('INSERT INTO requests VALUES (?,?)', rows)
                     if db is f.store.db:
                         db.execute('DELETE FROM motet_codex_opens')
             f.events.clear(); f.opened.clear(); f.readiness.clear(); f.idle.clear()

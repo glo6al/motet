@@ -22,6 +22,7 @@ PATH = 'duplum/src/duplum/delivery_records.py'
 CONTEXT = (PATH, 'DeliveryRecords.claude_connection_context')
 
 READS = frozenset({
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_readiness_enrollment_ids'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_active_agent_enrollments'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_active_derived_ids'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_active_enrollment_count'),
@@ -108,6 +109,8 @@ WRITES = frozenset({
 })
 
 CLOSED = frozenset({
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.active_ids'),
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._decision'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._end_connections'),
@@ -154,13 +157,13 @@ class ControlStorageContractTests(unittest.TestCase):
         self.assertNotIn('claude_claims_and_receipts', access.REMAINING_FAMILIES)
         remaining = {key for entries in access.REMAINING_FAMILIES.values() for key in entries}
         self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
-        self.assertEqual(len(CLOSED), 35)
+        self.assertEqual(len(CLOSED), 37)
         self.assertFalse(CLOSED & remaining)
         self.assertEqual(CLOSED, {key for key in access.CLOSED_READERS | access.CLOSED_WRITERS | access.CLOSED_BOUNDARIES if key[0] == path})
         self.assertTrue(CLOSED <= set(access.CLOSED_CALLS))
 
     def test_control_operations_keep_exact_privileged_write_and_context_roles(self):
-        self.assertEqual(len(READS), 36)
+        self.assertEqual(len(READS), 37)
         self.assertEqual(len(WRITES), 44)
         self.assertEqual({key for key in access.PRIVILEGED_IMPLEMENTATION_READERS if key[1].startswith('DeliveryRecords.claude_')}, READS)
         self.assertEqual({key for key in access.IMPLEMENTATION_WRITERS if key[1].startswith('DeliveryRecords.claude_')}, WRITES)
@@ -188,6 +191,15 @@ class ControlStorageContractTests(unittest.TestCase):
         for changed in (clean.replace('(self)', '(self, extra=None)'),
                         clean.replace('    def', '    @decorator\n    def')):
             self.assertIn('connection_context_shape', {kind for kind, _ in checker.check_storage_access({PATH: changed}, **options)})
+
+    def test_all_fifteen_claude_contexts_select_only_the_declared_mode_argument(self):
+        source = (Path(__file__).resolve().parents[1] / 'src' / 'duplum' / 'claude_delivery.py').read_text(encoding='utf-8')
+        calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == 'claude_connection_context']
+        self.assertEqual(len(calls), 15)
+        for call in calls:
+            self.assertEqual([ast.unparse(arg) for arg in call.args], ['self.store.requests.mode'])
+            self.assertEqual(call.keywords, [])
 
     def test_closed_callers_cannot_use_bare_connection_contexts(self):
         path = 'duplum/src/duplum/fictional.py'
@@ -244,7 +256,7 @@ class ControlStorageContractTests(unittest.TestCase):
     def test_routed_save_allowed_calls_are_pinned_by_exact_content(self):
         key = ('src/officer_messaging.py', '_Requests.put')
         self.assertEqual(access.CLOSED_CALLS[key], {'DeliveryRecords._borrowed',
-            'DeliveryRecords._borrowed().replace_request', 'json.dumps', 'str', 'RequestStorageError'})
+            'DeliveryRecords._borrowed().replace_request', 'json.dumps', 'str', 'RequestStorageError', 'self.write_in'})
 
 
 if __name__ == '__main__':

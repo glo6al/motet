@@ -18,7 +18,7 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: 6', 'open: 8', 'ordered: 5b1, dormant'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
@@ -175,6 +175,9 @@ def holder_sites(tree, path):
                        for node in ast.walk(value) if isinstance(node, (ast.Name, ast.Attribute)))
 
         for node in nodes:
+            if (path == 'duplum/src/duplum/claude_delivery.py' and owner == 'ClaudeMod.__init__'
+                    and isinstance(node, ast.Call) and name(node.func) == 'self.rows'):
+                sites.append((owner, 'implicit-request-read', 'self.rows', node.lineno))
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
                     values = ([item.context_expr.body, item.context_expr.orelse]
@@ -597,7 +600,7 @@ WORKER_MAINTENANCE_CALLERS = frozenset({
     ('src/server.py', 'shared_directory_snapshot'),
 })
 WORKER_MAINTENANCE_KEYS = frozenset({
-    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'connection', 'self._storage_views.bridge.db', 1),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'context', 'claude_connection_context', 1),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'context', '_worker_maintenance_scope', 1),
     ('src/server.py', 'shared_directory_snapshot', 'context', '_worker_maintenance_scope', 1),
 })
@@ -632,6 +635,130 @@ for _key in SPLIT_REQUEST_HOLDERS:
     HOLDERS[_key] = (SPLIT_REQUEST_PHASE,
         'Dormant explicit H-before-D entry, or its exact nonblocking H/D helper; no product importer or split activation.')
 
+C2_HOST_HOLDERS = {
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__', 'implicit-request-read', 'self.rows', 1):
+        ('ordered in 5b2', 'Only the routed request snapshot takes H then D transitively; constructor startup writes and progress stay open for build 8, whose split start must enter with both locks free.'),
+    ('src/officer_messaging.py', 'MessagingStore._split_requests', 'lock', 'self._storage_views.bridge.lock', 1):
+        ('ordered in 5b2', 'Explicit split lazy factory takes H then D before binding the lifetime unit.'),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'acquire', 'self._storage_views.bridge.lock', 1):
+        ('ordered in 5b2', 'Exact nonblocking H-then-D acquisition precedes even the cold split factory.'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context', 'connection', 'self.db', 1):
+        ('one-side, needs no H', 'D-only IMMEDIATE boundary; its fifteen Claude callers already carry the qualified H-before-D entrance.'),
+}
+HOLDERS.update(C2_HOST_HOLDERS)
+for _key, (_status, _) in C2_HOST_HOLDERS.items():
+    if _status.startswith('ordered'):
+        ORDERED_PHASES[_key] = _status
+
+C2_CALLER_SHAPES = {
+    '_Requests.write_in': '''def write_in(self, row, *, observations=(), hold_observed=False):
+        try:
+            views = self.__store._storage_views
+            if not views.host.lock._is_owned() or not views.bridge.lock._is_owned():
+                raise SplitNotReady()
+            result = self.__store._split_requests.write_in(row, observations=observations,
+                                                          hold_observed=hold_observed)
+            return self.__store._count_split_result(result)
+        except SplitNotReady:
+            raise self.__store._split_unavailable() from None
+        except OwnerGuardError as error:
+            raise RequestStorageError(str(error)) from None''',
+    'MessagingStore.delivery_record': '''def delivery_record(self, request_id):
+        """Read-only: Motet's own record of a request a delivered envelope names, for labelling only.
+
+        Returns origin ('owner' route or 'peer'), author ('owner', 'motet' or 'unknown'), agent, name, the time
+        Motet recorded the request (created) and the SHA-256 of the exact envelope Motet sent, so a caller can confirm the words match; None when Motet holds no
+        such request; False when the ledger was busy (it never waits behind delivery work). It never grants
+        anything; an unknown author is never the owner."""
+        if not valid_uuid(request_id):
+            return None
+        views = self._storage_views
+        if views.mode == 'split':
+            if not views.host.lock.acquire(blocking=False):
+                return False
+            try:
+                if not views.bridge.lock.acquire(blocking=False):
+                    return False
+                try:
+                    # Acquire both before the cold factory: its binding checks
+                    # may re-enter them but must never wait behind D's owner.
+                    rows = self._split_requests.rows(nonblocking=True)
+                    if rows is False:
+                        return False
+                    row = next((r for r in rows if r.get('request_id') == request_id), None)
+                except SplitNotReady:
+                    raise self._split_unavailable() from None
+                finally:
+                    views.bridge.lock.release()
+            finally:
+                views.host.lock.release()
+        else:
+            if not self.lock.acquire(blocking=False):
+                return False
+            try:
+                row = next((r for r in self._rows() if r.get('request_id') == request_id), None)
+            finally:
+                self.lock.release()
+        if row is None:
+            return None
+        origin = 'peer' if row.get('origin') == 'peer' else 'owner'
+        sent = outgoing_message(row)
+        return {'origin': origin, 'author': 'unknown' if origin == 'peer' else message_author(row),
+                'agent': str(row.get('agent') or ''), 'name': str(row.get('name') or '')[:120],
+                'created': row['created'] if self._timestamp(row.get('created')) else None,
+                'envelope_sha256': hashlib.sha256(sent.encode('utf-8', 'surrogatepass')).hexdigest() if isinstance(sent, str) else ''}''',
+}
+
+SPLIT_WRITE_CALLERS = {
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put', 'self.store.requests.write_in'): 1,
+    ('src/officer_messaging.py', '_Requests.write_in', 'self.__store._split_requests.write_in'): 1,
+    ('src/officer_messaging.py', '_Requests.put', 'self.write_in'): 1,
+    (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'self.write_in'): 1,
+}
+CLAUDE_PUT_PARENTS = {'ClaudeMod.__init__': ('open: 8', 1),
+    'ClaudeMod.maintain': ('ordered in 5b2', 2),
+    'ClaudeMod.uncertain': ('ordered in 5b2', 1),
+    'ClaudeMod._fail_unclaimed': ('ordered in 5b2', 1),
+    'ClaudeMod.poll': ('ordered in 5b2', 4),
+    'ClaudeMod.event': ('ordered in 5b2', 1)}
+
+
+def split_write_caller_failures(trees):
+    found = Counter(); failures = []; put = Counter()
+    for path, tree in trees.items():
+        parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        def walk(node, owner=''):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = owner + '.' + node.name if owner else node.name
+                if path == 'src/officer_messaging.py' and owner in C2_CALLER_SHAPES:
+                    expected = ast.parse(C2_CALLER_SHAPES[owner]).body[0]
+                    if ast.dump(node, include_attributes=False) != ast.dump(expected, include_attributes=False):
+                        failures.append((owner, 'split caller ownership/nonblocking shape changed'))
+            if isinstance(node, ast.Attribute) and node.attr == 'write_in':
+                found[path, owner, name(node)] += 1
+                parent = parents.get(id(node))
+                if not isinstance(parent, ast.Call) or parent.func is not node:
+                    failures.append((owner, 'participant reference escaped its direct call'))
+            if (isinstance(node, ast.Call) and name(node.func) == 'getattr' and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value == 'write_in'):
+                failures.append((owner, 'participant obtained through getattr'))
+            if (path == 'duplum/src/duplum/claude_delivery.py' and isinstance(node, ast.Call)
+                    and name(node.func) == 'self.put'):
+                put[owner] += 1
+            for child in ast.iter_child_nodes(node): walk(child, owner)
+        walk(tree)
+    expected = {key: count for key, count in SPLIT_WRITE_CALLERS.items()
+                if key[0] in trees}
+    if found != expected:
+        failures.append(('write_in', 'participant caller set or reference form changed'))
+    if 'duplum/src/duplum/claude_delivery.py' in trees and put != {
+            owner: count for owner, (_, count) in CLAUDE_PUT_PARENTS.items()}:
+        failures.append(('ClaudeMod.put', 'producer parent set changed'))
+    return failures
+
+
+# Only constructor request snapshots are qualified above. Startup schema,
+# normalization writes, put and progress still belong to the build-8 exclusion.
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
         ('open: 8', 'Build 8 binds construction/startup request put and progress after builds 6/7; no live split writer is qualified here.'),
@@ -689,6 +816,8 @@ def census_failures(trees, expected=HOLDERS):
 # These named SQL boundaries are not additional lock holders. Three have a
 # census-listed caller; the other three explicitly remain offline/dormant.
 BEGIN_SITES = {
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context'):
+        ('one-side, needs no H', 'Explicit split-only D boundary reached through the exact mode-selected Claude contexts.'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_begin'):
         ('one-side, needs no H', 'Called by the listed transaction context; its caller owns exclusion.'),
     ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'):
@@ -817,7 +946,10 @@ def worker_maintenance_failures(trees):
             prefix = 'self' if path.endswith('officer_messaging.py') else 'store'
             if (not isinstance(statement, ast.With)
                     or tuple(ast.unparse(value.context_expr) for value in statement.items) != (prefix + '._worker_maintenance_scope()',)
-                    or [ast.unparse(value) for value in statement.body] != [prefix + '.mods.maintain()']):
+                    or [ast.unparse(value) for value in statement.body] != (
+                        [prefix + '.mods.maintain()', 'views = self._storage_views',
+                         "peer_inbox.cleanup(views.bridge.db if views.mode == 'split' else self.db)"]
+                        if path.endswith('officer_messaging.py') else [prefix + '.mods.maintain()'])):
                 failures.append(((path, owner), 'maintenance callback or context changed'))
             elif path.endswith('officer_messaging.py'):
                 connection = parents.get(id(statement)); attempt = parents.get(id(connection))
@@ -837,7 +969,7 @@ def worker_maintenance_failures(trees):
         failures.append((WORKER_MAINTENANCE_KEYS, 'maintenance caller set changed'))
     source = 'src/officer_messaging.py'
     helper = scopes.get((source, 'MessagingStore._worker_maintenance_scope'))
-    original = ast.parse("def helper(self):\n    views = self._storage_views\n    if views.mode == 'shared':\n        yield\n    else:\n        with views.bridge.db:\n            yield\n").body[0]
+    original = ast.parse("def helper(self):\n    views = self._storage_views\n    if views.mode == 'shared':\n        yield\n    else:\n        try:\n            with DeliveryRecords._borrowed(views.bridge.db).claude_connection_context('split'):\n                yield\n        except SplitNotReady:\n            raise self._split_unavailable() from None\n").body[0]
     body = helper.body[1:] if helper and isinstance(helper.body[0], ast.Expr) and isinstance(helper.body[0].value, ast.Constant) and isinstance(helper.body[0].value.value, str) else helper.body if helper else []
     if [ast.dump(node) for node in body] != [ast.dump(node) for node in original.body]:
         failures.append((source, 'shared-inert/split-D maintenance body changed'))
@@ -892,6 +1024,8 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
             if key == OP01_ENTRANCE:
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
+            if (path, owner) == ('src/officer_messaging.py', 'MessagingStore._split_requests'):
+                ordered = items == ['views.host.lock', 'views.bridge.lock']
             if path == SPLIT_REQUEST_PATH and owner in SPLIT_PUBLIC_OWNERS:
                 ordered = items == ['self.views.host.lock', 'self.views.bridge.lock']
             if path == 'duplum/src/duplum/storage_views.py':
@@ -914,6 +1048,58 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                 failures.append((key, 'ordered entrance labelled unordered'))
     if SPLIT_REQUEST_PATH in trees:
         failures.extend(split_request_order_failures(trees))
+    failures.extend(constructor_request_read_failures(trees))
+    return failures
+
+
+
+def constructor_request_read_failures(trees):
+    path = 'duplum/src/duplum/claude_delivery.py'
+    tree = trees.get(path)
+    if tree is None:
+        return []
+    failures = []
+    adapter = next((node for node in tree.body if isinstance(node, ast.ClassDef)
+                    and node.name == 'ClaudeMod'), None)
+    methods = {node.name: node for node in adapter.body if isinstance(node, ast.FunctionDef)} if adapter else {}
+    constructor = methods.get('__init__'); reader = methods.get('rows')
+    calls = [node for node in ast.walk(constructor) if isinstance(node, ast.Call)
+             and name(node.func) == 'self.rows'] if constructor else []
+    if (len(calls) != 1 or calls[0].args or calls[0].keywords
+            or not any(isinstance(node, ast.For) and node.iter is calls[0]
+                       for node in constructor.body)):
+        failures.append(('ClaudeMod.__init__', 'constructor snapshot call moved or changed'))
+    if (reader is None or len(reader.body) != 1 or not isinstance(reader.body[0], ast.Return)
+            or not isinstance(reader.body[0].value, ast.ListComp)
+            or len(reader.body[0].value.generators) != 1):
+        failures.append(('ClaudeMod.rows', 'request snapshot projection changed'))
+    else:
+        iterator = reader.body[0].value.generators[0].iter
+        if (not isinstance(iterator, ast.Call) or name(iterator.func) != 'self.store.requests.rows'
+                or iterator.args or iterator.keywords):
+            failures.append(('ClaudeMod.rows', 'constructor snapshot no longer delegates to requests.rows'))
+    host = trees.get('src/officer_messaging.py')
+    if host is not None:
+        owner = next((node for node in host.body if isinstance(node, ast.ClassDef) and node.name == '_Requests'), None)
+        forwarding = next((node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == 'rows'), None) if owner else None
+        expected = ast.parse("""def rows(self):
+    try:
+        return self.__store._rows()
+    except OwnerGuardError as error:
+        raise RequestStorageError(str(error)) from None
+""").body[0]
+        if forwarding is None or [ast.dump(node) for node in forwarding.body] != [ast.dump(node) for node in expected.body]:
+            failures.append(('_Requests.rows', 'constructor snapshot forwarding changed'))
+        store = next((node for node in host.body if isinstance(node, ast.ClassDef) and node.name == 'MessagingStore'), None)
+        routed = next((node for node in store.body if isinstance(node, ast.FunctionDef) and node.name == '_rows'), None) if store else None
+        expected = ast.parse("""if self._storage_views.mode == 'split':
+    try:
+        return self._split_requests.rows()
+    except SplitNotReady:
+        raise self._split_unavailable() from None
+""").body[0]
+        if routed is None or not routed.body or ast.dump(routed.body[0]) != ast.dump(expected):
+            failures.append(('MessagingStore._rows', 'constructor snapshot split route changed'))
     return failures
 
 
@@ -1285,6 +1471,30 @@ class BridgeLockHolderTests(unittest.TestCase):
                 tree = ast.parse('def extra(store):\n    ' + body + '\n')
                 self.assertTrue(census_failures({'src/fictional.py': tree}, {}))
 
+    def test_constructor_request_snapshot_is_transitively_ordered_without_qualifying_startup_writes(self):
+        key = ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__',
+               'implicit-request-read', 'self.rows', 1)
+        self.assertEqual(HOLDERS[key][0], 'ordered in 5b2')
+        self.assertEqual(CONSTRUCTION_EXEMPTIONS[key[:2]][0], 'open: 8')
+        self.assertEqual(constructor_request_read_failures(self.trees), [])
+        changed = dict(self.trees)
+        path = key[0]
+        for old, replacement in (('for row in self.rows():', 'for row in self.other_rows():'),
+                                 ('self.store.requests.rows()', 'self.store.requests.other_rows()')):
+            source = ast.unparse(self.trees[path])
+            self.assertIn(old, source)
+            changed[path] = ast.parse(source.replace(old, replacement, 1))
+            self.assertTrue(constructor_request_read_failures(changed))
+
+    def test_split_participant_callers_and_nonblocking_factory_are_exact(self):
+        self.assertEqual(split_write_caller_failures(self.trees), [])
+        for path in ('src/officer_messaging.py', 'duplum/src/duplum/claude_delivery.py'):
+            if path not in self.trees:
+                continue
+            changed = dict(self.trees)
+            changed[path] = ast.parse(ast.unparse(changed[path]) + '\ndef unlisted(entry, row):\n    return entry.write_in(row)\n')
+            self.assertTrue(split_write_caller_failures(changed))
+
     def test_dormant_split_request_holders_are_exact_and_ordered(self):
         self.assertEqual(len(SPLIT_REQUEST_HOLDERS), 10)
         self.assertEqual({key: HOLDERS[key][0] for key in SPLIT_REQUEST_HOLDERS},
@@ -1532,6 +1742,7 @@ class BridgeLockHolderTests(unittest.TestCase):
     def test_raw_begin_boundaries_and_the_three_unheld_callers_are_explicit(self):
         self.assertEqual(raw_begin_sites(self.trees), sorted(BEGIN_SITES))
         self.assertEqual({key: status for key, (status, _) in BEGIN_SITES.items()}, {
+            ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context'): 'one-side, needs no H',
             ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_begin'): 'one-side, needs no H',
             ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'): 'one-side, needs no H',
             ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'): 'one-side, needs no H',
@@ -1559,9 +1770,9 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 48)
-        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18})
-        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3'):
+        self.assertEqual(len(ORDERED_PHASES), 51)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3})
+        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2'):
             self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
                              {key for key, (status, _) in HOLDERS.items() if status == phase})
         for owner in ('record', 'held_acceptance', 'release_eligible'):

@@ -8,6 +8,8 @@ from duplum.host import ADAPTER_MEMBERS, HOST_CALLS, HOST_MEMBERS, SERVICE_MEMBE
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'src' / 'duplum'
+# Only these declared scalar fields may be read as values rather than called.
+SERVICE_VALUE_MEMBERS = frozenset({('requests', 'mode')})
 _HOST_NAME = (r'(?:controls|expired_controls|request_fulfillments|asks|'
               r'claude_mod_\w*|owner_attachment_\w*|motet_\w*)')
 _HOST_TABLE = re.compile(
@@ -262,7 +264,11 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
             if not isinstance(node.ctx, ast.Load):
                 failures.append((node.lineno, 'service member write: ' + service + '.' + node.attr))
             parent = parents.get(node)
-            if not isinstance(parent, ast.Call) or parent.func is not node:
+            scalar = (service, node.attr) in SERVICE_VALUE_MEMBERS
+            if scalar:
+                if isinstance(parent, ast.Call) and parent.func is node:
+                    failures.append((node.lineno, 'service scalar is not callable'))
+            elif not isinstance(parent, ast.Call) or parent.func is not node:
                 failures.append((node.lineno, 'service member escapes named call'))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in ('getattr', 'hasattr', 'setattr', 'delattr') and node.args:
@@ -325,8 +331,9 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
             # A whole service may only lead straight to a named call or be the
             # first argument of getattr/hasattr. All other uses let it escape.
             direct_member = (isinstance(parent, ast.Attribute) and parent.value is node
-                             and isinstance(parents.get(parent), ast.Call)
-                             and parents[parent].func is parent)
+                             and (isinstance(parents.get(parent), ast.Call)
+                                  and parents[parent].func is parent
+                                  or (_service(node), parent.attr) in SERVICE_VALUE_MEMBERS))
             lookup = (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
                       and parent.func.id in ('getattr', 'hasattr')
                       and bool(parent.args) and parent.args[0] is node)
@@ -405,6 +412,18 @@ class HostContractTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertIn('host-owned SQL table', [reason for _, reason in
                     check_host_contract(declared, module_path=module)])
+
+    def test_requests_mode_is_the_only_declared_scalar_service_value(self):
+        self.assertEqual(SERVICE_VALUE_MEMBERS, {('requests', 'mode')})
+        self.assertIn('mode', SERVICE_MEMBERS['requests'])
+        source = "class Bridge:\n    def read(self):\n        return self.store.requests.mode == 'split'\n"
+        self.assertEqual(check_host_contract(source), [])
+        for expression in ('self.store.requests.mode()', 'self.store.requests.rows',
+                           'self.store.requests.unknown_value', 'self.store.requests',
+                           'getattr(self.store.requests, "mode")'):
+            planted = 'class Bridge:\n    def read(self):\n        return ' + expression + '\n'
+            with self.subTest(expression=expression):
+                self.assertTrue(check_host_contract(planted))
 
     def test_shared_adapter_operations_keep_the_existing_seven_and_target(self):
         self.assertEqual(ADAPTER_MEMBERS, {
