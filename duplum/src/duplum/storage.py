@@ -28,6 +28,8 @@ META_TABLE = 'duplum_meta'
 META_SQL = ('CREATE TABLE duplum_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, '
             'origin INTEGER NOT NULL, min_reader INTEGER NOT NULL, state TEXT NOT NULL)')
 READER_REFUSAL = 'Agent messaging is off: these records need a newer Duplum build.'
+RESTORE_UNFINISHED = "Agent messaging is off: a restore of Duplum's records did not finish."
+RESTORE_STATUS = 'A restore of your records did not finish. Your records from before it are safe. Run the restore again to finish it, or undo it.'
 HOST_START_REFUSED = 'Agent messaging is off: this build cannot use the prepared Duplum storage layout.'
 
 BRIDGE_TABLES = frozenset({
@@ -494,10 +496,12 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
     opened = OpenedStorage()
     try:
         opened.folder = private_storage.open_folder(state_dir, private=True, listing=True, writable=True, alone=True)
+        restore_gate(state_dir)
         opened.origin = _origin(opened.folder, layout)
         if set(layout.forbidden_files) & set(opened.folder.names()):
             raise StorageError('schema', 'A shared inbox is unavailable in the Duplum proof window.')
         opened.owner_fd = _lock(opened.folder, state_dir, layout.lock_file, proof=layout.proof)
+        restore_gate(state_dir)
         path = os.path.join(state_dir, layout.database)
         fd = opened.folder.open(layout.database, private=True, single_link=True)
         try:
@@ -604,6 +608,7 @@ def _pair(host_state_dir, reader, *, recovery):
         folder = stack.enter_context(private_storage.open_folder(directory, private=True, listing=True, writable=recovery, alone=True))
         lock = _lock(folder, directory, HOST_LOCK)
         stack.callback(private_storage.close_lock, lock)
+        restore_gate(directory)
         fd = folder.open(HOST_DATABASE, private=True, single_link=True)
         stack.callback(os.close, fd)
         pins = [(os.path.join(directory, HOST_DATABASE), private_storage.file_identity(fd)[:2])]
@@ -652,6 +657,13 @@ def _pair(host_state_dir, reader, *, recovery):
 
 def status(host_state_dir, reader=CURRENT_READER):
     """Read-only status never repairs or recovers a journal."""
+    try:
+        pending = restore_pending(host_state_dir)
+    except (OSError, ValueError, TypeError):
+        raise StorageError('restore', RESTORE_STATUS) from None
+    if pending is not None:
+        return dict(state='restore_pending', stage=pending.stage, restore_id=pending.restore_id,
+                    backup_name=pending.backup_name, set_aside=pending.set_aside, reason=RESTORE_STATUS)
     stack, directory, host, partner, target, pins = _pair(host_state_dir, reader, recovery=False)
     with stack:
         _require_paths(pins)
@@ -697,8 +709,25 @@ def recover(host_state_dir, reader=CURRENT_READER):
             db.close()
 
 
-@contextmanager
 def check_pair_offline(state_dir, reader=CURRENT_READER):
+    return _check_pair_common(state_dir, reader)
+
+
+def _require_restore_scope(held):
+    from duplum.restore_locks import _require_held
+    _require_held(held)
+
+
+@contextmanager
+def _check_pair_under_restore(held):
+    _require_restore_scope(held)
+    with _check_pair_common(held.root.path, CURRENT_READER, _restore=held) as cohort:
+        yield cohort
+    _require_restore_scope(held)
+
+
+@contextmanager
+def _check_pair_common(state_dir, reader, *, _restore=None):
     """Pin the complete backup cohort and hold all existing locks without writes."""
     from duplum import backup_layout as layout
     stack = ExitStack()
@@ -714,6 +743,12 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
         return fd
 
     def hold_lock(parent, leaf, program):
+        if _restore is not None:
+            _require_restore_scope(_restore)
+            for owner, name, fd, identity in _restore._locks:
+                if name == leaf and owner.identity()[:2] == parent.identity()[:2] and private_storage.file_identity(fd) == identity:
+                    return
+            raise StorageError('changed', 'Restore lifetime lock is unavailable.')
         checked = parent.open(leaf, private=True, single_link=True)
         try:
             identity = private_storage.file_identity(checked)[:2]
@@ -771,6 +806,8 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
 
         if running:
             refuse_running(probe_partner=True, probe_attachments=True)
+        if _restore is None:restore_gate(directory)
+        else:_restore.verify()
         host_fd = pin(folder, HOST_DATABASE, HOST_DATABASE)
         host = read_host_header(host_fd, reader)
         partner = None
@@ -853,3 +890,12 @@ def restore_pending(state_dir):
     """Read pending state without importing the restore writer or opening records."""
     from duplum.restore_state import read_pending
     return read_pending(state_dir)
+
+
+def restore_gate(state_dir):
+    try:
+        if restore_pending(state_dir) is None:
+            return
+    except (OSError, ValueError, TypeError):
+        pass
+    raise StorageError('restore', RESTORE_UNFINISHED)

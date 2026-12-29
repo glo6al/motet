@@ -7,6 +7,9 @@ from duplum.restore_state import RestoreError
 from duplum.storage import HOST_LOCK, LOCK_FILE
 
 
+_ACTIVE_SCOPES=set()
+
+
 class Held:
     def __init__(self, root):
         self.root, self._active = root, False
@@ -15,7 +18,7 @@ class Held:
         self._partner = False
 
     def verify(self):
-        if not self._active:
+        if not self._active or self not in _ACTIVE_SCOPES:
             raise RestoreError('held')
         try:
             if os.path.realpath(self.root.path) != self.root.path:
@@ -80,8 +83,24 @@ def hold_restore_locks(state_dir):
         except FileNotFoundError: raise RestoreError('missing') from None
         except (OSError, TypeError, ValueError): raise RestoreError('private') from None
         held._active = True
+        _ACTIVE_SCOPES.add(held)
         try:
             held.verify()
             yield held
             held.verify()
-        finally: held._active = False
+        finally:
+            held._active = False
+            _ACTIVE_SCOPES.discard(held)
+
+
+def _require_held(held):
+    if type(held) is not Held or held not in _ACTIVE_SCOPES:
+        raise RestoreError('held')
+    held.verify()
+
+
+def validate_placed(held):
+    from duplum import storage
+    _require_held(held)
+    with storage._check_pair_under_restore(held) as cohort:
+        return cohort['report']

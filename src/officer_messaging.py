@@ -57,6 +57,13 @@ CLASSIFICATION_ROW_LIMIT = 1024
 _STARTED_STORES = {}
 
 
+def _restore_gate(state_dir):
+    try:
+        duplum_storage.restore_gate(state_dir)
+    except duplum_storage.StorageError as error:
+        raise MessagingStorageUnavailable(str(error)) from None
+
+
 def _remember_started_store(store):
     key = id(store)
 
@@ -519,6 +526,7 @@ class MessagingStore:
         self._native_composition_lock = threading.Lock()
         self._native_composition = None
         self._native_composition_error = None
+        _restore_gate(state_dir)
         private_state_folder(state_dir)
         # A second WATCH process must not launch the same persisted request. The
         # lifetime lock also protects recovery from marking another worker unknown.
@@ -527,6 +535,7 @@ class MessagingStore:
         try:
             if not private_storage.try_lock(self.owner_fd):
                 raise BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+            _restore_gate(state_dir)
             path = os.path.join(state_dir, 'officer-messages.sqlite3')
             fence = self._retained_namespace_before_open(state_dir)
             with foreign_records_refused(), self.lock, \

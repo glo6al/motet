@@ -423,10 +423,12 @@ def remove_backup(folder, name, *, state_dir=None):
     folder = _canonical(folder, 'destination_link')
     state = _canonical(state_dir, 'destination_link') if state_dir is not None else None
     if state is not None:
+        _restore_gate(state)
         _destination_preflight(state, folder)
     previous = os.umask(0o077)
     try:
         with (_command_lock(state) if state is not None else nullcontext()), _locked_destination(folder) as held:
+            if state is not None:_restore_gate(state)
             good = _verified(held)
             for receipt in sorted(held.names()):
                 if not receipt.startswith(REMOVING):
@@ -535,9 +537,17 @@ def _command_lock(state):
             private.close_lock(fd)
 
 
+def _restore_gate(state):
+    try:
+        storage.restore_gate(state)
+    except storage.StorageError:
+        raise BackupError('restore_pending') from None
+
+
 def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, cohort=None):
     if kind not in ('manual','pre-move'):raise BackupError('kind')
     state = _canonical(state_dir, 'destination_link')
+    _restore_gate(state)
     destination = _canonical(to if to is not None else os.path.join(state, 'backups'), 'destination_link')
     _destination_preflight(state, destination)
     current=now if now is not None else datetime.datetime.now(datetime.timezone.utc)
@@ -636,7 +646,7 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
         return _published_path(destination,name,destination_identity)
     except storage.StorageError as error:
         if published:return _published_path(destination,name,destination_identity)
-        raise BackupError(error.kind,**{key:getattr(error,key) for key in ('running','program') if hasattr(error,key)}) from None
+        raise BackupError('restore_pending' if error.kind=='restore' else error.kind,**{key:getattr(error,key) for key in ('running','program') if hasattr(error,key)}) from None
     except KeyboardInterrupt:
         if published:return _published_path(destination,name,destination_identity)
         raise BackupError('interrupted') from None

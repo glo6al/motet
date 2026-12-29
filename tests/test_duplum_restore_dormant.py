@@ -13,9 +13,12 @@ sys.path.insert(0, str(ROOT / 'duplum/src'))
 from duplum import private_storage, storage
 
 
-def writer_references(source):
+def writer_references(source, path=None):
     found = []
-    for node in ast.walk(ast.parse(source)):
+    tree=ast.parse(source)
+    parents={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    wrapper=ast.parse('def _require_restore_scope(held):\n from duplum.restore_locks import _require_held\n _require_held(held)\n').body[0]
+    for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             names = [node.module or ''] + [alias.name for alias in node.names]
         elif isinstance(node, ast.Import):
@@ -25,8 +28,15 @@ def writer_references(source):
                 [node.func.id] if isinstance(node.func, ast.Name) else [])
         else:
             continue
-        found.extend(name for name in names if name.rsplit('.', 1)[-1] in
-                     ('restore_journal', 'restore_locks', 'hold_restore_locks'))
+        forbidden=('restore_journal','restore_locks','hold_restore_locks','restore_engine')
+        matches=[name for name in names if name.rsplit('.',1)[-1] in forbidden]
+        if path=='duplum/src/duplum/restore_engine.py':
+            matches=[name for name in matches if name.rsplit('.',1)[-1]=='restore_engine']
+        owner=parents.get(node)
+        if (path=='duplum/src/duplum/storage.py' and isinstance(node,ast.ImportFrom)
+                and owner in tree.body and ast.dump(owner)==ast.dump(wrapper)):
+            matches=[]
+        found.extend(matches)
     return found
 
 
@@ -35,12 +45,13 @@ class RestoreDormancyTests(unittest.TestCase):
         found = []
         for folder in ('src', 'scripts', 'duplum/src'):
             for path in (ROOT / folder).rglob('*.py'):
-                if writer_references(path.read_text(encoding='utf-8')):
+                if writer_references(path.read_text(encoding='utf-8'),path.relative_to(ROOT).as_posix()):
                     found.append(path.relative_to(ROOT).as_posix())
         self.assertEqual(found, [])
         for source in ('from duplum import restore_journal',
                        'from duplum import restore_locks',
                        'from duplum.restore_locks import hold_restore_locks',
+                       'from duplum import restore_engine',
                        'def start():\n    storage.hold_restore_locks(folder)'):
             self.assertTrue(writer_references(source))
 
@@ -67,6 +78,15 @@ class RestoreDormancyTests(unittest.TestCase):
                 self.assertIsNone(storage.restore_pending(str(state)))
             self.assertEqual(record.read_bytes(), b'fictional damaged records')
             self.assertEqual(list(state.iterdir()), [record])
+
+    def test_only_exact_private_validator_import_is_allowed(self):
+        source=(ROOT/'duplum/src/duplum/storage.py').read_text(encoding='utf-8')
+        path='duplum/src/duplum/storage.py'
+        self.assertEqual(writer_references(source,path),[])
+        self.assertTrue(writer_references(source,'duplum/src/duplum/fictional.py'))
+        for extra in ('\nfrom duplum import restore_locks\n',
+                      '\ndef other():\n from duplum.restore_locks import _require_held\n'):
+            with self.subTest(extra=extra):self.assertTrue(writer_references(source+extra,path))
 
 
 if __name__ == '__main__':

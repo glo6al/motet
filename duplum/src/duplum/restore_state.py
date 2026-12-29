@@ -159,8 +159,10 @@ def find(root,observed=False):
                 item=_read(folder,'intent.json')
                 if item is None:
                     # Unpublished setup has no authority to touch any records.
-                    if any(not leaf.startswith('.intent-') for leaf in folder.names()):raise RestoreError('journal')
-                    continue
+                    if not any(not leaf.startswith('.intent-') for leaf in folder.names()):
+                        continue
+                    item=_read(folder,'intent.json')
+                    if item is None:raise RestoreError('journal')
                 raw,_=item;pending=decode(raw);digest=hashlib.sha256(raw).hexdigest();intent=pending._asdict()
                 if name!=pending.set_aside or folder.identity()[:2]!=tuple(pending.progress_identity) or root.identity()[:2]!=tuple(pending.root_identity):raise RestoreError('changed')
                 retired=_read(folder,'retired.json')
