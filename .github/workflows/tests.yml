@@ -865,12 +865,17 @@ jobs:
           python tests/test_peer_refusal_boundaries.py || failed+=(tests/test_peer_refusal_boundaries.py)
           python tests/test_pinned_target_read.py || failed+=(tests/test_pinned_target_read.py)
           python tests/test_pinned_target_read_safety.py || failed+=(tests/test_pinned_target_read_safety.py)
-          # Off on Windows: their fake engines are scripts started through a #! line, which Windows cannot start,
-          # and Motet refuses Codex engine runs on Windows (engines.run_codex).
-          if [ "$RUNNER_OS" != Windows ]; then
-            python tests/test_engines.py || failed+=(tests/test_engines.py)
-            python tests/test_engines_codex.py || failed+=(tests/test_engines_codex.py)
-            python tests/test_engine_hardening.py || failed+=(tests/test_engine_hardening.py)
-            python tests/test_engine_transport.py || failed+=(tests/test_engine_transport.py)
-          fi
+          if [ ${#failed[@]} -ne 0 ]; then echo "Failed: ${failed[*]}"; exit 1; fi
+      # Off on Windows: their fake engines are scripts started through a #! line, which Windows cannot start,
+      # and Motet refuses Codex engine runs on Windows (engines.run_codex).
+      - name: Check engine test files listed in no other step
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          failed=()
+          python tests/test_engines.py || failed+=(tests/test_engines.py)
+          python tests/test_engines_codex.py || failed+=(tests/test_engines_codex.py)
+          python tests/test_engine_hardening.py || failed+=(tests/test_engine_hardening.py)
+          python tests/test_engine_transport.py || failed+=(tests/test_engine_transport.py)
           if [ ${#failed[@]} -ne 0 ]; then echo "Failed: ${failed[*]}"; exit 1; fi

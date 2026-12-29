@@ -68,6 +68,9 @@ class PinnedReviewRegressionTests(unittest.TestCase):
                     result = directory.resolve(aid, revision)
                 except d.ContinuationCheckDeferred as error:
                     deferred.append(error.reason_code)
+                    # Only a busy machine is waited out: the scan's deadline or its lock. Nothing in this
+                    # fixture changes, so any other reason is a fault at once.
+                    self.assertIn(error.reason_code, ('deadline', 'lock_timeout'), 'Deferred for a reason no wait covers')
                     self.assertLessEqual(detect.call_count - before_calls, 1)
                 else:
                     # All fixture siblings share one device. Check the real

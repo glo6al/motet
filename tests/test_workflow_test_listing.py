@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Every tests/test_*.py file is run by a step of the GitHub workflow, or is exempt here with its reason."""
+"""Every tests/test_*.py file is run by a step of the GitHub workflow, or is exempt here with its reason.
+
+The check is an allow-list that fails closed, not a reader of shell or of GitHub's expressions. A file counts only
+when it is a whole line of a step's own run, in one of the exact forms below, in a step whose condition is absent or
+listed here, in a job with no condition and a matrix that keeps at least one row. Any other line of a run that names
+a root test file fails the check, and so does workflow structure this reader does not know.
+"""
 from pathlib import Path
 import re
-import shlex
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,195 +17,378 @@ WORKFLOW = ROOT / '.github' / 'workflows' / 'tests.yml'
 # or that a step runs after all, fails the check below.
 EXEMPT = {}
 
-# What counts as running a file: a command in a step's run, in one of three forms, quoted or not,
-#   python tests/test_x.py                                (or ./tests/test_x.py, python3, after VAR=value)
-#   python -m unittest discover -s tests -p test_x.py    (discovery in the root tests folder, one exact file)
-#   python -c "...runpy.run_path('tests/test_x.py', run_name='__main__')..."   (run as its own main)
-# Anything else names nothing: an echo, a variable's value, a comment, discovery elsewhere, a glob, and every
-# command of a step that a constant condition switches off.
-PYTHONS = {'python', 'python3'}
-FILE = re.compile(r'test_[\w-]*\.py')
-ROOT_TESTS = {'tests', './tests', 'tests/', './tests/'}
-RUN_PATH = re.compile(r"""runpy\.run_path\(\s*(['"])(?:\./)?tests/(test_[\w-]*\.py)\1\s*,\s*run_name\s*=\s*(['"])__main__\3\s*\)""")
-KEYWORDS = {'if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', '(', ')', 'time'}
-SEPARATORS = {';', '&&', '||', '|', '&', '(', ')', ';;'}
+NAME = r'(test_[A-Za-z0-9_-]*\.py)'
+COMMENT = r'(?:\s+#.*)?'
+# The exact command lines the workflow uses to run a root test file, each a whole line.
+FORMS = (
+    re.compile(r'python tests/' + NAME + r'(?: -v)?' + COMMENT),
+    re.compile(r'python tests/' + NAME + r' \|\| failed\+=\(tests/(?P=name)\)'.replace('(?P=name)', r'\1')),
+    re.compile(r'python -m unittest discover -s tests -p ' + NAME + COMMENT),
+    re.compile(re.escape('python -u -X faulthandler -c "import faulthandler, runpy; print(\'parser checks started\', '
+                         'flush=True); faulthandler.dump_traceback_later(60, repeat=True); runpy.run_path(\'tests/')
+               + NAME + re.escape('\', run_name=\'__main__\')"')),
+)
+# A step's condition, as written, under which it runs on at least one row of the matrix.
+CONDITIONS = {
+    None,
+    "${{ !cancelled() }}",
+    "${{ !cancelled() && runner.os != 'Windows' }}",
+    "${{ !cancelled() && runner.os == 'macOS' }}",
+    "${{ !cancelled() && runner.os == 'Windows' }}",
+    "${{ !cancelled() && matrix.python == '3.9' }}",
+}
+JOB_CONDITIONS = {None}
+SHELLS = {None, 'bash'}
+# A root test file mentioned anywhere in a line: its path, or a discovery pattern naming it.
+MENTION = re.compile(r'(?<![\w./-])(?:\./)?tests/test_[\w-]*\.py|-p\s*[\'"]?test_[\w-]*\.py|test_[\w-]*\.py[\'"]?\s*,')
+OPENERS = {'if', 'for', 'while', 'until', 'case', 'select'}
+CLOSERS = {'fi', 'done', 'esac'}
+STEP_KEYS = {'name', 'if', 'run', 'shell', 'uses', 'with', 'env', 'timeout-minutes', 'id'}
+JOB_KEYS = {'timeout-minutes', 'runs-on', 'strategy', 'steps', 'if', 'name', 'env', 'needs', 'permissions'}
 
 
-def steps(text):
-    """Each step of the workflow as ``(condition, run)``: its ``if`` (None without one) and its run text."""
+def indent(line):
+    return len(line) - len(line.lstrip(' '))
+
+
+def plain(value):
+    """A scalar's value without a trailing YAML comment."""
+    return re.sub(r'\s+#.*$', '', value).strip()
+
+
+def flow_list(value, problems, where):
+    value = plain(value)
+    if not (value.startswith('[') and value.endswith(']')):
+        problems.append('%s: a matrix list this check does not read: %r' % (where, value))
+        return []
+    return [item.strip().strip('\'"') for item in value[1:-1].split(',') if item.strip()]
+
+
+def matrix_rows(lines, problems, job):
+    """The rows of a job's matrix: its axes crossed, less what ``exclude`` removes, with what ``include`` adds."""
+    axes, exclude, include, current, base = {}, [], [], None, None
+    for line in lines:
+        if not line.strip() or line.strip().startswith('#'):
+            continue
+        base = indent(line) if base is None else base
+        text = line.strip()
+        if indent(line) == base:
+            key, _, value = text.partition(':')
+            if key in ('exclude', 'include') and not value.strip():
+                current = exclude if key == 'exclude' else include
+            elif key not in ('exclude', 'include') and value.strip():
+                axes[key] = flow_list(value, problems, job + ' matrix ' + key)
+                current = None
+            else:
+                problems.append('%s: a matrix entry this check does not read: %r' % (job, text))
+        elif current is not None and text.startswith('- '):
+            key, _, value = text[2:].partition(':')
+            current.append({key.strip(): plain(value).strip('\'"')})
+        elif current is not None and current and ':' in text:
+            key, _, value = text.partition(':')
+            current[-1][key.strip()] = plain(value).strip('\'"')
+        else:
+            problems.append('%s: a matrix line this check does not read: %r' % (job, text))
+    rows = [{}]
+    for key, values in axes.items():
+        rows = [dict(row, **{key: value}) for row in rows for value in values]
+    rows = [row for row in rows if not any(all(row.get(k) == v for k, v in entry.items()) for entry in exclude)]
+    rows += [entry for entry in include if entry not in rows]
+    return rows
+
+
+def blocks(lines, start, depth):
+    """The lines after ``start`` that are deeper than ``depth`` (and blank lines among them)."""
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > depth):
+        end += 1
+    return lines[start + 1:end], end
+
+
+def analyse(text):
+    """``(named, problems)``: the root test files the workflow runs, and every reason the check cannot be sure."""
     lines = text.splitlines()
-    found, step, indent = [], None, None
+    named, problems = set(), []
+    if '\t' in text:
+        problems.append('the workflow has a tab, which this check does not read')
+    try:
+        jobs_at = lines.index('jobs:')
+    except ValueError:
+        return named, ['the workflow has no top-level jobs: mapping']
+    jobs_lines, _ = blocks(lines, jobs_at, 0)
     index = 0
-    while index < len(lines):
-        line = lines[index]
+    while index < len(jobs_lines):
+        line = jobs_lines[index]
+        if not line.strip() or line.strip().startswith('#'):
+            index += 1
+            continue
+        if indent(line) != 2 or not line.strip().endswith(':'):
+            problems.append('a jobs line this check does not read: %r' % line.strip())
+            index += 1
+            continue
+        job = line.strip()[:-1]
+        body, after = blocks(jobs_lines, index, 2)
+        index = after
+        named |= analyse_job(job, body, problems)
+    return named, problems
+
+
+def analyse_job(job, body, problems):
+    keys, at = {}, {}
+    for position, line in enumerate(body):
+        if line.strip() and not line.strip().startswith('#') and indent(line) == 4:
+            key, _, value = line.strip().partition(':')
+            keys[key], at[key] = value.strip(), position
+            if key not in JOB_KEYS:
+                problems.append('%s: a job key this check does not read: %s' % (job, key))
+    condition = plain(keys['if']) if 'if' in keys else None
+    if condition not in JOB_CONDITIONS:
+        problems.append('%s: a job condition not on the list: %s' % (job, condition))
+    if 'strategy' in keys:
+        strategy, _ = blocks(body, at['strategy'], 4)
+        matrix = [n for n, line in enumerate(strategy) if line.strip() == 'matrix:' and indent(line) == 6]
+        others = [line.strip() for line in strategy if line.strip() and indent(line) == 6
+                  and line.strip() != 'matrix:' and not line.strip().startswith(('fail-fast:', '#'))]
+        if others or len(matrix) != 1:
+            problems.append('%s: a strategy this check does not read: %r' % (job, others))
+        else:
+            rows = matrix_rows(blocks(strategy, matrix[0], 6)[0], problems, job)
+            if not rows:
+                problems.append('%s: its matrix keeps no row' % job)
+    if 'steps' not in keys:
+        return set()
+    steps, _ = blocks(body, at['steps'], 4)
+    return analyse_steps(job, steps, problems)
+
+
+def analyse_steps(job, lines, problems):
+    named = set()
+    starts = [n for n, line in enumerate(lines) if indent(line) == 6 and line.lstrip().startswith('- ')]
+    strays = [line.strip() for n, line in enumerate(lines[:starts[0] if starts else len(lines)])
+              if line.strip() and not line.strip().startswith('#')]
+    if strays:
+        problems.append('%s: steps lines this check does not read: %r' % (job, strays))
+    for number, start in enumerate(starts):
+        end = starts[number + 1] if number + 1 < len(starts) else len(lines)
+        step = [lines[start].replace('- ', '  ', 1)] + lines[start + 1:end]
+        named |= analyse_step('%s step %d' % (job, number + 1), step, problems)
+    return named
+
+
+def analyse_step(where, lines, problems):
+    """The files one step runs; none if anything about the step is in doubt."""
+    before = len(problems)
+    keys, run, inline = {}, None, False
+    position = 0
+    while position < len(lines):
+        line = lines[position]
         stripped = line.strip()
-        index += 1
         if not stripped or stripped.startswith('#'):
+            position += 1
             continue
-        if indent is None:
-            if stripped == 'steps:':
-                indent = -1
-            continue
-        here = len(line) - len(line.lstrip())
-        if stripped.startswith('- ') and (indent == -1 or here == indent):
-            indent = here
-            step = {'if': None, 'run': ''}
-            found.append(step)
-            stripped, here = stripped[2:].lstrip(), here + 2
-        elif here <= indent:
-            step, indent = None, None if not stripped.endswith(':') else indent
-            continue
-        if step is None:
+        if indent(line) != 8:
+            problems.append('%s: a line this check does not read: %r' % (where, stripped))
+            position += 1
             continue
         key, _, value = stripped.partition(':')
-        if key not in ('if', 'run'):
-            continue
         value = value.strip()
-        if value[:1] in ('|', '>'):
-            block = []
-            while index < len(lines) and (not lines[index].strip()
-                                          or len(lines[index]) - len(lines[index].lstrip()) > here):
-                block.append(lines[index].strip() if value[0] == '>' else lines[index])
-                index += 1
-            value = (' ' if value[0] == '>' else '\n').join(block)
-        else:
-            value = re.sub(r'\s+#.*$', '', value)
-            if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'':
-                value = value[1:-1]
-        step[key] = value
-    return [(step['if'], step['run']) for step in found]
-
-
-def switched_off(condition):
-    """Whether a step's condition is false whatever runs it: ``false``, or a conjunction with a ``false`` in it."""
-    if condition is None:
-        return False
-    expression = condition.strip()
-    if expression.startswith('${{') and expression.endswith('}}'):
-        expression = expression[3:-2]
-    return any(part.strip().strip('()').strip() == 'false' for part in expression.split('&&'))
-
-
-def commands(run):
-    """The simple commands of a run text, each as its words (comments and line continuations removed)."""
-    out = []
-    for line in run.replace('\\\n', ' ').splitlines():
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        try:
-            words = list(lexer)
-        except ValueError:                     # an unterminated quote: this line names nothing
-            continue
-        current = []
-        for word in words + [';']:
-            if word in SEPARATORS:
-                if current:
-                    out.append(current)
-                current = []
-            elif current or word not in KEYWORDS:
-                current.append(word)
-    return out
-
-
-def ran(words):
-    """The root test file this command runs, or None."""
-    while words and re.fullmatch(r'[A-Za-z_]\w*=.*', words[0]):
-        words = words[1:]
-    if len(words) < 2 or Path(words[0]).name not in PYTHONS:
-        return None
-    rest = words[1:]
-    if '-c' in rest[:-1]:
-        found = RUN_PATH.search(rest[rest.index('-c') + 1])
-        return found.group(2) if found else None
-    if rest[0] != '-m':
-        target = rest[0]
-        target = target[2:] if target.startswith('./') else target
-        folder, _, name = target.partition('/')
-        return name if folder == 'tests' and FILE.fullmatch(name) else None
-    if rest[1:3] != ['unittest', 'discover']:
-        return None
-    options = rest[3:]
-    def option(flag):
-        return options[options.index(flag) + 1] if flag in options[:-1] else None
-    folder, pattern = option('-s'), option('-p')
-    return pattern if folder in ROOT_TESTS and pattern and FILE.fullmatch(pattern) else None
-
-
-def named(text):
-    found = set()
-    for condition, run in steps(text):
-        if switched_off(condition):
-            continue
-        for words in commands(run):
-            name = ran(words)
-            if name:
-                found.add(name)
-    return found
+        if key not in STEP_KEYS:
+            problems.append('%s: a step key this check does not read: %s' % (where, key))
+        body, after = blocks(lines, position, 8)
+        if key == 'run':
+            if value in ('|', '|-'):
+                run = [item[10:] if item[:10].strip() == '' else item.strip() for item in body]
+            elif value in ('>', '>-'):
+                run = [' '.join(item.strip() for item in body if item.strip())]
+            elif value and value[0] not in '|>"\'' and not [item for item in body if item.strip()]:
+                run, inline = [value], True
+            else:
+                problems.append('%s: a run this check does not read: %r' % (where, value))
+        elif key in ('if', 'shell', 'timeout-minutes', 'name', 'uses', 'id'):
+            if [item for item in body if item.strip()]:
+                problems.append('%s: a %s over several lines, which this check does not read' % (where, key))
+            keys[key] = plain(value) if value else None
+        elif key in ('env', 'with') and value:
+            problems.append('%s: an inline %s, which this check does not read' % (where, key))
+        position = after
+    if run is None:
+        return set()
+    found, mentions = set(), []
+    heredoc = any('<<' in line for line in run)
+    depth = 0                                   # inside a shell if, loop, case, group or function
+    for number, line in enumerate(run):
+        text = line.strip()
+        continued = number > 0 and run[number - 1].rstrip().endswith('\\')
+        words = text.replace(';', ' ').split()
+        opened = sum(word in OPENERS for word in words) + text.count('{')
+        closed = sum(word in CLOSERS for word in words) + text.count('}')
+        nested = depth > 0 or opened > closed
+        depth = max(0, depth + opened - closed)
+        match = None if heredoc or continued or nested else next((form.fullmatch(text) for form in FORMS
+                                                                   if form.fullmatch(text)), None)
+        if match:
+            found.add(match.group(1))
+        elif MENTION.search(text if not inline else plain(text)):
+            mentions.append(text)
+    for text in mentions:
+        problems.append('%s: a line names a root test file outside the allowed forms: %r' % (where, text))
+    if found and keys.get('if') not in CONDITIONS:
+        problems.append('%s: a step condition not on the list: %s' % (where, keys.get('if')))
+    if found and keys.get('shell') not in SHELLS:
+        problems.append('%s: a shell not on the list: %s' % (where, keys.get('shell')))
+    return found if len(problems) == before else set()
 
 
 class WorkflowListingTests(unittest.TestCase):
     def setUp(self):
-        self.text = WORKFLOW.read_text(encoding='utf-8')
+        self.named, self.problems = analyse(WORKFLOW.read_text(encoding='utf-8'))
         self.files = {path.name for path in (ROOT / 'tests').glob('test_*.py')}
 
+    def test_the_workflow_is_read_without_doubt(self):
+        self.assertEqual(self.problems, [])
+
     def test_every_test_file_is_named_in_a_step_or_exempt_with_a_reason(self):
-        missing = sorted(self.files - named(self.text) - set(EXEMPT))
+        missing = sorted(self.files - self.named - set(EXEMPT))
         self.assertEqual(missing, [], 'Name these in a workflow step, or exempt them with a reason: '
                                       + ', '.join(missing))
 
     def test_every_named_test_file_exists(self):
-        self.assertEqual(sorted(named(self.text) - self.files), [], 'The workflow names test files that are gone.')
+        self.assertEqual(sorted(self.named - self.files), [], 'The workflow names test files that are gone.')
 
     def test_every_exemption_is_current_and_has_a_reason(self):
         for name, reason in EXEMPT.items():
             with self.subTest(name=name):
                 self.assertIn(name, self.files, 'An exemption for a file that is gone.')
-                self.assertNotIn(name, named(self.text), 'An exemption for a file a step runs after all.')
+                self.assertNotIn(name, self.named, 'An exemption for a file a step runs after all.')
                 self.assertTrue(isinstance(reason, str) and reason.strip(), 'An exemption needs its reason.')
 
-    def test_the_check_counts_only_commands_that_run_a_root_test_file(self):
-        sample = '\n'.join((
-            'jobs:',
-            '  tests:',
-            '    steps:',
-            '      - uses: actions/checkout@fictional',
+
+HEAD = '\n'.join((
+    'name: fictional',
+    'jobs:',
+    '  tests:',
+    '    runs-on: ${{ matrix.os }}',
+    '    strategy:',
+    '      fail-fast: false',
+    '      matrix:',
+    '        os: [fictional-mac, fictional-pc]',
+    "        python: ['3.9', '3.x']",
+    '        exclude:',
+    '          - os: fictional-pc',
+    "            python: '3.9'",
+    '        include:',
+    '          - os: fictional-box',
+    "            python: '3.9'",
+    '    steps:',
+    '      - uses: actions/checkout@fictional',
+))
+
+
+def sample(*steps, head=HEAD):
+    return head + '\n' + '\n'.join(steps) + '\n'
+
+
+class ReaderTests(unittest.TestCase):
+    def test_each_allowed_form_counts(self):
+        named, problems = analyse(sample(
             '      - run: python tests/test_fictional_one.py',
-            '      - run: python -m unittest discover -s tests -p test_fictional_two.py   # its __main__ is a helper',
             '        if: ${{ !cancelled() }}',
-            '      - name: A block of commands',
-            '        if: ${{ !cancelled() && runner.os != \'Windows\' }}',
+            '      - run: python tests/test_fictional_two.py -v',
+            '      - run: python -m unittest discover -s tests -p test_fictional_three.py   # a helper main',
+            '      - name: Several',
+            "        if: ${{ !cancelled() && runner.os != 'Windows' }}",
+            '        shell: bash',
             '        env:',
-            '          FICTIONAL: tests/test_fictional_in_env.py',
+            '          FICTIONAL: value',
             '        run: |',
-            '          python tests/test_fictional_three.py || failed+=(tests/test_fictional_three.py)',
-            '          # python tests/test_fictional_comment.py',
-            '          python tests/test_fictional_four.py;# python tests/test_fictional_after_semicolon.py',
-            '          echo python tests/test_fictional_echo.py',
-            '          LABEL=tests/test_fictional_value.py',
-            '          python ./tests/test_fictional_five.py',
-            '          python -m unittest discover -s tests -p \'test_fictional_six.py\'',
-            '          python -m unittest discover -s other/tests -p test_fictional_other.py',
-            '          python -m unittest discover -s tests -p \'test_fictional_*.py\'',
-            '          python other/tests/test_fictional_other_folder.py',
-            '          if [ "$RUNNER_OS" != Windows ]; then',
-            '            FICTIONAL=1 python3 "tests/test_fictional_seven.py"',
-            '          fi',
-            '      - run: python tests/test_fictional_off.py',
-            '        if: false',
-            '      - name: Off for good',
-            '        if: ${{ !cancelled() && false }}',
-            '        run: python tests/test_fictional_also_off.py',
+            '          failed=()',
+            '          python tests/test_fictional_four.py || failed+=(tests/test_fictional_four.py)',
+            '          python tests/test_fictional_five.py',
+            '          if [ ${#failed[@]} -ne 0 ]; then exit 1; fi',
             '      - run: >-',
-            '          python',
-            '          tests/test_fictional_eight.py',
-            '      - run: >-',
-            '          python -u -c "import runpy; runpy.run_path(\'tests/test_fictional_nine.py\', run_name=\'__main__\')"',
-            '      - run: python -c "import runpy; runpy.run_path(\'tests/test_fictional_imported.py\')"',
+            '          python -u -X faulthandler -c "import faulthandler, runpy; print(\'parser checks started\', '
+            'flush=True); faulthandler.dump_traceback_later(60, repeat=True); '
+            'runpy.run_path(\'tests/test_fictional_six.py\', run_name=\'__main__\')"',
         ))
-        self.assertEqual(named(sample), {'test_fictional_one.py', 'test_fictional_two.py', 'test_fictional_three.py',
-                                         'test_fictional_four.py', 'test_fictional_five.py', 'test_fictional_six.py',
-                                         'test_fictional_seven.py', 'test_fictional_eight.py',
-                                         'test_fictional_nine.py'})
+        self.assertEqual(problems, [])
+        self.assertEqual(named, {'test_fictional_%s.py' % n for n in ('one', 'two', 'three', 'four', 'five', 'six')})
+
+    def assert_refused(self, *steps, head=HEAD, problem):
+        named, problems = analyse(sample(*steps, head=head))
+        self.assertNotIn('test_fictional_x.py', named)
+        self.assertTrue(any(problem in item for item in problems), problems)
+
+    def test_a_line_in_a_here_document(self):
+        self.assert_refused('      - run: |', "          python - <<'EOF'", '          python tests/test_fictional_x.py',
+                            '          EOF', problem='outside the allowed forms')
+
+    def test_the_dead_side_of_a_shell_list(self):
+        for line in ('true || python tests/test_fictional_x.py', 'false && python tests/test_fictional_x.py'):
+            with self.subTest(line=line):
+                self.assert_refused('      - run: ' + line, problem='outside the allowed forms')
+
+    def test_a_runpy_call_inside_a_printed_string(self):
+        self.assert_refused('      - run: python -c "print(\\"runpy.run_path(\'tests/test_fictional_x.py\', '
+                            'run_name=\'__main__\')\\")"', problem='outside the allowed forms')
+
+    def test_a_second_discovery_option(self):
+        for line in ('python -m unittest discover -s tests -p test_fictional_x.py -p test_fictional_y.py',
+                     'python -m unittest discover -s tests -p test_fictional_x.py -s other'):
+            with self.subTest(line=line):
+                self.assert_refused('      - run: ' + line, problem='outside the allowed forms')
+
+    def test_an_echo_a_value_and_a_continued_line(self):
+        self.assert_refused('      - run: echo python tests/test_fictional_x.py', problem='outside the allowed forms')
+        self.assert_refused('      - run: |', '          LABEL=tests/test_fictional_x.py',
+                            problem='outside the allowed forms')
+        self.assert_refused('      - run: |', '          echo \\', '          python tests/test_fictional_x.py',
+                            problem='outside the allowed forms')
+
+    def test_a_line_inside_a_shell_block(self):
+        self.assert_refused('      - run: |', '          if [ "$RUNNER_OS" != Windows ]; then',
+                            '            python tests/test_fictional_x.py', '          fi',
+                            problem='outside the allowed forms')
+        self.assert_refused('      - run: |', '          for attempt in 1 2; do', '          python tests/test_fictional_x.py',
+                            '          done', problem='outside the allowed forms')
+
+    def test_a_nested_key_named_run(self):
+        named, problems = analyse(sample('      - name: Not a command', '        env:',
+                                         '          run: python tests/test_fictional_x.py'))
+        self.assertNotIn('test_fictional_x.py', named)
+
+    def test_a_step_condition_not_on_the_list(self):
+        for condition in ('${{ 1 == 0 }}', 'false', '${{ !cancelled() && false }}', '${{ true || false && false }}'):
+            with self.subTest(condition=condition):
+                self.assert_refused('      - run: python tests/test_fictional_x.py', '        if: ' + condition,
+                                    problem='a step condition not on the list')
+
+    def test_a_shell_not_on_the_list(self):
+        self.assert_refused('      - run: python tests/test_fictional_x.py', '        shell: pwsh',
+                            problem='a shell not on the list')
+
+    def test_keys_this_check_does_not_read(self):
+        self.assert_refused('      - run: python tests/test_fictional_x.py', '        working-directory: other',
+                            problem='a step key this check does not read')
+        self.assert_refused('      - run: python tests/test_fictional_x.py', '        continue-on-error: true',
+                            problem='a step key this check does not read')
+
+    def test_a_job_condition(self):
+        head = HEAD.replace('    runs-on:', '    if: ${{ false }}\n    runs-on:')
+        named, problems = analyse(sample('      - run: python tests/test_fictional_x.py', head=head))
+        self.assertTrue(any('a job condition not on the list' in item for item in problems), problems)
+
+    def test_a_matrix_that_keeps_no_row(self):
+        head = HEAD.replace("          - os: fictional-pc\n            python: '3.9'",
+                            "          - os: fictional-pc\n          - os: fictional-mac").replace(
+            "        include:\n          - os: fictional-box\n            python: '3.9'\n", '')
+        named, problems = analyse(sample('      - run: python tests/test_fictional_x.py', head=head))
+        self.assertTrue(any('its matrix keeps no row' in item for item in problems), problems)
+
+    def test_the_sample_matrix_has_its_rows(self):
+        lines = HEAD.splitlines()
+        start = lines.index('      matrix:')
+        rows = matrix_rows(blocks(lines, start, 6)[0], [], 'fictional')
+        self.assertEqual(len(rows), 4)          # 2 x 2, one excluded, one included
 
 
 if __name__ == '__main__':
