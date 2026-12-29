@@ -140,6 +140,8 @@ def verify_backup(folder, name=None):
     except (OSError, ValueError, sqlite3.Error) as error:
         if isinstance(error, BackupError):
             raise
+        if isinstance(error, storage.StorageError) and error.kind == 'reader':
+            raise BackupError('reader') from None
         raise BackupError('verification') from None
 
 def _verified(folder):
