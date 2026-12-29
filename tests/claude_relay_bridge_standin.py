@@ -176,7 +176,8 @@ class StandInBridge:
                         and r['verdict'] == ('refused' if refused else None)
                         and (enrollment is None or hold['enrollment'] == enrollment)):
                     found = {k: copy.deepcopy(r[k]) for k in ('request_id', 'key', 'ordinal', 'chat', 'enrollment',
-                                                              'entry', 'committed_at', 'body')}
+                                                              'entry', 'committed_at', 'body')
+                             + (('refusal', 'refused_at') if refused else ())}
                     return dict(receipt=dict(found, attempt_id=hold['attempt_id']), next=r['ordinal'])
             return dict(receipt=None, next=None)
 

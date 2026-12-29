@@ -484,6 +484,7 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             self._fence = fence
             self._recovered = True
         self.verdicts()                                       # on recorded attempts, before any new ask
+        self.repair()                                         # once in each start
         with self._lock:
             self._admission = self._enabled
         if fence:
@@ -590,9 +591,26 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
                 posted += self._verdict(found) is not None
         return posted
 
-    def _verdict(self, found, repairs=None):
+    def repair(self):
+        """Once per start: every kept refused body is decided again by today's rules. An accepted witness repairs
+        the refusal its page showed; a refusal again changes nothing. Returns the number repaired."""
+        after, repaired = 0, 0
+        while after is not None:
+            with self._lock:
+                if not self._enabled:
+                    break
+            try:
+                found, after = self._bridge.receipts_refused(after)
+            except BridgeFailure:
+                break                                         # kept, and checked again at the next start
+            if found is not None:
+                repaired += self._verdict(found) is not None
+        return repaired
+
+    def _verdict(self, found):
         """first or collision as H's committed state reads back; refused only on two agreeing conflicting reads;
-        anything else posts nothing and is tried at the next pass."""
+        anything else posts nothing and is tried at the next pass. A body from the refused page is repaired only
+        to an accepted witness, echoing the refusal the page gave."""
         try:
             outcome, witness = self._decide(found)
         except FAILURES as error:
@@ -605,6 +623,11 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
                 if getattr(again, 'code', '') != code:
                     return None
                 outcome, witness = 'refused', code
+        repairs = None
+        if 'refusal' in found:
+            if outcome not in ('first', 'collision'):
+                return None                                   # refused already: nothing to change
+            repairs = dict(refusal=found['refusal'], refused_at=found['refused_at'])
         if outcome is None:
             return None
         sent = (found['request_id'], found['attempt_id'], found['key'], outcome, witness)
