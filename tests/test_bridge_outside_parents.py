@@ -452,7 +452,7 @@ def guard_declarations(tree, tables):
 
 
 STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3',
-                      'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b',
+                      'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b', 'open: 5c', 'open: 5d',
                       'open: later'})
 
 def inventory_failures(rows, expected):
@@ -1268,13 +1268,13 @@ OUTSIDE_PARENTS = {
         ('ordered: 4b', 'Canonical H facts and captured D bytes under the checked 4b H-before-D observations; no two-file atomicity claim.'),
     # src/managed_claude_http.py
     ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1):
-        ('open: 5b', 'Managed HTTP owner-ID collision checks read mixed requests; future delivery membership is a 5b storage-owner seam.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2):
-        ('open: 5b', 'Managed HTTP owner-ID collision checks read mixed requests; future delivery membership is a 5b storage-owner seam.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1):
-        ('open: 5b', 'Managed HTTP owner-ID collision checks read mixed requests; future delivery membership is a 5b storage-owner seam.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2):
-        ('open: 5b', 'Managed HTTP owner-ID collision checks read mixed requests; future delivery membership is a 5b storage-owner seam.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     # src/officer_actions.py
     ('src/officer_actions.py', 'Session._execute', 'relay', 'MessagingStore.owner_action', 1):
         ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
@@ -1400,7 +1400,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._existing_control', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'call', 'codex.MessagingError', 2):
@@ -1486,7 +1486,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1):
         ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('open: 5d', 'Host fulfilment projection remains H-owned and is qualified in 5d; no completed delivery-persistence claim is made.'),
     ('src/officer_messaging.py', 'MessagingStore._queue_codex', 'call', 'codex._queue_codex', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._queue_row', 'call', 'claude.capability', 1):
@@ -1772,7 +1772,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.valid_uuid', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'reference', 'owner_admission.OwnerAdmissionError', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'reference', 'peer.PeerError', 1):
@@ -1782,15 +1782,15 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1):
         ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1):
-        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 2):
@@ -1880,7 +1880,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', '_Reservation.lookup', 'call', 'namespace.lookup', 1):
         ('open: later', 'Current H/native ID binding or exclusive construction before producers; physical namespace/startup binding stays in builds 6-9.'),
     ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1):
-        ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/officer_messaging.py', '_Reservation.payload', 'relay', 'MessagingStore._peer_payload', 1):
         ('ordered: 4b', 'Joint protected lookup retains its shared snapshot/patch route and explicit split H-before-D observation.'),
     ('src/officer_messaging.py', '_Reservation.reserve', 'call', 'namespace.Namespace', 1):
@@ -2140,7 +2140,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'officer_chain_tick', 'relay', 'MessagingStore.snapshot', 1):
         ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1):
-        ('open: 5b', 'Host never-sent records share requests today; persistence ownership is resolved in 5b.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/server.py', 'officer_message_target', 'call', 'shared.directory.list_agents', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'officer_message_target', 'call', 'shared.directory.list_agents', 2):
@@ -2152,9 +2152,9 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'officer_message_target', 'reference', 'shared.directory', 2):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'officer_record_unsent', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
-        ('open: 5b', 'Host never-sent records share requests today; persistence ownership is resolved in 5b.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1):
-        ('open: 5b', 'Host never-sent records share requests today; persistence ownership is resolved in 5b.'),
+        ('open: 5c', 'Split ingress, capacity or ID-absence path refuses until 5c supplies admission, settlement and namespace authority; shared mode is unchanged.'),
     ('src/server.py', 'officer_retry_admission', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Host attachment safeguard/namespace membership relay keeps native H authority; binding to the separate records remains builds 6-9.'),
     ('src/server.py', 'owner_target_call', 'call', 'claude.metadata_item', 1):
@@ -2927,6 +2927,74 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
     ('src/server.py', 'shared_directory_snapshot', 'appearance', 'antigravity.<object>', 1):
         ('one-side', 'Antigravity adapter presence/cache guard before its separately listed status read; no SQL or crossing is entered by this value.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 2):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 2):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', '_Reservation.owner_slots', 'appearance', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/officer_messaging.py', '_Reservation.owner_slots', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/server.py', 'officer_record_unsent', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/server.py', 'officer_record_unsent', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/server.py', 'officer_retry_admission', 'argument', 'package.split_requests.SplitNotReady()', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/server.py', 'officer_retry_admission', 'call', 'package.split_requests.SplitNotReady', 1):
+        ('one-side', 'Exact zero-argument unavailable error value only; no delivery read, write, lock or transaction is entered by this constructor.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1):
+        ('one-side', 'Exact unavailable error wrapper or scalar HTTP status propagated through the two existing response helpers; no delivery state or transaction authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7):
+        ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7):
+        ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6):
+        ('one-side', 'Existing error constructor/value whose occurrence shifts after the split refusal; arguments and shared behavior are unchanged.'),
 }
 
 
@@ -2962,6 +3030,78 @@ DORMANT_VALIDATION_SITES = frozenset({
     ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.Refusal', 1),
 })
 
+SPLIT_REFUSAL_VALUE_SITES = frozenset({('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 2),
+ ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 2),
+ ('src/officer_messaging.py',
+  'MessagingStore._existing_control',
+  'appearance',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore._existing_control',
+  'call',
+  'package.split_requests.SplitNotReady',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore._reconcile_fulfillments',
+  'appearance',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore._reconcile_fulfillments',
+  'call',
+  'package.split_requests.SplitNotReady',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore._save',
+  'appearance',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.SplitNotReady', 1),
+ ('src/officer_messaging.py',
+  'MessagingStore.submit',
+  'argument',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'package.split_requests.SplitNotReady', 1),
+ ('src/officer_messaging.py',
+  'MessagingStore.submit_control',
+  'argument',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py',
+  'MessagingStore.submit_control',
+  'call',
+  'package.split_requests.SplitNotReady',
+  1),
+ ('src/officer_messaging.py',
+  '_Reservation.owner_slots',
+  'appearance',
+  'package.split_requests.SplitNotReady()',
+  1),
+ ('src/officer_messaging.py', '_Reservation.owner_slots', 'call', 'package.split_requests.SplitNotReady', 1),
+ ('src/server.py', 'officer_record_unsent', 'argument', 'package.split_requests.SplitNotReady()', 1),
+ ('src/server.py', 'officer_record_unsent', 'call', 'package.split_requests.SplitNotReady', 1),
+ ('src/server.py', 'officer_retry_admission', 'argument', 'package.split_requests.SplitNotReady()', 1),
+ ('src/server.py', 'officer_retry_admission', 'call', 'package.split_requests.SplitNotReady', 1)})
+
+SPLIT_ERROR_WRAPPER_SITES = frozenset({('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2),
+ ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2),
+ ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2),
+ ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2),
+ ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1),
+ ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
+ ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 6),
+ ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
+
 # Reachable H authority that the ordinary object-call census cannot fully name.
 # These are finite source facts, not permission to inspect their internals.
 RETAINED_FULL_HOST_ARGUMENTS = {
@@ -2982,16 +3122,11 @@ RETAINED_HOST_REACH = {
 }
 
 
-# The original79 persistence keys plus the two mixed-row endpoint handoffs;
-# independent of current status tags, with no physical storage qualification.
+# The 66 physical-persistence keys remaining after the exact 5c/5d deferrals;
+# independent of status tags, with no physical storage qualification.
 EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'argument', 'bridge_host.<object>', 1),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1),
-    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1),
-    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2),
-    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1),
-    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2),
-    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 1),
     ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 2),
@@ -3015,7 +3150,6 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1),
-    ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay', 'MessagingStore._attachment_reserved', 1),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'owner.peer_ids', 1),
     ('src/officer_messaging.py', 'MessagingStore._rows', 'sql', 'requests', 1),
     ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1),
@@ -3039,11 +3173,6 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1),
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 2),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'relay', 'MessagingStore._rows', 1),
-    ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1),
-    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1),
-    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2),
-    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1),
-    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3),
@@ -3052,7 +3181,6 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
     ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1),
     ('src/officer_messaging.py', '_Requests.rows', 'relay', 'MessagingStore._rows', 1),
     ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1),
-    ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1),
     ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1),
     ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1),
     ('src/server.py', 'H.do_POST', 'call', 'claude.pair', 1),
@@ -3062,11 +3190,30 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
     ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 3),
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_code', 1),
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1),
-    ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1),
-    ('src/server.py', 'officer_record_unsent', 'relay', 'MessagingStore._reject_attachment_reservation', 1),
-    ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1),
     ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1),
 })
+
+
+# Exact deferrals, not completed storage owners. No other key changes phase.
+DEFERRED_5C_REFUSAL_KEYS = frozenset({('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2),
+ ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1),
+ ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2),
+ ('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1),
+ ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1),
+ ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1),
+ ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1),
+ ('src/server.py', 'officer_record_unsent', 'relay', 'MessagingStore._reject_attachment_reservation', 1),
+ ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1)})
+DEFERRED_5D_PROJECTION_KEYS = frozenset({('src/officer_messaging.py',
+  'MessagingStore._public_request',
+  'relay',
+  'MessagingStore._attachment_reserved',
+  1)})
 
 
 QUALIFIED_4D1_PARENTS = frozenset({
@@ -3411,10 +3558,86 @@ EVIDENCE_NESTED_ARGUMENTS = frozenset({
 
 
 
+# Error-only imports do not select or construct the dormant ownership unit.
+SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+SPLIT_ERROR_CONSTRUCTORS = {
+    ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+    ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+    ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
+    ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+}
+
+
+def split_error_permissions(tree, path):
+    """Exact import/type/value sites; no module, alias or store permission."""
+    # Unrelated trees carry no permission or requirement. Scan for the exact
+    # relevant syntax before allocating parent links or visiting every scope.
+    if path not in SPLIT_ERROR_IMPORT_PATHS and not any(
+            isinstance(node, ast.Name) and node.id == 'SplitNotReady'
+            or isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests'
+            for node in ast.walk(tree)):
+        return set(), []
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    imports = []; constructors = {}; bad = []
+    def split_guard(node, receiver):
+        child = node; parent = parents.get(id(child))
+        while parent is not None:
+            if isinstance(parent, ast.If) and child in parent.body:
+                for piece in ast.walk(parent.test):
+                    if (isinstance(piece, ast.Compare) and len(piece.ops) == len(piece.comparators) == 1
+                            and isinstance(piece.ops[0], ast.Eq)
+                            and ast.unparse(piece.left) == receiver + '._storage_views.mode'
+                            and isinstance(piece.comparators[0], ast.Constant)
+                            and piece.comparators[0].value == 'split'):
+                        return True
+            child = parent; parent = parents.get(id(child))
+        return False
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+        if isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests':
+            imports.append((owner, node))
+        if isinstance(node, ast.Name) and node.id == 'SplitNotReady' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node)); key = (path, owner or '<module>')
+            if path != 'duplum/src/duplum/split_requests.py':
+                if (isinstance(parent, ast.Call) and parent.func is node
+                        and not parent.args and not parent.keywords):
+                    constructors.setdefault(key, []).append(parent)
+                else:
+                    bad.append((key, 'error type capture or changed constructor arity'))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    allowed = set()
+    if path in SPLIT_ERROR_IMPORT_PATHS:
+        if (len(imports) == 1 and imports[0][0] == '' and imports[0][1].level == 0
+                and [(item.name, item.asname) for item in imports[0][1].names] == [('SplitNotReady', None)]):
+            allowed.add(id(imports[0][1]))
+        else:
+            bad.append(((path, '<module>'), 'error-only import changed'))
+    elif imports:
+        bad.append(((path, '<module>'), 'unlisted error import'))
+    required = {key: value for key, value in SPLIT_ERROR_CONSTRUCTORS.items() if key[0] == path}
+    if set(constructors) != set(required):
+        bad.append(((path, '<constructors>'), 'error constructor owner set changed'))
+    for key, (count, receiver) in required.items():
+        nodes = constructors.get(key, [])
+        if len(nodes) != count or not all(split_guard(node, receiver) for node in nodes):
+            bad.append((key, 'error constructor count or split guard changed'))
+    return allowed, bad
+
+
 def dormant_split_imports(trees):
-    """No product module imports the new dormant entry or fixture support."""
+    """Only three exact error-type imports leave the ownership unit dormant."""
     found = []
     for path, tree in trees.items():
+        allowed, errors = split_error_permissions(tree, path)
+        if errors:
+            found.append(path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -3430,9 +3653,10 @@ def dormant_split_imports(trees):
             forbidden = {'split_requests', 'split_fixture_support', 'move_import'}
             if path != 'duplum/src/duplum/move_import.py':
                 forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot'}
-            if any(type(value) is str and forbidden & set(value.split('.')) for value in names):
+            if (any(type(value) is str and forbidden & set(value.split('.')) for value in names)
+                    and id(node) not in allowed):
                 found.append(path)
-    return found
+    return list(dict.fromkeys(found))
 
 
 class OutsideParentInventoryTests(unittest.TestCase):
@@ -3566,8 +3790,30 @@ class OutsideParentInventoryTests(unittest.TestCase):
             self.assertTrue(reason.strip())
 
     def test_persistence_obligations_keep_the_exact_finite_key_set(self):
-        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 81)
+        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 66)
         self.assertEqual(persistence_phase_keys(OUTSIDE_PARENTS), EXPECTED_PERSISTENCE_PHASE_KEYS)
+
+    def test_exact_ingress_and_projection_deferrals_keep_their_later_owners(self):
+        self.assertEqual(len(DEFERRED_5C_REFUSAL_KEYS), 14)
+        self.assertEqual(len(DEFERRED_5D_PROJECTION_KEYS), 1)
+        self.assertEqual(Counter(key[:2] for key in DEFERRED_5C_REFUSAL_KEYS), {
+            ('src/officer_messaging.py', 'MessagingStore.submit'): 5,
+            ('src/officer_messaging.py', '_Reservation.owner_slots'): 1,
+            ('src/officer_messaging.py', 'MessagingStore._existing_control'): 1,
+            ('src/managed_claude_http.py', 'handle_http'): 4,
+            ('src/server.py', 'officer_last_unsent'): 1,
+            ('src/server.py', 'officer_record_unsent'): 2,
+        })
+        self.assertEqual(DEFERRED_5D_PROJECTION_KEYS, {
+            ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay',
+             'MessagingStore._attachment_reserved', 1),
+        })
+        for keys, status in ((DEFERRED_5C_REFUSAL_KEYS, 'open: 5c'),
+                             (DEFERRED_5D_PROJECTION_KEYS, 'open: 5d')):
+            for key in keys:
+                with self.subTest(key=key):
+                    self.assertEqual(OUTSIDE_PARENTS[key][0], status)
+                    self.assertNotIn(key, EXPECTED_PERSISTENCE_PHASE_KEYS)
 
     def test_one_side_or_other_build_relabel_cannot_hide_persistence_work(self):
         for key in EXPECTED_PERSISTENCE_PHASE_KEYS:
@@ -3838,6 +4084,41 @@ class OutsideParentInventoryTests(unittest.TestCase):
             with self.subTest(owner=owner):
                 self.assertFalse(set(calls) & {'execute', 'executemany', 'executescript', 'commit', 'rollback',
                                                'admit', 'lookup', 'record', 'report', 'remove'})
+
+    def test_split_guard_error_imports_and_values_have_only_exact_authorities(self):
+        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+         ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+         ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+         ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+         ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
+        self.assertEqual(len(SPLIT_REFUSAL_VALUE_SITES), 20)
+        for path in SPLIT_ERROR_IMPORT_PATHS:
+            self.assertEqual(split_error_permissions(self.trees[path], path)[1], [])
+        for key in SPLIT_REFUSAL_VALUE_SITES:
+            self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
+
+    def test_split_error_wrappers_add_only_the_exact_scalar_value_sites(self):
+        self.assertEqual(SPLIT_ERROR_WRAPPER_SITES, {('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1),
+         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2),
+         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1),
+         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2),
+         ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1),
+         ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2),
+         ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1),
+         ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2),
+         ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1),
+         ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1),
+         ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
+         ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
+         ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 6),
+         ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
+        for key in SPLIT_ERROR_WRAPPER_SITES:
+            self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
 
     def test_dormant_owner_admission_stays_unimported_by_product_code(self):
         self.assertEqual(dormant_split_imports(self.trees), [])

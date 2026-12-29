@@ -12,6 +12,7 @@ from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL
 from duplum.joint_records import JointRecords
 from duplum.delivery_records import DeliveryRecords
 from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
+from duplum.split_requests import SplitNotReady
 
 import copy
 import errno
@@ -334,6 +335,8 @@ class _Reservation:
         against another connection. The reservation owns commit and rollback.
         """
         store = self.__store
+        if store._storage_views.mode == 'split':
+            raise SplitNotReady()
         with store.lock:
             guard = store._attachment_guard
             if guard is not None:
@@ -922,6 +925,8 @@ class MessagingStore:
                 pass  # History failure never changes delivery or triggers a retry.
 
     def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):
+        if not commit and self._storage_views.mode == 'split':
+            raise SplitNotReady()
         runtime = self._native_owner_runtime
         progress = {'observations': observations} if observations else {}
         if hold_observed:
@@ -1358,6 +1363,8 @@ class MessagingStore:
             raise MessagingError(409, continued_chats.CONTINUED)
 
     def submit(self, agent, question, request_id, agents, author='motet', directory_revision=None, admission=None, failure=None, ordinary_only=False):
+        if self._storage_views.mode == 'split':
+            raise MessagingError(503, str(SplitNotReady()))
         if not valid_uuid(request_id):
             raise MessagingError(400, 'A valid request identifier is required.')
         if author not in AUTHORS:
@@ -1568,11 +1575,15 @@ class MessagingStore:
                     or message_author(old) not in ('unknown', author)):
                 raise MessagingError(409, 'That request identifier belongs to a different control.')
             return self._public_control(old)
+        if self._storage_views.mode == 'split':
+            raise SplitNotReady()
         if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
             raise MessagingError(409, 'That request identifier already belongs to a queued message.')
         return None
 
     def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None, admission=None):
+        if self._storage_views.mode == 'split':
+            raise MessagingError(503, str(SplitNotReady()))
         if action not in ('steer', 'interrupt') or not valid_uuid(request_id) or not isinstance(agent, str) or author not in AUTHORS:
             raise MessagingError(400, 'Invalid control request.')
         if action == 'steer':
@@ -1905,6 +1916,8 @@ class MessagingStore:
                        and (not self._timestamp(other.get('created')) or source[1] <= other['created'] <= ended)
                        for other in requests + controls):
                     continue
+                if self._storage_views.mode == 'split':
+                    raise SplitNotReady()
                 self.db.execute('INSERT OR IGNORE INTO request_fulfillments VALUES (?,?,?)', (rid, cid, ended))
                 break
 

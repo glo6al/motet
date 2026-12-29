@@ -42,6 +42,7 @@ if __name__ == '__main__' and sys.argv[1:] == ['--version']:
 
 import _duplum_path
 from duplum import codex_delivery
+from duplum.split_requests import SplitNotReady
 
 import glob, gzip, hashlib, hmac, http.client, json, math, mimetypes, os, secrets, select, shutil, socket, sqlite3, ssl, subprocess, threading, time, urllib.parse
 import uuid
@@ -5198,6 +5199,8 @@ def officer_last_unsent(exclude=None):
 def officer_record_unsent(request_id, decision, error):
     if MESSAGING is None or not hasattr(MESSAGING, 'db') or decision.get('ordinary_send') is not True:
         return
+    if MESSAGING._storage_views.mode == 'split':
+        raise MessagingError(503, str(SplitNotReady()))
     with MESSAGING.lock, MESSAGING.db:
         MESSAGING._reject_attachment_reservation(request_id)
         current = MESSAGING.db.execute('SELECT decision FROM main.asks WHERE id=?', (request_id,)).fetchone()
@@ -5224,6 +5227,8 @@ def officer_record_unsent(request_id, decision, error):
 @contextmanager
 def officer_retry_admission(request_id, decision):
     """Consume only in the ordinary queue's transaction, held through its commit."""
+    if MESSAGING._storage_views.mode == 'split':
+        raise MessagingError(503, str(SplitNotReady()))
     with MESSAGING.lock:
         started = not MESSAGING.db.in_transaction
         if started:
