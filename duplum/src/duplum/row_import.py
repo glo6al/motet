@@ -8,13 +8,12 @@ import copy
 import json
 
 from duplum import historical_binding, owner_protocol, row_classifier
+from duplum.namespace import HISTORICAL_SQL
 
 
 OWNER_KINDS = frozenset(('owner_codex', 'owner_claude', 'owner_antigravity'))
 HISTORICAL_PROFILE = historical_binding.PROFILE
 HISTORICAL_TABLE = 'owner_historical_bindings'
-HISTORICAL_SQL = ('CREATE TABLE owner_historical_bindings '
-                  '(id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL)')
 REPEAT_POLICY = 'retained-row'
 
 

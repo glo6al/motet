@@ -20,8 +20,10 @@ def _checker():
 checker = _checker()
 PATH = 'duplum/src/duplum/storage.py'
 READ_NAMES = frozenset({'synchronous', 'journal_mode', 'host_application_id', 'host_user_version',
-    'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id'})
-CONTROL_NAMES = frozenset({'set_full_sync', 'secure_delete_on', 'set_proof_origin', 'attach_recovery_scope', 'attach_partner'})
+    'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id',
+    'schema_rows', 'application_id_schema'})
+CONTROL_NAMES = frozenset({'set_full_sync', 'secure_delete_on', 'set_proof_origin', 'attach_recovery_scope', 'attach_partner',
+    'create_born_table', 'install_binding_triggers', 'set_application_id', 'insert_meta'})
 GATES = frozenset({'_delete_mode', '_read_meta', 'read_host_marker'})
 # Existing authority/lifetime boundaries: no new transaction or commit owner.
 BOUNDARIES = frozenset({'_full_sync', 'open_checked', 'initialize_proof', 'recover'})
@@ -41,6 +43,18 @@ EXPRESSIONS = {
     'host_schema_count': "self.db.execute('SELECT COUNT(*) FROM main.sqlite_schema')",
     'partner_schema_count': "self.db.execute('SELECT COUNT(*) FROM duplum.sqlite_schema')",
     'partner_application_id': "self.db.execute('PRAGMA duplum.application_id')",
+}
+
+
+NEW_OPERATIONS = {'create_born_table', 'install_binding_triggers', 'set_application_id',
+                  'insert_meta', 'schema_rows', 'application_id_schema'}
+NEW_SQL = {
+    'create_born_table': 'self.db.execute(BORN_TABLE_SQL[name])',
+    'install_binding_triggers': 'self.db.execute(statement)',
+    'set_application_id': "self.db.execute('PRAGMA main.application_id=%d' % origin)",
+    'insert_meta': "self.db.execute('INSERT INTO duplum_meta VALUES (1,?,?,?,?)', (FORMAT_VERSION, origin, CURRENT_READER, 'prepared'))",
+    'schema_rows': "self.db.execute('SELECT type,name,tbl_name,sql FROM ' + schema + '.sqlite_schema ORDER BY type,name')",
+    'application_id_schema': "self.db.execute('PRAGMA ' + schema + '.application_id')",
 }
 
 
@@ -64,7 +78,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
         self.assertEqual(access.STORAGE_IMPLEMENTATION_WRITERS, controls)
-        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (10, 5, 3, 4))
+        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (12, 9, 3, 4))
         self.assertTrue({(PATH, name) for name in GATES} <= access.CLOSED_READERS)
         self.assertTrue({(PATH, name) for name in BOUNDARIES} <= access.CLOSED_BOUNDARIES)
         self.assertFalse({(PATH, name) for name in GATES | BOUNDARIES} & remaining)
@@ -82,7 +96,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         self.assertEqual([ast.dump(node, include_attributes=False) for node in fields],
                          [ast.dump(ast.parse("__slots__ = ('db',)").body[0], include_attributes=False)])
         methods = {node.name: node for node in nodes if isinstance(node, ast.FunctionDef)}
-        self.assertEqual(set(methods), {'__init__'} | set(EXPRESSIONS))
+        self.assertEqual(set(methods), {'__init__'} | set(EXPRESSIONS) | NEW_OPERATIONS)
         self.assertEqual([ast.dump(node, include_attributes=False) for node in _body(methods['__init__'])],
                          [ast.dump(ast.parse('self.db = db').body[0], include_attributes=False)])
         self.assertEqual([argument.arg for argument in methods['__init__'].args.args], ['self', 'db'])
@@ -100,6 +114,22 @@ class StorageAuthorityContractTests(unittest.TestCase):
                 self.assertFalse(method.decorator_list)
                 self.assertFalse(method.args.defaults)
                 self.assertFalse(method.args.kwonlyargs)
+
+    def test_preparation_operations_are_named_and_fixed_not_a_sql_escape(self):
+        source = Path(storage.__file__).read_text(encoding='utf-8')
+        methods = {n.name:n for n in _class(source).body if isinstance(n, ast.FunctionDef)}
+        for name, expected in NEW_SQL.items():
+            with self.subTest(operation=name):
+                node = methods[name]
+                calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)
+                         and ast.unparse(n.func) == 'self.db.execute']
+                self.assertEqual([ast.dump(n, include_attributes=False) for n in calls],
+                                 [ast.dump(ast.parse(expected, mode='eval').body, include_attributes=False)])
+                self.assertNotIn('sql', [a.arg for a in node.args.args])
+        for name in ('schema_rows', 'application_id_schema'):
+            self.assertIn("schema not in ('main', 'host', 'duplum')", ast.unparse(methods[name]))
+        self.assertIn('for statement in new_binding_trigger_definitions().values()', ast.unparse(methods['install_binding_triggers']))
+        self.assertIn('type(origin) is not int', ast.unparse(methods['set_application_id']))
 
     def test_local_closed_wrappers_reject_raw_access_and_unknown_forwarding(self):
         source = Path(storage.__file__).read_text(encoding='utf-8')

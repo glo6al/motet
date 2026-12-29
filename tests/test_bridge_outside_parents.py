@@ -3830,6 +3830,13 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 else: continue
                 if {'officer_owner_admission', 'officer_move_preflight'} & set(names): imports.append(path)
                 if 'officer_owner_mirror' in names: mirror_imports.append(path)
+                if any(isinstance(name, str) and name.rsplit('.', 1)[-1] in
+                       ('prepare_production', 'discard_stale_preparation') for name in names):
+                    imports.append(path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and dotted(node.func).rsplit('.', 1)[-1] in (
+                        'prepare_production', 'discard_stale_preparation'):
+                    imports.append(path)
         self.assertEqual(imports, [])
         self.assertEqual(mirror_imports, ['src/officer_owner_admission.py'])
         for key, (status, reason) in OUTSIDE_PARENTS.items():

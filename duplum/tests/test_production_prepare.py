@@ -1,0 +1,468 @@
+"""Dormant preparation on fictional files only, with deterministic durable-boundary faults."""
+from contextlib import ExitStack, contextmanager, closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import errno
+
+from duplum import namespace, peer_bridge, private_storage as private, storage
+
+
+class Interrupted(BaseException):
+    pass
+
+
+@contextmanager
+def boundaries(fail_at=None, die=False):
+    """Trace/inject immediately before and after each Python-controlled durable operation."""
+    seen = []
+    def step(name):
+        seen.append(name)
+        if len(seen) == fail_at:
+            if die: os._exit(73)
+            raise Interrupted(name)
+    def wrap(name, operation):
+        def call(*args, **kwargs):
+            step(name + ':before')
+            answer = operation(*args, **kwargs)
+            try:
+                step(name + ':after')
+            except Interrupted:
+                # A killed process closes newly returned descriptors too.
+                if name in ('folder.create', 'folder.open_or_create'):
+                    private.close_lock(answer)
+                raise
+            return answer
+        return call
+    fdopen = os.fdopen
+    class Marker:
+        def __init__(self, stream): self.stream = stream
+        def __enter__(self): return self
+        def __exit__(self, *args): return self.stream.__exit__(*args)
+        def __getattr__(self, name): return getattr(self.stream, name)
+        def write(self, raw): return wrap('origin.write', self.stream.write)(raw)
+        def flush(self): return wrap('origin.flush', self.stream.flush)()
+    original_transaction = peer_bridge.transaction
+    @contextmanager
+    def transaction(db):
+        step('transaction.begin:before')
+        with original_transaction(db):
+            step('transaction.begin:after')
+            yield
+            step('transaction.commit:before')
+        step('transaction.commit:after')
+    with ExitStack() as stack:
+        for name in ('mkdir', 'open_or_create', 'create', 'sync'):
+            stack.enter_context(patch.object(private.NoLinkFolder, name,
+                wrap('folder.' + name, getattr(private.NoLinkFolder, name))))
+        stack.enter_context(patch.object(os, 'fsync', wrap('file.fsync', os.fsync)))
+        stack.enter_context(patch.object(os, 'fdopen', lambda *a, **kw: Marker(fdopen(*a, **kw))))
+        stack.enter_context(patch.object(peer_bridge, 'transaction', transaction))
+        yield seen
+
+
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.count = 0
+        self.host, self.lock = self.fixture()
+        self.partner = self.host / 'duplum'
+
+    def fixture(self):
+        self.count += 1
+        home = self.root / ('fictional-' + str(self.count))
+        private.make_private_folder(str(home))
+        fd = private.create_private_file(str(home / storage.HOST_LOCK))
+        self.assertTrue(private.try_lock(fd,record_ownership=True))
+        self.addCleanup(private.close_lock, fd)
+        with os.fdopen(private.create_private_file(str(home / storage.HOST_DATABASE)), 'wb') as stream:
+            stream.write(b'fictional host bytes; preparation must never open SQLite here')
+        return home, fd
+
+    def prepare(self):
+        return storage.prepare_production(str(self.host), host_lock_fd=self.lock)
+
+    def discard(self):
+        return storage.discard_stale_preparation(str(self.host), host_lock_fd=self.lock)
+
+    def assert_host_unchanged(self, home):
+        self.assertEqual((home / storage.HOST_DATABASE).read_bytes(),
+                         b'fictional host bytes; preparation must never open SQLite here')
+        self.assertEqual(set(p.name for p in home.iterdir()),
+                         {storage.HOST_LOCK, storage.HOST_DATABASE, 'duplum'})
+
+    def test_exact_d_born_tables_triggers_origin_and_pragmas(self):
+        secured = []
+        original = storage.StorageOperations.secure_delete_on
+        def secure(operations):
+            answer = original(operations)
+            secured.append(operations.db.execute('PRAGMA secure_delete').fetchone())
+            return answer
+        with patch.object(storage.StorageOperations, 'secure_delete_on', secure):
+            result = self.prepare()
+        self.assertEqual(secured, [(1,)])
+        self.assertEqual(set(result), {'origin', 'database', 'origin_file'})
+        self.assertEqual(result['database'], storage.DATABASE + '.preparing')
+        self.assertEqual(result['origin_file'], storage.ORIGIN_FILE + '.preparing')
+        self.assertEqual(set(p.name for p in self.partner.iterdir()),
+                         {storage.LOCK_FILE, result['database'], result['origin_file']})
+        with closing(sqlite3.connect(str(self.partner / result['database']))) as db:
+            tables = {n for n, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            self.assertEqual(tables, set(storage.BORN_TABLE_SQL) | {'sqlite_sequence'})
+            triggers = dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
+            self.assertEqual({k: namespace._normalized(v) for k,v in triggers.items()},
+                             {k: namespace._normalized(v) for k,v in namespace.NEW_BINDING_TRIGGERS.items()})
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone(), ('delete',))
+            self.assertEqual(db.execute('PRAGMA synchronous').fetchone(), (2,))
+            self.assertEqual(db.execute('PRAGMA application_id').fetchone(), (result['origin'],))
+            self.assertEqual(storage._read_meta(db), dict(id=1, version=1, origin=result['origin'], min_reader=1, state='prepared'))
+            for table in tables - {storage.META_TABLE, 'sqlite_sequence'}:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM '+table).fetchone(), (0,))
+        self.assertEqual(json.loads((self.partner/result['origin_file']).read_text()),
+                         dict(version=1, origin=result['origin']))
+        with private.open_folder(str(self.partner), private=True, listing=True) as folder:
+            for name in folder.names():
+                fd = folder.open(name, private=True, single_link=True); os.close(fd)
+        if os.name != 'nt':
+            self.assertEqual(self.partner.stat().st_mode & 0o777, 0o700)
+            for entry in self.partner.iterdir(): self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
+        self.assert_host_unchanged(self.host)
+
+    def test_prepare_and_discard_never_open_the_host_database_even_read_only(self):
+        native_open=os.open
+        native_connect=sqlite3.connect
+        native_child=private.NoLinkFolder.open
+        def reject(path):
+            if isinstance(path,(str,bytes,os.PathLike)):
+                self.assertNotIn(storage.HOST_DATABASE,os.fsdecode(path),'host database must never be opened')
+        def open_file(path,*args,**kwargs):
+            reject(path); return native_open(path,*args,**kwargs)
+        def connect(path,*args,**kwargs):
+            reject(path); return native_connect(path,*args,**kwargs)
+        def child(folder,name,*args,**kwargs):
+            reject(name); return native_child(folder,name,*args,**kwargs)
+        with patch.object(os,'open',open_file), patch.object(sqlite3,'connect',connect), \
+             patch.object(private.NoLinkFolder,'open',child):
+            self.prepare(); self.assertTrue(self.discard())
+        self.assert_host_unchanged(self.host)
+
+    def test_private_mask_is_set_before_sqlite_connect_and_restored(self):
+        original = storage._connect
+        observations = []
+        def connect(*args, **kwargs):
+            current = os.umask(0o022); os.umask(current)
+            observations.append(current)
+            return original(*args, **kwargs)
+        previous = os.umask(0o022)
+        try:
+            with patch.object(storage, '_connect', connect): self.prepare()
+            current = os.umask(0o022)
+            self.assertEqual(current, 0o022)
+        finally: os.umask(previous)
+        self.assertEqual(observations, [0o077])
+
+    def test_both_temporary_files_are_synced_before_the_final_folder_sync(self):
+        events=[]
+        original_fsync=os.fsync
+        original_sync=private.NoLinkFolder.sync
+        def fsync(fd):
+            identity=private.file_identity(fd)[:2]
+            result=original_fsync(fd)
+            events.append(('file',identity))
+            return result
+        def sync(folder):
+            result=original_sync(folder)
+            events.append(('folder',folder.path))
+            return result
+        with patch.object(os,'fsync',fsync), patch.object(private.NoLinkFolder,'sync',sync):
+            result=self.prepare()
+        for name in (result['database'],result['origin_file']):
+            identity=private.path_identity(str(self.partner/name))
+            self.assertIn(('file',identity),events)
+        self.assertIn(('folder',str(self.host)),events)
+        self.assertEqual(events[-1],('folder',str(self.partner)))
+
+    def test_mask_restores_after_failure(self):
+        previous = os.umask(0o022)
+        try:
+            with patch.object(private.NoLinkFolder, 'mkdir', side_effect=Interrupted()):
+                with self.assertRaises(Interrupted): self.prepare()
+            current = os.umask(0o022)
+            self.assertEqual(current, 0o022)
+        finally: os.umask(previous)
+
+    def test_host_lock_missing_wrong_closed_or_unheld_refuses_before_creating_duplum(self):
+        wrong = private.create_private_file(str(self.host/'unrelated-lock'))
+        try:
+            for fd in (None, -1, wrong):
+                with self.subTest(fd=fd), self.assertRaises(storage.StorageError):
+                    storage.prepare_production(str(self.host), host_lock_fd=fd)
+                self.assertFalse(self.partner.exists())
+        finally: os.close(wrong)
+        home, lock = self.fixture(); private.close_lock(lock)
+        self._cleanups.pop()  # the fixture's lock was deliberately closed
+        with self.assertRaises(storage.StorageError):
+            storage.prepare_production(str(home), host_lock_fd=lock)
+        fd = private.open_private_rw(str(home/storage.HOST_LOCK))
+        try:
+            with self.assertRaises(storage.StorageError): storage.prepare_production(str(home), host_lock_fd=fd)
+        finally: os.close(fd)
+        self.assertFalse((home/'duplum').exists())
+
+    def test_other_duplum_lock_holder_refuses_without_discard(self):
+        result = self.prepare()
+        before = {p.name:p.read_bytes() for p in self.partner.iterdir()}
+        fd = private.open_private_rw(str(self.partner/storage.LOCK_FILE))
+        try:
+            self.assertTrue(private.try_lock(fd,record_ownership=True))
+            with self.assertRaises(storage.StorageError) as error: self.prepare()
+            self.assertEqual(error.exception.kind, 'locked')
+            self.assertEqual({p.name:p.read_bytes() for p in self.partner.iterdir()}, before)
+        finally: private.close_lock(fd)
+        self.assertTrue((self.partner/result['database']).exists())
+
+    def test_discard_missing_folder_does_not_create_it(self):
+        self.assertFalse(self.discard()); self.assertFalse(self.partner.exists())
+
+    def test_retry_flushes_an_existing_folder_entry_left_by_an_interrupted_creator(self):
+        original=private.NoLinkFolder.sync
+        def stop_before_parent_flush(folder):
+            if folder.path==str(self.host):raise Interrupted()
+            return original(folder)
+        with patch.object(private.NoLinkFolder,'sync',stop_before_parent_flush):
+            with self.assertRaises(Interrupted):self.prepare()
+        self.assertTrue(self.partner.is_dir())
+        seen=[]
+        def sync(folder):
+            seen.append(folder.path)
+            return original(folder)
+        with patch.object(private.NoLinkFolder,'sync',sync):self.prepare()
+        self.assertEqual(seen[0],str(self.host))
+        self.assertLess(seen.index(str(self.host)),seen.index(str(self.partner)))
+
+    def test_exact_stale_files_are_removed_and_persistent_lock_allows_retry(self):
+        self.prepare(); self.assertTrue(self.discard())
+        self.assertEqual(set(p.name for p in self.partner.iterdir()), {storage.LOCK_FILE})
+        self.assertFalse(self.discard())
+        self.prepare(); self.prepare(); self.assert_host_unchanged(self.host)
+
+    def test_foreign_final_or_companion_entry_refuses_before_removing_anything(self):
+        for name in ('unrelated', storage.DATABASE, storage.ORIGIN_FILE,
+                     storage.PREPARING_DATABASE+'-journal', storage.PREPARING_DATABASE+'-wal',
+                     storage.PREPARING_DATABASE+'-shm', storage.PREPARING_DATABASE+'-mj123'):
+            with self.subTest(entry=name):
+                self.prepare()
+                entry=self.partner/name
+                with os.fdopen(private.create_private_file(str(entry)), 'wb') as stream: stream.write(b'keep')
+                before={p.name:p.read_bytes() for p in self.partner.iterdir()}
+                for operation in (self.discard,self.prepare):
+                    with self.assertRaises(OSError): operation()
+                    self.assertEqual({p.name:p.read_bytes() for p in self.partner.iterdir()}, before)
+                entry.unlink(); self.discard()
+        self.assert_host_unchanged(self.host)
+
+    def test_second_link_on_a_stale_file_is_refused_without_deleting_either_name(self):
+        self.prepare(); path=self.partner/storage.PREPARING_DATABASE
+        other=self.root/'second-name'; os.link(path,other)
+        try:
+            with self.assertRaises(OSError): self.discard()
+            self.assertTrue(path.exists()); self.assertTrue(other.exists())
+        finally: other.unlink()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX mode proof; native protected access lists checked above')
+    def test_nonprivate_stale_file_is_not_deleted_or_repaired(self):
+        self.prepare(); path=self.partner/storage.PREPARING_DATABASE; path.chmod(0o644)
+        before=path.read_bytes()
+        with self.assertRaises(OSError): self.discard()
+        self.assertEqual(path.stat().st_mode & 0o777,0o644);self.assertEqual(path.read_bytes(),before)
+
+    def test_symlink_at_a_temporary_name_is_refused_without_following_or_deleting(self):
+        self.prepare(); path=self.partner/storage.PREPARING_ORIGIN
+        path.unlink(); target=self.root/'untouched';target.write_bytes(b'fictional untouched bytes')
+        try: os.symlink(target,path)
+        except OSError as error: self.skipTest('symbolic link unavailable: '+str(error.errno))
+        with self.assertRaises(OSError):self.discard()
+        self.assertTrue(path.is_symlink());self.assertEqual(target.read_bytes(),b'fictional untouched bytes')
+
+    def test_actual_process_death_does_not_delete_a_leftover_journal(self):
+        home, lock = self.fixture()
+        private.close_lock(lock); self._cleanups.pop()
+        script = """
+import os,sys
+sys.path.insert(0,sys.argv[2])
+from duplum import storage,private_storage as p
+home=sys.argv[1]
+fd=p.open_private_rw(os.path.join(home,storage.HOST_LOCK))
+assert p.try_lock(fd,record_ownership=True)
+original=storage.StorageOperations.insert_meta
+def die(operations,origin):
+    original(operations,origin)
+    os._exit(73)
+storage.StorageOperations.insert_meta=die
+storage.prepare_production(home,host_lock_fd=fd)
+"""
+        result = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(home), str(Path(storage.__file__).resolve().parents[1])],
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode,73,result.stderr)
+        partner=home/'duplum'
+        self.assertTrue((partner/(storage.PREPARING_DATABASE+'-journal')).exists())
+        before={p.name:p.read_bytes() for p in partner.iterdir()}
+        fd=private.open_private_rw(str(home/storage.HOST_LOCK))
+        try:
+            self.assertTrue(private.try_lock(fd,record_ownership=True))
+            for operation in (storage.discard_stale_preparation,storage.prepare_production):
+                with self.assertRaises(storage.StorageError): operation(str(home),host_lock_fd=fd)
+                self.assertEqual({p.name:p.read_bytes() for p in partner.iterdir()},before)
+        finally: private.close_lock(fd)
+        self.assert_host_unchanged(home)
+
+    def test_actual_death_at_every_durable_boundary(self):
+        home,lock=self.fixture()
+        with boundaries() as trace: storage.prepare_production(str(home),host_lock_fd=lock)
+        script="""
+import os,runpy,sys
+sys.path.insert(0,sys.argv[2])
+from duplum import storage,private_storage as p
+space=runpy.run_path(sys.argv[3])
+fd=p.open_private_rw(os.path.join(sys.argv[1],storage.HOST_LOCK))
+assert p.try_lock(fd,record_ownership=True)
+with space['boundaries'](int(sys.argv[4]),die=True):
+    storage.prepare_production(sys.argv[1],host_lock_fd=fd)
+"""
+        for number,label in enumerate(trace,1):
+            with self.subTest(boundary=number,label=label):
+                home,lock=self.fixture()
+                private.close_lock(lock); self._cleanups.pop()
+                process=subprocess.run([sys.executable,'-I','-S','-c',script,str(home),
+                    str(Path(storage.__file__).resolve().parents[1]),str(Path(__file__).resolve()),str(number)],
+                    capture_output=True,timeout=30)
+                self.assertEqual(process.returncode,73,process.stderr)
+                fd=private.open_private_rw(str(home/storage.HOST_LOCK))
+                try:
+                    self.assertTrue(private.try_lock(fd,record_ownership=True))
+                    partner=home/'duplum'
+                    before={p.name:p.read_bytes() for p in partner.iterdir()} if partner.exists() else {}
+                    journals=[name for name in before if name.startswith(storage.PREPARING_DATABASE+'-')]
+                    if journals:
+                        for operation in (storage.discard_stale_preparation,storage.prepare_production):
+                            with self.assertRaises(storage.StorageError) as error:
+                                operation(str(home),host_lock_fd=fd)
+                            self.assertEqual(error.exception.kind,'preparation_entries')
+                            self.assertEqual({p.name:p.read_bytes() for p in partner.iterdir()},before)
+                    else:
+                        result=storage.prepare_production(str(home),host_lock_fd=fd)
+                        self.assertTrue((partner/result['database']).exists())
+                finally:private.close_lock(fd)
+                self.assert_host_unchanged(home)
+
+    def test_each_durable_boundary_interrupts_safely_and_retries(self):
+        home,lock=self.fixture()
+        with boundaries() as trace: storage.prepare_production(str(home),host_lock_fd=lock)
+        self.assertIn('transaction.commit:after',trace);self.assertIn('origin.write:after',trace)
+        self.assertIn('file.fsync:after',trace);self.assertIn('folder.sync:after',trace)
+        for number,label in enumerate(trace,1):
+            with self.subTest(boundary=number,label=label):
+                home,lock=self.fixture()
+                with boundaries(number):
+                    with self.assertRaises(Interrupted): storage.prepare_production(str(home),host_lock_fd=lock)
+                before=(home/storage.HOST_DATABASE).read_bytes()
+                result=storage.prepare_production(str(home),host_lock_fd=lock)
+                self.assertTrue((home/'duplum'/result['database']).exists())
+                self.assertEqual((home/storage.HOST_DATABASE).read_bytes(),before)
+                self.assert_host_unchanged(home)
+
+
+class WindowsLockReceiptTests(unittest.TestCase):
+    @contextmanager
+    def fake_windows(self):
+        state=SimpleNamespace(held=False,calls=[],closed=[],handle=101)
+        def locking(fd,operation,count):
+            state.calls.append((fd,operation,count))
+            if operation==1:
+                if state.held: raise OSError(errno.EACCES,'nonreentrant byte lock')
+                state.held=True
+            else: state.held=False
+        native=SimpleNamespace(LK_NBLCK=1,LK_UNLCK=0,locking=locking)
+        with patch.dict(sys.modules,{'msvcrt':native}), patch.object(private,'WIN',True), \
+             patch.object(os,'lseek'), patch.object(private,'_WINDOWS_LOCK_RECEIPTS',{}), \
+             patch.object(private,'_win_handle_of',side_effect=lambda fd:state.handle), \
+             patch.object(private,'_win_duplicate',return_value=201), \
+             patch.object(private,'_win_close',side_effect=state.closed.append), \
+             patch.object(private,'_same_windows_object',side_effect=lambda a,b:a==101 and b==201):
+            yield state
+
+    def test_default_lock_calls_do_not_keep_any_duplicate_or_receipt(self):
+        with self.fake_windows() as state, patch.object(private,'_win_duplicate') as duplicate:
+            self.assertTrue(private.try_lock(13))
+            duplicate.assert_not_called()
+            self.assertEqual(private._WINDOWS_LOCK_RECEIPTS,{})
+            self.assertFalse(private.lock_is_held(13))
+            private.unlock(13)
+            self.assertEqual(state.closed,[])
+
+    def test_ownership_proof_does_not_retake_a_nonreentrant_windows_lock(self):
+        with self.fake_windows() as state:
+            self.assertTrue(private.try_lock(13,record_ownership=True))
+            self.assertTrue(private.lock_is_held(13))
+            self.assertEqual(state.calls,[(13,1,1)])
+            private.unlock(13)
+            self.assertEqual(state.closed,[201])
+            self.assertFalse(private.lock_is_held(13))
+
+    def test_host_proof_uses_receipt_after_blocked_probe_without_a_lock_gap(self):
+        with self.fake_windows() as state:
+            self.assertTrue(private.try_lock(13,record_ownership=True))
+            folder=SimpleNamespace(open=lambda *args,**kwargs:77)
+            def probe(fd):
+                self.assertEqual(fd,99,'the caller lock must not be acquired a second time')
+                return False
+            with patch.object(private,'file_identity',return_value=(1,2,0,0,0)), \
+                 patch.object(private,'open_private_rw',return_value=99), \
+                 patch.object(private,'try_lock',side_effect=probe), \
+                 patch.object(private,'close_lock') as close, patch.object(os,'close'):
+                storage._host_lock_proof(folder,'fictional',13)
+                close.assert_called_once_with(99)
+                private._WINDOWS_LOCK_RECEIPTS.clear()
+                with self.assertRaises(storage.StorageError):
+                    storage._host_lock_proof(folder,'fictional',13)
+            self.assertEqual(state.calls,[(13,1,1)])
+
+    def test_foreign_lock_without_a_receipt_is_not_owned(self):
+        with self.fake_windows() as state:
+            state.held=True
+            self.assertFalse(private.try_lock(13,record_ownership=True))
+            self.assertFalse(private.lock_is_held(13))
+            self.assertEqual(state.closed,[])
+
+    def test_recycled_descriptor_handle_cannot_reuse_an_old_receipt(self):
+        with self.fake_windows() as state:
+            self.assertTrue(private.try_lock(13,record_ownership=True))
+            state.handle=102
+            self.assertFalse(private.lock_is_held(13))
+            self.assertEqual(state.calls,[(13,1,1)])
+            private._forget_windows_lock(13)
+            self.assertEqual(state.closed,[201])
+
+    def test_close_releases_the_duplicate_receipt(self):
+        with self.fake_windows() as state, patch.object(os,'close') as close:
+            self.assertTrue(private.try_lock(13,record_ownership=True))
+            private.close_lock(13)
+            self.assertEqual(state.closed,[201])
+            close.assert_called_once_with(13)
+            self.assertFalse(private.lock_is_held(13))
+
+    def test_unavailable_native_object_comparison_fails_closed(self):
+        with patch.object(private.ctypes,'WinDLL',return_value=SimpleNamespace(),create=True):
+            self.assertFalse(private._same_windows_object(101,201))
+
+
+if __name__ == '__main__': unittest.main()

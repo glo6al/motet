@@ -67,9 +67,9 @@ class LayoutDataTests(unittest.TestCase):
             'duplum_foreign_ids_owner_historical_bindings_id_insert',
             'duplum_foreign_ids_owner_historical_bindings_id_update'})
 
-    def test_future_manifest_does_not_change_the_current_production_opener_layout(self):
-        self.assertEqual(storage.PRODUCTION_LAYOUT.tables, storage.BRIDGE_TABLES | {'requests', storage.META_TABLE})
-        self.assertNotIn('owner_changes', storage.PRODUCTION_LAYOUT.tables)
+    def test_production_opener_layout_is_the_declared_bridge_side(self):
+        self.assertEqual(storage.PRODUCTION_LAYOUT.tables, storage.SPLIT_BRIDGE_TABLES - {'sqlite_sequence'})
+        self.assertIn('owner_changes', storage.PRODUCTION_LAYOUT.tables)
         self.assertNotIn('owner_intents', storage.PRODUCTION_LAYOUT.tables)
         self.assertNotIn('owner_mirror_reports', storage.PRODUCTION_LAYOUT.tables)
 

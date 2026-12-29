@@ -202,6 +202,8 @@ def holder_sites(tree, path):
 # Each value is (status, reason).
 # The reasons describe current authority, not permission to activate split mode.
 HOLDERS = {
+    ('duplum/src/duplum/storage.py', 'prepare_production', 'context', 'transaction', 1):
+        ('one-side, needs no H', 'Offline preparation; host file untouched.'),
     ('duplum/src/duplum/alone.py', 'AloneStore.__init__', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Explicitly shared proof-store binding; no independent host view or split authority.'),
     ('duplum/src/duplum/alone.py', 'AloneStore.close', 'lock', 'self.lock', 1):

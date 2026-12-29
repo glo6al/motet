@@ -3351,6 +3351,9 @@ TRANSACTION_STATE_CLOSED_OWNERS = frozenset({
 # Checked-file gates and coordinator authority; these are not delivery data permissions.
 # Even a query here may trigger SQLite's existing journal recovery on this exact connection.
 STORAGE_IMPLEMENTATION_READERS = frozenset({
+    # Offline preparation and validator: fixed statements only.
+    ('duplum/src/duplum/storage.py', 'StorageOperations.schema_rows'),
+    ('duplum/src/duplum/storage.py', 'StorageOperations.application_id_schema'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.application_id'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.host_application_id'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.host_schema_count'),
@@ -3364,6 +3367,11 @@ STORAGE_IMPLEMENTATION_READERS = frozenset({
 })
 
 STORAGE_IMPLEMENTATION_WRITERS = frozenset({
+    # Offline preparation: no host or attached database writes.
+    ('duplum/src/duplum/storage.py', 'StorageOperations.create_born_table'),
+    ('duplum/src/duplum/storage.py', 'StorageOperations.install_binding_triggers'),
+    ('duplum/src/duplum/storage.py', 'StorageOperations.set_application_id'),
+    ('duplum/src/duplum/storage.py', 'StorageOperations.insert_meta'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.attach_partner'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.attach_recovery_scope'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.secure_delete_on'),

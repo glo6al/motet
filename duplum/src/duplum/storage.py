@@ -56,13 +56,11 @@ PROOF_TABLES = frozenset({'requests', 'peer_principals', 'peer_requests', 'peer_
     'shared_bridge_nonces', 'peer_reply_admissions', 'peer_execution', 'peer_execution_events',
     'peer_inbox_requests', 'peer_inbox_payloads'})
 Layout = namedtuple('Layout', 'database lock_file origin_file tables proof forbidden_files')
-PRODUCTION_LAYOUT = Layout(DATABASE, LOCK_FILE, ORIGIN_FILE, BRIDGE_TABLES | {'requests', META_TABLE}, False, ())
 PROOF_LAYOUT = Layout(HOST_DATABASE, HOST_LOCK, ORIGIN_FILE, PROOF_TABLES, True, ('antigravity-inbox.json',))
 HOST_MARKER_MAGIC = 0x44550000
 
 
-# The future split is a plan, not the layout opened above. In particular, adding
-# dormant owner-protocol tables here must not change ordinary startup or schema.
+# These declarations describe the dormant split layout, not ordinary startup.
 TableRule = namedtuple('TableRule', 'owner transfer group')
 _OWNER_PROTOCOL_TABLES = frozenset({
     'owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes',
@@ -90,6 +88,8 @@ TABLE_MAP = MappingProxyType({
 })
 SPLIT_BRIDGE_TABLES = frozenset(name for name, rule in TABLE_MAP.items()
                                 if rule.owner in ('bridge', 'both'))
+PRODUCTION_LAYOUT = Layout(DATABASE, LOCK_FILE, ORIGIN_FILE,
+                           SPLIT_BRIDGE_TABLES - {'sqlite_sequence'}, False, ())
 
 # Explicit indexes move with their tables. SQLite's implicit PK/UNIQUE indexes
 # are named too: they must be recreated from table declarations, not copied as
@@ -144,6 +144,20 @@ CHANGE_COUNTER = MappingProxyType({
     'transfer': 'exact_value_even_when_log_empty',
     'other_sequence_entries': 'keep_with_their_owning_side',
 })
+
+
+# These tables are born here; every other moved declaration comes from the host.
+from duplum.owner_records import OwnerOperations
+from duplum.namespace import HISTORICAL_SQL
+BORN_TABLE_SQL = MappingProxyType({
+    META_TABLE: META_SQL,
+    'owner_historical_bindings': HISTORICAL_SQL,
+    **{name: sql.replace('CREATE TABLE IF NOT EXISTS ', 'CREATE TABLE ', 1)
+       for name, sql in zip(('owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes'),
+                            OwnerOperations._SCHEMA_SQL[1:])},
+})
+PREPARING_DATABASE = DATABASE + '.preparing'
+PREPARING_ORIGIN = ORIGIN_FILE + '.preparing'
 
 
 class StorageError(OSError):
@@ -204,6 +218,34 @@ class StorageOperations:
 
     def application_id(self):
         return self.db.execute('PRAGMA application_id')
+
+    def create_born_table(self, name):
+        return self.db.execute(BORN_TABLE_SQL[name])
+
+    def install_binding_triggers(self):
+        from duplum.namespace import new_binding_trigger_definitions
+        for statement in new_binding_trigger_definitions().values():
+            self.db.execute(statement)
+
+    def set_application_id(self, origin):
+        if type(origin) is not int or not 0 < origin < 2 ** 31:
+            raise ValueError('origin')
+        return self.db.execute('PRAGMA main.application_id=%d' % origin)
+
+    def insert_meta(self, origin):
+        return self.db.execute('INSERT INTO duplum_meta VALUES (1,?,?,?,?)',
+                               (FORMAT_VERSION, origin, CURRENT_READER, 'prepared'))
+
+    def schema_rows(self, schema='main'):
+        if schema not in ('main', 'host', 'duplum'):
+            raise ValueError('schema')
+        return self.db.execute('SELECT type,name,tbl_name,sql FROM ' + schema + '.sqlite_schema ORDER BY type,name')
+
+    def application_id_schema(self, schema='main'):
+        if schema not in ('main', 'host', 'duplum'):
+            raise ValueError('schema')
+        return self.db.execute('PRAGMA ' + schema + '.application_id')
+
 
 
 def _canonical(state_dir, layout=PRODUCTION_LAYOUT):
@@ -501,7 +543,8 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
             os.close(fd)
         _delete_mode(opened.db)
         _full_sync(opened.db)
-        tables = {name for name, in StorageOperations(opened.db).tables()}
+        tables = {name for name, in StorageOperations(opened.db).tables()
+                  if layout.proof or name != 'sqlite_sequence'}
         if tables - layout.tables:
             raise StorageError('records', 'The records contain tables outside the Duplum proof.' if layout.proof else
                                'The records contain tables outside Duplum storage.')
@@ -680,3 +723,150 @@ def recover(host_state_dir, reader=CURRENT_READER):
             return _report(recovered_host, recovered_partner, reader)
         finally:
             db.close()
+
+
+def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=None):
+    """The dormant validator is imported only when explicitly requested."""
+    from duplum.production_schema import check_split_schema as check
+    return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)
+
+
+def _host_lock_proof(folder, directory, host_lock_fd):
+    """Require both the exact host lock file and an already held lifetime lock."""
+    try:
+        if type(host_lock_fd) is not int or host_lock_fd < 0:
+            raise ValueError()
+        checked = folder.open(HOST_LOCK, private=True, single_link=True)
+        try:
+            expected = private_storage.file_identity(checked)[:2]
+        finally:
+            os.close(checked)
+        if private_storage.file_identity(host_lock_fd)[:2] != expected:
+            raise ValueError()
+        probe = private_storage.open_private_rw(os.path.join(directory, HOST_LOCK))
+        try:
+            if private_storage.file_identity(probe)[:2] != expected:
+                raise ValueError()
+            if private_storage.try_lock(probe):
+                raise ValueError()
+            if not private_storage.lock_is_held(host_lock_fd):
+                raise ValueError()
+        finally:
+            private_storage.close_lock(probe)
+    except (OSError, ValueError, TypeError):
+        raise StorageError('host_lock', 'Host lifetime lock is required for preparation.') from None
+
+
+def _preparation_entries(folder):
+    allowed = {LOCK_FILE, PREPARING_DATABASE, PREPARING_ORIGIN}
+    names = set(folder.names())
+    if names - allowed:
+        raise StorageError('preparation_entries', 'Duplum preparation has unrelated files.')
+    identities = {}
+    for name in names:
+        fd = folder.open(name, private=True, single_link=True)
+        try:
+            identities[name] = private_storage.file_identity(fd)[:2]
+        finally:
+            os.close(fd)
+    return identities
+
+
+def _discard_preparation(folder):
+    identities = _preparation_entries(folder)
+    removed = False
+    for name in (PREPARING_DATABASE, PREPARING_ORIGIN):
+        if name not in identities:
+            continue
+        outcome = folder.remove(name, lambda fd: private_storage.file_identity(fd)[:2] == identities[name])
+        if outcome not in ('removed', 'absent'):
+            raise StorageError('changed', 'Duplum preparation changed while discarding.')
+        removed = True
+    if removed:
+        folder.sync()
+    return removed
+
+
+def _preparation_scope(host_state_dir, host_lock_fd, create):
+    """Acquire only the prepared file's lock, while holding the caller's host lock proof."""
+    from contextlib import contextmanager
+    @contextmanager
+    def scope():
+        directory = _canonical(host_state_dir)
+        with private_storage.open_folder(directory, private=True, listing=True, writable=True, alone=True) as host:
+            _host_lock_proof(host, directory, host_lock_fd)
+            try:
+                folder = host.folder('duplum', private=True, listing=True, writable=True)
+            except FileNotFoundError:
+                if not create:
+                    yield None
+                    return
+                host.mkdir('duplum')
+                folder = host.folder('duplum', private=True, listing=True, writable=True)
+            with folder:
+                # A previous creator may have died before flushing this entry.
+                host.sync()
+                _preparation_entries(folder)
+                fd = folder.open_or_create(LOCK_FILE)
+                try:
+                    if not private_storage.try_lock(fd):
+                        raise StorageError('locked', 'Duplum storage is already in use.')
+                    folder.sync()
+                    yield folder
+                finally:
+                    private_storage.close_lock(fd)
+    return scope()
+
+
+def discard_stale_preparation(host_state_dir, *, host_lock_fd):
+    """Discard only checked exact temporary names; never recover or delete journals."""
+    with _preparation_scope(host_state_dir, host_lock_fd, False) as folder:
+        return _discard_preparation(folder) if folder is not None else False
+
+
+def prepare_production(host_state_dir, *, host_lock_fd):
+    """Prepare D-born records only; never open, attach or mark the host database."""
+    import secrets
+    from duplum.peer_bridge import transaction
+    old_mask = os.umask(0o077)
+    try:
+        with _preparation_scope(host_state_dir, host_lock_fd, True) as folder:
+            _discard_preparation(folder)
+            created = folder.create(PREPARING_DATABASE)
+            try:
+                identity = private_storage.file_identity(created)[:2]
+            finally:
+                os.close(created)
+            path = os.path.join(folder.path, PREPARING_DATABASE)
+            fd = private_storage.open_private_rw(path)
+            try:
+                if private_storage.file_identity(fd)[:2] != identity:
+                    raise StorageError('changed', 'Duplum preparation changed while opening.')
+                with closing(_connect(path)) as db:
+                    if private_storage.path_identity(path) != identity:
+                        raise StorageError('changed', 'Duplum preparation changed while opening.')
+                    StorageOperations(db).secure_delete_on()
+                    _delete_mode(db)
+                    _full_sync(db)
+                    origin = secrets.randbelow(2 ** 31 - 1) + 1
+                    with transaction(db):
+                        operations = StorageOperations(db)
+                        operations.set_application_id(origin)
+                        for name in BORN_TABLE_SQL:
+                            operations.create_born_table(name)
+                        operations.install_binding_triggers()
+                        operations.insert_meta(origin)
+                    if private_storage.path_identity(path) != identity:
+                        raise StorageError('changed', 'Duplum preparation changed while writing.')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            raw = (json.dumps(dict(version=FORMAT_VERSION, origin=origin), sort_keys=True) + '\n').encode('utf-8')
+            with os.fdopen(folder.create(PREPARING_ORIGIN), 'wb') as marker:
+                marker.write(raw)
+                marker.flush()
+                os.fsync(marker.fileno())
+            folder.sync()
+            return dict(origin=origin, database=PREPARING_DATABASE, origin_file=PREPARING_ORIGIN)
+    finally:
+        os.umask(old_mask)

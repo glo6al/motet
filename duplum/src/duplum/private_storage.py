@@ -723,8 +723,53 @@ def open_lock_file(path):
     return open_private_rw(path, create=True)
 
 
-def try_lock(fd):
-    """Take an exclusive lock without waiting: True if held now, False if another holder has it."""
+# A duplicate keeps the exact Windows file object alive, preventing handle reuse
+# from being mistaken for an ownership receipt. Use unlock/close_lock to release it.
+_WINDOWS_LOCK_RECEIPTS = {}
+
+
+def _forget_windows_lock(fd):
+    duplicate = _WINDOWS_LOCK_RECEIPTS.pop(fd, None)
+    if duplicate is not None:
+        _win_close(duplicate)
+
+
+def _same_windows_object(first, second):
+    try:
+        from ctypes import wintypes as w
+        compare = ctypes.WinDLL('KernelBase', use_last_error=True).CompareObjectHandles
+        compare.argtypes = [w.HANDLE, w.HANDLE]
+        compare.restype = w.BOOL
+        return bool(compare(first, second))
+    except (OSError, AttributeError):
+        return False
+
+
+def lock_is_held(fd):
+    """Prove this helper's Windows lock receipt without taking a second byte lock.
+
+    Windows callers must acquire and release through this module. CompareObjectHandles
+    (Windows 10+) checks the exact held file object, not a recycled descriptor or path.
+    POSIX flock is idempotent; the caller must first check an independent blocked probe.
+    """
+    if WIN:
+        duplicate = _WINDOWS_LOCK_RECEIPTS.get(fd)
+        if duplicate is None:
+            return False
+        try:
+            return _same_windows_object(_win_handle_of(fd), duplicate)
+        except OSError:
+            return False
+    return try_lock(fd)
+
+
+def try_lock(fd, *, record_ownership=False):
+    """Take an exclusive lock without waiting; True means acquired, False means busy.
+
+    Only lifetime-lock callers opt into record_ownership for lock_is_held proof.
+    It retains a Windows duplicate until unlock/close_lock; callers must use those
+    helpers to release it. POSIX ignores that option and uses ordinary flock.
+    """
     if WIN:
         import msvcrt
         os.lseek(fd, 0, os.SEEK_SET)          # msvcrt locks bytes from the current position
@@ -734,6 +779,15 @@ def try_lock(fd):
             if e.errno in (errno.EACCES, getattr(errno, 'EDEADLOCK', errno.EDEADLK)):
                 return False
             raise
+        if not record_ownership:
+            return True
+        try:
+            duplicate = _win_duplicate(_win_handle_of(fd))
+        except BaseException:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            raise
+        _forget_windows_lock(fd)
+        _WINDOWS_LOCK_RECEIPTS[fd] = duplicate
         return True
     import fcntl
     try:
@@ -746,11 +800,12 @@ def try_lock(fd):
 
 
 def unlock(fd):
-    """Release a lock taken by ``try_lock`` (closing the descriptor also releases it)."""
+    """Release a lock and its optional ownership receipt; use this or ``close_lock`` for receipts."""
     if WIN:
         import msvcrt
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        _forget_windows_lock(fd)
     else:
         import fcntl
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -764,6 +819,8 @@ def close_lock(fd):
             unlock(fd)
         except OSError:
             pass   # not held: closing is all that is left
+        finally:
+            _forget_windows_lock(fd)
     os.close(fd)
 
 

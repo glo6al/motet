@@ -8,7 +8,10 @@ from duplum.namespace_records import NamespaceOperations
 
 FOREIGN_TABLE = 'foreign_ids'
 FOREIGN_SQL = 'CREATE TABLE foreign_ids (id TEXT PRIMARY KEY NOT NULL, class TEXT NOT NULL)'
+HISTORICAL_SQL = ('CREATE TABLE owner_historical_bindings '
+                  '(id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL)')
 TRIGGER_PREFIX = 'duplum_foreign_ids_'
+HISTORICAL_BINDING_COLUMN = ('owner_historical_bindings', 'id')
 BRIDGE_COLUMNS = (
     ('peer_requests', 'transport_id'), ('shared_bridge_requests', 'transport_id'),
     ('peer_execution', 'request_id'), ('peer_execution_events', 'request_id'),
@@ -61,6 +64,22 @@ def trigger_definitions(request_exceptions=None, *, include_owner_admissions=Fal
             result[name] = (f'CREATE TRIGGER {name} BEFORE {event} ON {table} WHEN {condition} '
                             f"BEGIN SELECT RAISE(ROLLBACK, '{CONFLICT}'); END")
     return result
+
+
+
+def new_binding_trigger_definitions():
+    """The prepared file's new historical-binding namespace guards only."""
+    table, column = HISTORICAL_BINDING_COLUMN
+    return {
+        f'{TRIGGER_PREFIX}{table}_{column}_{event.lower()}':
+        (f'CREATE TRIGGER {TRIGGER_PREFIX}{table}_{column}_{event.lower()} BEFORE {event} ON {table} '
+         f'WHEN EXISTS (SELECT 1 FROM foreign_ids WHERE id=NEW.{column}) '
+         f"BEGIN SELECT RAISE(ROLLBACK, '{CONFLICT}'); END")
+        for event in ('INSERT', 'UPDATE')
+    }
+
+
+NEW_BINDING_TRIGGERS = new_binding_trigger_definitions()
 
 
 def schema(db, request_exceptions=None):
