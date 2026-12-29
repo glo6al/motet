@@ -27,15 +27,20 @@ def waiting_public(items, store=None):
 
 
 def held(store, data):
-    out = admin.held_state(store, data)
+    out = admin.held_state(store.bridge_host, data)
     out['waiting'] = admin._waiting_public(out['waiting'], store)
     return out
 
 
 def waiting(store, data):
-    out = admin.waiting_state(store, data)
+    out = admin.waiting_state(store.bridge_host, data)
     out['waiting'] = admin._waiting_public(out['waiting'], store)
     return out
+
+
+def protected_record(store, transport_id):
+    """Read protected delivery content through the stable bridge endpoint."""
+    return admin.record(store.bridge_host, transport_id)
 
 
 def caught_up(store, row, name):
@@ -43,7 +48,7 @@ def caught_up(store, row, name):
 
 
 def release_overdue(store, now=None):
-    return admin.release_due(store, store._owner_release_clock, now)
+    return admin.release_due(store.bridge_host, store._owner_release_clock, now)
 
 
 def open_waiting(store, data):
@@ -99,10 +104,11 @@ def handle_http(handler, store, owner_key, port):
         return reply(403, {'error': 'Owner authentication is required.'})
     try:
         parsed = urllib.parse.urlsplit(handler.path)
-        operations = {'/bridge-admin/v1/inspect': admin.inspect, '/bridge-admin/v1/retire': admin.retire, '/bridge-admin/v1/held': admin.held,
-                      '/bridge-admin/v1/waiting': admin.waiting, '/bridge-admin/v1/open-waiting': admin.open_waiting,
-                      '/bridge-admin/v1/dismiss-waiting': admin.dismiss_waiting}
-        if (handler.command != 'POST' or handler.path not in operations
+        bridge_operations = {'/bridge-admin/v1/inspect': admin.inspect, '/bridge-admin/v1/retire': admin.retire,
+                             '/bridge-admin/v1/dismiss-waiting': admin.dismiss_waiting}
+        host_operations = {'/bridge-admin/v1/held': admin.held, '/bridge-admin/v1/waiting': admin.waiting,
+                           '/bridge-admin/v1/open-waiting': admin.open_waiting}
+        if (handler.command != 'POST' or handler.path not in bridge_operations and handler.path not in host_operations
                 or parsed.query or parsed.fragment or parsed.scheme or parsed.netloc):
             raise peer_bridge.PeerError(400, 'Invalid owner bridge route.')
         if store is None:
@@ -154,7 +160,10 @@ def handle_http(handler, store, owner_key, port):
                 raise ValueError()
         except (ValueError, UnicodeError, OSError, RecursionError):
             raise peer_bridge.PeerError(400, 'Invalid JSON request body.') from None
-        out = operations[handler.path](store, data)
+        if handler.path in bridge_operations:
+            out = bridge_operations[handler.path](store.bridge_host, data)
+        else:
+            out = host_operations[handler.path](store, data)
         return reply(200, out)
     except peer_bridge.PeerError as error:
         return reply(error.status, {'error': str(error)})

@@ -102,12 +102,23 @@ OPEN_PARENTS = {
 }
 
 HOST_CLOSED_PARENTS = {
-    ('peer_admin_host.py', 'open_waiting'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
-    ('peer_admin_host.py', 'held'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
-    ('peer_admin_host.py', 'waiting'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
-    ('peer_admin_host.py', 'release_overdue'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
-    ('peer_admin_host.py', 'handle_http'): '4d1: owner/Click parent qualified without routing changes; client wiring remains 5a.',
+    ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
+    ('peer_admin_host.py', 'held'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
+    ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
+    ('peer_admin_host.py', 'release_overdue'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
+    ('peer_admin_host.py', 'handle_http'): '4d1 component; 5a1 routes only the named local core calls through the stable endpoint; Open remains a pending receiver edge and persistence stays 5b.',
 }
+
+
+# Actual migrated local-page operations only. Open is intentionally absent until
+# its receiver-pinning behavior assertion is ruled; 5b persistence is not closed.
+HOST_CLIENT_ROUTES = {
+    ('peer_admin_host.py', 'held', 'admin.held_state'): ('store.bridge_host', 'data'),
+    ('peer_admin_host.py', 'waiting', 'admin.waiting_state'): ('store.bridge_host', 'data'),
+    ('peer_admin_host.py', 'release_overdue', 'admin.release_due'): ('store.bridge_host', 'store._owner_release_clock', 'now'),
+    ('peer_admin_host.py', 'protected_record', 'admin.record'): ('store.bridge_host', 'transport_id'),
+}
+
 
 HOST_OPEN_PARENTS = {
     ('officer_messaging.py', '_Requests.save'): '5b: authoritative save remains on the existing connection.',
@@ -250,6 +261,18 @@ class CrossingAncestryTests(unittest.TestCase):
                 if not any(file == path and name == owner for file, name, _ in HOST_ENTRANCES):
                     self.assertFalse(any(name.endswith('.reservation.host_scope')
                                          for name in calls(self.host_scopes[path][owner])))
+            self.assertEqual(set(HOST_CLIENT_ROUTES), {
+                ('peer_admin_host.py', 'held', 'admin.held_state'),
+                ('peer_admin_host.py', 'waiting', 'admin.waiting_state'),
+                ('peer_admin_host.py', 'release_overdue', 'admin.release_due'),
+                ('peer_admin_host.py', 'protected_record', 'admin.record'),
+            })
+            for (path, owner, callee), arguments in HOST_CLIENT_ROUTES.items():
+                function = self.host_scopes[path][owner]
+                actual = [tuple(ast.unparse(argument) for argument in node.args)
+                          for node in ast.walk(function) if isinstance(node, ast.Call)
+                          and ast.unparse(node.func) == callee]
+                self.assertEqual(actual, [arguments])
             self.assertIn(('officer_wake.py', '_candidate'), HOST_WORKER_PARENTS)
             self.assertIn('4d3', HOST_WORKER_PARENTS['officer_wake.py', '_candidate'])
 

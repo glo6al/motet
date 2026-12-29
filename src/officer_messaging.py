@@ -881,7 +881,7 @@ class MessagingStore:
             stored = self.db.execute(f'SELECT id,data FROM requests WHERE {state} = {CLEAR}').fetchall()
         else:
             stored = self._attachment_guard.legacy_rows()
-        peer_meta = peer_admin.peer_ids(self, (ident for ident, _ in stored))
+        peer_meta = peer_admin.peer_ids(self.bridge_host, (ident for ident, _ in stored))
         peer_ids = set(peer_meta)
         for ident, raw in stored:
             try:
@@ -1894,7 +1894,7 @@ class MessagingStore:
                 # the authority interval, so compare durable launch time instead.
                 try:
                     with self._worker_delivery_scope():
-                        peer_launches = peer_admin.launches(self, agent, source[1])
+                        peer_launches = peer_admin.launches(self.bridge_host, agent, source[1])
                 except peer_admin.ReadUnavailable:
                     continue  # Unknown interference cannot satisfy an owner's pause.
                 if any(not self._timestamp(meta['launched_at']) or source[1] <= meta['launched_at'] <= ended

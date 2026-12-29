@@ -591,7 +591,7 @@ def worker_component_failures(trees):
   ('MessagingStore.submit',1,'rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get(\'origin\') != \'peer\']'),
   ('MessagingStore._unavailable_reason',1,'set_up = peer_admin.claude_setup_present(self.mods)'),
   ('MessagingStore._reconcile_fulfillments',1,'requests = self._rows()'),
-  ('MessagingStore._reconcile_fulfillments',2,'peer_launches = peer_admin.launches(self, agent, source[1])')):
+  ('MessagingStore._reconcile_fulfillments',2,'peer_launches = peer_admin.launches(self.bridge_host, agent, source[1])')):
   regions=selected(host,owner)
   if len(regions)<index or [ast.dump(part) for part in regions[index-1].body]!=[ast.dump(part) for part in ast.parse(wanted).body]:
    failures.append((owner,index,'short read-only body changed'))
@@ -955,6 +955,24 @@ BRIDGE_TABLE_NAMES = frozenset({
 })
 
 OUTSIDE_PARENTS = {
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d3', 'The exact worker/wake component and caller ancestry remain ordered; 5a1 routes this read through the lifetime endpoint only. Physical persistence remains 5b.'),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1):
+        ('open: 5b', '5a1 routes this metadata argument through the lifetime endpoint; the mixed H/D request scan and physical persistence remain 5b, with no independent storage qualification.'),
+    ('src/officer_wake.py', '_candidate', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d3', 'The exact worker/wake component and caller ancestry remain ordered; 5a1 routes this read through the lifetime endpoint only. Physical persistence remains 5b.'),
+    ('src/peer_admin_host.py', 'handle_http', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open remains H pending its receiver ruling and persistence remains 5b.'),
+    ('src/peer_admin_host.py', 'held', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open remains H pending its receiver ruling and persistence remains 5b.'),
+    ('src/peer_admin_host.py', 'protected_record', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4c2', 'Dormant passive protected-content read through the lifetime endpoint and the existing record H-first entrance only; no receipt, admission transaction or physical persistence is activated.'),
+    ('src/peer_admin_host.py', 'protected_record', 'call', 'owner.record', 1):
+        ('ordered: 4c2', 'Dormant passive protected-content read through the lifetime endpoint and the existing record H-first entrance only; no receipt, admission transaction or physical persistence is activated.'),
+    ('src/peer_admin_host.py', 'release_overdue', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open remains H pending its receiver ruling and persistence remains 5b.'),
+    ('src/peer_admin_host.py', 'waiting', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open remains H pending its receiver ruling and persistence remains 5b.'),
     ('src/officer_messaging.py', 'MessagingStore.__init__', 'appearance', 'antigravity.shared', 1):
         ('one-side', 'Assign the already constructed shared adapter reference only; no lock or SQL. Native namespace rebinding remains build 8 after builds 6 and 7, before activation in build 9.'),
     ('src/officer_messaging.py', 'MessagingStore._release_scanned_at', 'appearance', 'owner.scanned_at', 2):
@@ -1960,7 +1978,7 @@ OUTSIDE_PARENTS = {
     ('src/peer_admin_host.py', 'held', 'call', 'owner._waiting_public', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'held', 'call', 'owner.held_state', 1):
-        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
+        ('ordered: 4d1', '4d1 component ordering remains pinned; this exact 5a1 core call receives the lifetime restricted endpoint. Open receiver exceptions remain explicit and physical persistence stays 5b.'),
     ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.prepare_open', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.record_opened', 1):
@@ -1972,11 +1990,11 @@ OUTSIDE_PARENTS = {
     ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 2):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'release_overdue', 'call', 'owner.release_due', 1):
-        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
+        ('ordered: 4d1', '4d1 component ordering remains pinned; this exact 5a1 core call receives the lifetime restricted endpoint. Open receiver exceptions remain explicit and physical persistence stays 5b.'),
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner._waiting_public', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1):
-        ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
+        ('ordered: 4d1', '4d1 component ordering remains pinned; this exact 5a1 core call receives the lifetime restricted endpoint. Open receiver exceptions remain explicit and physical persistence stays 5b.'),
     # src/server.py
     ('src/server.py', 'H.do_POST', 'call', 'antigravity_installer.install', 1):
         ('one-side', 'Native helper asset/configuration installation completes before the ordered setup policy writer; it owns no H or D record transaction.'),
@@ -2771,17 +2789,17 @@ OUTSIDE_PARENTS = {
     ('src/officer_wake.py', 'tick', 'appearance', 'peer.PeerError', 1):
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.dismiss_waiting', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.held', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.open_waiting', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.waiting', 1):
-        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact split core/H dispatch topology and owner component entrances are pinned; only named 5a1 core calls route through the stable endpoint, while Open and 5b persistence remain explicit.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError', 1):
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 1):
@@ -2851,8 +2869,38 @@ OUTSIDE_PARENTS = {
 }
 
 
-# Exact remaining5b keys at this preparation boundary; independent of new tags.
+# Reachable H authority that the ordinary object-call census cannot fully name.
+# These are finite source facts, not permission to inspect their internals.
+RETAINED_FULL_HOST_ARGUMENTS = {
+    ('src/server.py', 'H.do_POST', 'peer_admin.enable_antigravity', 'MESSAGING'):
+        ('open: 5b', 'U5 forwards H to the existing writer; its ordered component is not independent persistence.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'peer_admin.peer_ids', 'self'):
+        ('open: later', 'Build 8 startup binding after 6/7 and before 9; construction normalization retains H.'),
+    ('src/peer_admin_host.py', 'caught_up', 'admin.caught_up', 'store'):
+        ('open: later', 'Explicit H-owned native verifier adapter; retained transcript/read authority stays 5b/8, never inferred from the endpoint.'),
+    ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'peer_admin.peer_ids', 'self'):
+        ('open: 5a', 'Receiver-pinning behavior assertion requires a ruling before this read can route through the endpoint.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'admin.prepare_open', 'store'):
+        ('open: 5a', 'Open receiver remains unchanged pending its receiver-pinning behavior ruling; no partial issuer rerouting.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'admin.verify_open', 'store'):
+        ('open: 5a', 'Open receiver remains unchanged pending its receiver-pinning behavior ruling; no partial issuer rerouting.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'admin.record_opened', 'store'):
+        ('open: 5a', 'Open receiver remains unchanged pending its receiver-pinning behavior ruling; no partial issuer rerouting.'),
+}
+
+RETAINED_HOST_REACH = {
+    'directory_factory': ('open: later', 'Build 8 binds the shared directory factory closure that retains H; builds 6/7 precede it and 9 activates. No closure introspection is allowed.'),
+    'antigravity_writer': ('open: 5b', 'U5 still forwards H to the existing Antigravity writer, whose schema helper is also bridge code; an ordered local component does not qualify its independent persistence.'),
+    'open_issuer': ('open: 5a', 'The preparations map retains _Issuer(receiver); the current Open receiver remains H pending its receiver-pinning behavior ruling. A lifetime endpoint is required before routing that edge.'),
+    'attachment_mount': ('open: later', 'Build 8 rebinds native authority after builds 6/7 and before 9; the mounted adapter and activity callback retain H but expose only their finite calls.'),
+    'bound_callbacks': ('open: later', 'Build 8 binds native/startup callbacks after 6/7 and before 9; _metadata, payload readiness, delivery scope and consume are bound H methods. Verifier read/persistence authority remains explicit 5b/8.'),
+}
+
+
+# The original79 persistence keys plus the new mixed-scan endpoint handoff;
+# independent of current status tags, with no physical storage qualification.
 EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'argument', 'bridge_host.<object>', 1),
     ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1),
     ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2),
     ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1),
@@ -2936,6 +2984,10 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
 
 
 QUALIFIED_4D1_PARENTS = frozenset({
+    ('src/peer_admin_host.py', 'handle_http', 'argument', 'bridge_host.<object>', 1),
+    ('src/peer_admin_host.py', 'held', 'argument', 'bridge_host.<object>', 1),
+    ('src/peer_admin_host.py', 'release_overdue', 'argument', 'bridge_host.<object>', 1),
+    ('src/peer_admin_host.py', 'waiting', 'argument', 'bridge_host.<object>', 1),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.held', 1),
@@ -2992,6 +3044,15 @@ QUALIFIED_4D2_PARENTS = frozenset({
 
 # Finite component evidence, independent of classification tags.
 ORDERED_EVIDENCE = {
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', '_candidate', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/peer_admin_host.py', 'handle_http', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'held', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'protected_record', 'argument', 'bridge_host.<object>', 1): ('ordered: 4c2', 'owner.protected'),
+    ('src/peer_admin_host.py', 'protected_record', 'call', 'owner.record', 1): ('ordered: 4c2', 'owner.protected'),
+    ('src/peer_admin_host.py', 'release_overdue', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'waiting', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d1', 'owner.page'),
+
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1): ('ordered: 4d2', 'attachment.target'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1): ('ordered: 4d2', 'attachment.refuse'),
     ('src/host_protection.py', 'HostProtection.__init__', 'call', 'protection.PayloadRecords', 1): ('ordered: 4b', 'protected.binding'),
@@ -3138,6 +3199,7 @@ EVIDENCE_ROUTES = {
  'protected.wrapper': ('protected.wrapper', 'protected.point'),
  'owner.compat': ('owner.entries', 'owner.compatibility', 'owner.pagecalls'),
  'owner.page': ('owner.entries', 'owner.pagecalls'),
+ 'owner.protected': ('owner.record', 'owner.protected'),
  'owner.http': ('owner.entries', 'owner.compatibility', 'owner.pagecalls', 'owner.server'),
  'claude.capability': ('claude.entries',), 'peer.http': ('peer.entries', 'peer.http'),
  'ag.writer': ('ag.entries', 'ag.setup', 'ag.binding', 'ag.writer'),
@@ -3147,6 +3209,7 @@ EVIDENCE_ROUTES = {
  'native.event': ('native.event',), 'worker.windows': ('worker.windows',), 'worker.release': ('worker.windows','owner.entries','owner.pagecalls'), 'worker.ag': ('worker.windows','ag.entries','ag.binding'), 'claude.ready': ('claude.ready',),
 }
 EVIDENCE_SCOPES = (
+ ('owner.record', E_OWNER, 'record', ('store.reservation.host_scope()', 'store.lock'), 1),
  ('claude.ready', E_CLAUDE, 'ClaudeMod.any_ready', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
  ('native.event', 'src/claude_delivery_host.py', 'Attachments.event', ('_crossing_scope(self.store._storage_views)', 'self.store.lock'), 1),
  ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), 1),
@@ -3183,6 +3246,7 @@ EVIDENCE_SCOPES = (
 
 
 EVIDENCE_CALLS = (
+ ('owner.protected', E_PAGE, 'protected_record', 'admin.record', 1),
  ('owner.pagecalls', E_PAGE, 'caught_up', 'admin.caught_up', 1),
  ('owner.compatibility', 'src/peer_admin.py', 'held', 'peer_admin_host.held', 1),
  ('owner.compatibility', 'src/peer_admin.py', 'waiting', 'peer_admin_host.waiting', 1),
@@ -3196,7 +3260,8 @@ EVIDENCE_CALLS = (
  ('owner.pagecalls', E_PAGE, 'release_overdue', 'admin.release_due', 1),
  ('owner.pagecalls', E_PAGE, 'open_waiting', 'admin.prepare_open', 1),
  ('owner.pagecalls', E_PAGE, 'open_waiting', 'admin.record_opened', 1),
- ('owner.pagecalls', E_PAGE, 'handle_http', 'operations[handler.path]', 1),
+ ('owner.pagecalls', E_PAGE, 'handle_http', 'bridge_operations[handler.path]', 1),
+ ('owner.pagecalls', E_PAGE, 'handle_http', 'host_operations[handler.path]', 1),
  ('owner.server', 'src/server.py', 'H.do_GET', 'peer_admin.handle_http', 1),
  ('owner.server', 'src/server.py', 'H.do_POST', 'peer_admin.handle_http', 1),
  ('ag.writer', E_AG, 'Messages.__init__', 'writer', 1),
@@ -3210,6 +3275,7 @@ EVIDENCE_CALLS = (
  ('protected.wrapper', E_HOST, '_Reservation.payload', 'self.__store._peer_payload', 1),
 )
 EVIDENCE_CONTAINED_CALLS = (
+ ('owner.record', E_OWNER, 'record', ('store.reservation.host_scope()', 'store.lock'), 'store.reservation.payload', 1),
  ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), '_selection', 1),
  ('owner.entries', E_OWNER, 'retire', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), '_selection', 1),
  ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), '_held_item', 1),
@@ -3372,7 +3438,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
             self.assertTrue(reason.strip())
 
     def test_persistence_obligations_keep_the_exact_finite_key_set(self):
-        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 79)
+        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 80)
         self.assertEqual(persistence_phase_keys(OUTSIDE_PARENTS), EXPECTED_PERSISTENCE_PHASE_KEYS)
 
     def test_one_side_or_other_build_relabel_cannot_hide_persistence_work(self):
@@ -3470,14 +3536,24 @@ class OutsideParentInventoryTests(unittest.TestCase):
         failures = ordered_site_failures(dict(self.trees, **{E_PAGE: ast.fix_missing_locations(tree)}), self.rows, OUTSIDE_PARENTS)
         self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('owner.') for key, _ in failures))
 
-    def test_owner_page_components_are_exactly_qualified_without_claiming_final_routing(self):
-        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 37)
+    def test_owner_page_components_keep_exact_ordering_and_only_named_client_routes(self):
+        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 41)
         self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d1'},
                          QUALIFIED_4D1_PARENTS)
         self.assertFalse(any(status == 'open: 4d1' for status, _ in OUTSIDE_PARENTS.values()))
-        for key in QUALIFIED_4D1_PARENTS:
-            self.assertIn('full host', OUTSIDE_PARENTS[key][1])
-            self.assertIn('5a', OUTSIDE_PARENTS[key][1])
+        moved = {'held': ('admin.held_state', 'store.bridge_host'),
+                 'waiting': ('admin.waiting_state', 'store.bridge_host'),
+                 'release_overdue': ('admin.release_due', 'store.bridge_host')}
+        for owner, (callee, first) in moved.items():
+            function = source_functions(self.trees[E_PAGE])[owner]
+            self.assertEqual([dotted(node.args[0]) for node in ast.walk(function)
+                              if isinstance(node, ast.Call) and dotted(node.func) == callee and node.args], [first])
+        # Open is deliberately not promoted by the moved wrapper names; the
+        # current behavior assertion pins its full receiver pending a ruling.
+        function = source_functions(self.trees[E_PAGE])['open_waiting']
+        for callee in ('admin.prepare_open', 'admin.verify_open', 'admin.record_opened'):
+            self.assertEqual([dotted(node.args[0]) for node in ast.walk(function)
+                              if isinstance(node, ast.Call) and dotted(node.func) == callee and node.args], ['store'])
 
     def test_bridge_table_names_follow_the_actual_table_map_without_a_fallback(self):
         self.assertEqual(self.tables, BRIDGE_TABLE_NAMES)
@@ -3567,8 +3643,53 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 scope = next(node for node in scope.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == part)
             self.assertEqual(sum(isinstance(node, ast.Call) and dotted(node.func) == '_trigger_definitions' for node in ast.walk(scope)), 1)
 
+    def test_known_full_host_arguments_keep_named_remaining_work_and_pending_receiver_edges(self):
+        self.assertEqual(len(RETAINED_FULL_HOST_ARGUMENTS), 7)
+        self.assertEqual(Counter(status for status, _ in RETAINED_FULL_HOST_ARGUMENTS.values()),
+                         {'open: 5a': 4, 'open: 5b': 1, 'open: later': 2})
+        for (path, owner, callee, first), (status, reason) in RETAINED_FULL_HOST_ARGUMENTS.items():
+            function = source_functions(self.trees[path])[owner]
+            actual = [dotted(node.args[0]) for node in ast.walk(function)
+                      if isinstance(node, ast.Call) and dotted(node.func) == callee and node.args]
+            with self.subTest(path=path, owner=owner, callee=callee):
+                self.assertEqual(actual, [first])
+                self.assertIn(status, STATUSES)
+                self.assertTrue(reason.strip())
+
+    def test_retained_hidden_host_reach_has_exact_classes_and_source_facts(self):
+        self.assertEqual({key: value[0] for key, value in RETAINED_HOST_REACH.items()}, {
+            'directory_factory': 'open: later', 'antigravity_writer': 'open: 5b',
+            'open_issuer': 'open: 5a', 'attachment_mount': 'open: later', 'bound_callbacks': 'open: later'})
+        def matched(path, owner, expression, kind=ast.Call):
+            return [node for node in ast.walk(source_functions(self.trees[path])[owner])
+                    if isinstance(node, kind) and ast.unparse(node) == expression]
+        self.assertEqual(len(matched('src/server.py', 'configure_shared_directory',
+                                    'store.shared.directory_factory = factory', ast.Assign)), 1)
+        factory = source_functions(self.trees['src/server.py'])['configure_shared_directory.factory']
+        self.assertTrue(any(isinstance(node, ast.Name) and node.id == 'store' for node in ast.walk(factory)))
+        self.assertEqual(len(matched(E_OWNER, 'enable_antigravity', 'writer(store)')), 1)
+        self.assertEqual(len(matched(E_AG, 'writer', 'schema(store)')), 1)
+        self.assertEqual(len(matched(E_OWNER, 'prepare_open', '_Issuer(store)')), 1)
+        self.assertEqual(len(matched(E_OWNER, '_Issuer.__init__', 'self.store = store', ast.Assign)), 1)
+        self.assertEqual(len(matched('src/attachments_native_composition.py', 'NativeAttachmentComposition.bind_claude',
+                                    'self.messaging.mods.attachment_mount = (service.adapter, self.claude_activity)', ast.Assign)), 1)
+        self.assertEqual(len(matched(E_PAGE, 'caught_up',
+                                    'admin.caught_up(store, row, name, store._consume, admin._pinned_log)')), 1)
+        constructor = source_functions(self.trees[E_HOST])['MessagingStore.__init__']
+        self.assertEqual(sum(isinstance(node, ast.keyword) and node.arg == 'peer_payload_readable'
+                             and dotted(node.value) == 'self._peer_payload_readable_at_startup'
+                             for node in ast.walk(constructor)), 1)
+        self.assertEqual(sum(isinstance(node, ast.keyword) and node.arg == 'delivery_scope'
+                             and dotted(node.value) == 'self._antigravity_delivery_scope'
+                             for node in ast.walk(constructor)), 1)
+        self.assertIn('MessagingStore._metadata', source_functions(self.trees[E_HOST]))
+        for status, reason in RETAINED_HOST_REACH.values():
+            self.assertIn(status, STATUSES)
+            self.assertTrue(reason.strip())
+
     def test_dormant_owner_admission_stays_unimported_by_product_code(self):
         imports = []
+        mirror_imports = []
         for path, tree in self.trees.items():
             if not path.startswith('src/'): continue
             for node in ast.walk(tree):
@@ -3581,7 +3702,9 @@ class OutsideParentInventoryTests(unittest.TestCase):
                     names = [node.args[0].value]
                 else: continue
                 if {'officer_owner_admission', 'officer_move_preflight'} & set(names): imports.append(path)
+                if 'officer_owner_mirror' in names: mirror_imports.append(path)
         self.assertEqual(imports, [])
+        self.assertEqual(mirror_imports, ['src/officer_owner_admission.py'])
         for key, (status, reason) in OUTSIDE_PARENTS.items():
             if key[0] in ('src/officer_owner_admission.py', 'src/officer_owner_mirror.py'):
                 self.assertEqual(status, 'open: 5a')

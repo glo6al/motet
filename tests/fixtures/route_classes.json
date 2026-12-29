@@ -147,7 +147,7 @@
         "/bridge-admin/v1/retire",
         "/bridge-admin/v1/waiting"
       ],
-      "dispatch": "cb348a7289167c202bbce16bdf5e0bc28d134226768bf5e4d2cf0afa2f00cfe2"
+      "dispatch": "fe8da69b447ea1800d06c1b1fbf8e615faf1523180f59731974c753afb05e765"
     },
     "native_observation": {
       "route_strings": [
