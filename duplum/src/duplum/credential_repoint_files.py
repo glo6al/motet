@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import stat
 from uuid import UUID
 
@@ -13,6 +14,7 @@ CREDENTIAL_LIMIT = 8192
 JOURNAL_LIMIT = 262144
 JOURNAL = 'credential-repoint.json'
 LOCK = 'credential-repoint.lock'
+_TEMP_NAME = re.compile(r'\.repoint-[0-9a-f]{24}\Z')
 
 
 class FileUnavailable(OSError):
@@ -21,6 +23,16 @@ class FileUnavailable(OSError):
 
 class FileChanged(OSError):
     pass
+
+
+class LockBusy(FileUnavailable):
+    pass
+
+
+class SweepUnavailable(FileUnavailable):
+    def __init__(self, path=None):
+        super().__init__()
+        self.path = path
 
 
 @dataclass(frozen=True)
@@ -100,6 +112,27 @@ def _publish(folder, name, limit, expected, raw):
                 raise FileUnavailable()
 
 
+def _private_temp(fd):
+    try:
+        storage.check_private_fd(fd, single_link=True)
+        return storage.WIN or stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+    except OSError:
+        return False
+
+
+def _sweep(folder):
+    removed = False
+    with folder.iter_names() as names:
+        temporaries = [name for name in names if _TEMP_NAME.fullmatch(name)]
+    for name in temporaries:
+        result = folder.remove(name, _private_temp)
+        if result == 'busy':
+            raise FileUnavailable()
+        removed |= result == 'removed'
+    if removed:
+        folder.sync()
+
+
 class RepointFiles:
     def __init__(self, home, state, *, _state_folder=None):
         self.home = _absolute(home)
@@ -117,7 +150,7 @@ class RepointFiles:
         return path
 
     @contextmanager
-    def _credential_folder(self, path, writable=False):
+    def _credential_folder(self, path, writable=False, listing=False):
         path = self._under_home(path)
         try:
             valid = path.suffix == '.json' and str(UUID(path.stem)) == path.stem
@@ -126,7 +159,7 @@ class RepointFiles:
         if path.parent.name != 'bridge-credentials' or not valid:
             raise FileUnavailable()
         with _file_errors(), storage.open_folder(str(path.parent.parent), private=True) as state, \
-                state.folder(path.parent.name, private=True, writable=writable) as folder:
+                state.folder(path.parent.name, private=True, writable=writable, listing=listing) as folder:
             yield folder, path.name
 
     def credential(self, path):
@@ -163,14 +196,29 @@ class RepointFiles:
             _publish(self._state_folder, JOURNAL, JOURNAL_LIMIT, expected, raw)
 
     @contextmanager
-    def locked(self):
+    def locked(self, paths=()):
         if self._state_folder is not None:
             raise FileUnavailable()
-        with _file_errors(), storage.open_folder(str(self.state), private=True, writable=True) as folder:
+        with _file_errors(), storage.open_folder(str(self.state), private=True, writable=True, listing=True) as folder:
             fd = folder.open_or_create(LOCK)
             try:
                 if not storage.try_lock(fd):
-                    raise FileUnavailable()
-                yield type(self)(self.home, self.state, _state_folder=folder)
+                    raise LockBusy()
+                held = type(self)(self.home, self.state, _state_folder=folder)
+                try:
+                    _sweep(folder)
+                except OSError:
+                    raise SweepUnavailable() from None
+                visited = set()
+                for path in paths:
+                    try:
+                        # Validate each supplied path even when an adjacent credential was already visited.
+                        with held._credential_folder(path, writable=True, listing=True) as (credentials, _):
+                            if path.parent not in visited:
+                                _sweep(credentials)
+                                visited.add(path.parent)
+                    except OSError:
+                        raise SweepUnavailable(path) from None
+                yield held
             finally:
                 storage.close_lock(fd)

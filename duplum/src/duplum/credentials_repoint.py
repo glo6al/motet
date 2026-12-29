@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from duplum.credential_repoint_files import FileChanged, RepointFiles
+from duplum.credential_repoint_files import FileChanged, LockBusy, RepointFiles, SweepUnavailable
 from duplum.peer_bridge import HEX, is_uuid
 from duplum.service_config import COMMAND_DISABLED
 
@@ -14,41 +14,50 @@ APPS = ('Claude Code', 'Codex', 'Antigravity')
 ALREADY = 'Your apps already connect to Duplum. Nothing was changed.'
 PARTIAL = 'The change stopped part-way. Run the same command again to finish it, or put everything back with:'
 UNDO = 'duplum credentials repoint --undo'
-EDITED_FORWARD = "{}'s connection changed while this ran, so it was left alone. The others were changed."
-EDITED_UNDO = "{}'s connection was edited after the change, so it was not put back. The others were."
+EDITED_FORWARD = "{}'s connection changed while this ran, so it was left alone."
+EDITED_UNDO = "{}'s connection was changed afterwards, so it was not put back."
+UNREADABLE_APP = "{}'s saved connection could not be read, so nothing was changed."
+UNREADABLE_RECORD = "Duplum's record of the last change could not be read, so nothing was changed."
+NO_WAY_BACK = 'Duplum could not save a way back, so nothing was changed.'
+NO_CHANGE = 'There is no earlier change to put back. Nothing was changed.'
+NOT_READY = 'Duplum is not ready, so nothing was changed.'
+LOCKED = "Another change to your apps' connections is still running, so nothing was changed."
 MANUAL = {
     'Claude Code': 'Claude Code needs one more step: run the set-up command once in a Claude chat, then restart Claude Code.',
     'Antigravity': 'Antigravity needs its messaging helper installed again.',
 }
-PREVIOUS, DUPLUM, EDITED, UNKNOWN = 'Previous connection', 'Duplum', 'Edited connection', 'Unverified'
+PREVIOUS, DUPLUM, EDITED, UNKNOWN = 'previous', 'duplum', 'edited', 'unknown'
 
 
 class InvalidRepoint(ValueError):
     pass
 
 
+class UnreadableApp(InvalidRepoint):
+    def __init__(self, app):
+        self.app = app
+
+
 @dataclass(frozen=True)
 class Entry:
     app: str
     path: Path
-    before: bytes = field(repr=False)
-    after: bytes = field(repr=False)
-
-
-@dataclass(frozen=True)
-class Change:
     port: int
-    entries: tuple
-    undo: bool = False
-    from_duplum: bool = False
+    before: bytes = field(repr=False)
+    source: bytes = field(repr=False)
+    after: bytes = field(repr=False)
+    from_motet: bool = False
+    source_owned: bool = False
 
     def encode(self):
-        return _encode({
-            'version': 1, 'port': self.port, 'undo': self.undo, 'from_duplum': self.from_duplum,
-            'entries': [{'app': e.app, 'path': str(e.path), 'before': e.before.decode('utf-8'),
-                         'before_digest': sha256(e.before).hexdigest(), 'after_digest': sha256(e.after).hexdigest()}
-                        for e in self.entries],
-        })
+        return dict(app=self.app, path=str(self.path), port=self.port,
+                    before=self.before.decode('utf-8'), source=self.source.decode('utf-8'),
+                    before_digest=sha256(self.before).hexdigest(), source_digest=sha256(self.source).hexdigest(),
+                    after_digest=sha256(self.after).hexdigest(), from_motet=self.from_motet,
+                    source_owned=self.source_owned)
+
+    def owns(self, path, raw):
+        return self.path == path and (raw == self.after or (self.source_owned and raw == self.source))
 
 
 def _port(value):
@@ -73,248 +82,354 @@ def _encode(value):
     return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
 
 
-def _credential(path, raw):
+def _credential(raw):
     value = _decode(raw)
     if (len(raw) > 8192 or type(value) is not dict or set(value) != {'version', 'credential_id', 'secret', 'port'}
             or type(value['version']) is not int or value['version'] != 2 or not is_uuid(value['credential_id'])
-            or path.name != value['credential_id'] + '.json' or not _port(value['port'])
-            or type(value['secret']) is not str or not HEX.fullmatch(value['secret'])):
+            or not _port(value['port']) or type(value['secret']) is not str or not HEX.fullmatch(value['secret'])):
         raise InvalidRepoint()
     return value
 
 
-def _entry(app, path, before, port):
-    fields = _credential(path, before)
+def _entry(app, path, port, before, source, from_motet=False, source_owned=False):
+    _credential(before)
+    fields = _credential(source)
     if fields['port'] == port:
-        return None
-    return Entry(app, path, before, _encode(dict(fields, port=port)))
+        raise InvalidRepoint()
+    return Entry(app, path, port, before, source, _encode(dict(fields, port=port)), from_motet, source_owned)
 
 
-def _location(entry, snapshot):
-    if snapshot is None:
-        return UNKNOWN
-    if snapshot.raw == entry.before:
-        return PREVIOUS
-    if snapshot.raw == entry.after:
-        return DUPLUM
-    return EDITED
+def _app_list(apps):
+    ordered = [app for app in APPS if app in apps]
+    return ' and '.join((', '.join(ordered[:-1]), ordered[-1])) if len(ordered) > 1 else ordered[0]
 
 
 def _restart(apps):
-    names = list(apps)
-    listed = names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' and ' + names[-1]
-    return 'Restart ' + listed + ' once.'
+    return 'Restart ' + _app_list(apps) + ' once.'
 
 
-def _require_distinct(snapshots):
-    identities = [s.identity[:2] for s in snapshots.values() if s is not None]
-    if len(identities) != len(set(identities)):
-        raise InvalidRepoint()
+def _locations(locations, named):
+    lines = []
+    for state in (DUPLUM, PREVIOUS, EDITED, UNKNOWN):
+        apps = [app for app in APPS if locations.get(app) == state and app not in named]
+        if not apps:
+            continue
+        if state == DUPLUM:
+            lines.append(_app_list(apps) + (' connects to Duplum.' if len(apps) == 1 else ' connect to Duplum.'))
+        elif state == PREVIOUS:
+            lines.append(_app_list(apps) + (' is as it was before the change.' if len(apps) == 1
+                                           else ' are as they were before the change.'))
+        else:
+            text = ("{}'s connection was changed by something else, so it was left alone." if state == EDITED
+                    else "{}'s connection could not be read.")
+            lines.extend(text.format(app) for app in apps)
+    return tuple(lines)
 
 
 class Repoint:
     """The caller supplies a fixture home, exact supported files and a readiness check."""
 
-    def __init__(self, home, state, targets, ready, *, fixture=False, log=None):
+    def __init__(self, home, state, targets, ready, *, fixture=False, log=None, motet_ports=()):
         self.home, self.state = Path(home), Path(state)
         self.targets = {name: Path(path) if path is not None else None for name, path in targets.items()}
         self.ready, self.fixture = ready, fixture is True
         self.log = log or (lambda reason: None)
+        # Only caller-verified Motet origins qualify for the Motet undo sentence.
+        self.motet_ports = frozenset(motet_ports)
 
     def _inventory(self):
         names = tuple(app for app in APPS if app in self.targets)
-        paths = [os.path.normcase(str(self.targets[app])) for app in names if self.targets[app] is not None]
-        if (not names or len(names) != len(self.targets) or len(set(paths)) != len(paths)
-                or any(self.targets[name] is None and name not in MANUAL for name in names)):
+        if not names or len(names) != len(self.targets):
             raise InvalidRepoint()
+        seen = set()
+        for name in names:
+            path = self.targets[name]
+            if path is None:
+                if name not in MANUAL:
+                    raise UnreadableApp(name)
+                continue
+            key = os.path.normcase(str(path))
+            if key in seen:
+                raise UnreadableApp(name)
+            seen.add(key)
         return names
+
+    def _decode_entry(self, row, legacy_port, legacy_origin):
+        old_fields = {'app', 'path', 'before', 'before_digest', 'after_digest'}
+        extra_fields = {'port', 'source', 'source_digest', 'from_motet', 'source_owned'}
+        if type(row) is not dict or set(row) != (old_fields if legacy_port is not None else old_fields | extra_fields):
+            raise InvalidRepoint()
+        app = row['app']
+        if app not in APPS or type(row['path']) is not str or type(row['before']) is not str:
+            raise InvalidRepoint()
+        path = Path(row['path'])
+        current = self.targets.get(app)
+        if (not path.is_absolute() or str(path) != row['path'] or '..' in path.parts
+                or path.parent.name != 'bridge-credentials' or path.suffix != '.json' or not is_uuid(path.stem)
+                or current is not None and current.parent != path.parent):
+            raise InvalidRepoint()
+        if legacy_port is not None:
+            port, owned, source = legacy_port, False, row['before']
+            origin = not legacy_origin and _credential(source.encode('utf-8'))['port'] in self.motet_ports
+        else:
+            port, origin, owned, source = (row[key] for key in ('port', 'from_motet', 'source_owned', 'source'))
+        if not _port(port) or type(origin) is not bool or type(owned) is not bool or type(source) is not str:
+            raise InvalidRepoint()
+        entry = _entry(app, path, port, row['before'].encode('utf-8'), source.encode('utf-8'), origin, owned)
+        if (row['before_digest'] != sha256(entry.before).hexdigest()
+                or row['after_digest'] != sha256(entry.after).hexdigest()
+                or legacy_port is None and row['source_digest'] != sha256(entry.source).hexdigest()):
+            raise InvalidRepoint()
+        return entry
 
     def _load(self, snapshot):
         if snapshot is None:
-            return None
+            return {}, False, set()
         data = _decode(snapshot.raw)
-        if (type(data) is not dict or set(data) != {'version', 'port', 'undo', 'from_duplum', 'entries'}
-                or type(data['version']) is not int or data['version'] != 1 or not _port(data['port'])
-                or type(data['undo']) is not bool or type(data['from_duplum']) is not bool
-                or type(data['entries']) is not list or len(data['entries']) > len(APPS)):
+        if type(data) is not dict or type(data.get('version')) is not int or type(data.get('entries')) is not list:
+            raise InvalidRepoint()
+        legacy_port, legacy_origin, undoing, pending = None, False, False, []
+        if data['version'] == 1:
+            if (set(data) != {'version', 'port', 'undo', 'from_duplum', 'entries'} or not _port(data['port'])
+                    or type(data['undo']) is not bool or type(data['from_duplum']) is not bool):
+                raise InvalidRepoint()
+            legacy_port, legacy_origin, undoing = data['port'], data['from_duplum'], data['undo']
+        elif (data['version'] != 2 or set(data) != {'version', 'entries', 'undo', 'pending'}
+                or type(data['undo']) is not bool or type(data['pending']) is not list):
+            raise InvalidRepoint()
+        else:
+            undoing, pending = data['undo'], data['pending']
+        if len(data['entries']) > len(APPS):
             raise InvalidRepoint()
         entries = {}
         for row in data['entries']:
-            if type(row) is not dict or set(row) != {'app', 'path', 'before', 'before_digest', 'after_digest'}:
+            entry = self._decode_entry(row, legacy_port, legacy_origin)
+            if entry.app in entries:
                 raise InvalidRepoint()
-            app = row['app']
-            if type(app) is not str or app in entries or self.targets.get(app) is None:
-                raise InvalidRepoint()
-            path = self.targets[app]
-            if str(path) != row['path'] or type(row['before']) is not str:
-                raise InvalidRepoint()
-            entry = _entry(app, path, row['before'].encode('utf-8'), data['port'])
-            if (entry is None or row['before_digest'] != sha256(entry.before).hexdigest()
-                    or row['after_digest'] != sha256(entry.after).hexdigest()):
-                raise InvalidRepoint()
-            entries[app] = entry
-        return Change(data['port'], tuple(entries[app] for app in APPS if app in entries),
-                      data['undo'], data['from_duplum'])
+            entries[entry.app] = entry
+        if len(pending) > len(APPS) or any(type(app) is not str or app not in entries for app in pending):
+            raise InvalidRepoint()
+        return entries, undoing, set(pending)
 
-    def _preflight(self, files, names, port):
-        snapshots, entries = {}, []
-        for app in names:
-            path = self.targets[app]
-            if path is None:
-                continue
-            snapshots[app] = files.credential(path)
-            entry = _entry(app, path, snapshots[app].raw, port)
-            if entry is not None:
-                entries.append(entry)
-        _require_distinct(snapshots)
-        return Change(port, tuple(entries)), snapshots
+    def _save(self, files, snapshot, entries, *, undo=False, pending=()):
+        raw = _encode({
+            'version': 2, 'entries': [entries[app].encode() for app in APPS if app in entries],
+            'undo': undo, 'pending': [app for app in APPS if app in pending],
+        })
+        files.save_journal(snapshot, raw)
+        return raw
 
-    def _observe(self, files, change):
-        snapshots = {}
-        for entry in change.entries:
-            try:
-                snapshots[entry.app] = files.credential(entry.path)
-            except OSError as error:
-                self.log(type(error).__name__)
-                snapshots[entry.app] = None
-        return snapshots
+    def _saved_snapshot(self, files, expected):
+        snapshot = files.journal()
+        if snapshot is None or snapshot.raw != expected:
+            raise FileChanged()
+        return snapshot
 
-    def _manual(self, names, port):
-        lines = []
-        for app in names:
-            if self.targets[app] is None:
-                command = ('/watch-setup ' + (str(port) if port is not None else '<port>') + ':<code>'
-                           if app == 'Claude Code' else 'python3 scripts/install_antigravity_messages.py install')
-                lines.extend((MANUAL[app], command))
-        return tuple(lines)
-
-    def _other_location(self, files, app, change):
-        if change.undo:
-            return 'Unchanged'
-        path = self.targets[app]
+    def _read(self, files, app):
         try:
-            saved = _credential(path, files.credential(path).raw)
-            return DUPLUM if saved['port'] == change.port else 'Unchanged'
+            snapshot = files.credential(self.targets[app])
+            _credential(snapshot.raw)
+            return snapshot
         except (OSError, InvalidRepoint) as error:
             self.log(type(error).__name__)
-            return UNKNOWN
+            raise UnreadableApp(app) from None
 
-    def _report(self, files, names, change, changed_during, errors):
-        snapshots = self._observe(files, change)
-        wanted = PREVIOUS if change.undo else DUPLUM
-        locations = {entry.app: _location(entry, snapshots[entry.app]) for entry in change.entries}
-        held_back = [app for app, location in locations.items() if location != wanted]
-        manual = self._manual(names, None if change.undo else change.port)
-        rows = tuple(app + '\t' + locations[app] for app in locations)
-        if not held_back and not errors and not manual:
-            if not locations:
-                return (0, ()) if change.undo else (0, (ALREADY,))
-            if change.undo and change.from_duplum:
-                return 0, rows + (_restart(locations),)
-            message = ('Your apps connect through Motet again.' if change.undo
-                       else 'Your apps now connect to Duplum.')
-            return 0, (message + ' ' + _restart(locations),)
-        rows += tuple(app + '\t' + self._other_location(files, app, change)
-                      for app in names if app not in locations and self.targets[app] is not None)
-        if len(held_back) == 1 and len(locations) > 1 and not errors and not manual:
-            app = held_back[0]
-            if locations[app] == EDITED and (change.undo or app in changed_during):
-                return 1, ((EDITED_UNDO if change.undo else EDITED_FORWARD).format(app),) + rows
-        if held_back or errors:
-            return 1, (PARTIAL, UNDO) + rows + manual
-        return 1, rows + manual
+    def _preflight(self, files, names, *, entries=None):
+        snapshots, seen = {}, set()
+        for app in names:
+            path = self.targets.get(app)
+            if path is None or entries is not None and path != entries[app].path:
+                continue
+            snapshot = self._read(files, app)
+            if snapshot.identity[:2] in seen:
+                raise UnreadableApp(app)
+            snapshots[app] = snapshot
+            seen.add(snapshot.identity[:2])
+        return snapshots
 
-    def _apply(self, files, names, change, snapshots):
-        wanted, eligible = (PREVIOUS, DUPLUM) if change.undo else (DUPLUM, PREVIOUS)
-        edited, errors = set(), False
-        for entry in change.entries:
-            snapshot = snapshots[entry.app]
-            location = _location(entry, snapshot)
+    def _observe(self, files, snapshots, wanted, edited, *, undo, port):
+        locations = dict.fromkeys(edited, EDITED)
+        desired = PREVIOUS if undo else DUPLUM
+        for app, before in snapshots.items():
+            if app in edited:
+                continue
             try:
-                if location == wanted:
-                    files.sync_credential(entry.path, snapshot)
-                elif location == eligible:
-                    raw = entry.before if change.undo else entry.after
-                    files.replace_credential(entry.path, snapshot, raw)
+                current = self._read(files, app)
+            except UnreadableApp:
+                locations[app] = UNKNOWN
+                continue
+            if app in wanted and current.raw == wanted[app]:
+                locations[app] = desired
+            elif current != before:
+                locations[app] = EDITED
+            elif undo:
+                locations[app] = DUPLUM
+            else:
+                locations[app] = DUPLUM if _credential(current.raw)['port'] == port else PREVIOUS
+        return locations
+
+    def _report(self, locations, changed, resumed, from_motet, manual, errors, *, undo):
+        edited = {app for app in locations if locations[app] == EDITED}
+        named = set()
+        if errors or UNKNOWN in locations.values():
+            return 1, (PARTIAL, UNDO) + _locations(locations, named) + manual
+        if edited:
+            wording = EDITED_UNDO if undo else EDITED_FORWARD
+            names = [app for app in APPS if app in edited]
+            outcome = tuple(wording.format(app) for app in names)
+            if len(names) == 1 and changed and changed | edited == locations.keys() and not manual:
+                ending = ' The others were.' if undo else ' The others were changed.'
+                return 1, (outcome[0] + ending, _restart(changed))
+            named = edited
+        elif not manual:
+            restarted = changed | resumed
+            if not restarted:
+                return 0, (NO_CHANGE if undo else ALREADY,)
+            if undo:
+                outcome = ('Your apps connect through Motet again.' if restarted <= from_motet
+                           else 'Your apps connect as they did before the change.')
+            else:
+                outcome = 'Your apps now connect to Duplum.'
+            return 0, (outcome + ' ' + _restart(restarted),)
+        else:
+            outcome = ()
+        restart = (_restart(changed),) if changed else ()
+        return 1, outcome + _locations(locations, named) + restart + manual
+
+    def _apply(self, files, snapshots, wanted, edited):
+        changed, errors = set(), False
+        for app, raw in wanted.items():
+            before = snapshots[app]
+            try:
+                if raw == before.raw:
+                    # A previous atomic publish may have been interrupted before its directory sync.
+                    files.sync_credential(self.targets[app], before)
+                else:
+                    files.replace_credential(self.targets[app], before, raw)
+                    changed.add(app)
             except FileChanged:
-                edited.add(entry.app)
+                edited.add(app)
             except OSError as error:
                 self.log(type(error).__name__)
                 errors = True
                 break
-        return self._report(files, names, change, edited, errors)
+        return changed, errors
 
-    def _forward(self, files, names, port, snapshot, previous):
-        prior_duplum = {}
-        if previous is not None:
-            observed = self._observe(files, previous)
-            wanted = PREVIOUS if previous.undo else DUPLUM
-            complete = all(_location(e, observed[e.app]) == wanted for e in previous.entries)
-            if not previous.undo and previous.port == port:
-                if not complete:
-                    other_apps = tuple(name for name in names if name not in observed)
-                    additional, new_snapshots = self._preflight(files, other_apps, port)
-                    observed.update(new_snapshots)
-                    _require_distinct(observed)
-                    if additional.entries:
-                        entries = previous.entries + additional.entries
-                        previous = replace(previous, entries=tuple(sorted(entries, key=lambda e: APPS.index(e.app))))
-                        files.save_journal(snapshot, previous.encode())
-                    return self._apply(files, names, previous, observed)
-                for entry in previous.entries:
-                    files.sync_credential(entry.path, observed[entry.app])
-            if not complete:
-                return self._report(files, names, previous, set(), True)
-            if not previous.undo or previous.from_duplum:
-                prior_duplum = {e.path: e.before if previous.undo else e.after for e in previous.entries}
-        change, snapshots = self._preflight(files, names, port)
-        change = replace(change, from_duplum=any(prior_duplum.get(e.path) == e.before for e in change.entries))
-        if change.entries:
-            files.save_journal(snapshot, change.encode())
-        return self._apply(files, names, change, snapshots)
+    def _forward(self, files, names, port, snapshot, previous, undoing, pending):
+        snapshots = self._preflight(files, names)
+        entries, wanted = {}, {}
+        for app, current in snapshots.items():
+            path, raw = self.targets[app], current.raw
+            old = previous.get(app)
+            owned = old is not None and old.owns(path, raw)
+            if undoing and not owned:
+                old = None
+            known_port = _credential(raw)['port']
+            if known_port == port:
+                if old is not None:
+                    entries[app] = old
+                if owned:
+                    wanted[app] = raw
+                continue
+            before = old.before if old is not None else raw
+            origin = old.from_motet if old is not None else known_port in self.motet_ports
+            entry = _entry(app, path, port, before, raw, origin, owned)
+            if old is not None and old.path == path and old.port == port and old.source == raw:
+                entry = old  # Resume the same journaled step after a pre-publication interruption.
+            entries[app], wanted[app] = entry, entry.after
+        for app, entry in previous.items():
+            if app not in snapshots and not undoing:
+                entries[app] = entry
+        resumed = {app for app in pending & wanted.keys() if wanted[app] == snapshots[app].raw} if not undoing else set()
+        planned = resumed | {app for app, raw in wanted.items() if raw != snapshots[app].raw}
+        if entries != previous or planned != pending or undoing:
+            try:
+                raw = self._save(files, snapshot, entries, pending=planned)
+            except OSError as error:
+                self.log(type(error).__name__)
+                return 1, (NO_WAY_BACK,)
+            snapshot = self._saved_snapshot(files, raw)
+        edited = set()
+        changed, errors = self._apply(files, snapshots, wanted, edited)
+        manual = []
+        for app in names:
+            if self.targets[app] is None:
+                manual.append(MANUAL[app])
+                if app == 'Antigravity':
+                    manual.append(f'python3 scripts/install_antigravity_messages.py install --port {port}')
+        locations = self._observe(files, snapshots, wanted, edited, undo=False, port=port)
+        changed = {app for app in changed if locations.get(app) == DUPLUM}
+        resumed = {app for app in resumed if locations.get(app) == DUPLUM}
+        finished = {app: replace(entry, source_owned=False) if locations.get(app) == DUPLUM else entry
+                    for app, entry in entries.items()}
+        if not errors and UNKNOWN not in locations.values() and (planned or finished != entries):
+            try:
+                self._save(files, snapshot, finished)
+            except OSError as error:
+                self.log(type(error).__name__)
+                errors = True
+        return self._report(locations, changed, resumed, set(), tuple(manual), errors, undo=False)
 
-    def _undo(self, files, names, snapshot, change):
-        if change is None:
-            return 0, ()
-        observed = self._observe(files, change)
-        if change.undo and all(_location(e, observed[e.app]) == PREVIOUS for e in change.entries):
-            for entry in change.entries:
-                files.sync_credential(entry.path, observed[entry.app])
-            return 0, ()
-        if not change.undo:
-            entries = tuple(e for e in change.entries if _location(e, observed[e.app]) != PREVIOUS)
-            change = replace(change, undo=True, entries=entries)
-            files.save_journal(snapshot, change.encode())
-        return self._apply(files, names, change, observed)
+    def _undo(self, files, snapshot, entries, undoing, pending):
+        if not entries:
+            return 0, (NO_CHANGE,)
+        snapshots = self._preflight(files, entries, entries=entries)
+        wanted, edited = {}, set(entries) - snapshots.keys()
+        for app, observed in snapshots.items():
+            entry = entries[app]
+            if observed.raw == entry.before or entry.owns(self.targets[app], observed.raw):
+                wanted[app] = entry.before
+            else:
+                edited.add(app)
+        resumed = {app for app in pending & wanted.keys() if wanted[app] == snapshots[app].raw} if undoing else set()
+        planned = resumed | {app for app, raw in wanted.items() if raw != snapshots[app].raw}
+        if planned and (not undoing or planned != pending):
+            try:
+                raw = self._save(files, snapshot, entries, undo=True, pending=planned)
+            except OSError as error:
+                self.log(type(error).__name__)
+                return 1, (PARTIAL, UNDO)
+            snapshot = self._saved_snapshot(files, raw)
+        changed, errors = self._apply(files, snapshots, wanted, edited)
+        locations = self._observe(files, snapshots, wanted, edited, undo=True, port=None)
+        if not errors and UNKNOWN not in locations.values():
+            try:
+                self._save(files, snapshot, {})
+            except OSError as error:
+                self.log(type(error).__name__)
+                errors = True
+        changed = {app for app in changed if locations.get(app) == PREVIOUS}
+        resumed = {app for app in resumed if locations.get(app) == PREVIOUS}
+        from_motet = {app for app in changed | resumed if entries[app].from_motet}
+        return self._report(locations, changed, resumed, from_motet, (), errors, undo=True)
 
     def run(self, port=None, *, undo=False):
         if not self.fixture:
             return 1, (COMMAND_DISABLED,)
         try:
             names = self._inventory()
-            if (undo and port is not None) or (not undo and (not _port(port) or not self.ready(port))):
-                return 1, ()
+            if not undo:
+                try:
+                    if not _port(port) or not self.ready(port):
+                        return 1, (NOT_READY,)
+                except Exception as error:
+                    self.log(type(error).__name__)
+                    return 1, (NOT_READY,)
+            elif port is not None:
+                return 1, (NOT_READY,)
             files = RepointFiles(self.home, self.state)
-            snapshot = files.journal()
-            prepared = None
-            if snapshot is None:
-                if undo:
-                    return 0, ()
-                prepared = self._preflight(files, names, port)
-                change, _ = prepared
-                if not change.entries:
-                    manual = self._manual(names, port)
-                    return (1, manual) if manual else (0, (ALREADY,))
-            with files.locked() as held:
+            paths = {self.targets[app]: app for app in names if self.targets[app] is not None}
+            with files.locked(paths) as held:
                 snapshot = held.journal()
-                previous = self._load(snapshot)
+                previous, undoing, pending = self._load(snapshot)
                 if undo:
-                    return self._undo(held, names, snapshot, previous)
-                if previous is None and prepared is not None:
-                    change, observed = prepared
-                    held.save_journal(snapshot, change.encode())
-                    return self._apply(held, names, change, observed)
-                return self._forward(held, names, port, snapshot, previous)
+                    return self._undo(held, snapshot, previous, undoing, pending)
+                return self._forward(held, names, port, snapshot, previous, undoing, pending)
+        except LockBusy:
+            return 1, (LOCKED,)
+        except (SweepUnavailable, UnreadableApp) as error:
+            app = paths.get(error.path) if isinstance(error, SweepUnavailable) else error.app
+            return 1, (UNREADABLE_APP.format(app) if app else UNREADABLE_RECORD,)
         except (OSError, InvalidRepoint, UnicodeError) as error:
             self.log(type(error).__name__)
-            return 1, ()
+            return 1, (UNREADABLE_RECORD,)
