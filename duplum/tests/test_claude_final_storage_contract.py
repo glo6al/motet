@@ -85,21 +85,23 @@ class ClaudeFinalStorageContractTests(unittest.TestCase):
 
     def test_every_closed_owner_rejects_restored_direct_sql(self):
         sources, include_host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=include_host), [])
-        scopes, _, _ = checker.source_facts(sources[ADAPTER])
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=include_host), [])
+        facts = {ADAPTER: checker.source_facts(sources[ADAPTER])}
+        scopes = facts[ADAPTER][0]
+        keys = {(ADAPTER, 'ClaudeMod.' + name) for name in CLOSED}
+        options = dict(remaining={}, implementation=set(), closed=keys,
+                       allowed_calls={key: access.CLOSED_CALLS[key] for key in keys}, include_host=include_host)
+        clean = checker.isolated_owner_sources(facts, keys)
+        clean_scopes, _, _ = checker.source_facts(clean[ADAPTER])
+        self.assertEqual(checker.check_storage_access_cached(clean, **options), [])
+        changed = checker.isolated_owner_sources(facts, keys, 'self.db.execute("SELECT 1")')
+        compile(changed[ADAPTER], ADAPTER, 'exec')
+        failures = checker.check_storage_access_cached(changed, **options)
         for name in sorted(CLOSED):
             with self.subTest(owner=name):
                 qualified = 'ClaudeMod.' + name
-                key = (ADAPTER, qualified)
-                options = dict(remaining={}, implementation=set(), closed={key},
-                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=include_host)
-                clean = checker.isolated_owner_source(scopes, qualified)
-                self.assertEqual(ast.dump(checker.source_facts(clean)[0][qualified], include_attributes=False),
+                self.assertEqual(ast.dump(clean_scopes[qualified], include_attributes=False),
                                  ast.dump(scopes[qualified], include_attributes=False))
-                self.assertEqual(checker.check_storage_access({ADAPTER: clean}, **options), [])
-                changed = checker.isolated_owner_source(scopes, qualified, 'self.db.execute("SELECT 1")')
-                compile(changed, ADAPTER, 'exec')
-                failures = checker.check_storage_access({ADAPTER: changed}, **options)
                 self.assertIn(('closed_reader_raw_access', (ADAPTER, 'ClaudeMod.' + name)), failures)
 
     def test_three_schema_maps_are_exact_finite_class_owned_statements(self):

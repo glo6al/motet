@@ -1,12 +1,15 @@
 """Checked open-parent census, not runtime isolation or general flow analysis.
 
-The map names every bridge lock/transaction entrance found by the bounded AST
-check. Simple local and attribute aliases are followed. Cache, filesystem and
-resource locks are distinguished from delivery-connection locks. An unlisted entrance fails;
-open entries remain explicit until their owning later cut qualifies them.
+The map names bridge lock/transaction entrances found by this bounded AST check.
+It follows direct local assignments, instance attributes assigned in __init__,
+and named helper methods returning those expressions, including aliases of
+bridge_host. It does not evaluate arbitrary calls, computed getattr names,
+lambdas, descriptors or ExitStack. Cache/filesystem locks remain distinguished
+from delivery locks. An unlisted entrance fails; open entries remain explicit.
 """
 import ast
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 import unittest
 
@@ -43,6 +46,16 @@ def name(node):
     return ''
 
 
+@lru_cache(maxsize=512)
+def tree_index(tree):
+    """Only immutable parsed trees are shared; each regression parses afresh."""
+    nodes = tuple(ast.walk(tree))
+    parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
+    statements = {node.lineno: node for node in nodes if isinstance(node, (ast.With, ast.AsyncWith))}
+    return nodes, parents, statements
+
+
+@lru_cache(maxsize=512)
 def holder_sites(tree, path):
     """Return stable owner/kind/expression entries; line numbers are diagnostic."""
     sites = []
@@ -92,6 +105,53 @@ def holder_sites(tree, path):
                 current = replacement
             return current
 
+        if isinstance(scope, ast.ClassDef):
+            # Only constructor-written attributes cross sibling method scopes.
+            # Preserve the census's standard names rather than renaming self.lock.
+            for method in scope.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name == '__init__':
+                    for node in ast.walk(method):
+                        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                            for target in targets:
+                                target_name = name(target)
+                                value = resolved(node.value)
+                                if (target_name.startswith('self.') and target_name not in LOCKS
+                                        and target_name not in CONNECTIONS
+                                        and (value in LOCKS or value in CONNECTIONS or
+                                             value.endswith(('.bridge', '.bridge_host', '.bridge.lock',
+                                                             '.bridge_host.lock', '.bridge.db', '.bridge_host.db')))):
+                                    aliases[target_name] = value
+            # A fixed point permits a helper returning another direct helper.
+            for _ in range(8):
+                changed = False
+                for method in scope.body:
+                    if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    returns = [node for node in ast.walk(method) if isinstance(node, ast.Return)]
+                    values = {resolved(node.value) for node in returns if node.value is not None}
+                    if len(values) == 1:
+                        value = values.pop()
+                        key = 'self.' + method.name + '()'
+                        if ((value in LOCKS or value in CONNECTIONS or value.endswith(
+                                ('.bridge.lock', '.bridge_host.lock', '.bridge.db', '.bridge_host.db')))
+                                and aliases.get(key) != value):
+                            aliases[key] = value
+                            changed = True
+                if not changed:
+                    break
+        elif isinstance(scope, ast.Module):
+            # Plain helpers returning a named delivery lock use the same bounded
+            # rule as methods. Calls with computed/dynamic bodies are not run.
+            for function in scope.body:
+                if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+                    values = {resolved(node.value) for node in returns if node.value is not None}
+                    if len(values) == 1:
+                        value = values.pop()
+                        if value in LOCKS or value.endswith(('.bridge.lock', '.bridge_host.lock')):
+                            aliases[function.name + '()'] = value
+
         def kind(value):
             text = resolved(value)
             if text in LOCKS or text.endswith(('.bridge.lock', '.bridge_host.lock')):
@@ -131,7 +191,7 @@ def holder_sites(tree, path):
             visit(node, owner + '.' + node.name if owner else node.name, aliases)
 
     visit(tree, '', {})
-    return sorted(sites)
+    return tuple(sorted(sites))
 
 
 # Keys are (path, owner, kind, expression, occurrence within that owner/kind).
@@ -492,36 +552,270 @@ def census_failures(trees, expected=HOLDERS):
             + [(key, 'missing') for key in sorted(expected.keys() - actual)])
 
 
-def split_constructors(tree):
-    aliases = {'StorageViews'}
-    modules = {'storage_views'}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.module == 'duplum.storage_views':
-                aliases.update(alias.asname or alias.name for alias in node.names if alias.name == 'StorageViews')
-            elif node.module == 'duplum':
-                modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'storage_views')
-        elif isinstance(node, ast.Import):
-            modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'duplum.storage_views')
-    failures = []
-    def is_class(value):
-        return value in aliases or any(value == module + '.StorageViews' for module in modules)
+# These named SQL boundaries are not additional lock holders. Three have a
+# census-listed caller; the other three explicitly remain offline/dormant.
+BEGIN_SITES = {
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_begin'):
+        ('one-side, needs no H', 'Called by the listed transaction context; its caller owns exclusion.'),
+    ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'):
+        ('one-side, needs no H', 'Called inside the listed namespace reservation lock.'),
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'):
+        ('one-side, needs no H', 'Called inside the listed BridgeAdmissions._transaction lock.'),
+    ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'):
+        ('open: later', 'Dormant fixture schema initialization, not a qualified live split writer.'),
+    ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'):
+        ('open: later', 'Offline recovery holds the private owner file lock; no live split enrollment authority.'),
+    ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'):
+        ('open: later', 'Dormant quiet snapshot requires the store-issued inspection exclusion; no daily caller.'),
+}
+UNHELD_BEGIN_CALLERS = {
+    ('duplum/src/duplum/owner_protocol.py', 'initialize', 'begin_initialization'),
+    ('duplum/src/duplum/peer_recovery.py', 'recover', 'begin_apply'),
+    ('duplum/src/duplum/move_preflight.py', 'quiet_check', 'begin_snapshot'),
+}
+# These existing 4b statements use a separate immediately enclosing H statement.
+# The same-statement scan reports exactly these three, and a separate structural
+# test pins their immediate parent rather than inferring a distant ancestor.
+EXISTING_NESTED_HOST = frozenset({
+    ('src/host_protection.py', 'HostProtection.__init__', 'lock', 'self.views.bridge.lock', 1),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'lock', 'self.views.bridge.lock', 1),
+    ('src/host_protection.py', 'HostProtection.point', 'lock', 'self.views.bridge.lock', 1),
+})
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == 'split':
-            base = name(node.value)
-            if is_class(base):
-                failures.append(node.lineno)
-        elif isinstance(node, ast.Call) and is_class(name(node.func)):
-            if (node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 'split'
-                    or any(keyword.arg == 'mode' and isinstance(keyword.value, ast.Constant)
-                           and keyword.value.value == 'split' for keyword in node.keywords)):
-                failures.append(node.lineno)
+
+def raw_begin_sites(trees):
+    sites = []
+    def visit(node, path, owner=''):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            owner = owner + '.' + node.name if owner else node.name
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'execute' and node.args
+                and any(isinstance(value, ast.Constant) and isinstance(value.value, str)
+                        and value.value.lstrip().upper().startswith('BEGIN')
+                        for value in ast.walk(node.args[0]))):
+            sites.append((path, owner))
+        for child in ast.iter_child_nodes(node):
+            visit(child, path, owner)
+    for path, tree in trees.items():
+        if path.startswith('duplum/src/'):
+            visit(tree, path)
+    return sorted(sites)
+
+
+def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=False):
+    """Check each ordered statement, not merely the owner's list membership.
+
+    The additional nested check covers only the three pre-existing 4b forms;
+    it is not a general licence to infer an H lock anywhere in an ancestor.
+    """
+    failures = []
+    for path, tree in trees.items():
+        _, parents, statements = tree_index(tree)
+        counts = Counter()
+        for owner, kind, expression, line in holder_sites(tree, path):
+            prefix = (path, owner, kind, expression)
+            counts[prefix] += 1
+            key = prefix + (counts[prefix],)
+            status = expected.get(key, ('', ''))[0]
+            statement = statements.get(line)
+            if statement is None:
+                continue
+            items = [name(item.context_expr) for item in statement.items]
+            entrance = None
+            # These scopes themselves carry the entrance, including native H+D.
+            for index, item in enumerate(items):
+                if item.endswith(('.reservation.host_scope()', '._delivery_scope()')) or item == '_crossing_scope()':
+                    entrance = index
+                    break
+            index = next((index for index, item in enumerate(statement.items)
+                          if any(getattr(node, 'lineno', None) == line and
+                                 (name(node) == expression or
+                                  isinstance(node, ast.Call) and name(node.func).rsplit('.', 1)[-1] == expression)
+                                 for node in ast.walk(item.context_expr))), len(items))
+            ordered = entrance is not None and entrance <= index
+            if path == 'duplum/src/duplum/storage_views.py':
+                if owner == '_host_scope':
+                    ordered = items == ['views.host.lock']
+                elif owner == '_crossing_scope':
+                    ordered = items == ['views.host.lock', 'views.bridge.lock']
+            if (nested_host and path == 'src/host_protection.py' and owner in
+                    ('HostProtection.__init__', 'HostProtection.classified_rows', 'HostProtection.point')):
+                outer = parents.get(id(statement))
+                ordered = (items == ['self.views.bridge.lock'] and isinstance(outer, ast.With)
+                           and outer.body == [statement]
+                           and [name(item.context_expr) for item in outer.items] == ['self.views.host.lock'])
+            if status.startswith('ordered'):
+                wanted = 'ordered in 4c2' if path.endswith(('/peer_bridge.py', '/owner_api.py', '/peer_progress.py')) else 'ordered in 4c1'
+                if not ordered or status != wanted:
+                    failures.append((key, 'ordered entrance missing or misclassified'))
+            elif ordered:
+                failures.append((key, 'ordered entrance labelled unordered'))
+    return failures
+
+
+def split_constructors(tree):
+    """Allow only the literal public shared factory, not alternative spellings.
+
+    Direct imports/module aliases, assignment aliases, views-valued attributes,
+    and module-local plain/self helper class/instance returns and arguments are
+    tracked by a bounded fixed point. Ambiguous named views helpers are refused.
+    This is a source
+    contract, not protection against reflection, mutation or dynamic imports.
+    The class's own factory implementation is not an external construction site.
+    """
+    classes = {'StorageViews'}
+    modules = {'storage_views', 'duplum.storage_views'}
+    replacements = {'dataclasses.replace'}
+    values = {'views', 'self.views'}
+    nodes, parents, _ = tree_index(tree)
+    # No named helper can acquire this provenance without a seed in this module.
+    # Avoid building call summaries for unrelated source modules.
+    helper_seed = any(
+        isinstance(node, ast.Name) and node.id in ('StorageViews', 'views')
+        or isinstance(node, ast.Attribute) and (node.attr in ('_storage_views', 'StorageViews')
+            or node.attr == 'views' and isinstance(node.value, ast.Name) and node.value.id == 'self')
+        or isinstance(node, ast.ImportFrom) and any(alias.name == 'StorageViews' for alias in node.names)
+        for node in nodes)
+    functions = [node for node in nodes if helper_seed and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    helpers, local_values, local_classes = {}, {}, {}
+    returned_views, returned_classes = set(), set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)
+
+    @lru_cache(maxsize=None)
+    def scope_of(node):
+        current = parents.get(id(node))
+        while current is not None and not isinstance(current, scopes):
+            current = parents.get(id(current))
+        return current
+
+    for function in functions:
+        helpers.setdefault((id(scope_of(function)), function.name), []).append(function)
+        local_values[id(function)] = set()
+        local_classes[id(function)] = set()
+
+    @lru_cache(maxsize=None)
+    def callees(call):
+        if not isinstance(call, ast.Call):
+            return []
+        if isinstance(call.func, ast.Name):
+            current = scope_of(call)
+            while current is not None:
+                found = helpers.get((id(current), call.func.id), [])
+                if found:
+                    return found
+                current = scope_of(current)
+        elif (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+              and call.func.value.id == 'self'):
+            current = scope_of(call)
+            while current is not None and not isinstance(current, ast.ClassDef):
+                current = scope_of(current)
+            return helpers.get((id(current), call.func.attr), [])
+        return []
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module == 'duplum.storage_views' and alias.name == 'StorageViews':
+                    classes.add(local)
+                elif node.module == 'duplum' and alias.name == 'storage_views':
+                    modules.add(local)
+                elif node.module == 'dataclasses' and alias.name == 'replace':
+                    replacements.add(local)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == 'duplum.storage_views':
+                    modules.add(alias.asname or alias.name)
+                elif alias.name == 'dataclasses':
+                    replacements.add((alias.asname or alias.name) + '.replace')
+
+    def is_class(node):
+        text = name(node)
+        return (text in classes or text in local_classes.get(id(scope_of(node)), set())
+                or any(text == module + '.StorageViews' for module in modules)
+                or isinstance(node, ast.Call) and any(id(function) in returned_classes for function in callees(node))
+                or isinstance(node, ast.Call) and name(node.func) == 'type'
+                and len(node.args) == 1 and is_value(node.args[0]))
+
+    def is_value(node):
+        text = name(node)
+        local = local_values.get(id(scope_of(node)), set())
+        return (text in values or text in local or text.endswith('._storage_views') or
+                isinstance(node, ast.Call) and (is_class(node.func) or
+                    isinstance(node.func, ast.Attribute) and is_class(node.func.value) and
+                    node.func.attr in ('shared', 'split') or
+                    any(id(function) in returned_views for function in callees(node))))
+
+    # Assignment aliases can cross methods, as an instance-bound views value can.
+    for _ in range(8):
+        before = (len(classes), len(values), len(replacements), len(returned_views), len(returned_classes),
+                  sum(map(len, local_values.values())), sum(map(len, local_classes.values())))
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    text = name(target)
+                    if not text:
+                        continue
+                    if is_class(node.value):
+                        owner = scope_of(node)
+                        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) and isinstance(target, ast.Name):
+                            local_classes[id(owner)].add(text)
+                        else:
+                            classes.add(text)
+                    if is_value(node.value):
+                        owner = scope_of(node)
+                        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) and isinstance(target, ast.Name):
+                            local_values[id(owner)].add(text)
+                        else:
+                            values.add(text)
+                    if name(node.value) in replacements:
+                        replacements.add(text)
+            elif functions and isinstance(node, ast.Call):
+                for function in callees(node):
+                    formal = list(function.args.posonlyargs) + list(function.args.args)
+                    if isinstance(node.func, ast.Attribute) and formal and formal[0].arg == 'self':
+                        formal = formal[1:]
+                    bound = [(parameter.arg, value) for parameter, value in zip(formal, node.args)]
+                    names = {parameter.arg for parameter in formal + list(function.args.kwonlyargs)}
+                    bound.extend((keyword.arg, keyword.value) for keyword in node.keywords if keyword.arg in names)
+                    local_values[id(function)].update(parameter for parameter, value in bound if is_value(value))
+                    local_classes[id(function)].update(parameter for parameter, value in bound if is_class(value))
+            elif functions and isinstance(node, ast.Return):
+                owner = scope_of(node)
+                if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if is_value(node.value):
+                        returned_views.add(id(owner))
+                    if is_class(node.value):
+                        returned_classes.add(id(owner))
+        if before == (len(classes), len(values), len(replacements), len(returned_views), len(returned_classes),
+                      sum(map(len, local_values.values())), sum(map(len, local_classes.values()))):
+            break
+
+    failures = set()
+    for node in nodes:
+        if (isinstance(node, ast.Call) and len(callees(node)) > 1
+                and (any(id(function) in returned_views or id(function) in returned_classes for function in callees(node))
+                     or any(is_value(argument) or is_class(argument) for argument in node.args)
+                     or any(is_value(keyword.value) or is_class(keyword.value) for keyword in node.keywords))):
+            failures.add(node.lineno)
+        elif isinstance(node, ast.Call) and is_class(node.func):
+            failures.add(node.lineno)  # Even a literal shared mode must use shared().
+        elif isinstance(node, ast.Attribute) and node.attr in ('shared', 'split'):
+            if is_class(node.value) or is_value(node.value):
+                parent = parents.get(id(node))
+                allowed = (name(node) == 'StorageViews.shared' and isinstance(parent, ast.Call)
+                           and parent.func is node and is_class(node.value))
+                if not allowed:
+                    failures.add(node.lineno)
+        elif isinstance(node, ast.Call) and name(node.func) in replacements:
+            if node.args and is_value(node.args[0]):
+                failures.add(node.lineno)
         elif (isinstance(node, ast.Call) and name(node.func) in ('getattr', 'hasattr')
               and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-              and node.args[1].value == 'split' and is_class(name(node.args[0]))):
-            failures.append(node.lineno)
-    return failures
+              and node.args[1].value in ('shared', 'split')
+              and (is_class(node.args[0]) or is_value(node.args[0]))):
+            failures.add(node.lineno)
+    return sorted(failures)
 
 
 def mod_claim_callers(trees):
@@ -606,6 +900,157 @@ class BridgeLockHolderTests(unittest.TestCase):
                        "getattr(StorageViews, 'split')(a,b,c,d)"):
             with self.subTest(source=source):
                 self.assertTrue(split_constructors(ast.parse(source)))
+
+    def test_only_the_literal_shared_factory_is_an_allowed_views_construction(self):
+        self.assertEqual(split_constructors(ast.parse('views = StorageViews.shared(db, lock)')), [])
+        samples = (
+            "MODE = 'split'\nStorageViews(MODE, host, bridge)",
+            "StorageViews('shared', host, bridge)",
+            'StorageViews(*args)', 'StorageViews(**kwargs)',
+            'Views = StorageViews\nViews.split(a,b,c,d)',
+            'import duplum.storage_views as sv\nViews = sv.StorageViews\nViews.split(a,b,c,d)',
+            'import duplum.storage_views as sv\nsv.StorageViews.shared(a,b)',
+            'from duplum.storage_views import StorageViews as Views\nViews.shared(a,b)',
+            'factory = StorageViews.shared\nfactory(a,b)',
+            'views = StorageViews.shared(a,b)\nviews.split(a,b,c,d)',
+            'views = store._storage_views\nalias = views\nalias.split(a,b,c,d)',
+            'views = store._storage_views\ntype(views).split(a,b,c,d)',
+            'def f(self):\n    return self._storage_views.split(a,b,c,d)',
+            'import dataclasses\nviews = StorageViews.shared(a,b)\ndataclasses.replace(views, mode=MODE)',
+            'from dataclasses import replace as copy\nviews = store._storage_views\ncopy(views, mode=MODE)',
+            'import dataclasses as dc\ncopy = dc.replace\ncopy(store._storage_views, mode=MODE)',
+        )
+        for source in samples:
+            with self.subTest(source=source):
+                self.assertTrue(split_constructors(ast.parse(source)))
+
+    def test_constructor_attribute_and_returned_lock_aliases_are_census_holders(self):
+        templates = (
+            ('self._delivery_lock = store.lock', 'self._delivery_lock'),
+            ('self._bridge = store.bridge_host', 'self._bridge.lock'),
+            ('self._delivery_lock = store.lock', 'self.delivery_lock()'),
+            ('self._delivery_lock = store.lock', 'self.second_lock()'),
+        )
+        for assignment, expression in templates:
+            source = ('class Adapter:\n    def __init__(self, store):\n        ' + assignment +
+                      '\n    def delivery_lock(self):\n        return self._delivery_lock\n'
+                      '    def second_lock(self):\n        return self.delivery_lock()\n'
+                      '    def extra(self):\n        with ' + expression + ':\n            self.store.requests.rows()\n')
+            for path in ('duplum/src/duplum/fictional.py', 'src/fictional.py'):
+                # A generic store.lock in src is H, not D. The bridge_host alias
+                # is the host-side case; all four are D aliases in the package.
+                if path.startswith('src/') and 'bridge_host' not in assignment:
+                    continue
+                with self.subTest(assignment=assignment, expression=expression, path=path):
+                    sites = holder_sites(ast.parse(source), path)
+                    self.assertEqual(len(sites), 1)
+                    self.assertEqual(sites[0][0], 'Adapter.extra')
+                    self.assertTrue(census_failures({path: ast.parse(source)}, {}))
+        source = ('def delivery_lock(store):\n    return store.lock\n'
+                  'def extra(store):\n    with delivery_lock(store):\n        pass\n')
+        sites = holder_sites(ast.parse(source), 'duplum/src/duplum/fictional.py')
+        self.assertEqual([(owner, kind, expression) for owner, kind, expression, _ in sites],
+                         [('extra', 'lock', 'store.lock')])
+
+    def test_named_views_helper_returns_and_formals_cannot_hide_split(self):
+        samples = (
+            ('def helper(store):\n    return store._storage_views\n'
+             'candidate = helper(store)\ncandidate.split(a,b,c,d)'),
+            ('import dataclasses\ndef change(value):\n    return dataclasses.replace(value, mode=MODE)\n'
+             'change(store._storage_views)'),
+            ('def passthrough(value):\n    return value\n'
+             'candidate = passthrough(value=store._storage_views)\ncandidate.split(a,b,c,d)'),
+            ('class Adapter:\n    def helper(self):\n        return self._storage_views\n'
+             '    def extra(self):\n        candidate = self.helper()\n        return candidate.split(a,b,c,d)'),
+            ('def helper(store):\n    return store._storage_views\n'
+             'def helper(store):\n    return unrelated\nhelper(store)'),
+            ('def construct(kind):\n    return kind(MODE, host, bridge)\nconstruct(StorageViews)'),
+            ('def constructor():\n    return StorageViews\n'
+             'factory = constructor()\nfactory(MODE, host, bridge)'),
+        )
+        for source in samples:
+            with self.subTest(source=source):
+                self.assertTrue(split_constructors(ast.parse(source)))
+        # The fixed point does not ban unrelated dataclass replacements or turn
+        # another function's same-named formal into a views value.
+        self.assertEqual(split_constructors(ast.parse(
+            'import dataclasses\ndef ordinary(value):\n    return dataclasses.replace(value, active=True)\n'
+            'ordinary(record)')), [])
+        self.assertEqual(split_constructors(ast.parse(
+            'import dataclasses\ndef passthrough(value):\n    copied = value\n    return copied\n'
+            'def ordinary(copied):\n    return dataclasses.replace(copied, active=True)\n'
+            'passthrough(store._storage_views)\nordinary(record)')), [])
+        self.assertEqual(split_constructors(ast.parse(
+            'class StorageViews:\n    @classmethod\n    def shared(cls, db, lock):\n'
+            "        return cls('shared', db, lock)\nStorageViews.shared(db, lock)")), [])
+
+    def test_ordered_labels_require_the_entrance_in_the_same_statement(self):
+        nested = EXISTING_NESTED_HOST if self.host_source_present else frozenset()
+        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees)}, nested)
+        path = 'duplum/src/duplum/peer_bridge.py'
+        key = (path, 'extra', 'lock', 'store.lock', 1)
+        entry = {key: ('ordered in 4c2', 'Fictional ordered region.')}
+        good = ast.parse('def extra(store):\n    with store.reservation.host_scope(), store.lock:\n        pass\n')
+        self.assertEqual(ordered_entrance_failures({path: good}, entry), [])
+        samples = (
+            'with store.lock:\n        pass',
+            'with store.lock, store.reservation.host_scope():\n        pass',
+            'with store.reservation.host_scope():\n        pass\n    with store.lock:\n        pass',
+            'with store.reservation.host_scope():\n        with store.lock:\n            pass',
+        )
+        for body in samples:
+            with self.subTest(body=body):
+                self.assertTrue(ordered_entrance_failures(
+                    {path: ast.parse('def extra(store):\n    ' + body + '\n')}, entry))
+        for status in ('one-side, needs no H', 'open: 4d', 'ordered in 4c1'):
+            with self.subTest(status=status):
+                self.assertTrue(ordered_entrance_failures(
+                    {path: good}, {key: (status, 'Incorrect relabel.')}))
+
+    def test_existing_4b_nested_entrances_have_an_exact_immediate_host_parent(self):
+        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees)} -
+                         {key for key, _ in ordered_entrance_failures(self.trees, nested_host=True)},
+                         EXISTING_NESTED_HOST if self.host_source_present else frozenset())
+        self.assertEqual(ordered_entrance_failures(self.trees, nested_host=True), [])
+        path = 'src/host_protection.py'
+        for owner in ('__init__', 'classified_rows', 'point'):
+            key = (path, 'HostProtection.' + owner, 'lock', 'self.views.bridge.lock', 1)
+            expected = {key: HOLDERS[key]}
+            for outer in ('self.views.host.lock', 'unrelated_lock'):
+                source = ('class HostProtection:\n    def ' + owner + '(self):\n'
+                          '        with ' + outer + ':\n            with self.views.bridge.lock:\n                pass\n')
+                with self.subTest(owner=owner, outer=outer):
+                    failures = ordered_entrance_failures({path: ast.parse(source)}, expected, nested_host=True)
+                    self.assertEqual(bool(failures), outer != 'self.views.host.lock')
+
+    def test_raw_begin_boundaries_and_the_three_unheld_callers_are_explicit(self):
+        self.assertEqual(raw_begin_sites(self.trees), sorted(BEGIN_SITES))
+        self.assertEqual({key: status for key, (status, _) in BEGIN_SITES.items()}, {
+            ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_begin'): 'one-side, needs no H',
+            ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'): 'one-side, needs no H',
+            ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'): 'one-side, needs no H',
+            ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'): 'open: later',
+            ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'): 'open: later',
+            ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'): 'open: later',
+        })
+        callers = set()
+        def visit(node, path, owner=''):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                owner = owner + '.' + node.name if owner else node.name
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {'begin_initialization', 'begin_apply', 'begin_snapshot'}):
+                callers.add((path, owner, node.func.attr))
+            for child in ast.iter_child_nodes(node):
+                visit(child, path, owner)
+        for path, tree in self.trees.items():
+            visit(tree, path)
+        self.assertEqual(callers, UNHELD_BEGIN_CALLERS)
+        for status, reason in BEGIN_SITES.values():
+            self.assertIn(status, STATUSES)
+            self.assertTrue(reason)
+        unknown = {'duplum/src/duplum/fictional.py': ast.parse(
+            "def extra(conn):\n    conn.execute('BEGIN IMMEDIATE')\n")}
+        self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_authorize_mod_claim_has_only_the_final_poll_caller(self):
         expected = [('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll')]

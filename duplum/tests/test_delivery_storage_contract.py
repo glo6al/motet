@@ -1,7 +1,7 @@
 """Bounded storage regression fence, not runtime isolation or Python flow analysis."""
 import ast
 from collections import Counter
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import unittest
 
@@ -74,6 +74,101 @@ def isolated_owner_source(scopes, name, statement=None):
         node = parent
     module = ast.Module(body=[node], type_ignores=[])
     return ast.unparse(ast.fix_missing_locations(module)) + '\n'
+
+
+def isolated_owner_sources(facts, keys, statement=None):
+    """Project one AST forest per module, retaining every selected owner.
+
+    Ancestors contribute only their exact headers. Copying an entire class for
+    each method and then discarding its siblings makes the proof quadratic.
+    A selected outer function already carries its nested owners; inject into
+    each selected owner once, including that nested case.
+    """
+    sources = {}
+    for path in sorted({path for path, _ in keys}):
+        scopes = facts[path][0]
+        wanted = {name for filename, name in keys if filename == path}
+        roots, projected = [], {}
+        for name in sorted(wanted):
+            parts = name.split('.')
+            if any('.'.join(parts[:end]) in wanted for end in range(1, len(parts))):
+                continue
+            for end in range(1, len(parts) + 1):
+                prefix = '.'.join(parts[:end])
+                if prefix in projected:
+                    continue
+                original = scopes[prefix]
+                if prefix == name:
+                    node = deepcopy(original)
+                else:
+                    node = copy(original)
+                    for field, value in ast.iter_fields(original):
+                        if field != 'body':
+                            setattr(node, field, deepcopy(value))
+                    node.body = []
+                projected[prefix] = node
+                if end == 1:
+                    roots.append(node)
+                else:
+                    projected['.'.join(parts[:end - 1])].body.append(node)
+        module = ast.Module(body=roots, type_ignores=[])
+        found = set()
+        injected = ast.parse(statement).body[0] if statement is not None else None
+
+        def inject(node, prefix=()):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix += (node.name,)
+                owner = '.'.join(prefix)
+                if owner in wanted:
+                    found.add(owner)
+                    if injected is not None:
+                        node.body.insert(0, deepcopy(injected))
+            for child in ast.iter_child_nodes(node):
+                inject(child, prefix)
+        inject(module)
+        if found != wanted:
+            raise AssertionError('An owner was lost from its source projection.')
+        sources[path] = ast.unparse(ast.fix_missing_locations(module)) + '\n'
+    return sources
+
+
+def failure_owners(failures, reason):
+    """Keep each owner's own failure required when mutations are checked together."""
+    return {details[:2] for kind, details in failures
+            if kind == reason and isinstance(details, tuple) and len(details) >= 2}
+
+
+class _ParsedSyntax:
+    """Per-check syntax reuse; never cache permissions, facts or check results."""
+    def __init__(self, original):
+        self.__dict__.update({name: value for name, value in vars(original).items()
+                              if name != 'parse'})
+        self.original, self.trees = original, {}
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    def parse(self, source, filename='<unknown>', mode='exec', **kwargs):
+        key = (source, filename, mode, tuple(sorted(kwargs.items())))
+        if key not in self.trees:
+            self.trees[key] = self.original.parse(source, filename, mode, **kwargs)
+        return self.trees[key]
+
+
+def check_storage_access_cached(sources, **options):
+    """Run the unchanged check with one parse per source/expression in this call.
+
+    The proxy is local to this loaded checker module, not the shared ast module.
+    Check helpers only read their trees. Fresh scope facts remain independently
+    mutable, and permission patches are evaluated again on every invocation.
+    """
+    global ast
+    original = ast
+    ast = _ParsedSyntax(original)
+    try:
+        return check_storage_access(sources, **options)
+    finally:
+        ast = original
 
 
 _OPAQUE_OPERATIONS = frozenset({'blobopen', 'iterdump', 'backup'})
@@ -535,6 +630,57 @@ class StorageAccessContractTests(unittest.TestCase):
         changed_scopes[target].body.pop(0)
         self.assertEqual(ast.dump(changed_scopes[target], include_attributes=False), before[target])
         self.assertEqual({name: ast.dump(node, include_attributes=False) for name, node in scopes.items()}, before)
+
+    def test_batch_projection_keeps_headers_nested_owners_and_independent_trees(self):
+        source = ('@decorate\nclass Outer(Base, option=True):\n'
+                  '    def first(self, value=1):\n'
+                  '        def inner():\n            return value\n'
+                  '        return inner()\n'
+                  '    async def second(self, *, value=2):\n        return value\n'
+                  '    def omitted(self):\n        return None\n')
+        path = self.PATH
+        facts = {path: source_facts(source)}
+        keys = {(path, name) for name in ('Outer.first', 'Outer.first.inner', 'Outer.second')}
+        before = {name: ast.dump(node, include_attributes=False) for name, node in facts[path][0].items()}
+        clean = isolated_owner_sources(facts, keys)[path]
+        changed = isolated_owner_sources(facts, keys, 'connection.execute("SELECT 1")')[path]
+        compile(clean, '<batch clean>', 'exec')
+        compile(changed, '<batch mutation>', 'exec')
+        clean_scopes, _, _ = source_facts(clean)
+        changed_scopes, _, _ = source_facts(changed)
+        self.assertNotIn('Outer.omitted', clean_scopes)
+        for _, name in sorted(keys, key=lambda key: key[1].count('.'), reverse=True):
+            self.assertEqual(ast.dump(clean_scopes[name], include_attributes=False), before[name])
+            injected = changed_scopes[name].body.pop(0)
+            self.assertEqual(ast.dump(injected, include_attributes=False),
+                             ast.dump(ast.parse('connection.execute("SELECT 1")').body[0], include_attributes=False))
+            self.assertEqual(ast.dump(changed_scopes[name], include_attributes=False), before[name])
+        original = copy(facts[path][0]['Outer'])
+        projected = copy(clean_scopes['Outer'])
+        original.body, projected.body = [], []
+        self.assertEqual(ast.dump(original, include_attributes=False),
+                         ast.dump(projected, include_attributes=False))
+        self.assertEqual({name: ast.dump(node, include_attributes=False) for name, node in facts[path][0].items()}, before)
+
+    def test_cached_scan_reuses_syntax_but_rechecks_permissions_and_restores_ast(self):
+        key = (self.PATH, 'reader')
+        source = 'def reader(db):\n    return helper()\n'
+        options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: {'helper'}})
+        original = ast
+        fresh = check_storage_access({self.PATH: source}, **options)
+        self.assertEqual(check_storage_access_cached({self.PATH: source}, **options), fresh)
+        self.assertIs(ast, original)
+        options['allowed_calls'] = {key: set()}
+        denied = check_storage_access_cached({self.PATH: source}, **options)
+        self.assertEqual(denied, check_storage_access({self.PATH: source}, **options))
+        self.assertIn(key, failure_owners(denied, 'unlisted_closed_call'))
+        self.assertIs(ast, original)
+        syntax = _ParsedSyntax(ast)
+        self.assertIs(syntax.parse(source), syntax.parse(source))
+        self.assertEqual(len(syntax.trees), 1)
+        with self.assertRaises(SyntaxError):
+            check_storage_access_cached({self.PATH: 'def reader(:\n'}, **options)
+        self.assertIs(ast, original)
 
     def test_current_source_has_only_the_explicit_remaining_families_and_named_read_object(self):
         sources, host = current_sources()

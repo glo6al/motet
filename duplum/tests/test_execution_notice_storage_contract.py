@@ -142,23 +142,24 @@ class ExecutionNoticeStorageContractTests(unittest.TestCase):
 
     def test_every_closed_owner_rejects_restored_direct_sql(self):
         sources, host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=host), [])
         owners = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
-        facts = {path: checker.source_facts(sources[path])[0] for path in {path for path, _ in owners}}
+        facts = {path: checker.source_facts(sources[path]) for path in {path for path, _ in owners}}
+        options = dict(remaining={}, implementation=set(), closed=owners,
+                       allowed_calls={key: access.CLOSED_CALLS[key] for key in owners}, include_host=host)
+        clean = checker.isolated_owner_sources(facts, owners)
+        clean_facts = {path: checker.source_facts(source)[0] for path, source in clean.items()}
+        self.assertEqual(checker.check_storage_access_cached(clean, **options), [])
+        changed = checker.isolated_owner_sources(facts, owners, 'connection.execute("SELECT 1")')
+        for path, source in changed.items():
+            compile(source, path, 'exec')
+        failures = checker.check_storage_access_cached(changed, **options)
         for path, name in sorted(owners):
             with self.subTest(owner=name):
-                key = (path, name)
-                scopes = facts[path]
-                options = dict(remaining={}, implementation=set(), closed={key},
-                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=host)
-                clean = checker.isolated_owner_source(scopes, name)
-                self.assertEqual(ast.dump(checker.source_facts(clean)[0][name], include_attributes=False),
-                                 ast.dump(scopes[name], include_attributes=False))
-                self.assertEqual(checker.check_storage_access({path: clean}, **options), [])
-                changed = checker.isolated_owner_source(scopes, name, 'connection.execute("SELECT 1")')
-                compile(changed, path, 'exec')
+                self.assertEqual(ast.dump(clean_facts[path][name], include_attributes=False),
+                                 ast.dump(facts[path][0][name], include_attributes=False))
                 self.assertIn(('closed_reader_raw_access', (path, name)),
-                              checker.check_storage_access({path: changed}, **options))
+                              failures)
 
     def test_reply_tick_keeps_original_connection_context_and_rollback_primitives(self):
         self.assertEqual(access.CONNECTION_CONTEXT_IMPLEMENTATIONS, {
@@ -176,11 +177,11 @@ class ExecutionNoticeStorageContractTests(unittest.TestCase):
         for name in sorted(names):
             options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: {'records.' + name, 'getattr'}})
             clean = 'def routed(records):\n    with records.' + name + '():\n        pass\n'
-            self.assertEqual(checker.check_storage_access({path: clean}, **options), [])
+            self.assertEqual(checker.check_storage_access_cached({path: clean}, **options), [])
             for expression in ('records.' + name, 'records.' + name + '()', 'getattr(records, ' + repr(name) + ')'):
                 with self.subTest(context=name, expression=expression):
                     source = 'def routed(records):\n    return ' + expression + '\n'
-                    self.assertIn('connection_context_escapes_with', {kind for kind, _ in checker.check_storage_access({path: source}, **options)})
+                    self.assertIn('connection_context_escapes_with', {kind for kind, _ in checker.check_storage_access_cached({path: source}, **options)})
 
     def test_downgrade_payload_scan_remains_explicitly_joint_and_exact(self):
         source = Path(joint_records.__file__).read_text(encoding='utf-8')
@@ -207,9 +208,9 @@ class ExecutionNoticeStorageContractTests(unittest.TestCase):
         expected = "((entry['id'] + '\\x00') + data['attempt_id']).encode"
         options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: {expected}})
         source = "def routed(entry, data):\n    return (entry['id'] + '\\0' + data['attempt_id']).encode()\n"
-        self.assertEqual(checker.check_storage_access({path: source}, **options), [])
+        self.assertEqual(checker.check_storage_access_cached({path: source}, **options), [])
         changed = source.replace("['attempt_id']", '[key]')
-        self.assertIn('unlisted_closed_call', {kind for kind, _ in checker.check_storage_access({path: changed}, **options)})
+        self.assertIn('unlisted_closed_call', {kind for kind, _ in checker.check_storage_access_cached({path: changed}, **options)})
 
     def test_new_cursor_statements_do_not_accept_sql_fragments_or_own_a_transaction(self):
         source = Path(delivery_records.__file__).read_text(encoding='utf-8')

@@ -31,7 +31,7 @@ class TrustedInspectionContractTests(unittest.TestCase):
 
     def test_current_source_keeps_the_original_complete_host_expression_call(self):
         sources, host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=host), [])
         node = next(n for n in ast.parse(sources[CALLER[0]]).body
                     if isinstance(n, ast.FunctionDef) and n.name == CALLER[1])
         self.assertEqual(checker._inspection_joint_authority_failures(ast.unparse(node), CALLER[0]), [])
@@ -41,7 +41,7 @@ class TrustedInspectionContractTests(unittest.TestCase):
         for filename, name in ((CALLER[0], 'other'), ('duplum/src/duplum/fictional.py', '_rows')):
             key = (filename, name)
             with self.subTest(key=key):
-                failures = checker.check_storage_access({filename:source(name)}, remaining={}, implementation=set(),
+                failures = checker.check_storage_access_cached({filename:source(name)}, remaining={}, implementation=set(),
                     closed={key}, allowed_calls={key:{'MoveInspectionOperations',
                         'MoveInspectionOperations().classified_payloads'}})
                 self.assertIn('inspection_joint_authority', {kind for kind,_ in failures})

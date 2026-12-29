@@ -153,23 +153,27 @@ class OwnerStorageContractTests(unittest.TestCase):
 
     def test_every_closed_owner_keeps_exact_calls_and_rejects_raw_or_unknown_forwarding(self):
         sources, host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=host), [])
         keys = set().union(*EXPECTED_CLOSED.values())
         facts = {path:checker.source_facts(sources[path], path) for path in {p for p,_ in keys}}
+        options = dict(remaining={}, implementation=set(), closed=keys,
+                       allowed_calls={key: access.CLOSED_CALLS[key] for key in keys}, include_host=host)
+        clean = checker.isolated_owner_sources(facts, keys)
+        self.assertEqual(checker.check_storage_access_cached(clean, **options), [])
         for key in sorted(keys):
             path, name = key
             with self.subTest(owner=key):
                 scopes, _, calls = facts[path]
                 self.assertEqual(access.CLOSED_CALLS[key], {call for _,call in calls.get(name,())})
-                options = dict(remaining={}, implementation=set(), closed={key},
-                               allowed_calls={key:access.CLOSED_CALLS[key]}, include_host=host)
-                clean = checker.isolated_owner_source(scopes, name)
-                self.assertEqual(checker.check_storage_access({path:clean}, **options), [])
-                for statement, reason in [('connection.execute("SELECT 1")','closed_reader_raw_access'),
-                                          ('unlisted_owner_helper()','unlisted_closed_call')]:
-                    changed = checker.isolated_owner_source(scopes, name, statement)
-                    compile(changed, path, 'exec')
-                    self.assertIn(reason, {kind for kind,_ in checker.check_storage_access({path:changed},**options)})
+        for statement, reason in [('connection.execute("SELECT 1")','closed_reader_raw_access'),
+                                  ('unlisted_owner_helper()','unlisted_closed_call')]:
+            changed = checker.isolated_owner_sources(facts, keys, statement)
+            for path, source in changed.items():
+                compile(source, path, 'exec')
+            failures = checker.check_storage_access_cached(changed, **options)
+            for key in sorted(keys):
+                with self.subTest(owner=key, statement=statement):
+                    self.assertIn(key, checker.failure_owners(failures, reason))
 
     def test_default_checker_names_exact_backends_without_a_module_wide_permission(self):
         from unittest.mock import patch
@@ -180,10 +184,10 @@ class OwnerStorageContractTests(unittest.TestCase):
         sources = {'duplum/src/duplum/' + Path(module.__file__).name:Path(module.__file__).read_text()
                    for module,_ in BACKENDS}
         with patch.multiple(access, **old):
-            self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
+            self.assertEqual(checker.check_storage_access_cached(sources, remaining={}, closed=set(), allowed_calls={}), [])
             path = 'duplum/src/duplum/owner_records.py'
             sources[path] += '\ndef unlisted(db):\n    return db.execute("SELECT 1")\n'
-            reasons = {kind for kind,_ in checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={})}
+            reasons = {kind for kind,_ in checker.check_storage_access_cached(sources, remaining={}, closed=set(), allowed_calls={})}
             self.assertIn('unclassified_raw_access', reasons)
 
     def test_literal_provider_map_calls_have_only_their_two_original_scopes(self):
@@ -200,7 +204,7 @@ class OwnerStorageContractTests(unittest.TestCase):
             key = (path, name)
             source = 'def ' + name + '(prefix):\n    return ' + literal + '(prefix)\n'
             options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key:{literal}})
-            self.assertEqual(checker.check_storage_access({path:source}, **options), [])
+            self.assertEqual(checker.check_storage_access_cached({path:source}, **options), [])
         for filename, name, expression in (
             (path, 'unlisted', literal),
             ('duplum/src/duplum/fictional.py', '_shared_admission', literal),
@@ -210,7 +214,7 @@ class OwnerStorageContractTests(unittest.TestCase):
             with self.subTest(filename=filename, name=name, expression=expression):
                 key = (filename, name)
                 source = 'def ' + name + '(prefix):\n    return ' + expression + '(prefix)\n'
-                failures = checker.check_storage_access({filename:source}, remaining={}, implementation=set(),
+                failures = checker.check_storage_access_cached({filename:source}, remaining={}, implementation=set(),
                     closed={key}, allowed_calls={key:{literal}})
                 self.assertIn('unlisted_closed_call', {kind for kind,_ in failures})
 

@@ -1,10 +1,12 @@
 """Fact-only output and exact shared bulk reads through the real host policy."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import fields
 import os
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,7 @@ import attachments_owner_guards as guards
 import attachments_owner_marker as marker
 import officer_messaging as messaging
 from host_protection import HostIdFacts, HostProtection
+from duplum.storage_views import StorageViews
 
 
 class RecordingConnection:
@@ -116,6 +119,29 @@ class HostProtectionContractFollowups(unittest.TestCase):
                         cursor.close()
                 self.assertEqual(observed.calls, [((expected,), {})])
                 self.assertFalse(self.db.in_transaction)
+
+    def test_split_bulk_overlap_refuses_with_the_exact_owner_guard_error(self):
+        ident, body = 'fictional-overlap', '{"question":"Fictional overlapping body"}'
+        with tempfile.TemporaryDirectory() as folder, closing(sqlite3.connect(
+                os.path.join(folder, 'delivery.sqlite3'))) as delivery:
+            with self.store.lock, self.db:
+                self.db.execute('INSERT INTO requests VALUES (?,?)', (ident, body))
+            with delivery:
+                delivery.execute('CREATE TABLE requests(id TEXT PRIMARY KEY,data TEXT)')
+                delivery.execute('INSERT INTO requests VALUES (?,?)', (ident, body))
+            views = StorageViews.split(self.db, self.store.lock, delivery, threading.RLock())
+            for kind in ('sql', 'fallback'):
+                with self.subTest(profile=kind), self.backend(kind):
+                    protection = HostProtection(self.store, views)
+                    before = self.db.total_changes, delivery.total_changes
+                    self.assertEqual(protection.point(ident), ('conflict', None))
+                    with self.assertRaises(Exception) as caught:
+                        protection.classified_rows(self.db)
+                    self.assertIs(type(caught.exception), guards.OwnerGuardError)
+                    self.assertEqual(str(caught.exception), 'Owner attachment protection is unavailable.')
+                    self.assertNotIn(body, str(caught.exception))
+                    self.assertEqual((self.db.total_changes, delivery.total_changes), before)
+                    self.assertFalse(self.db.in_transaction or delivery.in_transaction)
 
 
 if __name__ == '__main__':

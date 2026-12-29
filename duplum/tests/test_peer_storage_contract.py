@@ -168,21 +168,24 @@ class PeerStorageContractTests(unittest.TestCase):
 
     def test_every_closed_family_owner_rejects_new_direct_sql(self):
         sources, host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
-        scopes, _, _ = checker.source_facts(sources[ADAPTER])
-        for _, name in sorted(CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES):
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=host), [])
+        keys = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
+        facts = {ADAPTER: checker.source_facts(sources[ADAPTER])}
+        scopes = facts[ADAPTER][0]
+        options = dict(remaining={}, implementation=set(), closed=keys,
+                       allowed_calls={key: access.CLOSED_CALLS[key] for key in keys}, include_host=host)
+        clean = checker.isolated_owner_sources(facts, keys)
+        clean_scopes, _, _ = checker.source_facts(clean[ADAPTER])
+        self.assertEqual(checker.check_storage_access_cached(clean, **options), [])
+        changed = checker.isolated_owner_sources(facts, keys, 'connection.execute("SELECT 1")')
+        compile(changed[ADAPTER], ADAPTER, 'exec')
+        failures = checker.check_storage_access_cached(changed, **options)
+        for _, name in sorted(keys):
             with self.subTest(owner=name):
-                key = (ADAPTER, name)
-                options = dict(remaining={}, implementation=set(), closed={key},
-                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=host)
-                clean = checker.isolated_owner_source(scopes, name)
-                self.assertEqual(ast.dump(checker.source_facts(clean)[0][name], include_attributes=False),
+                self.assertEqual(ast.dump(clean_scopes[name], include_attributes=False),
                                  ast.dump(scopes[name], include_attributes=False))
-                self.assertEqual(checker.check_storage_access({ADAPTER: clean}, **options), [])
-                changed = checker.isolated_owner_source(scopes, name, 'connection.execute("SELECT 1")')
-                compile(changed, ADAPTER, 'exec')
                 self.assertIn(('closed_reader_raw_access', (ADAPTER, name)),
-                              checker.check_storage_access({ADAPTER: changed}, **options))
+                              failures)
 
     def test_transaction_state_is_only_one_exact_named_property_return(self):
         self.assertEqual(access.TRANSACTION_STATE_IMPLEMENTATIONS, {STATE,
@@ -193,18 +196,18 @@ class PeerStorageContractTests(unittest.TestCase):
         self.assertTrue(access.TRANSACTION_STATE_IMPLEMENTATIONS <= (access.PRIVILEGED_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_READERS))
         options = dict(remaining={}, implementation={STATE}, closed=set(), allowed_calls={})
         clean = 'class DeliveryRecords:\n    def peer_transaction_active(self):\n        return self.db.in_transaction\n'
-        self.assertEqual(checker.check_storage_access({PATH: clean}, **options), [])
+        self.assertEqual(checker.check_storage_access_cached({PATH: clean}, **options), [])
         for body in ('return False', 'return self.db', 'return self.other.in_transaction',
                      'return', 'return bool(self.db.in_transaction)',
                      'self.db.commit()\\n        return self.db.in_transaction'):
             with self.subTest(body=body):
                 changed = clean.replace('return self.db.in_transaction', body.replace('\\n', '\n'))
                 self.assertIn('transaction_state_shape',
-                              {kind for kind, _ in checker.check_storage_access({PATH: changed}, **options)})
+                              {kind for kind, _ in checker.check_storage_access_cached({PATH: changed}, **options)})
         for changed in (clean.replace('(self)', '(self, other=None)'),
                         clean.replace('    def', '    @decorator\n    def')):
             self.assertIn('transaction_state_shape',
-                          {kind for kind, _ in checker.check_storage_access({PATH: changed}, **options)})
+                          {kind for kind, _ in checker.check_storage_access_cached({PATH: changed}, **options)})
 
     def test_closed_owners_cannot_bypass_the_named_transaction_state_probe(self):
         for path, name in sorted(CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES):
@@ -220,10 +223,10 @@ class PeerStorageContractTests(unittest.TestCase):
                 with self.subTest(owner=name, expression=expression):
                     source = prefix + indent + 'def ' + function + '(db):\n' + indent + '    return ' + expression + '\n'
                     self.assertIn('closed_transaction_state',
-                                  {kind for kind, _ in checker.check_storage_access({path: source}, **options)})
+                                  {kind for kind, _ in checker.check_storage_access_cached({path: source}, **options)})
         path = 'duplum/src/duplum/fictional.py'
         source = 'def unfinished(db):\n    db.execute("SELECT 1")\n    return db.in_transaction\n'
-        self.assertEqual(checker.check_storage_access({path: source},
+        self.assertEqual(checker.check_storage_access_cached({path: source},
             remaining={'unfinished': ((path, 'unfinished'),)}, implementation=set(), closed=set(), allowed_calls={}), [])
 
     def test_existing_progress_savepoint_state_reads_stay_allowed(self):
@@ -234,7 +237,7 @@ class PeerStorageContractTests(unittest.TestCase):
                     if isinstance(node, ast.FunctionDef) and node.name == key[1])
         self.assertTrue(checker._bare_transaction_state(node))
         self.assertNotIn(key, access.TRANSACTION_STATE_CLOSED_OWNERS)
-        self.assertEqual(checker.check_storage_access({path: ast.get_source_segment(sources[path], node)},
+        self.assertEqual(checker.check_storage_access_cached({path: ast.get_source_segment(sources[path], node)},
             remaining={}, implementation=set(), closed={key}, allowed_calls={key: access.CLOSED_CALLS[key]}), [])
 
     def test_shared_page_has_only_the_two_original_statement_choices(self):

@@ -14,6 +14,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
+import claude_attachment_adapter as native_adapter
 from claude_attachment_adapter import ClaudeAttachmentAdapter, VERSION
 import chat_directory
 from duplum import claude_delivery as adapter, delivery_records, peer_bridge
@@ -296,6 +297,63 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                        and call.func.attr == 'authorize_mod_claim_in_transaction' for call in ast.walk(node)):
                     callers.append(node.name)
         self.assertEqual(callers, ['poll'])
+
+    def test_c09_mounted_native_busy_statement_runs_under_the_final_ordered_claim(self):
+        for split in (False, True):
+            with self.subTest(split=split), self.bound(split) as fixture:
+                service, db, h, d, _, agents, project = fixture
+                invoke = self.prepare(service, agents, project, 'poll')
+                native = object.__new__(ClaudeAttachmentAdapter)
+                native._mounted = True
+                native._owner = type('Owner', (), {'lock': h})()
+                native._db = self.host.db
+                # The actual mounted busy reader over its native schema. This
+                # does not qualify a handout or an attachment-store commit.
+                with self.host.db:
+                    for statement in native_adapter.DDL.values():
+                        self.host.db.execute(statement)
+                    self.host.db.execute('INSERT INTO ' + VERSION + ' VALUES (1,1)')
+                self.host.attachments.bind((native, None))
+                real_busy, observations = native.busy, []
+                statement = ('SELECT owner_request_id,agent_id,busy,record\n'
+                    '            FROM main.' + native_adapter.CLAUDE_CLAIMS + ' INDEXED BY '
+                    + native_adapter.BUSY_INDEX + ' WHERE agent_id=? AND busy=1 LIMIT 2')
+                original_context = delivery_records.DeliveryRecords.claude_connection_context
+                visits = []
+                @contextmanager
+                def context(view):
+                    visits.append(view.db)
+                    with original_context(view):
+                        yield
+                def busy(agent):
+                    self.assertGreater(h.depth, 0, 'C09 busy read lost H.')
+                    if split:
+                        self.assertGreater(d.depth, 0, 'C09 busy read lost D.')
+                    self.assertTrue(db.in_transaction, 'C09 busy read left the claim transaction.')
+                    traced = []
+                    self.host.db.set_trace_callback(traced.append)
+                    try:
+                        result = real_busy(agent)
+                    finally:
+                        self.host.db.set_trace_callback(None)
+                    expected = statement.replace('?', "'" + agent + "'")
+                    self.assertIn(expected, traced, 'The mounted native indexed busy statement did not run.')
+                    observations.append((agent, result, len(visits)))
+                    return result
+                try:
+                    with patch.object(native, 'busy', busy), patch.object(
+                            delivery_records.DeliveryRecords, 'claude_connection_context', context):
+                        result = invoke()
+                    self.assertIsNone(result['claim'])
+                    self.assertEqual(observations, [(AGENT, False, 2)])
+                    self.assertEqual(visits, [db, db])
+                    self.assertFalse(db.in_transaction or self.host.db.in_transaction)
+                finally:
+                    self.host.attachments.bind(None)
+                    with self.host.db:
+                        self.host.db.execute('DROP INDEX ' + native_adapter.BUSY_INDEX)
+                        self.host.db.execute('DROP TABLE ' + native_adapter.CLAUDE_CLAIMS)
+                        self.host.db.execute('DROP TABLE ' + VERSION)
 
     def test_c12_and_c15_real_attachment_busy_refusal_keeps_the_original_binding(self):
         for split in (False, True):

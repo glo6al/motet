@@ -277,22 +277,26 @@ class OfflineNativeContractTests(unittest.TestCase):
 
     def test_every_closed_owner_refuses_restored_sql_and_unknown_forwarding_locally(self):
         sources, host = checker.current_sources()
-        self.assertEqual(checker.check_storage_access(sources, include_host=host), [])
+        self.assertEqual(checker.check_storage_access_cached(sources, include_host=host), [])
         closed = set().union(*EXPECTED_CLOSED.values())
         facts = {path: checker.source_facts(sources[path], module_path=path) for path in {path for path, _ in closed}}
+        options = dict(remaining={}, implementation=set(), closed=closed,
+                       allowed_calls={key: access.CLOSED_CALLS[key] for key in closed}, include_host=host)
+        clean = checker.isolated_owner_sources(facts, closed)
+        self.assertEqual(checker.check_storage_access_cached(clean, **options), [])
         for key in sorted(closed):
             path, name = key
             with self.subTest(owner=name):
-                options = dict(remaining={}, implementation=set(), closed={key},
-                               allowed_calls={key: access.CLOSED_CALLS[key]}, include_host=host)
                 self.assertEqual(access.CLOSED_CALLS[key], {call for _, call in facts[path][2].get(name, ())})
-                clean = checker.isolated_owner_source(facts[path][0], name)
-                self.assertEqual(checker.check_storage_access({path: clean}, **options), [])
-                for statement, reason in [('connection.execute("SELECT 1")', 'closed_reader_raw_access'),
-                                          ('unknown_offline_helper()', 'unlisted_closed_call')]:
-                    changed = checker.isolated_owner_source(facts[path][0], name, statement)
-                    compile(changed, path, 'exec')
-                    self.assertIn(reason, {kind for kind, _ in checker.check_storage_access({path: changed}, **options)})
+        for statement, reason in [('connection.execute("SELECT 1")', 'closed_reader_raw_access'),
+                                  ('unknown_offline_helper()', 'unlisted_closed_call')]:
+            changed = checker.isolated_owner_sources(facts, closed, statement)
+            for path, source in changed.items():
+                compile(source, path, 'exec')
+            failures = checker.check_storage_access_cached(changed, **options)
+            for key in sorted(closed):
+                with self.subTest(owner=key, statement=statement):
+                    self.assertIn(key, checker.failure_owners(failures, reason))
 
     def test_structural_graph_call_is_exactly_scoped_without_dynamic_subscript_permission(self):
         path = 'duplum/src/duplum/peer_recovery.py'
@@ -300,7 +304,7 @@ class OfflineNativeContractTests(unittest.TestCase):
         options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: access.CLOSED_CALLS[key]})
         source = 'def claude_proof(nodes, current):\n    return nodes[current].values()\n'
         self.assertIsNone(checker._call_name(ast.parse('nodes[current].values', mode='eval').body))
-        self.assertEqual(checker.check_storage_access({path: source}, **options), [])
+        self.assertEqual(checker.check_storage_access_cached({path: source}, **options), [])
         for file, name, expression in [(path, 'other', 'nodes[current].values()'),
                                        ('duplum/src/duplum/other.py', 'claude_proof', 'nodes[current].values()'),
                                        (path, 'claude_proof', 'nodes[other].values()'),
@@ -308,7 +312,7 @@ class OfflineNativeContractTests(unittest.TestCase):
             with self.subTest(file=file, name=name, expression=expression):
                 chosen = (file, name)
                 changed = 'def ' + name + '(nodes, current, other):\n    return ' + expression + '\n'
-                self.assertIn('unlisted_closed_call', {kind for kind, _ in checker.check_storage_access({file: changed},
+                self.assertIn('unlisted_closed_call', {kind for kind, _ in checker.check_storage_access_cached({file: changed},
                     remaining={}, implementation=set(), closed={chosen}, allowed_calls={chosen: access.CLOSED_CALLS[key]})})
 
     def test_default_checker_names_authority_methods_without_whole_module_permissions(self):
@@ -319,11 +323,11 @@ class OfflineNativeContractTests(unittest.TestCase):
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(), PROOF_IMPLEMENTATION_READERS=frozenset(),
                             PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(), NAMESPACE_IMPLEMENTATION_READERS=frozenset(),
                             NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset()):
-            self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
+            self.assertEqual(checker.check_storage_access_cached(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             path = 'duplum/src/duplum/offline_records.py'
             changed[path] += '\ndef unlisted(db):\n    return db.execute("SELECT 1")\n'
-            self.assertIn('unclassified_raw_access', {kind for kind, _ in checker.check_storage_access(changed,
+            self.assertIn('unclassified_raw_access', {kind for kind, _ in checker.check_storage_access_cached(changed,
                 remaining={}, closed=set(), allowed_calls={})})
 
     def test_only_the_two_original_backup_calls_may_use_snapshot_operations(self):
@@ -332,7 +336,7 @@ class OfflineNativeContractTests(unittest.TestCase):
             options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: access.CLOSED_CALLS[key]})
             clean = 'def ' + name + '(source, snapshot, connection, memory):\n    ' + expression + '\n'
             with self.subTest(owner=key):
-                self.assertEqual(checker.check_storage_access({path: clean}, **options), [])
+                self.assertEqual(checker.check_storage_access_cached({path: clean}, **options), [])
                 method = ast.parse(expression, mode='eval').body.func.attr
                 rebound = expression.replace('(snapshot)', '(memory)') if method == 'preflight_snapshot' else expression.replace('(memory)', '(snapshot)')
                 changes = [
@@ -350,7 +354,7 @@ class OfflineNativeContractTests(unittest.TestCase):
                     with self.subTest(file=file, source=changed):
                         compile(changed, file, 'exec')
                         chosen = options if file == path else dict(remaining={}, implementation=set(), closed=set(), allowed_calls={})
-                        reasons = {kind for kind, _ in checker.check_storage_access({file: changed}, **chosen)}
+                        reasons = {kind for kind, _ in checker.check_storage_access_cached({file: changed}, **chosen)}
                         self.assertTrue(reasons & {'backup_call_authority', 'backup_call_cardinality'})
 
     def test_enrollment_backend_permission_is_only_the_exact_original_method(self):
