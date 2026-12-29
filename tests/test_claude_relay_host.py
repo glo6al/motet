@@ -14,7 +14,11 @@ Run: python3 tests/test_claude_relay_host.py
 import ast
 import contextlib
 import dataclasses
+import hashlib
+import json
 import os
+import re
+import sqlite3
 from pathlib import Path
 import sys
 import threading
@@ -30,7 +34,8 @@ import attachments_bridge_namespace
 from attachments_claude_service import EARLIER_DELIVERY_UNRESOLVED
 from attachments_types import AttachmentError
 import claude_relay_bridge_standin as standin
-from claude_relay_bridge_client import BridgeClient, BridgeFailure
+from claude_relay_bridge_client import BridgeClient, BridgeConflict, BridgeFailure
+from claude_relay_callback import REFUSED, handle_claim, parse_claim
 import claude_relay_host as relay
 import test_claude_attachment_adapter as base
 
@@ -224,7 +229,7 @@ class RelayHostTests(unittest.TestCase):
         for adapter in self.adapters:
             adapter._enabled = False
             for ask in list(adapter._asks.values()):
-                adapter._release(ask)
+                adapter._close(ask)
 
     def mount(self, *, install=False, reconcile=True, start=None):
         f = self.f
@@ -259,7 +264,11 @@ class RelayHostTests(unittest.TestCase):
         return self.bridge.poll(adapter or self.adapter, CREDENTIAL, dict(self.entry), **kwargs)
 
     def keys(self, request):
-        return self.f.requests.resource_keys(request['id'])
+        """Read once per request: reading them takes the request store's gate, which a stuck check holds."""
+        cache = self.__dict__.setdefault('_keys', {})
+        if request['id'] not in cache:
+            cache[request['id']] = self.f.requests.resource_keys(request['id'])
+        return cache[request['id']]
 
     def lease_free(self, request):
         try:
@@ -370,16 +379,12 @@ class RelayHostTests(unittest.TestCase):
         self.recorded(owner_id)
         wait_for(lambda: self.lease_free(request), message='lease released')
 
-    def test_a_handout_transaction_that_fails_keeps_the_offer_for_the_next_poll(self):
+    def test_a_handout_transaction_that_rolls_back_keeps_the_offer_for_the_next_poll(self):
         owner_id, _ = self.offered()
-        original = self.bridge.poll
-
-        def failing_commit(answer):
-            raise RuntimeError('the handout transaction rolls back')
-        with self.assertRaises(RuntimeError):
-            original(self.adapter, CREDENTIAL, dict(self.entry, last_seen=time.time()), after_answer=failing_commit)
-        self.assertIn(owner_id, self.bridge.offers, "the bridge's offer row survives (0.6.8 lost it)")
-        self.bridge.asks.clear()                          # the failed ask is refused at its cutoff
+        self.bridge.fail_after_delete = True              # the offer is deleted, then the transaction rolls back
+        self.assertIsNone(self.poll())
+        self.bridge.fail_after_delete = False
+        self.assertIn(owner_id, self.bridge.offers, "the bridge's offer row survives (0.6.8 lost it on this branch)")
         wait_for(lambda: owner_id not in self.adapter._asks, message='the host learned "none" and let go')
         self.assertIn(self.entry['agent'], self.adapter._offers, "and keeps its own offer")
         self.assertIsNotNone(self.poll())
@@ -502,7 +507,7 @@ class RelayHostTests(unittest.TestCase):
         self.assertIsNotNone(self.poll())
         old = self.adapter
         for ask in list(old._asks.values()):              # the process ends: its lease goes with it
-            old._release(ask)
+            old._close(ask)
         old._enabled = False
         restarted = self.mount(start=str(uuid.uuid4()))
         self.assertTrue(restarted.fenced(owner_id), 'fenced before recovery has run')
@@ -559,6 +564,361 @@ class RelayHostTests(unittest.TestCase):
                                              (r['id'],)).fetchone()
                 self.assertEqual(row['error'].strip() == EARLIER_DELIVERY_UNRESOLVED, refused)
                 self.assertEqual(row['stage'], 'intent', 'nothing was copied')
+
+    # The review's cases (cdbf700) -----------------------------------------------------------------------------
+    def test_the_recorder_reading_none_late_never_settles_the_next_call(self):
+        gates, asks, threads = {}, [], []
+        original = self.adapter._recording
+
+        def gated(owner, ask=None):                       # each recorder waits for its own call's gate
+            gates[ask.call] = threading.Event()
+            asks.append(ask)
+            threads.append(original(owner, ask))
+            return threads[-1]
+
+        def per_call(arguments, timeout):
+            gate = gates.get(arguments.get('call_id'))
+            if threading.current_thread().name == 'relay-record' and gate is not None and not gate.wait(timeout):
+                raise TimeoutError('fictional bridge stall')
+        self.addCleanup(lambda: [gate.set() for gate in gates.values()])
+        clock = Clock()
+        with self.driven(clock), mock.patch.object(self.adapter, '_recording', side_effect=gated):
+            owner_id, request = self.offered()
+            self.bridge.before['holds.lookup'] = per_call
+            self.assertIsNone(self.poll(after_answer=lambda a: setattr(clock, 't', a['proof_expires_at'] + .001)))
+            clock.t += 1
+            self.assertIsNotNone(self.poll(), 'poll 2 settles call 1 by its own ID and is handed out')
+        first, second = asks
+        gates[first.call].set()                           # call 1's recorder now reads its "none", after poll 2
+        threads[0].join(10)
+        self.assertFalse(threads[0].is_alive(), 'call 1 recorder ended')
+        self.assertEqual(second.state, 'answered')
+        self.assertFalse(self.lease_free(request), "call 1's late none never lets call 2's lease go")
+        gates[second.call].set()
+        self.recorded(owner_id)
+        wait_for(lambda: self.lease_free(request), message='lease released by its own recording')
+
+    def test_a_call_settled_by_its_recorder_during_the_next_poll_does_not_refuse_it(self):
+        gate = self.block('holds.lookup')
+        clock = Clock()
+        settle = self.adapter._settle_earlier
+
+        def after_recorder(earlier, call):                # poll 2 has read the earlier ask; its recorder now acts
+            gate.set()
+            wait_for(lambda: earlier.state == 'done', message='recorder settled call 1')
+            return settle(earlier, call)
+        with self.driven(clock):
+            owner_id, _ = self.offered()
+            self.assertIsNone(self.poll(after_answer=lambda a: setattr(clock, 't', a['proof_expires_at'] + .001)))
+            clock.t += 1
+            with mock.patch.object(self.adapter, '_settle_earlier', side_effect=after_recorder):
+                self.assertIsNotNone(self.poll(), 'not refused')
+        self.recorded(owner_id)
+
+    def test_the_watchdog_is_armed_when_the_lease_is_taken(self):
+        stuck, go = threading.Event(), threading.Event()
+        check = self.adapter._check_work
+
+        def stuck_check(*args):
+            stuck.set()
+            go.wait(10)
+            return check(*args)
+        owner_id, request = self.offered()                # the inherited offer runs the same check: not stuck
+        self.keys(request)
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0), \
+                mock.patch.object(self.adapter, '_check_work', side_effect=stuck_check):
+            results = {}
+            poller = threading.Thread(target=lambda: results.update(claim=self.poll()))
+            poller.start()
+            self.assertTrue(stuck.wait(10))
+            self.assertFalse(self.lease_free(request), 'the stuck call holds the lease')
+            wait_for(lambda: self.lease_free(request), 5, 'a stuck check holds the lease no longer than its bound')
+            go.set()
+            poller.join(30)
+        self.assertIsNone(results['claim'], 'a call whose lease was closed is not answered')
+        self.assertFalse(self.adapter._live)
+
+    def test_a_backward_clock_step_does_not_keep_the_lease(self):
+        self.block('holds.lookup')
+        clock = Clock()
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0):
+            owner_id, request = self.offered()
+            with self.driven(clock):
+                self.assertIsNotNone(self.poll())
+                clock.t -= 3600                           # the wall clock steps back an hour
+                wait_for(lambda: self.lease_free(request), 5, 'released on the monotonic bound')
+        self.assertTrue(self.adapter.fenced(owner_id))
+
+    def test_a_drain_cut_short_closes_every_lease_it_did_not_see_settled(self):
+        self.block('holds.lookup')
+        owner_id, request = self.offered()
+        self.assertIsNotNone(self.poll())
+        self.assertFalse(self.adapter.drain(.3), 'cut short')
+        self.assertTrue(self.lease_free(request))
+        self.assertFalse(self.adapter._live, 'no lease is left open')
+        self.assertTrue(self.adapter.fenced(owner_id), 'and the handed-out request stays fenced')
+
+    def test_the_lease_is_closed_before_an_ask_is_marked_done(self):
+        owner_id, request = self.offered()
+        close = self.adapter._close
+        seen = []
+
+        def slow_close(ask):
+            time.sleep(.3)
+            return close(ask)
+        with mock.patch.object(self.adapter, '_close', side_effect=slow_close):
+            self.assertIsNotNone(self.poll())
+            ask = self.adapter._asks[owner_id]
+            wait_for(lambda: ask.state == 'done', message='done')
+            seen.append(self.lease_free(request))
+        self.assertEqual(seen, [True])
+
+    def test_a_call_arriving_during_the_drain_is_refused(self):
+        self.block('holds.lookup')
+        owner_id, _ = self.offered()
+        self.assertIsNotNone(self.poll())                 # one answered ask the drain waits for
+        drained = threading.Thread(target=self.adapter.drain, args=(2,))
+        drained.start()
+        time.sleep(.2)
+        self.assertTrue(drained.is_alive(), 'still waiting for the answered ask')
+        self.assertFalse(self.adapter._admission, 'admission is closed while the drain waits')
+        self.assertIsNone(self.adapter.claim(str(uuid.uuid4()), owner_id, dict(self.entry), time.time() + 28),
+                          'a call arriving during the drain is refused')
+        drained.join(10)
+
+    def test_the_request_is_fenced_before_its_lease_is_let_go(self):
+        self.block('holds.lookup')
+        seen = []
+        close = self.adapter._close
+
+        def watched(ask):
+            seen.append(ask.owner_id in self.adapter._fence)
+            return close(ask)
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0), \
+                mock.patch.object(self.adapter, '_close', side_effect=watched):
+            owner_id, request = self.offered()
+            self.assertIsNotNone(self.poll())
+            wait_for(lambda: self.lease_free(request), 5, 'released at the bound')
+        self.assertEqual(seen, [True])
+
+    def test_one_conflicting_read_is_not_a_refusal_for_good(self):
+        owner_id, _ = self.offered()
+        prepare, calls = self.adapter._prepare, []
+
+        def once(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise relay.LedgerError('protected_claude_conflict')   # a read that does not repeat
+            return prepare(*args)
+        with mock.patch.object(self.adapter, '_prepare', side_effect=once):
+            self.assertIsNotNone(self.poll())
+            self.recorded(owner_id)
+        self.assertNotIn('refused', [h['hold']['host_recording'] for h in self.bridge.holds.values()])
+
+    def test_a_database_error_in_recording_is_contained_and_retried(self):
+        owner_id, _ = self.offered()
+        write, calls = self.adapter._write_claim, []
+
+        def once(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError('database is locked')
+            return write(*args)
+        with mock.patch.object(self.adapter, '_write_claim', side_effect=once):
+            self.assertIsNotNone(self.poll())
+            self.recorded(owner_id)
+
+    def test_a_compact_hold_confirms_only_the_claim_of_its_own_attempt(self):
+        owner_id, _ = self.offered()
+        self.assertIsNotNone(self.poll())
+        self.recorded(owner_id)
+        hold = self.bridge.holds[owner_id]['hold']
+        compact = {k: v for k, v in hold.items() if k not in ('offer', 'entry')}
+        self.assertEqual(self.adapter._commit(owner_id, dict(compact, state='compact')), 'recorded')
+        self.assertIsNone(self.adapter._commit(owner_id, dict(compact, state='compact', attempt_id=str(uuid.uuid4()))))
+
+    def test_start_up_through_a_transient_fault_records_the_handout(self):
+        gate = self.block('holds.lookup')
+        owner_id, request = self.offered()
+        self.assertIsNotNone(self.poll())
+        old = self.adapter
+        for ask in list(old._asks.values()):
+            old._close(ask)
+        old._enabled = False
+        restarted = self.mount(start=str(uuid.uuid4()))
+        faults = {'holds.lookup': iter([True]), 'holds.unrecorded': iter([True])}   # each fails once at start-up
+
+        def flaky(operation):
+            def hook(arguments, timeout):
+                if threading.current_thread().name != 'relay-record' and next(faults[operation], False):
+                    raise ConnectionError('fictional bridge restart')
+            return hook
+        for operation in faults:
+            self.bridge.before[operation] = flaky(operation)
+        with mock.patch.object(relay, 'CADENCE', .1):
+            fence = restarted.recover([self.start_id])
+            self.assertIn(owner_id, fence, 'fenced after one failed lookup')
+            wait_for(lambda: not restarted.fenced(owner_id), message='retried until definite')
+        gate.set()
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
+        restarted._enabled = False
+
+    def test_the_offers_two_times_come_from_one_source(self):
+        seen = []
+        self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)
+        owner_id, request = self.offered()
+        with self.f.store._gate():
+            created = self.f.requests._request(request['id'])['created']
+        created_at = int(created * 1000) / 1000
+        self.assertEqual((seen[0]['created_at'], seen[0]['expires_at']),
+                         (created_at, int((created_at + 900) * 1000) / 1000))
+        self.assertIsNotNone(self.poll())
+        self.recorded(owner_id)
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['offer']['expires_at'], seen[0]['expires_at'])
+
+    def test_the_real_clean_up_and_prune_entry_points_refuse_a_relay_request_in_every_fenced_state(self):
+        gate = self.block('holds.lookup')
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0):
+            owner_id, request = self.offered()
+            self.assertIsNotNone(self.poll())
+            states = []
+            for state in ('answered', 'unknown'):
+                if state == 'unknown':
+                    wait_for(lambda: self.adapter._asks[owner_id].state == 'unknown', 5, 'past its bound')
+                self.assertTrue(self.adapter.fenced(owner_id))
+                before = self.stored(request)
+                status = self.f.status(request)
+                with self.assertRaises(AttachmentError) as refused:
+                    self.f.requests.begin_saved_cleanup(request['id'], request['capability'], status['revision'])
+                states.append((state, 'saved clean-up', refused.exception.code))
+                expected = self.f.mirror._expected(request['id'])
+                with self.permission.operation('prune', request['id'], ()):
+                    with self.assertRaises(relay.LedgerError) as pinned:
+                        self.f.owner.prune_payload(owner_id, expected.digest, now_ms=int(time.time() * 1000) + 10**9)
+                states.append((state, 'payload prune', pinned.exception.code))
+                if state == 'answered':
+                    with self.assertRaises(AttachmentError) as busy:
+                        self.f.resources.close()
+                    states.append((state, 'resource close', busy.exception.code))
+                self.assertEqual(self.stored(request), before, 'byte-identical: nothing changed')
+        gate.set()
+        self.assertEqual(states, [('answered', 'saved clean-up', 'handoff_uncertain'),
+                                  ('answered', 'payload prune', 'payload_pinned'),
+                                  ('answered', 'resource close', 'resource_busy'),
+                                  ('unknown', 'saved clean-up', 'handoff_uncertain'),
+                                  ('unknown', 'payload prune', 'payload_pinned')])
+
+    def stored(self, request):
+        """Every stored byte a clean-up path could change for this request, and the workspace copy itself."""
+        f = self.f
+        with f.store._gate():
+            rows = [tuple(f.store.db.execute('SELECT * FROM ' + table + ' WHERE ' + column + '=?',
+                                             (request['id'],)).fetchall())
+                    for table, column in (('attachment_requests', 'id'), ('attachment_outbox', 'request_id'),
+                                          ('workspace_copies', 'request_id'))]
+        copies = sorted(p.read_bytes() for p in Path(f.context.root).rglob('*') if p.is_file()
+                        and '.watch-attachments' in p.parts)
+        return rows, self.owner_rows(), copies
+
+
+class CallbackAuthenticationTests(unittest.TestCase):
+    def test_a_call_without_the_start_key_never_reaches_the_host(self):
+        host = mock.Mock()
+        host.claim.return_value = None
+        fixture = next(c for c in SHARED if c['name'] == 'callback-wire-pair')
+        raw = json.dumps(fixture['args']).encode()
+        for key in ('', 'wrong', 'f' * 63):
+            self.assertEqual(handle_claim(host, 'f' * 64, key, raw), REFUSED)
+        host.claim.assert_not_called()
+        handle_claim(host, 'f' * 64, 'f' * 64, raw)
+        host.claim.assert_called_once()
+
+
+FIXTURE = ROOT / 'duplum' / 'tests' / 'fixtures' / 'relay_contract_v1.json'
+SHARED = json.loads(FIXTURE.read_text(encoding='utf-8'))
+CLIENT_OPS = {'starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
+              'holds.recorded'}
+CALLBACK = 'POST /attachment-relay/v1/claim'
+CONTRACT_OPS = CLIENT_OPS | {'receipts.pending', 'receipts.refused', 'receipts.verdict', CALLBACK}
+NEVER_SENT = {'clear-malformed', 'recorded-timeout-not-permanent'}   # calls the host never makes
+DEFAULTS = {'holds.unrecorded': dict(after=0, limit=50), 'holds.recorded': dict(code=None)}
+
+
+class SharedFixtureTests(unittest.TestCase):
+    """Contract v1's shared fixture, replayed through the host's client: it builds exactly each case's arguments,
+    accepts each answer, and maps each error. The receipt operations are C2b.2's."""
+
+    def test_the_fixture_is_the_pinned_one_and_covers_the_contracts_operations(self):
+        pin = re.search(r'"([0-9a-f]{64})"', (ROOT / 'duplum/tests/relay_contract_version.py').read_text()).group(1)
+        self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(), pin)
+        self.assertEqual({case['op'] for case in SHARED}, CONTRACT_OPS)
+
+    def call(self, case, seen):
+        args = case['args']
+
+        def transport(operation, arguments, timeout):
+            seen.append((operation, arguments))
+            return case['expect']
+        client = BridgeClient(transport, args.get('start', START))
+        op = case['op']
+        if op == 'starts.register':
+            return client.starts_register(args['port'], args['key'])
+        if op == 'offers.check':
+            return client.offers_check(**args)
+        if op == 'offers.put':
+            return client.offers_put(**{k: v for k, v in args.items() if k != 'start'})
+        if op == 'offers.clear':
+            return client.offers_clear(args['starts'])
+        if op == 'holds.lookup':
+            return client.holds_lookup(args['request_id'], args.get('call_id'))
+        if op == 'holds.unrecorded':
+            return client.holds_unrecorded(args.get('after', 0), limit=args.get('limit', 50))
+        return client.holds_recorded(**args)
+
+    def test_every_case_the_client_makes(self):
+        names = []
+        for case in SHARED:
+            if case['op'] not in CLIENT_OPS:
+                continue
+            with self.subTest(case=case['name']):
+                seen, expect = [], case['expect']
+                if case['name'] in NEVER_SENT:
+                    with self.assertRaises(ValueError):
+                        self.call(case, seen)
+                    self.assertEqual(seen, [], 'refused before it is sent')
+                elif expect.get('error') == 'conflict':
+                    with self.assertRaises(BridgeConflict):
+                        self.call(case, seen)
+                elif expect.get('error') == 'unavailable':
+                    with self.assertRaises(relay.BridgeUnavailable):
+                        self.call(case, seen)
+                else:
+                    self.call(case, seen)
+                if seen:                                   # the fixture spells defaults only sometimes
+                    defaults = DEFAULTS.get(case['op'], {})
+                    self.assertEqual(seen, [(case['op'], dict(defaults, **case['args']))], "the case's arguments")
+                names.append(case['name'])
+        self.assertGreaterEqual(len(names), 40)
+
+    def test_the_callback_cases(self):
+        for case in SHARED:
+            if case['op'] != CALLBACK:
+                continue
+            with self.subTest(case=case['name']):
+                parsed = parse_claim(json.dumps(case['args']).encode())
+                self.assertEqual(parsed['entry']['receipt_only'], False)
+                host = mock.Mock()
+                if case['name'] == 'callback-wire-pair':
+                    host.claim.return_value = case['expect']
+                    self.assertEqual(json.loads(handle_claim(host, 'k', 'k', json.dumps(case['args']).encode())),
+                                     case['expect'])
+                else:                                      # an oversized answer or envelope is never sent
+                    host.claim.return_value = dict(SHARED_PAIR, envelope='x' * (
+                        40000 if case['name'] == 'callback-oversized-answer' else 4001))
+                    self.assertEqual(handle_claim(host, 'k', 'k', json.dumps(case['args']).encode()), REFUSED)
+
+
+SHARED_PAIR = next(c for c in SHARED if c['name'] == 'callback-wire-pair')['expect']
 
 
 if __name__ == '__main__':

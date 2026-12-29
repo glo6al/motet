@@ -38,6 +38,7 @@ class StandInBridge:
         self.before = {}           # operation -> callable(arguments, timeout), run before it, outside the lock
         self.lose = set()          # operations whose answer is lost after they commit
         self.writer = threading.Lock()   # held by a test to stall the handout transaction
+        self.fail_after_delete = False   # the handout transaction fails after deleting the offer, and rolls back
         self.probe = lambda: None
         self.call_host = lambda host, key, raw: handle_claim(host, key, key, raw)
         self.marks = None          # one dict of phase times per poll, for the window measurement
@@ -169,7 +170,12 @@ class StandInBridge:
                     or live is None or answer['expires_at'] != live['expires_at']
                     or hashlib.sha256(answer['envelope'].encode('utf-8')).hexdigest() != live['envelope_digest']):
                 return None                                  # refused, committed before "no claim"
+            saved = copy.deepcopy((self.offers, self.asks, self.holds))
             del self.offers[offer['request_id']]
+            if self.fail_after_delete:                       # a real rollback, then the ask is refused, then no claim
+                self.offers, self.asks, self.holds = saved
+                self.asks.pop(call, None)
+                return None
             self.order += 1
             self.holds[offer['request_id']] = dict(order=self.order, hold=dict(
                 state='handed_out', call_id=call, attempt_id=answer['attempt_id'],

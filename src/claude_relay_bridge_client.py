@@ -2,9 +2,10 @@
 product builds it). Every bridge call of the host goes through this one class.
 
 Calls go through an injected transport, ``transport(operation, arguments, timeout) -> answer``, and every answer is
-checked against the contract's closed shape before it is used. The two error kinds reach the client as
-BridgeConflict and BridgeUnavailable; anything else, a timeout or a malformed answer is also "not known"
-(BridgeUnavailable). A refusal is a result, never an error. Nothing here imports the bridge.
+checked against the contract's closed shape before it is used. The two error kinds arrive as the answers
+``{"error": "conflict"}`` and ``{"error": "unavailable"}`` (the shared fixture's form) and become BridgeConflict and
+BridgeUnavailable; a transport failure, a timeout or a malformed answer is also "not known" (BridgeUnavailable).
+A refusal is a result, never an error. Nothing here imports the bridge.
 """
 import math
 import uuid
@@ -139,11 +140,16 @@ class BridgeClient:
     def _call(self, operation, arguments, timeout):
         timeout = DEFAULT_TIMEOUT if timeout is None else max(MIN_TIMEOUT, min(DEFAULT_TIMEOUT, timeout))
         try:
-            return self._transport(operation, arguments, timeout)
+            answer = self._transport(operation, arguments, timeout)
         except BridgeFailure:
             raise
         except Exception as error:     # any transport error, a timeout included, is "not known"
             raise BridgeUnavailable(type(error).__name__) from None
+        if answer == {'error': 'conflict'}:
+            raise BridgeConflict(operation)
+        if answer == {'error': 'unavailable'}:
+            raise BridgeUnavailable(operation)
+        return answer
 
     def starts_register(self, port, key, *, timeout=None):
         answer = self._call('starts.register', dict(start=self.start, port=port, key=key), timeout)

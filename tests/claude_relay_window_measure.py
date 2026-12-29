@@ -27,6 +27,10 @@ PHASES = ('encoded', 'received', 'writer', 'check')
 class Measure(host_tests.RelayHostTests):
     receipt = host_tests.base.ClaudeAttachmentAdapterTests.receipt
 
+    def recorded_none(self):
+        """The missed call's own recording learns "none" and lets go before the next poll is measured."""
+        host_tests.wait_for(lambda: not self.adapter._asks, message='missed call settled')
+
     def complete(self, claim):
         """The owner ledger keeps at most 8 pending sends: finish each one through today's receipt path."""
         self.recorded(claim['request_id'])
@@ -84,14 +88,21 @@ class Measure(host_tests.RelayHostTests):
                         threading.Thread(target=holder, daemon=True).start()
                         taken.wait()
                 claim = self.poll(after_answer=contend)
+                mark = dict(self.bridge.marks[-1], encoded=stamps['encoded'])
+                retried = None
+                if claim is None:                         # 0.6.8: a missed window is claimable at the next poll
+                    self.recorded_none()
+                    retried = self.poll()
+                    claim = retried
                 if claim is not None:
                     self.complete(claim)
-                mark = self.bridge.marks[-1]
                 issued = mark['expires'] - 2
-                rows.append(dict({phase: (stamps['encoded'] if phase == 'encoded' else mark[phase]) - issued
-                                  for phase in PHASES}, handed=claim is not None))
+                rows.append(dict({phase: mark[phase] - issued
+                                  for phase in PHASES}, handed=retried is None and claim is not None,
+                                 retried=retried is not None))
             report[str(held)] = dict(
                 runs=len(rows), handed_out=sum(r['handed'] for r in rows),
+                missed_then_handed_at_next_poll=sum(r['retried'] for r in rows),
                 **{phase: dict(median=round(statistics.median(r[phase] for r in rows) * 1000, 1),
                                p95=round(sorted(r[phase] for r in rows)[max(0, int(len(rows) * .95) - 1)] * 1000, 1),
                                max=round(max(r[phase] for r in rows) * 1000, 1)) for phase in PHASES})
