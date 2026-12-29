@@ -1,5 +1,5 @@
 """Claimed Antigravity delivery; only pinned native records can publish a reply."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hmac
 import json
 import math
@@ -37,7 +37,10 @@ def writer(store):
 
 
 class Messages:
-    def __init__(self, store, home):
+    def __init__(self, store, home, *, delivery_scope=None):
+        if delivery_scope is not None and not callable(delivery_scope):
+            raise ValueError('Antigravity delivery scope must be callable.')
+        self._delivery_scope = nullcontext if delivery_scope is None else delivery_scope
         self.store, self.home = store, os.path.realpath(home)
         self.shared = None
         self.seen, self.key, self.owner_pins = 0, None, {}
@@ -133,7 +136,7 @@ class Messages:
     def poll(self):
         from duplum.chat_directory import DirectoryError
         self.tick()
-        with self.store.lock:
+        with self._delivery_scope(), self.store.lock:
             pending = sorted(self._rows(), key=lambda r: (r['created'], r['request_id']))
         for row in pending:
             if row.get('launched') or row['state'] != 'sending':
@@ -146,7 +149,7 @@ class Messages:
                 continue
             fd, stamp = quiet
             try:
-                with writer(self.store) as proof:
+                with self._delivery_scope(), writer(self.store) as proof:
                     current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                     if current != row or any(r['agent'] == row['agent'] and r.get('launched') and not r.get('settled')
                             and r['state'] != 'expired' and not r.get('tracking_stopped') for r in self._rows()):
@@ -193,7 +196,7 @@ class Messages:
     def report(self, request_id, token, result):
         if result not in ('accepted', 'failed', 'unknown'):
             raise peer_bridge.PeerError(400, 'Invalid Antigravity delivery result.')
-        with writer(self.store) as proof:
+        with self._delivery_scope(), writer(self.store) as proof:
             saved = DeliveryRecords._borrowed(self.store.db).antigravity_claim_result(request_id)
             if not saved or not isinstance(token, str) or not hmac.compare_digest(saved[0], token):
                 raise peer_bridge.PeerError(403, 'Unknown Antigravity delivery claim.')
@@ -220,7 +223,7 @@ class Messages:
 
     def capture(self, row):
         original = dict(row)
-        with self.store.lock:
+        with self._delivery_scope(), self.store.lock:
             other_markers = {'WATCH_REPLY ' + other['request_id'] for other in self._rows()
                 if other['request_id'] != row['request_id'] and other['agent'] == row['agent']
                 and other.get('launched') and other.get('ag_identity') == row.get('ag_identity')
@@ -291,13 +294,13 @@ class Messages:
                            execution_outcome='completed', capture_disposition='captured')
 
     def tick(self):
-        with self.store.lock:
+        with self._delivery_scope(), self.store.lock:
             rows = self._rows()
         for row in rows:
             if time.time() - row['created'] > peer_bridge.RETENTION:
                 continue  # The ordinary ledger retention/pruning path owns old rows.
             if not row.get('launched') and row.get('state') == 'sending' and time.time() >= row['created'] + 900:
-                with self.store.lock:
+                with self._delivery_scope(), self.store.lock:
                     current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                     if current == row and not current.get('launched'):
                         row.update(state='failed', error='The message expired before delivery.', execution_outcome='dropped')
@@ -313,7 +316,7 @@ class Messages:
             if (time.time() >= row['created'] + 900 and row['state'] != 'answered'
                     and not row.get('tracking_stopped')):
                 row.update(state='expired', error='No matching reply yet. Motet will keep checking without resending.')
-            with self.store.lock:
+            with self._delivery_scope(), self.store.lock:
                 current = next((r for r in self._rows() if r['request_id'] == row['request_id']), None)
                 if current == original:
                     self.store.requests.save(row)

@@ -11,7 +11,7 @@ from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL
 
 from duplum.joint_records import JointRecords
 from duplum.delivery_records import DeliveryRecords
-from duplum.storage_views import StorageViews, _host_scope
+from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
 
 import copy
 import errno
@@ -431,6 +431,9 @@ class MessagingStore:
             raise AttributeError('Storage is not open.')
         return StorageViews.shared(db, lock)
 
+    def _antigravity_delivery_scope(self):
+        return _crossing_scope(self._storage_views)
+
     @property
     def _release_scanned_at(self):
         return self._owner_release_clock.scanned_at
@@ -600,7 +603,8 @@ class MessagingStore:
             self.db.commit()
             self.peers = peer_bridge.PeerBridge(self.bridge_host, codex=self.codex)
             import antigravity_messages
-            adapter = antigravity_messages.Messages(self.bridge_host, os.path.dirname(self.state_dir))
+            adapter = antigravity_messages.Messages(self.bridge_host, os.path.dirname(self.state_dir),
+                                                    delivery_scope=self._antigravity_delivery_scope)
             shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers, codex=self.codex,
                                               antigravity=adapter, mods=self.mods)
             adapter.shared = shared

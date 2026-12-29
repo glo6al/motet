@@ -15,6 +15,7 @@ OWNER = 'owner_api.py'
 PROGRESS = 'peer_progress.py'
 CLAUDE = 'claude_delivery.py'
 ALONE = 'alone.py'
+ANTIGRAVITY = 'antigravity_delivery.py'
 
 # The index counts existing D regions in source order, not H context items.
 ENTRANCES = {
@@ -47,6 +48,22 @@ HOST_ENTRANCES = {
     ('peer_admin_host.py', 'open_waiting', 1): ('_crossing_scope(store._storage_views)', 'store.lock'),
 }
 
+ANTIGRAVITY_ENTRANCES = {
+    ('Messages.poll', 1): ('self._delivery_scope()', 'self.store.lock'),
+    ('Messages.poll', 2): ('self._delivery_scope()', 'writer(self.store)'),
+    ('Messages.report', 1): ('self._delivery_scope()', 'writer(self.store)'),
+    ('Messages.capture', 1): ('self._delivery_scope()', 'self.store.lock'),
+    ('Messages.tick', 1): ('self._delivery_scope()', 'self.store.lock'),
+    ('Messages.tick', 2): ('self._delivery_scope()', 'self.store.lock'),
+    ('Messages.tick', 3): ('self._delivery_scope()', 'self.store.lock'),
+}
+HOST_4D2_PARENTS = {
+    ('attachments_claude_service.py', 'ClaudeAttachmentService._current'):
+        '4d2: H stays outside the native fence; D is added only for the following enrollment read. Native guard binding remains 6-9.',
+    ('attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send'):
+        '4d2: ordered lifecycle snapshot finishes before the separate attachment transaction; no independent D write is activated.',
+}
+
 # These shared policy/producer helpers do not repair inherited D-only parents
 # by first acquiring H beneath D. Their outer authority remains a named task.
 CLOSED_OWNER_SCOPES = {
@@ -67,7 +84,6 @@ CLOSED_OWNER_SCOPES = {
 }
 
 OPEN_PARENTS = {
-    (OWNER, 'enable_antigravity'): '4d2: AG08/U5 supplied writer interval remains open.',
     (CLAUDE, 'ClaudeMod.__init__'): 'later: constructor normalization remains under startup exclusion.',
     (CLAUDE, 'ClaudeMod.maintain'): '4d/5b: worker calls retain their outer save/transaction qualification.',
     (ALONE, 'AloneStore._write_request'): 'shared proof only: no independent host view is activated.',
@@ -95,8 +111,6 @@ HOST_OPEN_PARENTS = {
     ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: U6 live completion reconciles under H and its transaction.',
     ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: U6 is live, not startup-only.',
     ('server.py', 'shared_directory_snapshot'): '4d3: U1 maintenance remains under H and its transaction.',
-    ('attachments_claude_service.py', 'ClaudeAttachmentService._current'): '4d2: U3 reads attachment enrollment under H.',
-    ('attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send'): '4d2: attachment lifecycle refusal remains open.',
 }
 
 
@@ -140,10 +154,10 @@ class CrossingAncestryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scopes = {name: functions(ast.parse((PACKAGE / 'src' / 'duplum' / name).read_text(encoding='utf-8')))
-                      for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE)}
+                      for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE, ANTIGRAVITY)}
         host = PACKAGE.parent / 'src'
         cls.host_scopes = ({path: functions(ast.parse((host / path).read_text(encoding='utf-8')))
-                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
+                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _ in HOST_4D2_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
                            if host.is_dir() else None)
 
     def test_all_twenty_three_entrances_precede_the_same_delivery_region(self):
@@ -234,6 +248,91 @@ class CrossingAncestryTests(unittest.TestCase):
                     self.assertTrue(reason)
                     self.assertFalse(any(name.endswith('.reservation.host_scope')
                                          for name in calls(self.host_scopes[path][owner])))
+
+    def test_antigravity_regions_and_supplied_setup_writer_keep_their_exact_entrances(self):
+        self.assertEqual(len(ANTIGRAVITY_ENTRANCES), 7)
+        actual = Counter()
+        for owner, function in self.scopes[ANTIGRAVITY].items():
+            actual[owner] = calls(function).count('self._delivery_scope')
+        self.assertEqual(+actual, Counter(owner for owner, _ in ANTIGRAVITY_ENTRANCES))
+        for (owner, index), expected in ANTIGRAVITY_ENTRANCES.items():
+            selected = sorted((node for node in ast.walk(self.scopes[ANTIGRAVITY][owner])
+                               if isinstance(node, ast.With) and any(
+                                   ast.unparse(item.context_expr) in ('self.store.lock', 'writer(self.store)')
+                                   for item in node.items)), key=lambda node: node.lineno)
+            with self.subTest(owner=owner, region=index):
+                self.assertEqual(tuple(ast.unparse(item.context_expr) for item in selected[index - 1].items), expected)
+        setup = self.scopes[OWNER]['enable_antigravity']
+        contexts = [node for node in ast.walk(setup) if isinstance(node, ast.With)]
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(tuple(ast.unparse(item.context_expr) for item in contexts[0].items),
+                         ('delivery_scope()', 'writer(store)'))
+        self.assertEqual([argument.arg for argument in setup.args.kwonlyargs], ['delivery_scope'])
+        self.assertEqual([ast.unparse(value) for value in setup.args.kw_defaults], ['nullcontext'])
+        self.assertFalse(any(isinstance(node, ast.Attribute) and node.attr == '_storage_views'
+                             for node in ast.walk(setup)))
+        for owner in ('Messages.__init__', 'Messages.configuration', 'Messages.status'):
+            self.assertNotIn('self._delivery_scope', calls(self.scopes[ANTIGRAVITY][owner]))
+        self.assertIn(('officer_messaging.py', 'MessagingStore.tick'), HOST_OPEN_PARENTS)
+        self.assertNotIn((OWNER, 'enable_antigravity'), OPEN_PARENTS)
+
+    def test_attachment_target_scope_follows_the_fence_and_refusal_releases_before_attachment_write(self):
+        if self.host_scopes is None:
+            self.skipTest('Host source is absent from the isolated package.')
+        current = self.host_scopes['attachments_claude_service.py']['ClaudeAttachmentService._current']
+        parent = next(node for node in ast.walk(current) if isinstance(node, ast.With)
+                      and tuple(ast.unparse(item.context_expr) for item in node.items) == ('self.messaging.lock',))
+        entry = next(node for node in ast.walk(current) if isinstance(node, ast.With)
+                     and any(call_name(item.context_expr.func) == '_crossing_scope'
+                             for item in node.items if isinstance(item.context_expr, ast.Call)))
+        self.assertIn(entry, parent.body)
+        self.assertEqual(tuple(ast.unparse(item.context_expr) for item in entry.items),
+                         ('_crossing_scope(self.messaging._storage_views)',))
+        self.assertEqual(calls(entry), ['_crossing_scope', 'self.messaging.mods.attachment_entry'])
+        admission = next(node for node in ast.walk(current) if isinstance(node, ast.Call)
+                         and call_name(node.func).endswith('.namespace.admission'))
+        self.assertLess(admission.lineno, entry.lineno)
+        self.assertNotIn(admission, tuple(ast.walk(entry)))
+        refusal = self.host_scopes['attachments_claude_service.py']['ClaudeAttachmentService._refuse_blocked_send']
+        contexts = sorted((node for node in ast.walk(refusal) if isinstance(node, ast.With)), key=lambda node: node.lineno)
+        self.assertEqual(len(contexts), 2)
+        self.assertEqual(tuple(ast.unparse(item.context_expr) for item in contexts[0].items),
+                         ('_crossing_scope(self.messaging._storage_views)', 'self.messaging.lock'))
+        self.assertIn('peer_lifecycle.blockers', calls(contexts[0]))
+        self.assertEqual(tuple(ast.unparse(item.context_expr) for item in contexts[1].items),
+                         ('self.store._gate()', 'self.store._transaction(reclaim=True)'))
+        self.assertNotIn(contexts[1], tuple(ast.walk(contexts[0])))
+        self.assertEqual(set(HOST_4D2_PARENTS), {
+            ('attachments_claude_service.py', 'ClaudeAttachmentService._current'),
+            ('attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send')})
+
+    def test_antigravity_factory_is_optional_callable_and_bound_lazily_by_real_host(self):
+        constructor = self.scopes[ANTIGRAVITY]['Messages.__init__']
+        self.assertEqual([argument.arg for argument in constructor.args.kwonlyargs], ['delivery_scope'])
+        self.assertEqual([ast.unparse(value) for value in constructor.args.kw_defaults], ['None'])
+        self.assertEqual(calls(constructor).count('callable'), 1)
+        self.assertNotIn('delivery_scope', calls(constructor))
+        self.assertNotIn('self._delivery_scope', calls(constructor))
+        selected = [node for node in ast.walk(constructor) if isinstance(node, ast.Assign)
+                    and any(call_name(target) == 'self._delivery_scope' for target in node.targets)]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(ast.unparse(selected[0].value), 'nullcontext if delivery_scope is None else delivery_scope')
+        if self.host_scopes is None:
+            return
+        host = self.host_scopes['officer_messaging.py']
+        factory = host['MessagingStore._antigravity_delivery_scope']
+        self.assertEqual(len(factory.body), 1)
+        self.assertEqual(ast.unparse(factory.body[0]), 'return _crossing_scope(self._storage_views)')
+        bound = [node for node in ast.walk(host['MessagingStore.__init__']) if isinstance(node, ast.Call)
+                 and call_name(node.func) == 'antigravity_messages.Messages']
+        self.assertEqual(len(bound), 1)
+        self.assertEqual([(keyword.arg, ast.unparse(keyword.value)) for keyword in bound[0].keywords],
+                         [('delivery_scope', 'self._antigravity_delivery_scope')])
+        setup_callers = [node for node in ast.walk(self.host_scopes['server.py']['H.do_POST'])
+                        if isinstance(node, ast.Call) and call_name(node.func) == 'peer_admin.enable_antigravity']
+        self.assertEqual(len(setup_callers), 1)
+        self.assertEqual([(keyword.arg, ast.unparse(keyword.value)) for keyword in setup_callers[0].keywords],
+                         [('delivery_scope', 'MESSAGING._antigravity_delivery_scope')])
 
 
 if __name__ == '__main__':

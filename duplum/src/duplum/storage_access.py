@@ -618,6 +618,8 @@ CLOSED_CALLS = {
     ('duplum/src/duplum/namespace.py', 'Namespace.foreign_class'): frozenset({
         'DeliveryRecords', 'DeliveryRecords().foreign_class'}),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'): frozenset({
+        'ValueError',
+        'callable',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().create_antigravity_claims',
         'os.path.realpath',
@@ -626,6 +628,7 @@ CLOSED_CALLS = {
         'writer',
     }),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'): frozenset({
+        'self._delivery_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().antigravity_insert_claim',
         'DeliveryRecords._borrowed().antigravity_launch',
@@ -655,6 +658,7 @@ CLOSED_CALLS = {
         'writer',
     }),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'): frozenset({
+        'self._delivery_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().antigravity_claim_result',
         'DeliveryRecords._borrowed().antigravity_record_result',
@@ -2820,6 +2824,7 @@ CLOSED_CALLS = {
         'row.get',
     }),
     ('duplum/src/duplum/owner_api.py', 'enable_antigravity'): frozenset({
+        'delivery_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().shared_service_policy',
         'DeliveryRecords._borrowed().shared_service_policy().fetchone',

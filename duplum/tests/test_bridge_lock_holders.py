@@ -18,7 +18,7 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: later'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
@@ -26,7 +26,7 @@ CONNECTIONS = frozenset({'db', 'conn', 'connection', 'self.db', 'self.conn',
                          'self.connection', 'store.db', 'self.store.db',
                          'ledger.db', 'self.ledger.db'})
 CONTEXTS = frozenset({'transaction', '_transaction', 'claude_connection_context',
-                      'reply_tick_context', 'writer', '_crossing_scope', '_delivery_scope'})
+                      'reply_tick_context', 'writer', '_crossing_scope', '_delivery_scope', 'delivery_scope'})
 
 
 def product_sources():
@@ -546,6 +546,41 @@ ORDERED_PHASES = {
 }
 OP01_ENTRANCE = ('src/peer_admin_host.py', 'open_waiting', 'context', '_crossing_scope', 1)
 
+# The writer owns the existing H writer, not an independent D lock. Only these
+# four callers may supply its outer authority; construction remains exclusive.
+AG_PATH = 'duplum/src/duplum/antigravity_delivery.py'
+AG_WRITER = (AG_PATH, 'writer', 'context', 'writer', 1)
+AG_WRITER_CALLERS = frozenset({
+    (AG_PATH, 'Messages.__init__'),
+    (AG_PATH, 'Messages.poll'),
+    (AG_PATH, 'Messages.report'),
+    ('duplum/src/duplum/owner_api.py', 'enable_antigravity'),
+})
+AG_REGIONS = (
+    ('Messages.poll', 'lock', 'self.store.lock', 1),
+    ('Messages.poll', 'context', 'writer', 1),
+    ('Messages.report', 'context', 'writer', 1),
+    ('Messages.capture', 'lock', 'self.store.lock', 1),
+    ('Messages.tick', 'lock', 'self.store.lock', 1),
+    ('Messages.tick', 'lock', 'self.store.lock', 2),
+    ('Messages.tick', 'lock', 'self.store.lock', 3),
+)
+QUALIFIED_4D2_HOLDERS = frozenset(
+    {(AG_PATH, *region) for region in AG_REGIONS}
+    | {(AG_PATH, owner, 'context', '_delivery_scope', occurrence)
+       for owner, occurrence in (('Messages.poll', 1), ('Messages.poll', 2),
+                                 ('Messages.report', 1), ('Messages.capture', 1),
+                                 ('Messages.tick', 1), ('Messages.tick', 2), ('Messages.tick', 3))}
+    | {AG_WRITER,
+       ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1),
+       ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'delivery_scope', 1),
+       ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'context', '_crossing_scope', 1),
+       ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'context', '_crossing_scope', 1)})
+for _key in QUALIFIED_4D2_HOLDERS:
+    HOLDERS[_key] = ('ordered in 4d2',
+                     'Qualified H-then-D entrance or exact AG writer ancestry; shared statements and commits stay unchanged, final persistence remains 5b.')
+    ORDERED_PHASES[_key] = 'ordered in 4d2'
+
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
         ('open: later', 'Construction/startup exclusion; request put/progress binding remains later.'),
@@ -622,6 +657,45 @@ def raw_begin_sites(trees):
     return sorted(sites)
 
 
+def antigravity_writer_failures(trees):
+    """Prove the finite inherited-writer case, not an arbitrary parent lock."""
+    failures, found = [], set()
+    helper = None
+    for path in (AG_PATH, 'duplum/src/duplum/owner_api.py'):
+        tree = trees.get(path)
+        if tree is None:
+            failures.append((path, 'writer source missing'))
+            continue
+        _, parents, _ = tree_index(tree)
+        def visit(node, owner=''):
+            nonlocal helper
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = owner + '.' + node.name if owner else node.name
+            if path == AG_PATH and owner == 'writer' and isinstance(node, ast.FunctionDef):
+                helper = node
+            if isinstance(node, ast.Call) and name(node.func) == 'writer':
+                found.add((path, owner))
+                parent = parents.get(id(node))
+                statement = parents.get(id(parent)) if isinstance(parent, ast.withitem) else None
+                items = (tuple(ast.unparse(item.context_expr) for item in statement.items)
+                         if isinstance(statement, ast.With) else ())
+                wanted = (('writer(store)',) if owner == 'Messages.__init__' else
+                          ('self._delivery_scope()', 'writer(self.store)') if path == AG_PATH else
+                          ('delivery_scope()', 'writer(store)'))
+                if (path, owner) not in AG_WRITER_CALLERS or items != wanted:
+                    failures.append(((path, owner), 'writer lacks its exact caller entrance'))
+            for child in ast.iter_child_nodes(node):
+                visit(child, owner)
+        visit(tree)
+    if found != AG_WRITER_CALLERS:
+        failures.append((AG_WRITER, 'writer caller set changed'))
+    original = ast.parse('def writer(store):\n    with store.requests.writer() as proof:\n'
+                         '        schema(store)\n        yield proof\n').body[0]
+    if helper is None or [ast.dump(node) for node in helper.body] != [ast.dump(node) for node in original.body]:
+        failures.append((AG_WRITER, 'existing writer body or order changed'))
+    return failures
+
+
 def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
     """Check each ordered statement, not merely the owner's list membership.
 
@@ -653,6 +727,13 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                                   isinstance(node, ast.Call) and name(node.func).rsplit('.', 1)[-1] == expression)
                                  for node in ast.walk(item.context_expr))), len(items))
             ordered = entrance is not None and entrance <= index
+            if key in {
+                    ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1),
+                    ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'delivery_scope', 1)}:
+                ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
+                    'delivery_scope()', 'writer(store)')
+            if key == AG_WRITER:
+                ordered = not antigravity_writer_failures(trees)
             if key == OP01_ENTRANCE:
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
@@ -1154,17 +1235,18 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 11)
-        self.assertEqual(set(ORDERED_PHASES.values()), {'ordered in 4d1'})
-        self.assertEqual(set(ORDERED_PHASES), {key for key, (status, _) in HOLDERS.items()
-                                             if status == 'ordered in 4d1'})
+        self.assertEqual(len(ORDERED_PHASES), 30)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19})
+        for phase in ('ordered in 4d1', 'ordered in 4d2'):
+            self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
+                             {key for key, (status, _) in HOLDERS.items() if status == phase})
         for owner in ('record', 'held_acceptance', 'release_eligible'):
             key = ('duplum/src/duplum/owner_api.py', owner, 'lock', 'store.lock', 1)
             self.assertEqual(HOLDERS[key][0], 'ordered in 4c2')
             self.assertNotIn(key, ORDERED_PHASES)
         key = ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1)
-        self.assertEqual(HOLDERS[key][0], 'open: 4d')
-        self.assertIn('4d2', HOLDERS[key][1])
+        self.assertEqual(HOLDERS[key][0], 'ordered in 4d2')
+        self.assertEqual(ORDERED_PHASES[key], 'ordered in 4d2')
         path = 'duplum/src/duplum/owner_api.py'
         extra = ast.parse('def extra(store):\n    with store.reservation.host_scope(), store.lock:\n        pass\n')
         unqualified = (path, 'extra', 'lock', 'store.lock', 1)
@@ -1191,7 +1273,7 @@ class BridgeLockHolderTests(unittest.TestCase):
                      (path, 'Messages.capture', 'lock', 'self.store.lock', 1)]
         crossings.extend((path, 'Messages.tick', 'lock', 'self.store.lock', index)
                          for index in (1, 2, 3))
-        self.assertEqual([HOLDERS[key][0] for key in crossings], ['open: 4d'] * 5)
+        self.assertEqual([HOLDERS[key][0] for key in crossings], ['ordered in 4d2'] * 5)
         handler = next(node for node in self.trees[path].body
                        if isinstance(node, ast.FunctionDef) and node.name == 'handle_http')
         self.assertEqual(sum(isinstance(node, ast.Call) and name(node.func) == 'service.poll'
@@ -1213,6 +1295,26 @@ class BridgeLockHolderTests(unittest.TestCase):
                            if isinstance(node, ast.FunctionDef) and node.name == '__init__')
         self.assertEqual(sum(isinstance(node, ast.Call) and name(node.func) == 'self.put'
                              for node in ast.walk(constructor)), 1)
+
+    def test_antigravity_writer_has_only_its_exact_ordered_callers_and_original_body(self):
+        self.assertEqual(antigravity_writer_failures(self.trees), [])
+        self.assertEqual(len(QUALIFIED_4D2_HOLDERS), 19)
+        self.assertEqual({key for key, (status, _) in HOLDERS.items() if status == 'ordered in 4d2'},
+                         QUALIFIED_4D2_HOLDERS)
+        self.assertEqual(HOLDERS[(AG_PATH, 'Messages.__init__', 'context', 'writer', 1)][0], 'open: later')
+        for owner in ('configuration', 'status'):
+            self.assertEqual(HOLDERS[(AG_PATH, 'Messages.' + owner, 'lock', 'self.store.lock', 1)][0],
+                             'one-side, needs no H')
+        source = ast.unparse(self.trees[AG_PATH])
+        changes = (
+            source + '\ndef extra(store):\n    with writer(store):\n        pass\n',
+            source.replace('with self._delivery_scope(), writer(self.store)', 'with writer(self.store)', 1),
+            source.replace('schema(store)\n        yield proof', 'yield proof\n        schema(store)', 1),
+        )
+        for changed in changes:
+            with self.subTest(change=changes.index(changed)):
+                trees = dict(self.trees, **{AG_PATH: ast.parse(changed)})
+                self.assertTrue(antigravity_writer_failures(trees))
 
 
 if __name__ == '__main__':

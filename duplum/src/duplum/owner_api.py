@@ -2,6 +2,7 @@
 
 from duplum.delivery_records import DeliveryRecords
 from duplum.owner_admin_records import OwnerAdminOperations
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -742,8 +743,8 @@ def claude_setup_present(mods):
         raise ReadUnavailable('Bridge setup records are unavailable.') from error
 
 
-def enable_antigravity(store, shared, writer):
-    with writer(store):
+def enable_antigravity(store, shared, writer, *, delivery_scope=nullcontext):
+    with delivery_scope(), writer(store):
         row = DeliveryRecords._borrowed(store.db).shared_service_policy().fetchone()
         if row:
             policy = json.loads(row[0])

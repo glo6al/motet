@@ -7,6 +7,7 @@ import os
 import stat
 
 import claude_mod
+from duplum.storage_views import _crossing_scope
 import peer_lifecycle
 import private_storage as ps
 from attachments_materialize import (DirectoryIdentity, FileIdentity, Materializer, WORKSPACE_REFUSALS, WorkspaceContext,
@@ -221,7 +222,8 @@ class ClaudeAttachmentService:
                     pass
             except NamespaceError:
                 return None
-            entry = self.messaging.mods.attachment_entry(destination_id, current)
+            with _crossing_scope(self.messaging._storage_views):
+                entry = self.messaging.mods.attachment_entry(destination_id, current)
 
         return scope, workspace, entry
 
@@ -420,7 +422,7 @@ class ClaudeAttachmentService:
     def _refuse_blocked_send(self, request_id, capability, body, destination_id):
         if not destination_id.startswith('c:'):
             return False
-        with self.messaging.lock:
+        with _crossing_scope(self.messaging._storage_views), self.messaging.lock:
             blocked = any(state == 'uncertain' for _, state, _ in
                           peer_lifecycle.blockers(self.messaging.db, destination_id))
         if not blocked:

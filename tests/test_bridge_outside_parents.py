@@ -18,6 +18,7 @@ MODULES={
  'peer_bridge':'peer','duplum.peer_bridge':'peer',
  'claude_mod':'claude','duplum.claude_delivery':'claude',
  'antigravity_messages':'antigravity','duplum.antigravity_delivery':'antigravity',
+ 'antigravity_messages_install':'antigravity_installer','duplum.antigravity_messages_install':'antigravity_installer',
  'peer_reply_delivery':'reply','duplum.peer_reply_delivery':'reply',
  'peer_lifecycle':'lifecycle','duplum.peer_lifecycle':'lifecycle',
  'peer_progress':'progress','duplum.peer_progress':'progress',
@@ -235,7 +236,7 @@ def guard_declarations(tree, tables):
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b',
                       'open: later'})
 
@@ -397,7 +398,7 @@ OUTSIDE_PARENTS = {
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._codex_target', 'call', 'codex.queue.selection', 1):
         ('one-side', 'Pure identity/workspace checks or native attachment Codex queue/controller, not the bridge delivery record store.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1):
-        ('open: 4d2', 'U3 attachment-entry or lifecycle refusal reads D under H; included in the broader 4d2 runtime interval.'),
+        ('ordered: 4d2', 'U3 enrollment read enters D after the native fence exits, inside the existing H region; final record routing remains 5b.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.eligible', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.eligible', 2):
@@ -405,9 +406,9 @@ OUTSIDE_PARENTS = {
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.ident', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'namespace.admission', 1):
-        ('open: 4d2', 'U3 attachment-entry or lifecycle refusal reads D under H; included in the broader 4d2 runtime interval.'),
+        ('open: later', 'Host-native namespace authority and its bounded fence remain H-only; retained guard rebinding belongs to builds 6-9.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1):
-        ('open: 4d2', 'U3 attachment-entry or lifecycle refusal reads D under H; included in the broader 4d2 runtime interval.'),
+        ('ordered: 4d2', 'U3 lifecycle snapshot holds H then D and ends before the detached attachment transaction; record routing remains 5b.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._windows_workspace_refusal', 'call', 'claude.eligible', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._windows_workspace_refusal', 'call', 'claude.ident', 1):
@@ -1170,7 +1171,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1):
         ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
     ('src/officer_messaging.py', '_Requests.writer', 'call', 'peer.transaction', 1):
-        ('open: 4d2', 'Existing H writer callback used by Antigravity; 4d2 orders its caller without changing commit points.'),
+        ('ordered: 4d2', 'Inherited AG poll/report/setup writer callers supply H then D; constructor stays exclusive, and independent delivery commit remains 5b.'),
     ('src/officer_messaging.py', '_Reservation.lookup', 'call', 'namespace.Namespace', 1):
         ('open: later', 'Current H/native ID binding or exclusive construction before producers; physical namespace/startup binding stays in builds 6-9.'),
     ('src/officer_messaging.py', '_Reservation.lookup', 'call', 'namespace.lookup', 1):
@@ -1363,6 +1364,8 @@ OUTSIDE_PARENTS = {
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     # src/server.py
+    ('src/server.py', 'H.do_POST', 'call', 'antigravity_installer.install', 1):
+        ('one-side', 'Native helper asset/configuration installation completes before the ordered setup policy writer; it owns no H or D record transaction.'),
     ('src/server.py', 'AntigravityTail.__init__', 'call', 'antigravity.identity', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'AntigravityTail.handle', 'call', 'antigravity.user_text', 1):
@@ -1370,17 +1373,17 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'AntigravityTail.refresh_metadata', 'call', 'antigravity.metadata', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'H.do_GET', 'call', 'antigravity.status', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('one-side', 'Antigravity status reads only the delivery mutex-protected configured-key and heartbeat cache; no host request callback.'),
     ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_GET', 'relay', 'MessagingStore.snapshot', 1):
         ('open: 4d3', 'HTTP relay to snapshot/submission reaches U4/U2 and remains a checked parent through 4d3.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.configuration', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('one-side', 'Native helper configuration is read before its delivery-cache update and before setup enters the ordered policy writer.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('ordered: 4d2', 'HTTP dispatch reaches AG poll/report ordered entrances; framing and response I/O remain detached, final record routing is 5b.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.status', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('one-side', 'Antigravity status reads only the delivery mutex-protected configured-key and heartbeat cache; no host request callback.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.ModError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1):
@@ -1400,7 +1403,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1):
         ('open: 5b', 'Legacy full-host Claude setup/HTTP keeps shared-file table routing; internal C regions remain 4c1 and final routing is 5b.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('ordered: 4d2', 'U5 setup policy writer has an explicit H-then-D entrance with its current transaction unchanged; final routing remains 5b.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.PeerError', 1):
@@ -1418,7 +1421,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'call', 'reply.status', 1):
         ('one-side', 'Reply setup/status/revoke/HTTP uses D-owned notice/authentication records only, with no H callback.'),
     ('src/server.py', 'H.do_POST', 'reference', 'antigravity.writer', 1):
-        ('open: 4d2', 'Antigravity HTTP/setup U5 and its supplied writer callback belong to 4d2.'),
+        ('ordered: 4d2', 'U5 passes the existing writer to the ordered setup operation; no standalone helper authority or independent delivery commit before 5b.'),
     ('src/server.py', 'H.do_POST', 'reference', 'claude.ModError', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/server.py', 'H.do_POST', 'reference', 'claude.ModError', 2):
@@ -1523,6 +1526,16 @@ QUALIFIED_4D1_PARENTS = frozenset({
 })
 
 
+QUALIFIED_4D2_PARENTS = frozenset({
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'peer.transaction', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1),
+    ('src/server.py', 'H.do_POST', 'reference', 'antigravity.writer', 1),
+})
+
+
 class OutsideParentInventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1556,16 +1569,59 @@ class OutsideParentInventoryTests(unittest.TestCase):
         self.assertEqual(self.tables, BRIDGE_TABLE_NAMES)
         self.assertTrue({'requests', 'owner_historical_bindings', 'duplum_meta', 'sqlite_sequence'} <= self.tables)
 
+    def test_antigravity_and_attachment_closures_are_exact_without_claiming_native_guard_rebinding(self):
+        self.assertEqual(len(QUALIFIED_4D2_PARENTS), 6)
+        self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d2'},
+                         QUALIFIED_4D2_PARENTS)
+        self.assertFalse(any(status == 'open: 4d2' for status, _ in OUTSIDE_PARENTS.values()))
+        for key in QUALIFIED_4D2_PARENTS:
+            self.assertIn('5b', OUTSIDE_PARENTS[key][1])
+        native = ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'namespace.admission', 1)
+        self.assertEqual(OUTSIDE_PARENTS[native][0], 'open: later')
+        self.assertIn('6-9', OUTSIDE_PARENTS[native][1])
+        for owner, operation in (('H.do_GET', 'status'), ('H.do_POST', 'status'), ('H.do_POST', 'configuration')):
+            self.assertEqual(OUTSIDE_PARENTS['src/server.py', owner, 'call', 'antigravity.' + operation, 1][0], 'one-side')
+
+    def test_native_installer_is_listed_and_setup_and_cli_keep_it_outside_record_regions(self):
+        key = ('src/server.py', 'H.do_POST', 'call', 'antigravity_installer.install', 1)
+        self.assertIn(key, {key for key, _ in self.rows})
+        self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
+        self.assertEqual({name: MODULES[name] for name in
+                          ('antigravity_messages_install', 'duplum.antigravity_messages_install')},
+                         {'antigravity_messages_install': 'antigravity_installer',
+                          'duplum.antigravity_messages_install': 'antigravity_installer'})
+        function = next(node for node in ast.walk(self.trees['src/server.py'])
+                        if isinstance(node, ast.FunctionDef) and node.name == 'do_POST')
+        selected = {dotted(node.func): node for node in ast.walk(function) if isinstance(node, ast.Call)
+                    and dotted(node.func) in ('antigravity_messages_install.install',
+                                             'MESSAGING.antigravity.configuration', 'peer_admin.enable_antigravity')}
+        self.assertEqual(set(selected), {'antigravity_messages_install.install',
+                                        'MESSAGING.antigravity.configuration', 'peer_admin.enable_antigravity'})
+        self.assertLess(selected['antigravity_messages_install.install'].lineno,
+                        selected['MESSAGING.antigravity.configuration'].lineno)
+        self.assertLess(selected['MESSAGING.antigravity.configuration'].lineno,
+                        selected['peer_admin.enable_antigravity'].lineno)
+        for statement in ast.walk(function):
+            if isinstance(statement, ast.With):
+                self.assertNotIn(selected['antigravity_messages_install.install'], tuple(ast.walk(statement)))
+        # The CLI is outside the src census. Read its source, not live state.
+        tree = ast.parse((ROOT / 'scripts/install_antigravity_messages.py').read_text(encoding='utf-8'))
+        self.assertEqual(Counter(dotted(node.func) for node in ast.walk(tree)
+                                 if isinstance(node, ast.Call) and dotted(node.func).startswith('installer.')),
+                         {'installer.install': 1, 'installer.local_state': 1, 'installer.remove': 1})
+        self.assertFalse(any(bridge_target(dotted(node.func)) for node in ast.walk(tree)
+                             if isinstance(node, ast.Call) and not dotted(node.func).startswith('installer.')))
+
     def test_u1_to_u6_and_transitive_host_relays_keep_their_named_builds(self):
         cases = (
             ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1, 'open: 4d3'),
             ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1, 'open: 5b'),
             ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1, 'open: 4d3'),
-            ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1, 'open: 4d2'),
-            ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1, 'open: 4d2'),
+            ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1, 'ordered: 4d2'),
+            ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1, 'ordered: 4d2'),
             ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1, 'open: 4d3'),
             ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1, 'open: 4d3'),
-            ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1, 'open: 4d2'),
+            ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1, 'ordered: 4d2'),
             ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reconcile_fulfillments', 1, 'open: 4d3'),
             ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'owner.launches', 1, 'open: 4d3'),
             ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1, 'open: 4d3'),
