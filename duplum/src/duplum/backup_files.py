@@ -94,23 +94,31 @@ def subfolder(root,parts,stack,create=False):
     return folder
 
 
-def inventory(root,stack,*,prefix='',pin=False,ignore_noise=False):
+def _clutter(name):
+    return name=='.DS_Store' or name.startswith('._')
+
+
+def inventory(root,stack,*,prefix='',pin=False,ignore_noise=False,attachment_names=False,allow_clutter=False):
     """No-follow cohort walk with identities and exact child-name sets."""
     snapshot={};files={}
     def walk(folder,path,parents):
         names=[];strays=[]
         for name in sorted(folder.names()):
             relative=path+'/'+name if path else name
-            if ignore_noise:
-                noise=name=='.DS_Store' or name.startswith('._')
-                if noise and stat.S_ISREG(folder.child_stat(name).st_mode):continue
-                if noise or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',name):
+            noise=_clutter(name)
+            regular=stat.S_ISREG(folder.child_stat(name).st_mode)
+            if noise and (ignore_noise or allow_clutter):
+                if not regular:
                     strays.append(relative)
                     continue
+                if ignore_noise:continue
+            elif attachment_names and (not regular or not re.fullmatch(r'[0-9a-f]{32}',name)):
+                strays.append(relative)
+                continue
             names.append(name)
         if strays:raise BackupError('stray',paths=tuple(strays))
         identity=folder.identity()
-        snapshot[path]=(identity[:2] if ignore_noise else identity,tuple(names))
+        snapshot[path]=(identity[:2] if attachment_names else identity,tuple(names))
         for name in names:
             info=folder.child_stat(name)
             relative=path+'/'+name if path else name
@@ -118,7 +126,7 @@ def inventory(root,stack,*,prefix='',pin=False,ignore_noise=False):
                 with folder.folder(name,private=True,listing=True) as child:
                     walk(child,relative,parents+(child.identity()[:2],))
             else:
-                fd=folder.open(name,private=True,single_link=True)
+                fd=folder.open(name,private=not (allow_clutter and _clutter(name)),single_link=True)
                 try:
                     snapshot[relative]=private.file_identity(fd)
                     if pin:
@@ -129,7 +137,7 @@ def inventory(root,stack,*,prefix='',pin=False,ignore_noise=False):
     return snapshot,files
 
 
-def remove_tree(parent, name, *, expected_snapshot):
+def remove_tree(parent, name, *, expected_snapshot, allow_clutter=False):
     """Validate the whole tree, then delete attested entries with bounded handles."""
     if not isinstance(expected_snapshot, dict) or '' not in expected_snapshot:
         raise BackupError('changed')
@@ -157,7 +165,7 @@ def remove_tree(parent, name, *, expected_snapshot):
                     with folder.folder(entry, private=True, listing=True, writable=True) as child:
                         hold(child, path)
                 else:
-                    fd = folder.open(entry, private=True, single_link=True)
+                    fd = folder.open(entry, private=not (allow_clutter and _clutter(entry)), single_link=True)
                     try:
                         if private.file_identity(fd) != value:
                             raise BackupError('changed')

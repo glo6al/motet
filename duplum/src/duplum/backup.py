@@ -66,7 +66,7 @@ def _header(fd):
 
 def _validate_layout(folder, manifest):
     with ExitStack() as stack:
-        snapshot, refs = files.inventory(folder, stack, pin=True)
+        snapshot, refs = files.inventory(folder, stack, pin=True, ignore_noise=True)
         expected = set(manifest['files']) | ({'manifest.json'} if 'manifest.json' in refs else set())
         if set(refs) != expected:
             raise BackupError('verification')
@@ -114,7 +114,7 @@ def _validate_layout(folder, manifest):
                     os.lseek(fd, 0, os.SEEK_SET)
                     if json.loads(os.read(fd, 513)) != dict(version=1, origin=manifest['origin']):
                         raise BackupError('verification')
-        after, _ = files.inventory(folder, stack)
+        after, _ = files.inventory(folder, stack, ignore_noise=True)
         if after != snapshot:
             raise BackupError('changed')
         return snapshot
@@ -249,7 +249,7 @@ def _cleanup(folder,on_event):
         except FileNotFoundError:child=None
         if child is not None:
             with child,ExitStack() as stack:
-                if list(child.identity()[:2])!=record['identity']:raise BackupError('not_backup')
+                if child.identity()[1]!=record['identity'][1]:raise BackupError('not_backup')
                 snapshot,pins=files.inventory(child,stack,pin=True)
                 allowed=set(record['files'])|{'manifest.json',MANIFEST_TEMP}
                 if not set(pins)<=allowed:raise BackupError('not_backup')
@@ -310,7 +310,7 @@ def _removal_record(folder, receipt):
 
 def _remaining_removal(child, planned):
     with ExitStack() as stack:
-        current, _ = files.inventory(child, stack)
+        current, _ = files.inventory(child, stack, ignore_noise=True)
     for path, value in current.items():
         previous = planned.get(path)
         if previous is None:
@@ -318,11 +318,28 @@ def _remaining_removal(child, planned):
         directory = isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], tuple)
         if directory:
             if (not isinstance(previous, tuple) or len(previous) != 2
-                    or value[0][:2] != previous[0][:2] or not set(value[1]) <= set(previous[1])):
+                    or value[0][1] != previous[0][1] or not set(value[1]) <= set(previous[1])):
                 raise BackupError('changed')
-        elif value != previous:
+        elif value[1:] != previous[1:]:
             raise BackupError('changed')
-    return current
+    with ExitStack() as stack:
+        full, _ = files.inventory(child, stack, allow_clutter=True)
+    if not set(current) <= set(full):
+        raise BackupError('changed')
+    for path, value in full.items():
+        directory = isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], tuple)
+        expected = current.get(path)
+        if expected is None:
+            name = os.path.basename(path)
+            if directory or not (name == '.DS_Store' or name.startswith('._')):
+                raise BackupError('changed')
+        elif directory:
+            names = tuple(name for name in value[1] if (path + '/' + name if path else name) in current)
+            if value[0] != expected[0] or names != expected[1]:
+                raise BackupError('changed')
+        elif value != expected:
+            raise BackupError('changed')
+    return full
 
 
 def _finish_removal(folder, receipt):
@@ -344,7 +361,7 @@ def _finish_removal(folder, receipt):
         child = folder.folder(hidden, private=True, listing=True)
     with child:
         snapshot = _remaining_removal(child, planned)
-    files.remove_tree(folder, hidden, expected_snapshot=snapshot)
+    files.remove_tree(folder, hidden, expected_snapshot=snapshot, allow_clutter=True)
     _unlink(folder, receipt, identity)
     return record
 
@@ -363,8 +380,13 @@ def _cleanup_removals(folder, on_event=None):
                 and not any(item['kind'] == 'pre-move' and item['ordinal'] > manifest['ordinal']
                             for item in _verified(folder))):
             continue
-        record = _finish_removal(folder, receipt)
-        name = name_for(record['manifest'])
+        name = name_for(manifest)
+        try:
+            record = _finish_removal(folder, receipt)
+        except (OSError, ValueError):
+            if on_event:
+                on_event('remove_interrupted', {'name': name, 'path': os.path.join(folder.path, name + '.removing')})
+            continue
         completed.append(name)
         if record['pruning'] and on_event:
             on_event('removed_backup', {'name': name})
@@ -387,7 +409,11 @@ def _prune(folder,on_event):
     good=_verified(folder)
     manual=sorted((x for x in good if x['kind']=='manual'),key=lambda x:x['ordinal'])
     for item in manual[:-3]:
-        _remove_checked(folder,item,pruning=True)
+        try:
+            _remove_checked(folder,item,pruning=True)
+        except (OSError, ValueError):
+            if on_event:on_event('remove_interrupted',{'name':item['name'],'path':os.path.join(folder.path,item['name']+'.removing')})
+            continue
         if on_event:on_event('removed_backup',{'name':item['name']})
 
 
@@ -461,9 +487,23 @@ def _destination_preflight(state, destination):
                 protected.append(child.identity()[:2])
             path = destination
             while True:
+                parent = os.path.dirname(path)
+                if os.path.basename(path).casefold() in ('attachments', 'duplum'):
+                    try:
+                        with private.open_folder(parent) as ancestor:
+                            if ancestor.identity()[:2] == root.identity()[:2]:
+                                raise BackupError('source_overlap')
+                    except FileNotFoundError:
+                        pass
                 try:
                     with private.open_folder(path) as candidate:
                         identity = candidate.identity()[:2]
+                    try:
+                        read_manifest(path)
+                    except BackupError:
+                        pass
+                    else:
+                        raise BackupError('destination_backup' if path == destination else 'destination_inside_backup')
                     if identity in protected or (path == destination and identity == root.identity()[:2]):
                         raise BackupError('source_overlap')
                 except FileNotFoundError:
@@ -508,7 +548,7 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
         with _command_lock(state), (storage.check_pair_offline(state) if cohort is None else nullcontext(cohort)) as source, ExitStack() as stack:
             if source.get('_offline_active') is not True or _canonical(source['folder'].path)!=state:raise BackupError('verification')
             cohort=dict(source['files'])
-            before,objects=files.inventory(source['objects'],stack,prefix='attachments/objects',pin=True,ignore_noise=True)
+            before,objects=files.inventory(source['objects'],stack,prefix='attachments/objects',pin=True,ignore_noise=True,attachment_names=True)
             cohort.update(objects)
             _source_pins(source,cohort,stack)
             identities, metadata, formats = {}, {}, {}
@@ -552,7 +592,7 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
                         target.sync()
                         if private.path_identity(destination)!=destination_identity:raise BackupError('changed')
                         _validate_layout(target,manifest)
-                        after,_=files.inventory(source['objects'],stack,prefix='attachments/objects',ignore_noise=True)
+                        after,_=files.inventory(source['objects'],stack,prefix='attachments/objects',ignore_noise=True,attachment_names=True)
                         if before!=after:raise BackupError('changed')
                         for relative, reference in cohort.items():
                             with ExitStack() as opened:
