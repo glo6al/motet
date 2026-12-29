@@ -15,7 +15,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
-from duplum import peer_bridge as bridge, delivery_records
+from duplum import peer_bridge as bridge, delivery_records, owner_api, peer_lifecycle
 from duplum.storage_views import StorageViews
 
 REGIONS = (
@@ -195,6 +195,187 @@ def peer_action(f, name):
 
 
 class PeerOrderedRegionTests(unittest.TestCase):
+    def capacity_action(self, f, family):
+        """A fresh real send to the seeded recipient must be refused, not replayed."""
+        def invoke():
+            ident = str(uuid.uuid4())
+            try:
+                if family == 'shared':
+                    f.shared.send(f.auth, f.target['agent_id'], f.target['identity_revision'], f.text, ident)
+                else:
+                    f.legacy.send(f.sender, f.recipient['id'], f.text, ident)
+            except bridge.PeerError as error:
+                self.assertEqual(error.status, 429)
+                self.assertTrue(str(error).endswith('The new request was not accepted.'))
+                return {'status': error.status, 'reason': str(error)}
+            self.fail('A fresh send bypassed the existing recipient reservation.')
+        return invoke
+
+    def test_real_capacity_refusals_and_nested_owner_reads_hold_both_locks_on_two_files(self):
+        expected = {
+            'shared': {'reserved': [], 'submitted': ['held'], 'uncertain': ['held', 'release']},
+            'legacy': {'reserved': ['held'], 'submitted': ['held'], 'uncertain': ['release', 'held']},
+        }
+        for family in ('shared', 'legacy'):
+            with self.subTest(family=family), peer_fixture(True, family) as f:
+                table, client = (('shared_bridge_requests', f.shared_id) if family == 'shared'
+                                 else ('peer_requests', f.legacy_id))
+                tid = f.db.execute('SELECT transport_id FROM ' + table + ' WHERE client_id=?', (client,)).fetchone()[0]
+                row = json.loads(f.db.execute('SELECT data FROM requests WHERE id=?', (tid,)).fetchone()[0])
+                operations = delivery_records.DeliveryRecords._borrowed(f.db)
+                for state in ('reserved', 'submitted', 'uncertain'):
+                    with self.subTest(state=state):
+                        if state != 'reserved':
+                            # Named writers and the real reducer preserve the
+                            # original admission and its recipient identity.
+                            with f.h, f.d, f.db:
+                                launch = operations.shared_set_launched if family == 'shared' else operations.peer_set_launched
+                                launch(row['created'], tid)
+                                row.update(launched=True, state='queued' if state == 'submitted' else 'unknown')
+                                operations.update_delivery_request(json.dumps(row), tid)
+                                peer_lifecycle.reconcile(f.db, row)
+                        self.assertEqual(peer_lifecycle.get(f.db, tid)['execution'], state)
+                        before = f.store.db.total_changes, f.db.total_changes
+                        original_payload = f.store._peer_payload
+                        original_held, original_release = owner_api.held_acceptance, owner_api.release_eligible
+                        nested, bodies = [], []
+                        def locked():
+                            self.assertGreater(f.h.depth, 0, 'Capacity inspection lacks H.')
+                            self.assertGreater(f.d.depth, 0, 'Capacity inspection lacks D.')
+                            self.assertTrue(f.db.in_transaction, 'Capacity inspection left the admission transaction.')
+                        def payload(ident):
+                            locked()
+                            bodies.append(ident)
+                            return original_payload(ident)
+                        def held(store, ident):
+                            locked()
+                            self.assertEqual(ident, tid)
+                            nested.append('held')
+                            start = len(bodies)
+                            result = original_held(store, ident)
+                            self.assertEqual(bodies[start:], [tid], 'R11 skipped its real protected row read.')
+                            return result
+                        def release(store, ident):
+                            locked()
+                            self.assertEqual(ident, tid)
+                            nested.append('release')
+                            start = len(bodies)
+                            result = original_release(store, ident)
+                            self.assertEqual(bodies[start:], [tid], 'R12 skipped its real protected row read.')
+                            return result
+                        with patch.object(f.store, '_peer_payload', side_effect=payload), \
+                                patch.object(owner_api, 'held_acceptance', side_effect=held), \
+                                patch.object(owner_api, 'release_eligible', side_effect=release):
+                            result = self.capacity_action(f, family)()
+                        self.assertEqual(result['status'], 429)
+                        self.assertEqual(nested, expected[family][state])
+                        self.assertIn(tid, bodies)
+                        self.assertEqual((f.store.db.total_changes, f.db.total_changes), before)
+                        self.assertEqual(f.db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0], 1)
+                        self.assertEqual(f.db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 1)
+                        self.assertFalse(f.db.in_transaction or f.store.db.in_transaction)
+                        self.assertEqual((f.h.depth, f.d.depth), (0, 0))
+
+    def test_every_region_completes_the_exact_host_first_interleaving_twenty_times(self):
+        scenarios = (
+            ('R01', 'shared_get', 'shared', 'first'), ('R02', 'shared_list', 'shared', 'first'),
+            ('R03', 'shared_duplicate', 'shared', 'first'), ('R04', 'capacity', 'shared', 'shared_preflight'),
+            ('R05', 'legacy_get', 'legacy', 'first'), ('R06', 'legacy_list', 'legacy', 'first'),
+            ('R07', 'legacy_duplicate', 'legacy', 'first'), ('R08', 'capacity', 'legacy', 'legacy_preflight'),
+            ('R09', 'legacy_admit', None, 'after_legacy_commit'),
+        )
+        for region, action, seed, stage in scenarios:
+            with self.subTest(region=region), peer_fixture(True, seed) as f:
+                for iteration in range(20):
+                    with self.subTest(iteration=iteration):
+                        if region == 'R09':
+                            # Each trial reaches the short post-commit entrance,
+                            # rather than replaying the preceding admission.
+                            with f.h, f.d, f.db:
+                                for table in ('peer_execution_events', 'peer_execution', 'peer_requests', 'requests'):
+                                    f.db.execute('DELETE FROM ' + table)
+                            f.legacy_id = str(uuid.uuid4())
+                        invoke = self.capacity_action(f, seed) if action == 'capacity' else peer_action(f, action)
+                        self.targeted_waiting_parent(f, invoke, stage)
+
+    def targeted_waiting_parent(self, f, invoke, stage):
+        ready, proceed, attempted, finished = (threading.Event() for _ in range(4))
+        armed = threading.Event()
+        errors, results, actor, exits = [], [], [None], []
+        service = type(f.store.reservation)
+        original_scope = service.host_scope
+        adapter = f.shared if stage == 'shared_preflight' else f.legacy
+        original_preflight = adapter._preflight
+        def pause():
+            self.assertEqual((f.h.depth, f.d.depth), (0, 0), 'The target pause still holds a region lock.')
+            self.assertFalse(f.db.in_transaction, 'The target pause still holds a transaction.')
+            ready.set()
+            self.assertTrue(proceed.wait(3), 'Target region did not receive its bounded start signal.')
+        @contextmanager
+        def observed_scope(reservation):
+            with original_scope(reservation):
+                yield
+            if threading.current_thread() is actor[0] and stage == 'after_legacy_commit':
+                exits.append(len(exits) + 1)
+                if len(exits) == 2:
+                    # The original R08 transaction and H context have both
+                    # exited. The next region is R09's result read.
+                    pause()
+        def preflight(value, **kwargs):
+            result = original_preflight(value, **kwargs)
+            target = (stage == 'shared_preflight' and value.get('agent_id') == f.target['agent_id']
+                      or stage == 'legacy_preflight' and value.get('id') == f.recipient['id'])
+            if target and threading.current_thread() is actor[0]:
+                # Pause after the real off-lock preparation, independently of
+                # whether the final writer's entrance is present.
+                pause()
+            return result
+        def before_host():
+            if threading.current_thread() is actor[0] and armed.is_set() and not attempted.is_set():
+                self.assertEqual(f.d.depth, 0, 'Target region kept D while asking for its first H.')
+                attempted.set()
+        def run():
+            try:
+                if stage == 'first':
+                    pause()
+                results.append(invoke())
+            except BaseException as error:
+                errors.append(error)
+                ready.set()
+                attempted.set()
+            finally:
+                finished.set()
+        thread = threading.Thread(target=run, daemon=True)
+        actor[0] = thread
+        f.h.attempt = before_host
+        with patch.object(service, 'host_scope', observed_scope), \
+                patch.object(adapter, '_preflight', side_effect=preflight):
+            try:
+                thread.start()
+                self.assertTrue(ready.wait(3), 'Target region did not reach its bounded entrance.')
+                with f.h:
+                    armed.set()
+                    proceed.set()
+                    self.assertTrue(attempted.wait(3), 'Target region did not reach its bounded H wait.')
+                    self.assertFalse(finished.is_set())
+                    # Exact former hang: H is held, the target waits for H,
+                    # and this holder must still be able to acquire D.
+                    with f.d:
+                        self.assertGreater(f.d.depth, 0)
+                thread.join(3)
+            finally:
+                proceed.set()
+                f.h.attempt = None
+                if thread.ident is not None:
+                    thread.join(3)
+        self.assertFalse(thread.is_alive(), 'Target region did not finish after H was released.')
+        self.assertEqual(errors, [], repr(errors))
+        self.assertEqual(len(results), 1)
+        if stage == 'after_legacy_commit':
+            self.assertEqual(exits, [1, 2, 3])
+        self.assertEqual((f.h.depth, f.d.depth), (0, 0))
+        self.assertFalse(f.db.in_transaction or f.store.db.in_transaction)
+
     def test_all_nine_real_region_callbacks_are_host_first_on_two_files(self):
         for region, action, seed in REGIONS:
             with self.subTest(region=region), peer_fixture(True, seed) as f:

@@ -8,9 +8,11 @@ lambdas, descriptors or ExitStack. Cache/filesystem locks remain distinguished
 from delivery locks. An unlisted entrance fails; open entries remain explicit.
 """
 import ast
+import copy
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
+import threading
 import unittest
 
 
@@ -602,10 +604,10 @@ def raw_begin_sites(trees):
     return sorted(sites)
 
 
-def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=False):
+def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
     """Check each ordered statement, not merely the owner's list membership.
 
-    The additional nested check covers only the three pre-existing 4b forms;
+    The nested check covers only the three pre-existing 4b forms;
     it is not a general licence to infer an H lock anywhere in an ancestor.
     """
     failures = []
@@ -653,7 +655,21 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=False):
     return failures
 
 
-def split_constructors(tree):
+def split_constructors(tree, path=''):
+    """Only the shared factory is external; individual views stay in their module.
+
+    Direct aliases and bounded named helper/formal flows are checked. Names
+    built from strings at runtime and frozen-field changes using
+    object.__setattr__ are deliberate limits, as are dynamic imports/reflection.
+    """
+    failures = set(_view_constructors(tree, 'StorageViews', True))
+    if path != 'duplum/src/duplum/storage_views.py':
+        failures.update(_view_constructors(tree, 'StorageView', False))
+    return sorted(failures)
+
+
+@lru_cache(maxsize=512)
+def _view_constructors(tree, class_name, shared_factory):
     """Allow only the literal public shared factory, not alternative spellings.
 
     Direct imports/module aliases, assignment aliases, views-valued attributes,
@@ -663,18 +679,18 @@ def split_constructors(tree):
     contract, not protection against reflection, mutation or dynamic imports.
     The class's own factory implementation is not an external construction site.
     """
-    classes = {'StorageViews'}
+    classes = {class_name}
     modules = {'storage_views', 'duplum.storage_views'}
-    replacements = {'dataclasses.replace'}
+    replacements = {'dataclasses.replace', 'copy.replace'}
     values = {'views', 'self.views'}
     nodes, parents, _ = tree_index(tree)
     # No named helper can acquire this provenance without a seed in this module.
     # Avoid building call summaries for unrelated source modules.
     helper_seed = any(
-        isinstance(node, ast.Name) and node.id in ('StorageViews', 'views')
-        or isinstance(node, ast.Attribute) and (node.attr in ('_storage_views', 'StorageViews')
+        isinstance(node, ast.Name) and node.id in (class_name, 'views')
+        or isinstance(node, ast.Attribute) and (node.attr in ('_storage_views', class_name)
             or node.attr == 'views' and isinstance(node.value, ast.Name) and node.value.id == 'self')
-        or isinstance(node, ast.ImportFrom) and any(alias.name == 'StorageViews' for alias in node.names)
+        or isinstance(node, ast.ImportFrom) and any(alias.name == class_name for alias in node.names)
         for node in nodes)
     functions = [node for node in nodes if helper_seed and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
     helpers, local_values, local_classes = {}, {}, {}
@@ -715,23 +731,23 @@ def split_constructors(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 local = alias.asname or alias.name
-                if node.module == 'duplum.storage_views' and alias.name == 'StorageViews':
+                if node.module == 'duplum.storage_views' and alias.name == class_name:
                     classes.add(local)
                 elif node.module == 'duplum' and alias.name == 'storage_views':
                     modules.add(local)
-                elif node.module == 'dataclasses' and alias.name == 'replace':
+                elif node.module in ('dataclasses', 'copy') and alias.name == 'replace':
                     replacements.add(local)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == 'duplum.storage_views':
                     modules.add(alias.asname or alias.name)
-                elif alias.name == 'dataclasses':
+                elif alias.name in ('dataclasses', 'copy'):
                     replacements.add((alias.asname or alias.name) + '.replace')
 
     def is_class(node):
         text = name(node)
         return (text in classes or text in local_classes.get(id(scope_of(node)), set())
-                or any(text == module + '.StorageViews' for module in modules)
+                or any(text == module + '.' + class_name for module in modules)
                 or isinstance(node, ast.Call) and any(id(function) in returned_classes for function in callees(node))
                 or isinstance(node, ast.Call) and name(node.func) == 'type'
                 and len(node.args) == 1 and is_value(node.args[0]))
@@ -740,6 +756,7 @@ def split_constructors(tree):
         text = name(node)
         local = local_values.get(id(scope_of(node)), set())
         return (text in values or text in local or text.endswith('._storage_views') or
+                isinstance(node, ast.Attribute) and node.attr in ('host', 'bridge') and is_value(node.value) or
                 isinstance(node, ast.Call) and (is_class(node.func) or
                     isinstance(node.func, ast.Attribute) and is_class(node.func.value) and
                     node.func.attr in ('shared', 'split') or
@@ -803,7 +820,7 @@ def split_constructors(tree):
         elif isinstance(node, ast.Attribute) and node.attr in ('shared', 'split'):
             if is_class(node.value) or is_value(node.value):
                 parent = parents.get(id(node))
-                allowed = (name(node) == 'StorageViews.shared' and isinstance(parent, ast.Call)
+                allowed = (shared_factory and name(node) == 'StorageViews.shared' and isinstance(parent, ast.Call)
                            and parent.func is node and is_class(node.value))
                 if not allowed:
                     failures.add(node.lineno)
@@ -815,7 +832,7 @@ def split_constructors(tree):
               and node.args[1].value in ('shared', 'split')
               and (is_class(node.args[0]) or is_value(node.args[0]))):
             failures.add(node.lineno)
-    return sorted(failures)
+    return tuple(sorted(failures))
 
 
 def mod_claim_callers(trees):
@@ -888,7 +905,7 @@ class BridgeLockHolderTests(unittest.TestCase):
 
     def test_product_code_cannot_construct_or_capture_split_views(self):
         self.assertEqual([(path, line) for path, tree in self.trees.items()
-                          for line in split_constructors(tree)], [])
+                          for line in split_constructors(tree, path)], [])
         for source in ('StorageViews.split(a,b,c,d)',
                        'from duplum.storage_views import StorageViews as Views\nViews.split(a,b,c,d)',
                        'from duplum import storage_views as binding\nbinding.StorageViews.split(a,b,c,d)',
@@ -923,6 +940,61 @@ class BridgeLockHolderTests(unittest.TestCase):
         for source in samples:
             with self.subTest(source=source):
                 self.assertTrue(split_constructors(ast.parse(source)))
+
+    def test_individual_views_are_constructed_only_in_the_binding_module(self):
+        intrinsic = 'duplum/src/duplum/storage_views.py'
+        direct = ast.parse('StorageView(db, lock)')
+        self.assertEqual(split_constructors(direct, intrinsic), [])
+        self.assertTrue(split_constructors(direct, 'src/storage_views.py'))
+        self.assertTrue(split_constructors(ast.parse('StorageViews(MODE, host, bridge)'), intrinsic))
+        samples = (
+            'StorageView(db, lock)',
+            'from duplum.storage_views import StorageView as View\nView(db, lock)',
+            'from duplum import storage_views as binding\nbinding.StorageView(db, lock)',
+            'import duplum.storage_views as binding\nView = binding.StorageView\nView(db, lock)',
+            'View = StorageView\nView(db, lock)',
+            'def construct(kind):\n    return kind(db, lock)\nconstruct(StorageView)',
+            'def constructor():\n    return StorageView\nfactory = constructor()\nfactory(db, lock)',
+            'class Adapter:\n    def constructor(self):\n        return StorageView\n'
+            '    def extra(self):\n        factory = self.constructor()\n        return factory(db, lock)',
+        )
+        for source in samples:
+            with self.subTest(source=source):
+                self.assertTrue(split_constructors(ast.parse(source), 'duplum/src/duplum/fictional.py'))
+
+    def test_copy_replace_and_its_aliases_cannot_rebuild_views(self):
+        # These are syntax checks on every Python version, including versions
+        # whose copy module does not yet supply replace.
+        samples = (
+            "import copy\ncopy.replace(StorageViews.shared(db, lock), mode='split')",
+            "import copy as cloning\ncloning.replace(store._storage_views, mode='split')",
+            "from copy import replace as clone\nclone(store._storage_views, mode='split')",
+            "import copy as cloning\nclone = cloning.replace\nclone(store._storage_views, mode='split')",
+            "import copy\ndef clone(value):\n    return copy.replace(value, mode=MODE)\nclone(store._storage_views)",
+            'import copy\ncopy.replace(store._storage_views.bridge, lock=other_lock)',
+        )
+        for source in samples:
+            with self.subTest(source=source):
+                self.assertTrue(split_constructors(ast.parse(source)))
+        self.assertEqual(split_constructors(ast.parse('import copy\ncopy.replace(record, active=True)')), [])
+
+    @unittest.skipUnless(hasattr(copy, 'replace'), 'copy.replace is not supplied by this Python.')
+    def test_copy_replace_can_change_a_fixture_binding_but_its_source_is_rejected(self):
+        from duplum.storage_views import StorageView, StorageViews
+        db, other_db = object(), object()
+        lock, other_lock = threading.RLock(), threading.RLock()
+        shared = StorageViews.shared(db, lock)
+        with self.assertRaises(ValueError) as refused:
+            copy.replace(shared, mode='split', bridge=StorageView(db, other_lock))
+        self.assertEqual(str(refused.exception), 'Split storage requires distinct connections and locks.')
+        changed = copy.replace(shared, mode='split', bridge=StorageView(other_db, other_lock))
+        self.assertEqual(changed.mode, 'split')
+        self.assertIs(changed.host.lock, lock)
+        self.assertIs(changed.bridge.lock, other_lock)
+        self.assertIsNot(changed.host.db, changed.bridge.db)
+        self.assertTrue(split_constructors(ast.parse(
+            "import copy\ncopy.replace(StorageViews.shared(db, lock), mode='split', "
+            'bridge=StorageView(other_db, other_lock))')))
 
     def test_constructor_attribute_and_returned_lock_aliases_are_census_holders(self):
         templates = (
@@ -986,7 +1058,8 @@ class BridgeLockHolderTests(unittest.TestCase):
 
     def test_ordered_labels_require_the_entrance_in_the_same_statement(self):
         nested = EXISTING_NESTED_HOST if self.host_source_present else frozenset()
-        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees)}, nested)
+        self.assertEqual(ordered_entrance_failures(self.trees), [])
+        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees, nested_host=False)}, nested)
         path = 'duplum/src/duplum/peer_bridge.py'
         key = (path, 'extra', 'lock', 'store.lock', 1)
         entry = {key: ('ordered in 4c2', 'Fictional ordered region.')}
@@ -1008,7 +1081,7 @@ class BridgeLockHolderTests(unittest.TestCase):
                     {path: good}, {key: (status, 'Incorrect relabel.')}))
 
     def test_existing_4b_nested_entrances_have_an_exact_immediate_host_parent(self):
-        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees)} -
+        self.assertEqual({key for key, _ in ordered_entrance_failures(self.trees, nested_host=False)} -
                          {key for key, _ in ordered_entrance_failures(self.trees, nested_host=True)},
                          EXISTING_NESTED_HOST if self.host_source_present else frozenset())
         self.assertEqual(ordered_entrance_failures(self.trees, nested_host=True), [])
@@ -1022,6 +1095,13 @@ class BridgeLockHolderTests(unittest.TestCase):
                 with self.subTest(owner=owner, outer=outer):
                     failures = ordered_entrance_failures({path: ast.parse(source)}, expected, nested_host=True)
                     self.assertEqual(bool(failures), outer != 'self.views.host.lock')
+        for other_path, owner in ((path, 'extra'), ('src/fictional.py', 'point')):
+            key = (other_path, 'HostProtection.' + owner, 'lock', 'self.views.bridge.lock', 1)
+            source = ('class HostProtection:\n    def ' + owner + '(self):\n'
+                      '        with self.views.host.lock:\n            with self.views.bridge.lock:\n                pass\n')
+            with self.subTest(path=other_path, owner=owner):
+                self.assertTrue(ordered_entrance_failures(
+                    {other_path: ast.parse(source)}, {key: ('ordered in 4c1', 'No nested exception here.')}))
 
     def test_raw_begin_boundaries_and_the_three_unheld_callers_are_explicit(self):
         self.assertEqual(raw_begin_sites(self.trees), sorted(BEGIN_SITES))

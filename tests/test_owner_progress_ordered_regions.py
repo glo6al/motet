@@ -250,5 +250,55 @@ class OwnerProgressOrderTests(unittest.TestCase):
                         self.assertEqual(len(results), 2)
 
 
+    def test_host_first_holder_can_take_delivery_while_each_owned_parent_waits_for_host(self):
+        for name in ('record', 'held_acceptance', 'release_eligible', 'ensure'):
+            with self.subTest(parent=name), self.bound(True) as (store, row, views, h, d, events):
+                for iteration in range(20):
+                    with self.subTest(iteration=iteration):
+                        attempted, finished = threading.Event(), threading.Event()
+                        errors, results, actor = [], [], [None]
+                        def before_host():
+                            if threading.current_thread() is actor[0] and not attempted.is_set():
+                                attempted.set()
+                                self.assertFalse(d._is_owned(),
+                                    name + ' kept D before asking for its first H.')
+                        def invoke():
+                            try:
+                                call = (lambda: peer_progress.ensure(store, row)) if name == 'ensure' else (
+                                    lambda: getattr(owner_api, name)(store, row['request_id']))
+                                results.append(call())
+                            except BaseException as error:
+                                errors.append(error)
+                                attempted.set()
+                            finally:
+                                finished.set()
+                        thread = threading.Thread(target=invoke, daemon=True)
+                        actor[0] = thread
+                        h.attempt = before_host
+                        try:
+                            with h:
+                                thread.start()
+                                self.assertTrue(attempted.wait(3),
+                                    name + ' did not reach its bounded first-H wait.')
+                                self.assertFalse(finished.is_set(),
+                                    name + ' finished while the host-first holder still owned H.')
+                                # The H holder next asks for D: the old cycle.
+                                with d:
+                                    self.assertTrue(h._is_owned() and d._is_owned())
+                            thread.join(3)
+                        finally:
+                            h.attempt = None
+                            if thread.ident is not None:
+                                thread.join(3)
+                        self.assertFalse(thread.is_alive(), name + ' did not stop after H was released.')
+                        self.assertEqual(errors, [], repr(errors))
+                        self.assertEqual(len(results), 1)
+                        if name == 'record':
+                            self.assertEqual(results[0], ('clear', (json.dumps(row),)))
+                        elif name == 'ensure':
+                            self.assertTrue(results[0])
+                        self.assertFalse(views.host.db.in_transaction or views.bridge.db.in_transaction)
+
+
 if __name__ == '__main__':
     unittest.main()
