@@ -1,0 +1,566 @@
+"""Exact preparing census, not a claim of arbitrary Python flow analysis.
+
+Every named family is expanded to original function owners. Writer discovery
+also follows underlying named statement operations; no module-wide permission
+exists. Literal SQL, finite local aliases/concatenations, schema prefixes,
+executescript statements, request upserts and named lifecycle writes are seen. Literal lifecycle imports
+and their simple name/attribute aliases are resolved before call classification.
+Runtime-computed statement/attribute names and arbitrary helper-return aliases
+remain outside this bounded source check. Source is frozen within a test run;
+parsed facts are cached once, while permissions are checked on every invocation.
+
+Classes name the slice that qualifies a boundary, not the database containing a
+writer. Row27 remains H-only and unchanged; 5c qualifies its namespace admission.
+Row34 is the existing H-history write after the delivery commit: 5b2 qualifies
+the existing H/D lock wait; no history database or commit is moved.
+The final four-cut ruling supersedes the plan table's older 5b3/5b4 labels.
+"""
+import ast
+from functools import lru_cache
+import hashlib
+from pathlib import Path
+import re
+import unittest
+
+ROOT=Path(__file__).resolve().parents[2]
+
+TARGET_TABLES = frozenset({'antigravity_message_claims',
+           'claude_mod_decision_counter',
+           'claude_mod_decisions',
+           'claude_mod_enrollments',
+           'claude_mod_grants',
+           'claude_mod_pairs',
+           'claude_mod_reservations',
+           'claude_mod_setup_codes',
+           'foreign_ids',
+           'owner_admissions',
+           'owner_changes',
+           'owner_historical_bindings',
+           'owner_record_identity',
+           'owner_refusals',
+           'peer_execution',
+           'peer_execution_events',
+           'peer_inbox_payloads',
+           'peer_inbox_requests',
+           'peer_nonces',
+           'peer_principals',
+           'peer_reply_admissions',
+           'peer_reply_deliveries',
+           'peer_reply_hook_credentials',
+           'peer_reply_nonces',
+           'peer_requests',
+           'requests',
+           'shared_bridge_credentials',
+           'shared_bridge_nonces',
+           'shared_bridge_requests',
+           'shared_bridge_service'})
+
+FAMILIES = {'1': ('5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
+ '10a': ('5b2', 'src/officer_messaging.py', ('MessagingStore._worker_maintenance_scope',)),
+ '10b': ('5b2', 'src/server.py', ('shared_directory_snapshot',)),
+ '11': ('5b2', 'duplum/src/duplum/peer_progress.py', ('_store_observation', 'ensure', 'observe')),
+ '12': ('5b2', 'duplum/src/duplum/owner_protocol.py', ('BridgeAdmissions.save', 'BridgeAdmissions.prune')),
+ '13': ('5b4', 'duplum/src/duplum/owner_api.py', ('enable_antigravity',)),
+ '14': ('5b4',
+        'duplum/src/duplum/antigravity_delivery.py',
+        ('Messages.poll', 'Messages.report', 'Messages.capture', 'Messages.tick')),
+ '15': ('5b4',
+        'duplum/src/duplum/peer_reply_delivery.py',
+        ('ReplyDelivery.put', 'ReplyDelivery.event_in_transaction', 'ReplyDelivery.tick')),
+ '16': ('5b2', 'duplum/src/duplum/peer_inbox.py', ('cleanup',)),
+ '17': ('5b2', 'src/officer_wake.py', ('_writer',)),
+ '18': ('5b2', 'duplum/src/duplum/peer_bridge.py', ('PeerBridge.send',)),
+ '19': ('5b2', 'duplum/src/duplum/peer_bridge.py', ('SharedBridge.send',)),
+ '2': ('5b2', 'src/officer_messaging.py', ('MessagingStore._write_request',)),
+ '20': ('5b2', 'duplum/src/duplum/peer_bridge.py', ('PeerBridge.authorize',)),
+ '21': ('5b2', 'duplum/src/duplum/peer_bridge.py', ('SharedBridge.authorize',)),
+ '22': ('5b2', 'duplum/src/duplum/peer_lifecycle.py', ('retire', '_update_payload', 'reconcile')),
+ '23': ('5b2',
+        'duplum/src/duplum/owner_api.py',
+        ('retire',
+         'record_opened',
+         'dismiss_waiting',
+         'release_due',
+         '_automatic_retire',
+         '_automatic_retire_in_transaction')),
+ '24': ('5b4', 'duplum/src/duplum/antigravity_delivery.py', ('Messages.poll', 'Messages.report')),
+ '25': ('5c',
+        'src/officer_messaging.py',
+        ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
+ '26': ('5c', 'src/server.py', ('officer_record_unsent', 'officer_retry_admission')),
+ '27a': ('5c',
+         'src/attachments_owner_transport.py',
+         ('OwnerAttachmentLedger._write',
+          'OwnerAttachmentLedger._admit_reserved',
+          'OwnerAttachmentLedger.prune_payload')),
+ '27b': ('5c', 'src/attachments_owner_guards.py', ('OwnerAttachmentGuard.write_payload',)),
+ '28': ('unchanged D', 'duplum/src/duplum/peer_inbox.py', ('PeerInbox.rpc',)),
+ '29': ('unchanged D',
+        'duplum/src/duplum/peer_bridge.py',
+        ('PeerBridge.authenticate', 'SharedBridge.authenticate')),
+ '3': ('5b3',
+       'src/officer_messaging.py',
+       ('MessagingStore._prune', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex')),
+ '30a': ('unchanged D', 'duplum/src/duplum/alone.py', ('AloneStore._write_request',)),
+ '30b': ('unchanged D', 'duplum/src/duplum/alone_driver.py', ('Driver.tick',)),
+ '31a': ('8', 'src/officer_messaging.py', ('MessagingStore.__init__',)),
+ '31b': ('8', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.__init__',)),
+ '31c': ('8', 'duplum/src/duplum/peer_bridge.py', ('PeerBridge.__init__', 'SharedBridge.__init__')),
+ '31d': ('8', 'duplum/src/duplum/peer_reply_delivery.py', ('ReplyDelivery.__init__',)),
+ '31e': ('8', 'duplum/src/duplum/antigravity_delivery.py', ('Messages.__init__',)),
+ '32': ('5b2', 'duplum/src/duplum/delivery_records.py', ('DeliveryRecords.execution_update_payload',)),
+ '33': ('unchanged D', 'duplum/src/duplum/owner_protocol.py', ('BridgeAdmissions._policy_refusal',)),
+ '34': ('5b2', 'src/officer_messaging.py', ('MessagingStore._history_outcome',)),
+ '35': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.event',)),
+ '4': ('5b2', 'src/officer_messaging.py', ('MessagingStore._rows', 'MessagingStore._ordinary_row')),
+ '5': ('5b2', 'src/officer_messaging.py', ('_Requests.put', '_Requests.save', '_Requests.rows')),
+ '5w': ('5b4', 'src/officer_messaging.py', ('_Requests.writer',)),
+ '6': ('5b2', 'duplum/src/duplum/peer_bridge.py', ('SharedBridge.authorize_mod_claim_in_transaction',)),
+ '7': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.put',)),
+ '8': ('5b2',
+       'duplum/src/duplum/claude_delivery.py',
+       ('ClaudeMod.pair',
+        'ClaudeMod.setup_code',
+        'ClaudeMod.setup_status',
+        'ClaudeMod.revoke',
+        'ClaudeMod.capability',
+        'ClaudeMod.peer_capability',
+        'ClaudeMod.any_ready',
+        'ClaudeMod.poll_call',
+        'ClaudeMod.call')),
+ '9': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain'))}
+
+WRITERS = {('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchanged D',
+ ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'): '5b4',
+ ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'): '5b4',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'): '8',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._end_connections'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._receipt_only'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._revoke'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._store_decision'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.call'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.enroll'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.event'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.maintain'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.note_pending_receipts'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.pair'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.register'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.reserve'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup'): '5b2',
+ ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_code'): '5b2',
+ ('duplum/src/duplum/cli/watch_peer.py', 'main'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_insert_claim'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_launch'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_record_result'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_clear_connection'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_agent'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_enrollment'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_agent_pairs'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_expired_pairs'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_expired_reservations'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_expired_setup_codes'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_pair'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_delete_setup_codes'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_expire_generation'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_heartbeat'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_counter'): '8',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_derived_enrollment'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_grant'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_manual_enrollment'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_pair'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_reservation'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_insert_setup_code'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_pending_evidence'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_reconnect'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_reset_connections'): '8',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_revoke_derived_enrollments'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_revoke_grants'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_set_decision_seq'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_set_issued'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_set_project'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_set_receipt_only'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_store_decision'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_trim_reservations'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_update_registration'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.cleanup_inbox'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_insert_event'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_prune_events'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_replace'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_retire'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_trim_events'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_update_payload'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.execution_withhold'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_answer_payload'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_claim_update'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_insert_payload'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_insert_request'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.inbox_reply_update'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.insert_delivery_request'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_expire_nonces'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_insert_admission'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_insert_nonce'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_insert_principal'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_revoke_endpoint'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_set_launched'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_set_receiving'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_changed_request'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_progress_evidence'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_request'): '5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_expire_nonces'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_insert_nonce'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_mark_pruned'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_active_credentials'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_credential'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_update'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_expire_nonces'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_admission'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_credential'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_nonce'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_service'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_set_launched'): 'unchanged D',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_update_policy'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.update_delivery_request'): 'unchanged D',
+ ('duplum/src/duplum/namespace.py', 'Namespace._reserve'): 'unchanged D',
+ ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.insert_foreign'): 'unchanged D',
+ ('duplum/src/duplum/offline_records.py', 'OfflineOperations.revoke_credential'): 'unchanged D',
+ ('duplum/src/duplum/offline_records.py', 'OfflineOperations.settle_execution'): 'unchanged D',
+ ('duplum/src/duplum/owner_admin_records.py', 'OwnerAdminOperations.update_release_evidence'): 'unchanged D',
+ ('duplum/src/duplum/owner_api.py', '_automatic_retire_in_transaction'): '5b2',
+ ('duplum/src/duplum/owner_api.py', 'dismiss_waiting'): '5b2',
+ ('duplum/src/duplum/owner_api.py', 'enable_antigravity'): '5b4',
+ ('duplum/src/duplum/owner_api.py', 'record_opened'): '5b2',
+ ('duplum/src/duplum/owner_api.py', 'release_due'): '5b2',
+ ('duplum/src/duplum/owner_api.py', 'retire'): '5b2',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._policy_refusal'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._prune_record'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions._refuse'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.admit'): 'unchanged D',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.save'): '5b2',
+ ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.trim_changes'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_identity'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_request'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_accepted_admission'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_delete_change'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_first_change'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_identity'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_refusal'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_refused_admission'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_request'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.insert_update_change'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.trim_changes'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.update_request'): 'unchanged D',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.update_revision'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authenticate'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.authorize'): '5b2',
+ ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send'): '5b2',
+ ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authenticate'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authorize'): '5b2',
+ ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authorize_mod_claim_in_transaction'): '5b2',
+ ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send'): '5b2',
+ ('duplum/src/duplum/peer_bridge.py', 'enroll'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'initialize_service'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'issue_service_credential'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'shared_schema'): '8',
+ ('duplum/src/duplum/peer_bridge.py', 'update_endpoint'): 'unchanged D',
+ ('duplum/src/duplum/peer_bridge.py', 'update_service_policy'): 'unchanged D',
+ ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.receive'): 'unchanged D',
+ ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.send'): 'unchanged D',
+ ('duplum/src/duplum/peer_inbox.py', 'cleanup'): '5b2',
+ ('duplum/src/duplum/peer_lifecycle.py', '_update_payload'): '5b2',
+ ('duplum/src/duplum/peer_lifecycle.py', 'reconcile'): '5b2',
+ ('duplum/src/duplum/peer_lifecycle.py', 'record_event'): '5b2',
+ ('duplum/src/duplum/peer_lifecycle.py', 'retire'): '5b2',
+ ('duplum/src/duplum/peer_progress.py', '_write'): '5b2',
+ ('duplum/src/duplum/peer_recovery.py', 'recover'): 'unchanged D',
+ ('duplum/src/duplum/peer_recovery.py', 'settle'): 'unchanged D',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery._revoke'): 'unchanged D',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.authenticate'): 'unchanged D',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.put'): '5b4',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'): '5b4',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'revoke_offline.revoke'): 'unchanged D',
+ ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload'): '5c',
+ ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._admit_reserved'): '5c',
+ ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._write'): '5c',
+ ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger.prune_payload'): '5c',
+ ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'): '5b3',
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows'): '5b3',
+ ('src/officer_messaging.py', 'MessagingStore._write_request'): '5b2',
+ ('src/officer_messaging.py', '_Requests.put'): '5b2'}
+
+PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'DELETE FROM request_fulfillments'),
+        ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'DELETE FROM requests'),
+        ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'UPDATE shared_bridge_requests')),
+ 'P2': (('src/attachments_owner_transport.py',
+         'OwnerAttachmentLedger._transaction',
+         'sql',
+         'BEGIN IMMEDIATE'),
+        ('src/attachments_owner_transport.py',
+         'OwnerAttachmentLedger.ordinary_writer',
+         'call',
+         'self._transaction'),
+        ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'proof.record')),
+ 'P3': (('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'self.reservation.owner_slots'),
+        ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'self._save'),
+        ('src/officer_messaging.py', '_Reservation.owner_slots', 'call', 'store.db.commit')),
+ 'P4': (('duplum/src/duplum/antigravity_delivery.py',
+         'Messages.poll',
+         'call',
+         'DeliveryRecords._borrowed().antigravity_insert_claim'),
+        ('duplum/src/duplum/antigravity_delivery.py',
+         'Messages.report',
+         'call',
+         'DeliveryRecords._borrowed().antigravity_record_result')),
+ 'P5': (('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'self._rows'),
+        ('src/officer_messaging.py',
+         'MessagingStore._reconcile_fulfillments',
+         'sql',
+         'INSERT OR IGNORE INTO request_fulfillments')),
+ 'P6': (('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'SELECT 1 FROM requests'),
+        ('src/managed_claude_http.py', 'handle_http', 'sql', 'SELECT 1 FROM requests'),
+        ('src/server.py', 'officer_record_unsent', 'sql', 'UPDATE main.asks')),
+ 'P7': (('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'call', 'writer'),
+        ('duplum/src/duplum/owner_api.py',
+         'enable_antigravity',
+         'call',
+         'DeliveryRecords._borrowed().shared_update_policy'))}
+
+FAMILY_SIGNATURE = 'ed9188ebe78953345eb6646b71acc1fdb9a50cf85ac1b322036d5c298eecb13f'
+WRITER_SIGNATURE = '809d54f6a301ae1c341a5e9b86ae32d321a5684afb494b3147968c0bdf1ce688'
+PAIR_SIGNATURE = '3c5e8b531a1ee6375f10f8ec09531462bee41c82318df8a593b2d182d30ed9ae'
+
+_SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
+DML = re.compile(r'\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|'
+    r'UPDATE\s+(?:OR\s+\w+\s+)?|DELETE\s+FROM)\s*(?:' + _SQL_NAME +
+    r'\s*\.\s*)?(?P<table>' + _SQL_NAME + ')', re.I)
+SQLCALLS=frozenset({'execute','executemany','executescript','_execute'})
+LIFECYCLE_WRITERS=frozenset({'retire','reconcile','_update_payload','record_event','migrate'})
+
+def name(n):
+ if isinstance(n,ast.Name):return n.id
+ if isinstance(n,ast.Attribute):return name(n.value)+'.'+n.attr
+ if isinstance(n,ast.Call):return name(n.func)+'()'
+ return '?'
+
+def strings(n,aliases):
+ if isinstance(n,ast.Constant) and isinstance(n.value,str):return (n.value,)
+ if isinstance(n,ast.Name):return aliases.get(n.id,())
+ if isinstance(n,(ast.Tuple,ast.List,ast.Set)):return tuple(v for item in n.elts for v in strings(item,aliases))
+ if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Add):return tuple(a+b for a in strings(n.left,aliases) for b in strings(n.right,aliases))
+ if isinstance(n,ast.JoinedStr):return (''.join(x.value if isinstance(x,ast.Constant) and isinstance(x.value,str) else '?' for x in n.values),)
+ if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Mod):return strings(n.left,aliases)
+ if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='format':return strings(n.func.value,aliases)
+ return ()
+
+def _identifier(value):
+ if value[:1] in ('"','`') and value[-1:]==value[:1]:
+  quote=value[0];return value[1:-1].replace(quote+quote,quote).lower()
+ if value.startswith('[') and value.endswith(']'):return value[1:-1].replace(']]',']').lower()
+ return value.lower()
+
+
+def _resolved_call(value,symbols):
+ # Longest prefix handles both import-as and import duplum.peer_lifecycle.
+ seen=set()
+ while value not in seen:
+  seen.add(value)
+  prefixes=[key for key in symbols if value==key or value.startswith(key+'.')]
+  if not prefixes:break
+  prefix=max(prefixes,key=len);replaced=symbols[prefix]+value[len(prefix):]
+  if replaced==value:break
+  value=replaced
+ return value
+
+
+def facts(source):
+ scopes={};calls={};sql={}
+ def walk(n,prefix=(),owner='<module>',aliases=None,symbols=None):
+  aliases={} if aliases is None else aliases
+  symbols={} if symbols is None else symbols
+  if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+   prefix=prefix+(n.name,);owner='.'.join(prefix);scopes[owner]=n
+   aliases=dict(aliases);symbols=dict(symbols)
+   if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):
+    parameters=(*n.args.posonlyargs,*n.args.args,*n.args.kwonlyargs)
+    for parameter in parameters:symbols.pop(parameter.arg,None)
+    for parameter in (n.args.vararg,n.args.kwarg):
+     if parameter is not None:symbols.pop(parameter.arg,None)
+  if isinstance(n,ast.ImportFrom):
+   for imported in n.names:
+    local=imported.asname or imported.name
+    if n.module=='duplum' and imported.name=='peer_lifecycle':symbols[local]='peer_lifecycle'
+    elif n.module=='duplum.peer_lifecycle':symbols[local]='peer_lifecycle.'+imported.name
+  elif isinstance(n,ast.Import):
+   for imported in n.names:
+    if imported.name=='duplum.peer_lifecycle':symbols[imported.asname or imported.name]='peer_lifecycle'
+  if isinstance(n,(ast.Assign,ast.AnnAssign)) and n.value is not None:
+   for target in (n.targets if isinstance(n,ast.Assign) else [n.target]):
+    if isinstance(target,ast.Name):
+     aliases[target.id]=strings(n.value,aliases)
+     resolved=_resolved_call(name(n.value),symbols)
+     if isinstance(n.value,(ast.Name,ast.Attribute)) and (resolved=='peer_lifecycle' or resolved.startswith('peer_lifecycle.')):
+      symbols[target.id]=resolved
+     else:symbols.pop(target.id,None)
+  if isinstance(n,(ast.For,ast.AsyncFor)) and isinstance(n.target,ast.Name):aliases[n.target.id]=strings(n.iter,aliases)
+  if isinstance(n,(ast.GeneratorExp,ast.ListComp,ast.SetComp,ast.DictComp)):
+   aliases=dict(aliases)
+   for generator in n.generators:
+    if isinstance(generator.target,ast.Name):aliases[generator.target.id]=strings(generator.iter,aliases)
+  if isinstance(n,ast.Call):
+   call=_resolved_call(name(n.func),symbols);calls.setdefault(owner,[]).append((call,n.lineno,n))
+   if call.rsplit('.',1)[-1] in SQLCALLS and n.args:
+    sql.setdefault(owner,[]).extend((text,n.lineno) for text in strings(n.args[0],aliases))
+  for child in ast.iter_child_nodes(n):walk(child,prefix,owner,aliases,symbols)
+ walk(ast.parse(source));return scopes,calls,sql
+
+def writers(sources):
+ fs={p:facts(s) for p,s in sources.items()};found={};methods={}
+ for p,(_,calls,sql) in fs.items():
+  for owner,items in sql.items():
+   hits={_identifier(m.group('table')) for s,line in items for m in DML.finditer(s)}&TARGET_TABLES
+   if hits:
+    found[p,owner]=('sql',tuple(sorted(hits)))
+    if p.endswith(('/delivery_records.py','/namespace_records.py','/offline_records.py','/owner_records.py','/owner_admin_records.py')) and '.' in owner:methods.setdefault(owner.rsplit('.',1)[-1],set()).add((p,owner))
+ for p,(_,calls,sql) in fs.items():
+  for owner,items in calls.items():
+   for call,line,node in items:
+    last=call.rsplit('.',1)[-1]
+    if last in ('replace_request','replace_changed_request') or (call.startswith('peer_lifecycle.') and last in LIFECYCLE_WRITERS) or last in methods:
+     old=found.get((p,owner),('call',()))
+     found[p,owner]=(old[0],tuple(sorted(set(old[1])|{call})))
+ return found,fs,methods
+
+
+@lru_cache(maxsize=1)
+def current_sources():
+ return {path.relative_to(ROOT).as_posix():path.read_text(encoding='utf-8')
+    for folder in (ROOT/'src',ROOT/'duplum/src/duplum') for path in folder.rglob('*.py')}
+
+
+@lru_cache(maxsize=1)
+def current_facts():
+ return writers(current_sources())
+
+
+def signature(value):
+ return hashlib.sha256(repr(sorted(value.items())).encode()).hexdigest()
+
+
+def pair_failures(parsed, pairs=PAIRS):
+ failures=[]
+ for label,anchors in pairs.items():
+  for path,owner,kind,wanted in anchors:
+   index=1 if kind=='call' else 2
+   values=[item[0] for item in parsed[path][index].get(owner,())]
+   if not any(value==wanted if kind=='call' else wanted in value for value in values):
+    failures.append((label,path,owner,kind,wanted))
+ return failures
+
+
+class SplitPersistenceCensusTests(unittest.TestCase):
+ def test_exact_families_classes_and_original_function_owners(self):
+  self.assertEqual(signature(FAMILIES),FAMILY_SIGNATURE)
+  self.assertEqual(signature(WRITERS),WRITER_SIGNATURE)
+  self.assertEqual(signature(PAIRS),PAIR_SIGNATURE)
+  self.assertEqual(set(FAMILIES),{'1','2','3','4','5','5w','6','7','8','9','10a','10b','11','12',
+      '13','14','15','16','17','18','19','20','21','22','23','24','25','26','27a','27b','28','29',
+      '30a','30b','31a','31b','31c','31d','31e','32','33','34','35'})
+  _,parsed,_=current_facts()
+  for key,(category,path,owners) in FAMILIES.items():
+   with self.subTest(family=key):
+    self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D'})
+    self.assertTrue(owners)
+    for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
+
+ def test_every_request_bridge_and_protocol_writer_has_one_exact_class(self):
+  found,_,_=current_facts()
+  self.assertEqual(set(found),set(WRITERS),
+      'Unlisted or missing persistence owner(s): '+repr(sorted(set(found)^set(WRITERS))))
+  for key,category in WRITERS.items():
+   with self.subTest(owner=key):self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D'})
+
+ def test_each_cross_side_pair_keeps_its_real_structural_anchors(self):
+  _,parsed,_=current_facts()
+  self.assertEqual(set(PAIRS),{'P1','P2','P3','P4','P5','P6','P7'})
+  self.assertEqual(pair_failures(parsed),[])
+
+ def test_every_pair_anchor_is_independently_required(self):
+  _,parsed,_=current_facts()
+  for label,anchors in PAIRS.items():
+   for path,owner,kind,wanted in anchors:
+    with self.subTest(pair=label,owner=owner,anchor=wanted):
+     index=1 if kind=='call' else 2
+     trial=dict(parsed);facts_for_file=list(parsed[path]);items=dict(facts_for_file[index])
+     items[owner]=[item for item in items[owner]
+        if not (item[0]==wanted if kind=='call' else wanted in item[0])]
+     facts_for_file[index]=items;trial[path]=tuple(facts_for_file)
+     self.assertIn((label,path,owner,kind,wanted),pair_failures(trial))
+
+ def test_stray_upsert_and_lifecycle_and_statement_writers_are_named(self):
+  plants={
+   'request': 'def extra(records,row):\n    records.replace_request(row["id"],row)\n',
+   'changed': 'def extra(records,row):\n    records.replace_changed_request(row["id"],row)\n',
+   'lifecycle': 'def extra(db,row):\n    peer_lifecycle.reconcile(db,row)\n',
+   'lifecycle_module_alias': 'from duplum import peer_lifecycle as lifecycle\ndef extra(db,row):\n    lifecycle.reconcile(db,row)\n',
+   'lifecycle_import_alias': 'import duplum.peer_lifecycle as lifecycle\ndef extra(db,row):\n    lifecycle.reconcile(db,row)\n',
+   'lifecycle_function_alias': 'from duplum.peer_lifecycle import retire as r\ndef extra(db,row):\n    r(db,row)\n',
+   'lifecycle_assigned_module': 'from duplum import peer_lifecycle as lifecycle\ndef extra(db,row):\n    module=lifecycle\n    module.reconcile(db,row)\n',
+   'lifecycle_assigned_function': 'from duplum.peer_lifecycle import retire\ndef extra(db,row):\n    alias=retire\n    alias(db,row)\n',
+
+   'sql': 'def extra(db):\n    db.execute("DELETE FROM main.peer_execution")\n',
+   'script': 'def extra(db):\n    SQL="DELETE FROM main.peer_execution"\n    db.executescript("BEGIN; UPDATE requests SET data=1; "+SQL+"; COMMIT;")\n',
+   'format': 'def extra(db):\n    SQL="UPDATE requests SET data={}".format(1)\n    db.execute(SQL)\n',
+   'percent': 'def extra(db):\n    SQL="UPDATE requests SET data=%s" % 1\n    db.execute(SQL)\n',
+   'fstring': 'def extra(db):\n    db.execute(f"UPDATE requests SET data={1}")\n',
+  }
+  for kind,source in plants.items():
+   with self.subTest(kind=kind):
+    found,_,_=writers({'src/stray.py':source})
+    self.assertEqual(set(found),{('src/stray.py','extra')})
+    self.assertTrue(set(found)-set(WRITERS))
+
+ def test_quoted_schema_and_table_identifiers_are_writers(self):
+  statements=(
+    ('UPDATE "main"."requests" SET data=1','requests'),
+    ('UPDATE [main].[requests] SET data=1','requests'),
+    ('UPDATE `main`.`requests` SET data=1','requests'),
+    ('INSERT INTO "main"."requests" VALUES (1,2)','requests'),
+    ('DELETE FROM [main].[peer_execution]','peer_execution'),
+    ('DELETE FROM `main`.`peer_execution`','peer_execution'),
+    ('UPDATE "requests" SET data=1','requests'),
+  )
+  for statement,table in statements:
+   with self.subTest(statement=statement):
+    source='def extra(db):\n    db.execute('+repr(statement)+')\n'
+    found,_,_=writers({'src/stray.py':source})
+    self.assertEqual(set(found),{('src/stray.py','extra')})
+    self.assertIn(table,found[('src/stray.py','extra')][1])
+
+ def test_underlying_named_operations_are_tracked_without_a_module_exemption(self):
+  source={'duplum/src/duplum/delivery_records.py':
+      'class DeliveryRecords:\n    def update_request(self,ident):\n        self.db.execute("UPDATE requests SET data=? WHERE id=?",(1,ident))\n',
+      'src/stray.py':'def extra(operations):\n    operations.update_request("id")\n'}
+  found,_,_=writers(source)
+  self.assertEqual(set(found),{('duplum/src/duplum/delivery_records.py','DeliveryRecords.update_request'),
+      ('src/stray.py','extra')})
+  self.assertIn(('src/stray.py','extra'),set(found)-set(WRITERS))
+
+ def test_missing_family_and_relabel_are_not_permitted(self):
+  found,_,_=current_facts()
+  key=('src/officer_messaging.py','_Requests.put')
+  changed=dict(WRITERS);del changed[key]
+  self.assertIn(key,set(found)-set(changed))
+  changed=dict(WRITERS);changed[key]='unchanged D'
+  self.assertNotEqual(signature(changed),WRITER_SIGNATURE)
+
+ def test_target_tables_track_the_real_bridge_and_dormant_protocol_layout(self):
+  tree=ast.parse(current_sources()['duplum/src/duplum/storage.py'])
+  values={target.id:node.value for node in tree.body if isinstance(node,ast.Assign)
+     for target in node.targets if isinstance(target,ast.Name)}
+  bridge=ast.literal_eval(values['BRIDGE_TABLES'].args[0])
+  protocol=ast.literal_eval(values['_OWNER_PROTOCOL_TABLES'].args[0])
+  self.assertEqual(TARGET_TABLES,set(bridge)|set(protocol)|{'requests','owner_historical_bindings'})
+
+
+if __name__=='__main__':unittest.main()

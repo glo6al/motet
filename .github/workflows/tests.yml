@@ -569,6 +569,7 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: |
+          python duplum/tests/test_split_persistence_census.py
           python tests/test_delivery_records.py
           python tests/test_joint_record_reads.py
           python tests/test_host_protection.py
