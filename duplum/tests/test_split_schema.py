@@ -1,4 +1,5 @@
 """Exact split schema checks against disposable already-split fixture pairs."""
+import ast
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -55,6 +56,17 @@ class SplitSchemaTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM owner_changes').fetchone(), (0,))
         self.assertEqual(self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone(),
                          (fixture['OWNER_CHANGE_FRONTIER'],))
+
+    def test_fixture_mirror_declarations_match_host_source(self):
+        source = Path(__file__).resolve().parents[2] / 'src' / 'officer_owner_mirror.py'
+        declaration, = (
+            node.value for node in ast.parse(source.read_text(encoding='utf-8')).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == '_DDL' for target in node.targets)
+        )
+        for name, sql in ast.literal_eval(declaration).items():
+            with self.subTest(table=name):
+                self.assertEqual(fixture['HOST_TABLE_SQL'][name], sql)
 
     def test_fixture_validates_against_host_before_tombstones(self):
         observed = []

@@ -26,6 +26,9 @@ HOST_TABLE_SQL = {
     'owner_intents': 'CREATE TABLE owner_intents (id TEXT PRIMARY KEY, hash TEXT NOT NULL, phase TEXT NOT NULL, identity TEXT, decision TEXT, context TEXT, source_id TEXT, source_before TEXT, source_reserved TEXT, result TEXT)',
     'owner_copies': 'CREATE TABLE owner_copies (id TEXT PRIMARY KEY, hash TEXT NOT NULL, created REAL NOT NULL, expiry REAL NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL, annotations TEXT NOT NULL, local_unknown INTEGER NOT NULL CHECK(local_unknown IN (0,1)))',
     'owner_mirror_cursor': 'CREATE TABLE owner_mirror_cursor (singleton INTEGER PRIMARY KEY CHECK(singleton=1), cursor INTEGER NOT NULL)',
+    'owner_mirror_reports': 'CREATE TABLE owner_mirror_reports (id TEXT NOT NULL, hash TEXT NOT NULL, '
+        'rev INTEGER NOT NULL, reason TEXT NOT NULL, first_at REAL NOT NULL, expiry REAL NOT NULL, '
+        'PRIMARY KEY(id,hash,rev,reason))',
     'owner_attachment_links': 'CREATE TABLE owner_attachment_links (owner_request_id TEXT PRIMARY KEY, record BLOB NOT NULL CHECK(length(record)=4096))',
     'owner_attachment_outcomes': 'CREATE TABLE owner_attachment_outcomes (owner_request_id TEXT PRIMARY KEY, record BLOB NOT NULL CHECK(length(record)=4096))',
     'owner_attachment_payload_permit': "CREATE TABLE owner_attachment_payload_permit (slot INTEGER PRIMARY KEY CHECK(slot=1), owner_request_id TEXT NOT NULL CHECK(length(owner_request_id)=36), verb TEXT NOT NULL CHECK(verb IN ('-', 'I', 'U', 'D')))",
