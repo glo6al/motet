@@ -55,6 +55,8 @@ class BackupCliTests(unittest.TestCase):
             'I16D': 'That folder is inside the records being backed up, so no backup was made.',
             'I16E': 'The folder above that one does not exist, so no backup was made.',
             'I16F': "That path goes through a link to another folder, so no backup was made. Give the folder's own path.",
+            'I16G': 'That folder is already a backup made by Duplum, so no backup was made.',
+            'I16H': 'That folder is inside a backup made by Duplum, so no backup was made.',
             'I17': 'There is a stray file among the files you sent to agents, so no backup was made. Move it out, then run this again:',
             'I17_MANY': 'There are stray files among the files you sent to agents, so no backup was made. Move them out, then run this again:',
             'I18': 'Another backup command is still running, so nothing was changed. Run this again when it has finished.',
@@ -250,7 +252,7 @@ class BackupCliTests(unittest.TestCase):
         fixture = fixtures['CohortTests']()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.write(fixture.root / 'attachments/objects/fictional.bin', b'fictional attachment')
+        fixture.write(fixture.root / 'attachments/objects' / ('a' * 32), b'fictional attachment')
         path = backup.make_backup(str(fixture.root))
         manifest = backup.read_manifest(path)
         name = next(item for item in manifest['files'] if item.startswith('attachments/objects/'))
@@ -421,6 +423,122 @@ class BackupCliTests(unittest.TestCase):
         with patch.object(command.storage, 'status', return_value={'state':'legacy'}), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(command.main(['storage','status','--state-dir', STATE]), 0)
         self.assertEqual(json.loads(out.getvalue()), {'state':'legacy'})
+
+    def test_backup_closed_streams_work_in_an_ordinary_terminal_environment(self):
+        with patch.dict(os.environ, {'TERM': 'xterm-256color'}):
+            os.environ.pop('NO_COLOR', None)
+            os.environ.pop('FORCE_COLOR', None)
+            self.test_closed_output_and_error_output_do_not_change_the_result()
+
+    def test_status_parser_help_and_errors_match_the_original_parser(self):
+        import argparse
+        def original(arguments):
+            parser = argparse.ArgumentParser(description=command.__doc__, allow_abbrev=False)
+            commands = parser.add_subparsers(dest='command', required=True)
+            storage = commands.add_parser('storage', allow_abbrev=False)
+            actions = storage.add_subparsers(dest='action', required=True)
+            status = actions.add_parser('status', help='Inspect existing private records without changing them', allow_abbrev=False)
+            status.add_argument('--state-dir', required=True)
+            parser.parse_args(arguments)
+        def capture(function, arguments):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                function(arguments)
+            return stopped.exception.code, out.getvalue(), err.getvalue()
+        for arguments in (['--help'], ['storage', '--help'], ['storage', 'status', '--help'],
+                          [], ['storage'], ['storage', 'status'], ['storage', 'unknown']):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(capture(command.main, arguments), capture(original, arguments))
+
+    def test_status_does_not_import_the_backup_parser(self):
+        import builtins
+        native = builtins.__import__
+        def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+            if 'storage_backup' in (fromlist or ()):
+                raise AssertionError('Status imported backup command parsing')
+            return native(name, globals, locals, fromlist, level)
+        with patch.object(builtins, '__import__', guarded), patch.object(command.storage, 'status',
+                return_value={'state': 'legacy'}), redirect_stdout(io.StringIO()):
+            self.assertEqual(command.main(['storage', 'status', '--state-dir', STATE]), 0)
+
+    def test_interrupted_retention_is_reported_after_the_durable_backup(self):
+        def make(*args, **kwargs):
+            kwargs['on_event']('remove_interrupted', {'name': NAME, 'path': '/fictional hidden path'})
+            kwargs['on_event']('removed_backup', {'name': NAME})
+            return '/fictional-copy'
+        rc, out, err = self.invoke(make_backup=make)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(out.splitlines(), [wording.I1, '/fictional-copy', wording.I31,
+            expected_list_command(), wording.I12.format(name=NAME)])
+        rc, out, err = self.invoke(['--json'], make_backup=make)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(json.loads(out)['events'], [
+            {'event': 'remove_interrupted', 'name': NAME}, {'event': 'removed_backup', 'name': NAME}])
+        self.assertNotIn('fictional hidden path', out)
+
+    def test_existing_backup_destinations_refuse_before_creation_with_approved_lines(self):
+        for kind, sentence in (('destination_backup', wording.I16G), ('destination_inside_backup', wording.I16H)):
+            for removing, listing in ((None, False), (NAME, False), (None, True)):
+                args = command.argparse.Namespace(remove=removing, list=listing)
+                with self.subTest(kind=kind, removing=removing, listing=listing):
+                    self.assertEqual(storage_backup._sentences(kind, {}, args), [sentence])
+        fixtures = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))
+        fixture = fixtures['CohortTests']()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        image = Path(backup.make_backup(fixture.root))
+        def snapshot():
+            return {path.relative_to(fixture.root).as_posix():
+                None if path.is_dir() else path.read_bytes() for path in fixture.root.rglob('*')}
+        before = snapshot()
+        for destination, sentence in ((image, wording.I16G), (image / 'uncreated-child', wording.I16H)):
+            with self.subTest(destination=destination):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = command.main(['storage', 'backup', '--state-dir', str(fixture.root), '--to', str(destination)])
+                self.assertEqual((rc, out.getvalue(), err.getvalue()), (1, '', sentence + '\n'))
+                self.assertEqual(snapshot(), before)
+
+    def test_real_verification_and_human_list_ignore_regular_clutter_at_each_level(self):
+        fixtures = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))
+        fixture = fixtures['CohortTests']()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.write(fixture.root / 'attachments/objects' / ('a' * 32), b'fictional attachment')
+        image = Path(backup.make_backup(fixture.root))
+        clutter = (image / '.DS_Store', image / '._root',
+                   image / 'attachments/objects/.DS_Store', image / 'attachments/objects/._attachment')
+        for path in clutter:
+            fixture.write(path, b'fictional system clutter')
+            if os.name != 'nt':
+                path.chmod(0o644)
+        self.assertEqual(backup.verify_backup(image)['name'], image.name)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = command.main(['storage', 'backup', '--state-dir', str(fixture.root), '--list'])
+        self.assertEqual((rc, err.getvalue()), (0, ''))
+        self.assertIn(image.name, out.getvalue())
+        self.assertNotIn(wording.I19_DAMAGED, out.getvalue())
+        for path in clutter:
+            self.assertEqual(path.read_bytes(), b'fictional system clutter')
+
+    def test_real_ordinary_attachment_name_refuses_before_destination_creation(self):
+        fixtures = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))
+        fixture = fixtures['CohortTests']()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        stray = fixture.root / 'attachments/objects/notes.txt'
+        fixture.write(stray, b'fictional owner notes')
+        destination = fixture.root.parent / 'uncreated-backups'
+        before = fixture.bytes()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = command.main(['storage', 'backup', '--state-dir', str(fixture.root), '--to', str(destination)])
+        self.assertEqual((rc, out.getvalue(), err.getvalue().splitlines()),
+            (1, '', [wording.I17, str(stray)]))
+        self.assertFalse(destination.exists())
+        for name, raw in before.items():
+            self.assertEqual((fixture.root / name).read_bytes(), raw)
 
 
 if __name__ == '__main__':

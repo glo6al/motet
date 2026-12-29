@@ -38,7 +38,7 @@ class BackupTests(unittest.TestCase):
     def object(self,name='a'*32):
         path=self.root/'attachments'/'objects'/name;self.write(path,b'fictional object');return path
     def test_exact_unsplit(self):
-        obj=self.object('blob.sqlite3');path=self.make();m=backup.read_manifest(path)
+        obj=self.object('b'*32);path=self.make();m=backup.read_manifest(path)
         self.assertEqual(m['layout'],'unsplit');self.assertIsNone(m['origin'])
         self.assertEqual(set(m['formats']),{backup.HOST,backup.LEDGER})
         for rel,meta in m['files'].items():self.assertEqual((path/rel).read_bytes(),(self.root/rel).read_bytes())

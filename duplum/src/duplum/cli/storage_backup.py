@@ -68,9 +68,12 @@ def _sentences(kind, details, args):
     if kind == 'interrupted':
         return [wording.I11]
     fixed = {'source_overlap': wording.I16D, 'destination_missing': wording.I16E,
-             'destination_link': wording.I16F, 'backup_busy': wording.I18}
+             'destination_link': wording.I16F, 'backup_busy': wording.I18,
+             'destination_backup': wording.I16G, 'destination_inside_backup': wording.I16H}
     if kind in fixed:
         line = fixed[kind]
+        if kind in ('destination_backup', 'destination_inside_backup'):
+            return [line]
         ending = 'so nothing was removed.' if args.remove is not None else 'so it was not read.' if args.list else 'so no backup was made.'
         return [line.replace('so no backup was made.', ending)]
     if kind == 'stray':
@@ -132,7 +135,7 @@ def run(args):
             events.append({'event': kind})
             if not args.json:
                 emit([wording.I10])
-        elif kind == 'removed_backup' and _safe_name(details.get('name')):
+        elif kind in ('removed_backup', 'remove_interrupted') and _safe_name(details.get('name')):
             events.append({'event': kind, 'name': details['name']})
 
     try:
@@ -149,7 +152,12 @@ def run(args):
         else:
             path = backup.make_backup(args.state_dir, to=args.to, on_event=event)
             result = {'backup': path, 'events': events}
-            lines = [wording.I1, path] + [wording.I12.format(name=item['name']) for item in events if item['event'] == 'removed_backup']
+            lines = [wording.I1, path]
+            for item in events:
+                if item['event'] == 'removed_backup':
+                    lines.append(wording.I12.format(name=item['name']))
+                elif item['event'] == 'remove_interrupted':
+                    lines.extend([wording.I31, _list_command(args)])
         emit([json.dumps(result, sort_keys=True)] if args.json else lines)
         return 1 if output_failed else 0
     except KeyboardInterrupt:
