@@ -65,12 +65,16 @@ class KeyTests(Fixture, unittest.TestCase):
         store = AttachmentStore(str(self.home / '.live-room'), enabled=True, owner_epoch=epoch)
         capability = store._token('draft', 'a' * 32, 1)
         store.close()
-        real = server.private_storage.open_private_file
-        def transient(path, **kwargs):
+        # Refuse the open each system makes for the page pass: on Windows load_key opens it with os.open, since
+        # older Windows page passes keep the folder's access list (server.load_key); elsewhere through
+        # private_storage.open_private_file.
+        owner, name = (server.os, 'open') if server.WIN else (server.private_storage, 'open_private_file')
+        real = getattr(owner, name)
+        def transient(path, *args, **kwargs):
             if Path(path).name == 'key':
                 raise PermissionError('fictional sharing refusal')
-            return real(path, **kwargs)
-        with patch.object(server.private_storage, 'open_private_file', transient):
+            return real(path, *args, **kwargs)
+        with patch.object(owner, name, transient):
             with self.assertRaises(OSError): server.load_key()
         self.assertEqual(self.files(), before)
         self.assertEqual(server.load_key(), room)

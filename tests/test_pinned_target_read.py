@@ -73,6 +73,14 @@ class PinnedTargetReadTests(unittest.TestCase):
                 target_reads.append((offset, len(raw)))
             return raw
 
+        # The frozen clock below must read later than the broad read, as it does
+        # on any fine clock. Windows' monotonic clock ticked only every 15.6 ms
+        # before Python 3.13, and a broad read in the same tick is not older, so
+        # the selected read could not overrule it.
+        give_up = d.time.monotonic() + 1
+        while d.time.monotonic() <= broad['checked_at']:
+            self.assertLess(d.time.monotonic(), give_up, 'The clock did not move past the broad read within 1 s.')
+            d.time.sleep(.001)
         # Isolate checkpoint reuse from CI scheduling. Deadline exhaustion is a
         # separate safety case; the production byte/time limits stay unchanged.
         with patch.object(d.time, 'monotonic', return_value=d.time.monotonic()), \
