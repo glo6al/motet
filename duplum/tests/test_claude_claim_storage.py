@@ -1,5 +1,6 @@
 """Startup, claim and receipt storage on disposable in-memory records."""
 import importlib.util
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -169,7 +170,7 @@ class AdapterCases(unittest.TestCase):
         self.host = SimpleNamespace(db=self.db, lock=threading.RLock(), requests=self.requests,
             attachments=self.attachments, worker_failed=False,
             owner_pin=SimpleNamespace(prepare=lambda row: True, check=lambda agent,revision: None),
-            reservation=SimpleNamespace(reserved=lambda request_id: False), _peer_progress_clock=None)
+            reservation=SimpleNamespace(reserved=lambda request_id: False, host_scope=nullcontext), _peer_progress_clock=None)
         self.mod = adapter.ClaudeMod(self.host)
         self.sid, self.eid, self.generation = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         self.agent = 'c:' + self.sid
@@ -445,7 +446,8 @@ class AdapterCases(unittest.TestCase):
                                (self.agent,19,1,17)+((29,) if extended else ()))
                     db.commit()
                     order = []
-                    host = SimpleNamespace(db=db,lock=threading.RLock(),requests=Requests(db,order),attachments=Attachments(),worker_failed=False)
+                    host = SimpleNamespace(db=db,lock=threading.RLock(),requests=Requests(db,order),attachments=Attachments(),worker_failed=False,
+                                           reservation=SimpleNamespace(host_scope=nullcontext))
                     mod = adapter.ClaudeMod(host)
                     self.assertEqual(mod._issued(),expected)
                     self.assertEqual(mod._decision(self.agent),(19,True,17))

@@ -1,5 +1,6 @@
 """Every adapter connection context settles its real maintenance writes."""
 from pathlib import Path
+from contextlib import nullcontext
 import sqlite3
 import tempfile
 import threading
@@ -39,7 +40,8 @@ def fixture(db, project, action):
     peer_bridge.shared_schema(db)
     host = SimpleNamespace(db=db, lock=threading.RLock(), worker_failed=False,
         requests=SimpleNamespace(rows=lambda: []),
-        attachments=SimpleNamespace(busy=lambda agent: False, bind=lambda value: None, mount=lambda: None))
+        attachments=SimpleNamespace(busy=lambda agent: False, bind=lambda value: None, mount=lambda: None),
+        reservation=SimpleNamespace(host_scope=nullcontext))
     service = adapter.ClaudeMod(host)
     agents = {AGENT: dict(runtime='Claude', name='Fictional', cwd=project)}
     if action in ('connect', 'enroll'):

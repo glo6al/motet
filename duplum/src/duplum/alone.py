@@ -92,6 +92,11 @@ class _Reservation:
     def __init__(self, store):
         self.store = store
 
+    @contextmanager
+    def host_scope(self):
+        """The proof has no separate host view; its entrance is explicitly inert."""
+        yield
+
     def reserved(self, request_id):
         return False
 

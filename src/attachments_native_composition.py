@@ -18,6 +18,7 @@ from attachments_owner_marker import sqlite_marker_available
 from attachments_requests import RequestLedger, _native_mirror_layout
 from attachments_resources import ResourceLocks
 from attachments_types import AttachmentError, fail
+from duplum.storage_views import _crossing_scope
 
 VERSION_KEY = 'native_attachment_composition_version'
 
@@ -260,6 +261,9 @@ class NativeAttachmentComposition:
             self._handoff = OfflineNativeHandoff(self.mirror.requests, runtime.ledger, self.mirror,
                                                  q.resources, q.materializer, q.binding, q.boundary, enabled=True)
 
+    def _claude_delivery_scope(self):
+        return _crossing_scope(self.messaging._storage_views)
+
     def bind_claude(self):
         if self.claude_room is None:
             return
@@ -269,7 +273,8 @@ class NativeAttachmentComposition:
         try:
             service.adapter = ClaudeAttachmentAdapter(self.mirror.requests, self.owner_runtime.ledger, self.mirror,
                     service.resources, service.materializer, owner_scope=self.claude_owner_scope,
-                    reconcile=self.reconcile, allow_install=True, enabled=True, clock=self.mirror.store.clock)
+                    reconcile=self.reconcile, allow_install=True, enabled=True, clock=self.mirror.store.clock,
+                    delivery_scope=self._claude_delivery_scope)
             with self.messaging.lock:
                 self.claude = service
                 self._permission.runtime = self.owner_runtime

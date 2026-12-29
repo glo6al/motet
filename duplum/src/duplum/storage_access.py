@@ -842,6 +842,7 @@ CLOSED_CALLS = {
         'time.time',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.pair'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_connection_context',
         'DeliveryRecords._borrowed().claude_delete_agent_pairs',
@@ -868,6 +869,7 @@ CLOSED_CALLS = {
         'zip',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_code'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_connection_context',
         'DeliveryRecords._borrowed().claude_insert_setup_code',
@@ -889,6 +891,7 @@ CLOSED_CALLS = {
         'bool',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_status'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_active_grant_receive',
         'DeliveryRecords._borrowed().claude_active_grant_receive().fetchone',
@@ -921,6 +924,7 @@ CLOSED_CALLS = {
         'set',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.revoke'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_connection_context',
         'dict',
@@ -1088,6 +1092,7 @@ CLOSED_CALLS = {
         'within_project',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.capability'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_active_agent_enrollments',
         'DeliveryRecords._borrowed().claude_active_agent_enrollments().fetchone',
@@ -1105,6 +1110,7 @@ CLOSED_CALLS = {
         'self.get',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.peer_capability'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_active_agent_enrollments',
         'DeliveryRecords._borrowed().claude_active_agent_enrollments().fetchone',
@@ -1115,6 +1121,7 @@ CLOSED_CALLS = {
         'self.readiness_cause',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.any_ready'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_connection_context',
         'DeliveryRecords._borrowed().claude_recent_connected',
@@ -1178,6 +1185,7 @@ CLOSED_CALLS = {
         'time.time',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll_call'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_connection_context',
         'RESOLVER.revalidate',
@@ -1206,6 +1214,7 @@ CLOSED_CALLS = {
         'self.validate_poll',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.call'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().claude_clear_connection',
         'DeliveryRecords._borrowed().claude_connection_context',

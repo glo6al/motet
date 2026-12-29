@@ -1,4 +1,5 @@
 """Protected, completion-only Claude mod claims under the native attachment gates."""
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -294,7 +295,7 @@ class _Offer:
 
 class ClaudeAttachmentAdapter(_NativeCopyProof):
     def __init__(self, requests, owner, mirror, resources, materializer, *, owner_scope, reconcile=None,
-                 allow_install=False, enabled=False, clock=time.time):
+                 allow_install=False, enabled=False, clock=time.time, delivery_scope=None):
         self._lock = threading.Lock()
         self._events = threading.Lock()
         self._maintenance = threading.Lock()
@@ -309,11 +310,13 @@ class ClaudeAttachmentAdapter(_NativeCopyProof):
                 or not self._matching_mirror(mirror, requests) or owner.db is mirror.db or owner.lock is mirror.store.lock
                 or type(resources) is not ResourceLocks or resources._path != str(mirror.store.files.root)
                 or type(materializer) is not Materializer or materializer._workspace_files is not mirror.store.files
-                or not callable(owner_scope) or reconcile is not None and not callable(reconcile) or not callable(clock)):
+                or not callable(owner_scope) or reconcile is not None and not callable(reconcile) or not callable(clock)
+                or delivery_scope is not None and not callable(delivery_scope)):
             _unavailable()
         self._requests, self._owner, self._mirror = requests, owner, mirror
         self._resources, self._materializer, self._db = resources, materializer, owner.db
         self._scope, self._reconcile, self._clock = owner_scope, reconcile, clock
+        self._delivery_scope = nullcontext if delivery_scope is None else delivery_scope
         with owner.lock:
             present = _layout(self._db)
             if not present:
@@ -483,7 +486,7 @@ class ClaudeAttachmentAdapter(_NativeCopyProof):
                     if consumed and _Enrollment.read(recheck(), ts) != observed:
                         _denied()
 
-                with self._owner._transaction(native=claim_window):
+                with self._delivery_scope(), self._owner._transaction(native=claim_window):
                     self._require_layout()
                     current_entry = recheck()
                     if current_entry is None:
@@ -647,7 +650,7 @@ class ClaudeAttachmentAdapter(_NativeCopyProof):
             with self._lock:
                 if not self._enabled:
                     _unavailable()
-            with self._owner.lock:
+            with self._delivery_scope(), self._owner.lock:
                 live = _Enrollment.read(recheck())
                 if live != observed:
                     _denied()
@@ -674,7 +677,7 @@ class ClaudeAttachmentAdapter(_NativeCopyProof):
             if expected.digest != digested or expected.admission.owner_request_id != owner_id:
                 _denied()
             if only_ack:
-                with self._owner.lock:
+                with self._delivery_scope(), self._owner.lock:
                     current = _Enrollment.read(recheck())
                     link, outcome, _, latest, _ = self._linked(owner_id, expected, context)
                     repeated, _ = self._event(current, data, link, latest)
@@ -685,7 +688,7 @@ class ClaudeAttachmentAdapter(_NativeCopyProof):
             identity = owner_id, digested, attempt, action_digest
             with self._scope(action, request_id, identity):
                 check = self._owner._require_native_writer(action, *identity)
-                with self._owner._transaction(native=check):
+                with self._delivery_scope(), self._owner._transaction(native=check):
                     current = _Enrollment.read(recheck())
                     link, _, _, latest, exact = self._linked(owner_id, expected, context)
                     if current != observed or exact != raw or latest != old or not current.matches(latest):

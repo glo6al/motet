@@ -9,6 +9,7 @@ Ownership is by table, row class and container, never a bare payload field.
 The delivery's stored warning and a host-composed display warning may have the
 same key. Host annotations and copies never become dispatch input.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -68,3 +69,27 @@ class StorageViews:
     @classmethod
     def split(cls, host_db, host_lock, bridge_db, bridge_lock):
         return cls('split', StorageView(host_db, host_lock), StorageView(bridge_db, bridge_lock))
+
+
+@contextmanager
+def _host_scope(views):
+    """Enter the bound host before an existing delivery region; shared is inert."""
+    if type(views) is not StorageViews:
+        raise ValueError('An exact storage binding is required.')
+    if views.mode == 'shared':
+        yield
+    else:
+        with views.host.lock:
+            yield
+
+
+@contextmanager
+def _crossing_scope(views):
+    """Native entrance after detached preparation, with no SQL authority."""
+    if type(views) is not StorageViews:
+        raise ValueError('An exact storage binding is required.')
+    if views.mode == 'shared':
+        yield
+    else:
+        with views.host.lock, views.bridge.lock:
+            yield

@@ -1,5 +1,6 @@
 """Control storage keeps the adapter's original reads, writes and bindings."""
 import os
+from contextlib import nullcontext
 import sqlite3
 import tempfile
 import threading
@@ -137,7 +138,8 @@ class ControlAdapterCases(unittest.TestCase):
         attachments = SimpleNamespace(mount=lambda: self.mount,
                                       bind=lambda value: setattr(self, 'mount', value), busy=lambda agent: False)
         self.store = SimpleNamespace(db=self.db, lock=threading.RLock(), requests=self.requests,
-                                     worker_failed=False, attachments=attachments)
+                                     worker_failed=False, attachments=attachments,
+                                     reservation=SimpleNamespace(host_scope=nullcontext))
         self.mod = adapter.ClaudeMod(self.store)
         self.sid = str(uuid.uuid4())
         self.agent = 'c:' + self.sid

@@ -7,6 +7,7 @@ from attachments_types import AttachmentError
 from duplum.claude_receipts import ModError
 from duplum.codex_delivery import MessagingError
 from duplum.host import RequestStorageError
+from duplum.storage_views import _crossing_scope
 
 
 class OwnerPin:
@@ -59,7 +60,7 @@ class Attachments:
         adapter, activity = mount
         try:
             with activity():
-                with self.store.lock:
+                with _crossing_scope(self.store._storage_views), self.store.lock:
                     entry = recheck(native=False)
                     if not adapter.handles(data.get('request_id')):
                         return None

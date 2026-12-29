@@ -1,5 +1,6 @@
 """Claude delivery runs on its declared host without the application source."""
 import json
+from contextlib import nullcontext
 import sqlite3
 import threading
 import time
@@ -52,7 +53,7 @@ class ClaudeDeliveryTests(unittest.TestCase):
         self.host = SimpleNamespace(db=self.db, lock=self.lock, requests=self.requests,
             attachments=self.attachments, worker_failed=False,
             owner_pin=SimpleNamespace(prepare=lambda row: True, check=lambda agent, revision: None),
-            reservation=SimpleNamespace(reserved=lambda request_id: False), _peer_progress_clock=None)
+            reservation=SimpleNamespace(reserved=lambda request_id: False, host_scope=nullcontext), _peer_progress_clock=None)
         self.service = delivery.ClaudeMod(self.host)
 
     def test_constructor_creates_exactly_its_seven_tables_on_the_declared_host(self):

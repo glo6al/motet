@@ -11,7 +11,7 @@ from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL
 
 from duplum.joint_records import JointRecords
 from duplum.delivery_records import DeliveryRecords
-from duplum.storage_views import StorageViews
+from duplum.storage_views import StorageViews, _host_scope
 
 import copy
 import errno
@@ -306,6 +306,9 @@ class _Reservation:
 
     def __init__(self, store):
         self.__store = store
+
+    def host_scope(self):
+        return _host_scope(self.__store._storage_views)
 
     def reserved(self, request_id):
         return self.__store._attachment_reserved(request_id)

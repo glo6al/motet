@@ -565,6 +565,9 @@ jobs:
           python tests/test_delivery_records.py
           python tests/test_joint_record_reads.py
           python tests/test_host_protection.py
+          python tests/test_host_protection_contract_followups.py
+          python tests/test_claude_ordered_regions.py
+          python tests/test_native_ordered_regions.py
       - name: Check common delivery storage writes
         if: ${{ !cancelled() }}
         timeout-minutes: 5
