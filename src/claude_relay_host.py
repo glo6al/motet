@@ -1,0 +1,389 @@
+"""The host's side of the Claude file relay, C2b.1 (dormant: no product module imports or builds it before C3).
+
+The bridge asks for a file inside the chat's own poll. The host runs today's checks and file proof, keeps the
+resource lease, and answers; it writes nothing. It records the claim only after the bridge confirms the handout,
+from the bridge's handout facts, and only then lets go of the files. Rules kept throughout:
+
+- No bridge call while the host holds its owner lock, its writer, or a claim scope's fence.
+- No ask outlives its lease bound (the cutoff plus 10 s): a watchdog fences the request, then releases the lease.
+- Until start-up recovery has run, and for every request whose outcome is not known, ``fenced()`` is true: clean-up
+  and expiry leave such a request alone.
+"""
+from contextlib import ExitStack
+from dataclasses import dataclass
+import threading
+import time
+import uuid
+
+from attachments_claude_service import ClaudeAttachmentService, EARLIER_DELIVERY_UNRESOLVED, conflict
+from attachments_types import AttachmentError
+from claude_attachment_adapter import (ClaudeAttachmentAdapter, LedgerError, _Enrollment, _Offer, _encoded,
+                                       _profile_ids, _unavailable, protected_busy)
+from claude_relay_bridge_client import PAGE, BridgeFailure
+
+LEASE_GRACE = 10.0
+BACKOFF = (.1, .2, .5, 1.0)
+CADENCE = 2.0
+FOR_GOOD = frozenset(('protected_claude_conflict', 'mirror_conflict', 'claude_attachment_conflict'))
+FAILURES = (AttachmentError, LedgerError, OSError)
+
+
+@dataclass
+class _Ask:
+    """Every answered call for one owner request: they share its lease, and one recording settles them all (the
+    bridge's lookup is per request). A later poll can ask again once the bridge has refused the earlier call."""
+    owner_id: str
+    agent: str
+    stack: ExitStack
+    lease: object
+    deadline: float              # the lease bound: the latest cutoff plus 10 s, on the host's clock
+    calls: dict                  # call -> attempt
+    state: str = 'answered'      # answered -> done, or unknown (fenced, lease released) -> done
+    released: bool = False
+
+
+class RelayClaudeAdapter(ClaudeAttachmentAdapter):
+    def __init__(self, *args, bridge, timer=threading.Timer, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._bridge, self._timer = bridge, timer
+        self._idle = threading.Condition(self._lock)
+        self._asks, self._fence = {}, set()
+        self._admission, self._in_flight, self._recovered = False, 0, False
+        if self._mounted and self._owner.namespace.db is not self._db:
+            _unavailable()
+
+    # The fence -------------------------------------------------------------------------------------------------
+    def fenced(self, owner_id):
+        """True while clean-up and expiry must leave this request alone: before recovery, or outcome not known."""
+        with self._lock:
+            return not self._recovered or owner_id in self._fence
+
+    # Offer -----------------------------------------------------------------------------------------------------
+    def offer(self, request_id, saved_copies, binding, *, enrollment):
+        agent = getattr(binding, 'agent', None)
+        with self._lock:
+            if not self._admission or any(ask.agent == agent and ask.state != 'done' for ask in self._asks.values()):
+                return False                                  # an outstanding or unknown ask keeps its offer
+        if not super().offer(request_id, saved_copies, binding, enrollment=enrollment):
+            return False
+        with self._lock:
+            kept = self._offers.get(agent)
+        if type(kept) is not _Offer:
+            return False
+        a = kept.expected.admission
+        try:
+            result = self._put(kept, a)
+        except BridgeFailure:
+            result = 'refused'
+        if result in ('accepted', 'replayed'):
+            return True
+        if result == 'hold':                                  # already handed out under an earlier put
+            self._recording(a.owner_request_id)
+            return True
+        with self._lock:
+            if self._offers.get(agent) is kept:
+                del self._offers[agent]                       # admitted and unclaimed: "unknown", as 0.6.8
+        return False
+
+    def _put(self, kept, a):
+        facts = dict(owner_request_id=a.owner_request_id, chat=kept.enrollment.agent, enrollment=kept.enrollment.id,
+                     grant=kept.enrollment.grant, project=kept.enrollment.project, admission_digest=kept.expected.digest,
+                     envelope_digest=a.envelope_sha256, created_ms=self._created_ms(a.owner_request_id),
+                     expires_ms=kept.expires_ms)
+        try:
+            return self._bridge.offers_put(**facts)
+        except BridgeFailure:
+            return self._bridge.offers_put(**facts)          # one repeat; puts are idempotent
+
+    def _created_ms(self, owner_id):
+        with self._owner.lock:
+            return self._linked(owner_id)[0]['created_ms']
+
+    def check_before_copy(self, entry):
+        """The bridge's word before any file is copied: ready, busy, uncertain or blocked."""
+        try:
+            state, _ = self._bridge.offers_check(entry['agent'], entry['id'], entry['grant_id'], entry['project'])
+        except BridgeFailure:
+            return 'uncertain'
+        return state
+
+    # The bridge's claim call -----------------------------------------------------------------------------------
+    def claim(self, call, owner_id, entry, cutoff):
+        with self._lock:
+            if not self._enabled or not self._admission:
+                return None
+            self._in_flight += 1
+        try:
+            return self._claim(call, owner_id, entry, cutoff)
+        except (*FAILURES, BridgeFailure):
+            return None
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._idle.notify_all()
+
+    def _claim(self, call, owner_id, entry, cutoff):
+        observed = _Enrollment.read(entry)                    # identity only: the bridge owns the 12 s freshness
+        with self._lock:
+            offer = self._offers.get(observed.agent)
+            ask = self._asks.get(owner_id)
+        if (type(offer) is not _Offer or not offer.matches(observed) or offer.expires_ms <= int(self._now() * 1000)
+                or offer.expected.admission.owner_request_id != owner_id
+                or ask is not None and (ask.state != 'answered' or call in ask.calls)):
+            return None
+        a = offer.expected.admission
+        request_id = a.attachment_request_id
+        keys_held = self._requests.resource_keys(request_id)
+        stack = ExitStack() if ask is None else None
+        try:
+            lease = stack.enter_context(self._resources.hold(keys_held)) if ask is None else ask.lease
+            work = self._work(request_id, lease, keys_held, offer.binding, offer.saved, offer.expected)
+            proof = self._verify_files(work, offer.saved, lease)
+            with self._requests.store._gate():
+                self._check_work(request_id, lease, keys_held, offer.binding, offer.saved, offer.expected, work, proof)
+            with self._owner.lock:
+                self._require_layout()
+                link, _, _, record, _ = self._linked(owner_id, offer.expected)
+                busy = record is not None or link['claim'] != 'unclaimed' or protected_busy(self._db, observed.agent)
+            attempt = str(uuid.uuid4())
+            deadline = self._now() + max(0.0, cutoff - time.time()) + LEASE_GRACE
+            with self._lock:
+                current = self._asks.get(owner_id)
+                if (busy or not self._enabled or not self._admission or self._offers.get(observed.agent) is not offer
+                        or current is not ask or ask is not None and ask.state != 'answered'):
+                    raise LedgerError('claude_attachment_unavailable')
+                if ask is None:
+                    ask = self._asks[owner_id] = _Ask(owner_id, observed.agent, stack, lease, deadline, {})
+                    stack, first = None, True
+                else:
+                    first = False
+                ask.calls[call] = attempt
+                ask.deadline = max(ask.deadline, deadline)
+        finally:
+            if stack is not None:
+                stack.close()                                 # a new lease that no ask took
+        watchdog = self._timer(max(0.0, deadline - self._now()), self._lease_bound, (ask,))
+        watchdog.daemon = True
+        watchdog.start()
+        if first:
+            self._recording(owner_id)
+        return dict(request_id=owner_id, attempt_id=attempt, native_id=observed.agent[2:],
+                    generation=observed.generation, envelope=a.envelope, expires_at=offer.expires_ms / 1000,
+                    lifecycle_protocol=2, proof_expires_at=proof.expires_at)
+
+    def _left(self, ask):
+        return max(0.0, ask.deadline - self._now())
+
+    # The lease bound and the end of an ask ---------------------------------------------------------------------
+    def _lease_bound(self, ask):
+        with self._lock:
+            if ask.state != 'answered' or self._now() < ask.deadline - .05:
+                return                                        # settled, or a later call moved the bound
+            ask.state = 'unknown'
+            self._fence.add(ask.owner_id)                     # fenced first, then the files are let go
+        self._release(ask)
+
+    def _release(self, ask):
+        with self._lock:
+            if ask.released:
+                return
+            ask.released = True
+        ask.stack.close()
+
+    def _finish(self, ask, *, consumed=False):
+        with self._lock:
+            ask.state = 'done'
+            self._fence.discard(ask.owner_id)
+            if self._asks.get(ask.owner_id) is ask:
+                del self._asks[ask.owner_id]
+            offer = self._offers.get(ask.agent)
+            if consumed and type(offer) is _Offer and offer.expected.admission.owner_request_id == ask.owner_id:
+                del self._offers[ask.agent]
+            self._idle.notify_all()
+        self._release(ask)
+
+    # Recording -------------------------------------------------------------------------------------------------
+    def _recording(self, owner_id):
+        thread = threading.Thread(target=self.record, args=(owner_id,), name='relay-record', daemon=True)
+        thread.start()
+        return thread
+
+    def record(self, owner_id):
+        """Learn what the bridge committed; record a handout in H, confirm it, and only then let the files go."""
+        step = 0
+        while True:
+            with self._lock:
+                ask = self._asks.get(owner_id)
+                if not self._enabled and ask is None:
+                    return None
+            try:
+                state, facts, _ = self._bridge.holds_lookup(
+                    owner_id, timeout=self._left(ask) if ask and ask.state == 'answered' else None)
+            except BridgeFailure:
+                state = None
+            if state == 'none':
+                if ask is not None:
+                    self._finish(ask)
+                return 'none'
+            if state in ('handed_out', 'released', 'compact') and (
+                    facts is None or ask is None or ask.calls.get(facts['call_id']) == facts['attempt_id']):
+                outcome = self._commit(owner_id, facts)        # never a handout of an attempt this host did not give
+                if outcome is not None:
+                    if ask is not None:
+                        self._finish(ask, consumed=True)
+                    return outcome
+            pause = BACKOFF[min(step, len(BACKOFF) - 1)] if ask is not None and ask.state == 'answered' else CADENCE
+            step += 1
+            time.sleep(pause)
+
+    def _prepare(self, owner_id, facts):
+        """Check the handout facts against H's durable records; the claim record built from them alone."""
+        with self._owner.lock:
+            link, _, _, existing, _ = self._linked(owner_id)
+        request_id = link['identity']['attachment_request_id']
+        expected, context = self._attachment_record(request_id)
+        entry = _Enrollment.read(facts['entry'])
+        if (facts['admission_digest'] != expected.digest or expected.digest != link['admission_digest']
+                or entry.agent != link['identity']['agent_id']):
+            raise LedgerError('protected_claude_conflict')
+        identity, _ = expected.admission.freeze()
+        receipt = dict(version=1, identity=identity, owner_request_id=owner_id, admission_digest=expected.digest,
+            attempt_id=facts['attempt_id'], agent_id=entry.agent, native_id=entry.agent[2:], enrollment_id=entry.id,
+            grant_id=entry.grant, project_digest=entry.project_digest, workspace_digest=context[0],
+            context_digest=context[1], generation=entry.generation, client_id=entry.client, lifecycle_protocol=2,
+            expires_ms=facts['expires_ms'], busy=True, first=None, collision=None, terminal_digest='',
+            conflict_digest='')
+        if existing is not None and {k: v for k, v in existing.items() if k != 'checksum'} != receipt:
+            raise LedgerError('protected_claude_conflict')
+        return request_id, expected, receipt, existing
+
+    def _commit(self, owner_id, facts):
+        """Write the claim from the handout facts (or find it written), leave the scope, then confirm. None: retry."""
+        if facts is None:                                     # a compact record: recorded already
+            try:
+                with self._owner.lock:
+                    return 'recorded' if self._linked(owner_id)[3] is not None else None
+            except FAILURES:
+                return None
+        try:
+            request_id, expected, receipt, existing = self._prepare(owner_id, facts)
+            if existing is None:
+                self._write_claim(request_id, owner_id, expected, facts, receipt)
+            outcome = 'recorded'
+        except FAILURES as error:
+            if getattr(error, 'code', '') not in FOR_GOOD or not self._refused_again(owner_id, facts):
+                return None                                   # not for good: nothing sent, try again
+            outcome = 'refused'
+        try:                                                  # every scope and lock has been left
+            return self._bridge.holds_recorded(owner_request_id=owner_id, call_id=facts['call_id'],
+                attempt_id=facts['attempt_id'], admission_digest=facts['admission_digest'], outcome=outcome,
+                code='' if outcome == 'recorded' else 'protected_claude_conflict')
+        except BridgeFailure:
+            return None
+
+    def _write_claim(self, request_id, owner_id, expected, facts, receipt):
+        identity = (owner_id, expected.digest)
+        with self._scope('claude_claim', request_id, identity):
+            check = self._owner._require_native_writer('claude_claim', *identity)
+            with self._owner._transaction(native=check):
+                self._require_layout()
+                if self._owner.namespace.db is not self._db:
+                    _unavailable()
+                self._owner._claim_claude_in_transaction(*identity, facts['attempt_id'], _encoded(receipt),
+                                                         now_ms=facts['handed_out_ms'])
+                _, _, _, retained, _ = self._linked(owner_id, expected)
+                if {k: v for k, v in retained.items() if k != 'checksum'} != receipt:
+                    _unavailable()
+
+    def _refused_again(self, owner_id, facts):
+        """The second of two reads that must agree before a refusal counts for good."""
+        try:
+            _, _, _, existing = self._prepare(owner_id, facts)
+        except FAILURES as error:
+            return getattr(error, 'code', '') in FOR_GOOD
+        if existing is not None:
+            return False                                      # it is written after all: not refused
+        with self._owner.lock:
+            link, outcome, _, _, _ = self._linked(owner_id)
+        return link['claim'] != 'unclaimed' or outcome['seq'] != 1 or bool(outcome['evidence_sequence'])
+
+    # Start-up and shutdown -------------------------------------------------------------------------------------
+    def recover(self, abandoned_starts):
+        """Clear earlier starts' offers, record every handout in any state, re-confirm unrecorded holds against exact
+        claims, and rebuild the fence; only then open ask admission. Returns the fenced set."""
+        self._bridge.offers_clear(abandoned_starts)
+        fence = set()
+        with self._owner.lock:
+            protected = _profile_ids(self._db)
+        for start in range(0, len(protected), PAGE):
+            for owner_id in protected[start:start + PAGE]:
+                with self._owner.lock:
+                    link = self._linked(owner_id)[0]
+                if link['claim'] != 'unclaimed':
+                    continue
+                if not self._recover_one(owner_id):
+                    fence.add(owner_id)
+        after = ''
+        while True:
+            items, after = self._bridge.holds_unrecorded(after)
+            for owner_id in items:
+                if owner_id not in fence and not self._recover_one(owner_id):
+                    fence.add(owner_id)
+            if after is None:
+                break
+        with self._lock:
+            self._fence = fence
+            self._recovered = True
+            self._admission = self._enabled
+        return set(fence)
+
+    def _recover_one(self, owner_id):
+        try:
+            state, facts, _ = self._bridge.holds_lookup(owner_id)
+        except BridgeFailure:
+            return False
+        if state == 'none':
+            return True
+        if state == 'pending':
+            return False                                      # impossible after the clear: kept fenced
+        return self._commit(owner_id, facts) is not None
+
+    def drain(self, timeout):
+        """Close ask admission at once, let every outstanding ask resolve (bounded), then clear this start."""
+        end = time.monotonic() + timeout
+        with self._lock:
+            self._admission = False
+            while (self._in_flight or any(ask.state == 'answered' for ask in self._asks.values())) \
+                    and time.monotonic() < end:
+                self._idle.wait(min(.1, max(0, end - time.monotonic())))
+            outstanding = [ask for ask in self._asks.values() if ask.state == 'answered']
+        for ask in outstanding:                               # a drain cut short: fenced, then let go
+            self._lease_bound(ask)
+        try:
+            self._bridge.offers_clear([self._bridge.host_start])
+        except BridgeFailure:
+            pass                                              # start-up clears it as an abandoned start
+        super().stop()
+        return not outstanding
+
+
+class RelayClaudeService(ClaudeAttachmentService):
+    """Today's service, with the bridge's word asked before any file is copied (Claude chats only)."""
+
+    def _refuse_blocked_send(self, request_id, capability, body, destination_id):
+        if super()._refuse_blocked_send(request_id, capability, body, destination_id):
+            return True
+        if not destination_id.startswith('c:'):
+            return False
+        current = self._current(destination_id)
+        entry = current[2] if current is not None else None
+        state = 'uncertain' if entry is None else self.adapter.check_before_copy(entry)
+        if state == 'ready':
+            return False
+        with self.store._gate(), self.store._transaction(reclaim=True):
+            row = self.requests._authorize(request_id, capability, body['revision'], body['fingerprint'])
+            if row['stage'] != 'intent' or row['authorized_at'] is not None:
+                conflict()
+            self.store.db.execute("UPDATE attachment_requests SET cap_hash='',error=? WHERE id=?",
+                                  (EARLIER_DELIVERY_UNRESOLVED.ljust(64), request_id))
+        return True

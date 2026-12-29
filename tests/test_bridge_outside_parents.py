@@ -3210,6 +3210,15 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 3): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
+    # C2b.1, the dormant Claude file relay (host side): one block.
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'appearance', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'reference', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'appearance', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'reference', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
 }
 
 
