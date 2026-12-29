@@ -32,6 +32,15 @@ class MissingProgram(ReleaseError):
         self.path = path
 
 
+class OnlineStatusError(OSError):
+    def __init__(self, *, incompatible=False):
+        if incompatible:
+            super().__init__('This program and Duplum are on different versions. Nothing was changed.')
+        else:
+            super().__init__('A Duplum that is not answering already holds the records, so this one did not start. '
+                             'Logging out and in again restarts it.')
+
+
 @dataclass(frozen=True)
 class Release:
     root: Path

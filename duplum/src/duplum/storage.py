@@ -412,6 +412,16 @@ def _lock(folder, state_dir, filename, *, proof=False):
 class OpenedStorage:
     def __init__(self):
         self.db = self.folder = self.owner_fd = self.origin = None
+        self._checked_marker = None
+
+    def status_at_open(self):
+        """Return the checked production facts without reopening either database."""
+        if self.db is None or self._checked_marker is None:
+            raise StorageError('marker', 'Duplum storage markers are unavailable.')
+        marker, reader = self._checked_marker
+        report = _report(marker, marker, reader)
+        report.update(host_reader=None, origin_match=None)
+        return dict(format=marker['version'], min_reader=marker['min_reader'], records=report)
 
     def close(self):
         if self.db is not None:
@@ -555,6 +565,7 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
             marker = _read_meta(opened.db, reader)
             if marker['origin'] != opened.origin:
                 raise StorageError('origin', 'Duplum records do not match their origin.')
+            opened._checked_marker = marker, reader
         return opened
     except BaseException:
         opened.close()

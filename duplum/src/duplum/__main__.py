@@ -5,17 +5,21 @@ import sqlite3
 import sys
 
 from duplum import storage
+from duplum.service_config import OnlineStatusError
 
 
-def main(argv=None, *, service=None, repoint=None):
+def main(argv=None, *, service=None, repoint=None, production=None, online=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     active_service = getattr(service, 'fixture', False) is True
     active_repoint = getattr(repoint, 'fixture', False) is True
+    active_production = getattr(production, 'fixture', False) is True
     visible = ['storage']
     if active_service:
         visible.append('service')
     if active_repoint:
         visible.append('credentials')
+    if active_production:
+        visible.append('serve')
     commands = parser.add_subparsers(dest='command', required=True, metavar='{' + ','.join(visible) + '}')
     command = commands.add_parser('storage', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)
@@ -30,6 +34,9 @@ def main(argv=None, *, service=None, repoint=None):
     action = actions.add_parser('repoint', allow_abbrev=False)
     action.add_argument('--port', type=int)
     action.add_argument('--undo', action='store_true')
+    command = commands.add_parser('serve', allow_abbrev=False)
+    command.add_argument('--state-dir')
+    command.add_argument('--port', type=int)
     args = parser.parse_args(argv)
     if args.command != 'storage':
         from duplum.service_config import COMMAND_DISABLED
@@ -38,6 +45,8 @@ def main(argv=None, *, service=None, repoint=None):
             code, lines = service.run(args.action)
         elif args.command == 'credentials' and active_repoint:
             code, lines = repoint.run(args.port, undo=args.undo)
+        elif args.command == 'serve' and active_production:
+            code, lines = production.run(args.state_dir, args.port)
         else:
             code, lines = 1, (COMMAND_DISABLED,)
         status = active_service and args.command == 'service' and args.action == 'status'
@@ -45,7 +54,15 @@ def main(argv=None, *, service=None, repoint=None):
             print(line, file=sys.stdout if status or not code else sys.stderr)
         return code
     try:
-        report = storage.status(args.state_dir)
+        try:
+            report = storage.status(args.state_dir)
+        except BlockingIOError:
+            if online is None:
+                raise
+            report = online.records()
+    except OnlineStatusError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except storage.StorageError as error:
         print(str(error), file=sys.stderr)
         return 1

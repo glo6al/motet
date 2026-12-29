@@ -1,0 +1,248 @@
+"""Checked storage, the signed service status and the two status commands."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from email.message import Message
+from io import BytesIO, StringIO
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import test_services
+import test_storage
+
+from duplum import storage
+from duplum.__main__ import main
+from duplum.service_config import COMMAND_DISABLED, Release
+from duplum.service_health import ServiceHealth, WorkerSample
+from duplum.service_owner import Credential, OwnerClient, OwnerIncompatible, OwnerUnavailable, owner_credential
+from duplum.service_runtime import PreparedServe, RunningStatus, ServiceStop, open_owner
+from duplum.services import LiveStatus, Service
+
+
+PORT = 9417
+HELD = ('A Duplum that is not answering already holds the records, so this one did not start. '
+        'Logging out and in again restarts it.')
+
+
+def request_connection(channel, on_send=None, flush=None):
+    @contextmanager
+    def connect():
+        handler = SimpleNamespace(command='POST', server=SimpleNamespace(server_address=('127.0.0.1', PORT)),
+                                  connection=Mock(), wfile=SimpleNamespace(flush=flush or (lambda: None)))
+
+        def request(path, raw, headers):
+            answer = []
+
+            def send(code, body, extra=()):
+                response_headers = Message()
+                for name, value in extra:
+                    response_headers[name] = value
+                if on_send is not None:
+                    on_send(path, code, body)
+                answer.append((code, body, response_headers))
+
+            handler.path, handler.rfile, handler.send = path, BytesIO(raw), send
+            handler.headers = Message()
+            for name, value in dict(headers, Host=f'127.0.0.1:{PORT}', **{'Content-Length': str(len(raw))}).items():
+                handler.headers[name] = value
+            channel.handle(handler)
+            result, = answer
+            return result
+
+        yield request
+
+    return connect
+
+
+class ServiceRuntimeTests(unittest.TestCase):
+    def storage_fixture(self, state='split'):
+        fixture = test_storage.StorageTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.pair(state)
+        return fixture
+
+    def test_shipped_serve_is_dormant_even_with_options(self):
+        production = Mock(fixture=False)
+        with redirect_stderr(StringIO()) as error:
+            self.assertEqual(main(['serve', '--state-dir', 'fictional', '--port', str(PORT)],
+                                  production=production), 1)
+        self.assertEqual(error.getvalue(), COMMAND_DISABLED + '\n')
+        production.run.assert_not_called()
+        with redirect_stdout(StringIO()) as output, self.assertRaises(SystemExit) as done:
+            main(['--help'])
+        self.assertEqual(done.exception.code, 0)
+        self.assertNotIn('serve', output.getvalue())
+        production.fixture = True
+        production.run.return_value = 0, ('Duplum has stopped.',)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(['serve', '--state-dir', 'fictional', '--port', str(PORT)],
+                                  production=production), 0)
+        production.run.assert_called_once_with('fictional', PORT)
+        self.assertEqual(output.getvalue(), 'Duplum has stopped.\n')
+
+    def test_signed_status_uses_open_snapshot_under_the_lifetime_lock(self):
+        fixture = self.storage_fixture()
+        args = ['storage', 'status', '--state-dir', str(fixture.host)]
+        unused_online = Mock()
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(args, online=unused_online), 0)
+        self.assertTrue(json.loads(output.getvalue())['origin_match'])
+        unused_online.records.assert_not_called()
+
+        with storage.open_checked(str(fixture.partner)) as opened:
+            health = ServiceHealth(lambda: WorkerSample(True, False, 15), Mock(), clock=lambda: 10)
+            channel = open_owner(opened, PORT, '2.3.4', health)
+            credential = owner_credential(opened.folder)
+            client = OwnerClient(credential, PORT, fixture.origin, request_connection(channel),
+                                 format_version=storage.FORMAT_VERSION, reader=storage.CURRENT_READER)
+            self.assertFalse(client.status()['ready'])
+            self.assertTrue(health.startup_complete()['ready'])
+            status = RunningStatus(client, lambda: True)
+            release = Release(fixture.root, '1.2.3', ('fixture program',))
+            service = Service(fixture.root, test_services.FixtureManager(fixture.root), {}, lambda: release,
+                              status, PORT, fixture=True)
+            opened.status_at_open()['records']['state'] = 'edited copy'
+            with patch.object(storage, '_connect', side_effect=AssertionError('second opener')), \
+                    patch.object(storage, '_read_meta', side_effect=AssertionError('second marker read')):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(main(args, online=status), 0)
+                self.assertEqual(json.loads(output.getvalue()), {
+                    'state': 'split', 'origin': fixture.origin, 'origin_match': None,
+                    'reader': storage.CURRENT_READER, 'host_reader': None, 'duplum_reader': storage.CURRENT_READER,
+                })
+                self.assertEqual(service.run('status'), (0, (
+                    'Duplum is running, but is not set up to start when you log in.', 'Version: 2.3.4')))
+        with self.assertRaises(storage.StorageError):
+            opened.status_at_open()
+
+    def test_no_online_answer_does_not_claim_the_host_lock_belongs_to_duplum(self):
+        client = Mock()
+        client.status.side_effect = OwnerUnavailable()
+        args = ['storage', 'status', '--state-dir', 'fictional']
+        for held, sentence in ((True, HELD), (False, 'Duplum storage status could not verify '
+                                              'the private records. Nothing was changed.')):
+            with self.subTest(held=held), patch.object(storage, 'status', side_effect=BlockingIOError()), \
+                    redirect_stderr(StringIO()) as error, redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(args, online=RunningStatus(client, lambda: held)), 1)
+            self.assertEqual(error.getvalue(), sentence + '\n')
+            self.assertEqual(output.getvalue(), '')
+
+    def test_prepared_records_do_not_publish_an_owner_key(self):
+        fixture = self.storage_fixture('prepared')
+        with storage.open_checked(str(fixture.partner)) as opened:
+            with self.assertRaises(ValueError):
+                open_owner(opened, PORT, '2.3.4', Mock())
+        self.assertFalse((fixture.partner / 'owner-credential.json').exists())
+
+    def test_serve_announces_ready_once_and_closes_before_returning(self):
+        calls = []
+        health = ServiceHealth(lambda: WorkerSample(True, False, 20), Mock(), clock=lambda: 10)
+
+        def wait(notify):
+            notify()
+            self.assertEqual(calls, ['open'])
+            health.startup_complete()
+            notify()
+            notify()
+            return 0
+
+        @contextmanager
+        def prepare(state_dir, port):
+            self.assertEqual((state_dir, port), ('fictional', PORT))
+            calls.append('open')
+            try:
+                yield SimpleNamespace(health=health, wait=wait)
+            finally:
+                calls.append('close')
+
+        serve = PreparedServe(prepare, Mock(), calls.append, fixture=True)
+        self.assertEqual(serve.run('fictional', PORT), (0, ('Duplum has stopped.',)))
+        self.assertEqual(calls, ['open', 'Duplum is running. Press Ctrl-C to stop it.', 'close'])
+
+    def test_serve_leaves_existing_holder_alone_and_prints_fixed_fault(self):
+        holder, emit = Mock(), Mock()
+        prepare = Mock(side_effect=BlockingIOError())
+        serve = PreparedServe(prepare, holder, emit, fixture=True)
+        for live, result in (
+                (LiveStatus(True, True), (0, ('Duplum is already running.',))),
+                (LiveStatus(True, False), (1, ('Duplum is running but not ready yet.',))),
+                (LiveStatus(False), (1, (HELD,)))):
+            with self.subTest(live=live):
+                holder.status.return_value = live
+                self.assertEqual(serve.run('fictional', PORT), result)
+        prepare.side_effect = RuntimeError('private fixture detail')
+        self.assertEqual(serve.run('fictional', PORT), (1, (
+            'Duplum stopped because of a fault. Start it again with: duplum serve',)))
+        emit.assert_not_called()
+
+    def test_stop_ack_precedes_ordered_teardown_and_retry_is_idempotent(self):
+        fixture = self.storage_fixture()
+        lifecycle = ServiceStop()
+        steps = ('close_admission', 'settle', 'join_handlers', 'join_worker', 'close_records', 'release_lock')
+        seen = []
+        teardown = {step: (lambda name=step: seen.append(name)) for step in steps}
+        health = ServiceHealth(lambda: None, Mock())  # Admission is already closed during startup.
+        with storage.open_checked(str(fixture.partner)) as opened:
+            channel = open_owner(opened, PORT, '2.3.4', health, stop=lifecycle)
+
+            def send(path, code, raw):
+                if path.endswith('/rpc'):
+                    self.assertEqual((code, json.loads(raw)), (200, {'result': {'accepted': True}}))
+                    self.assertTrue(lifecycle.requested.is_set())
+                    if not seen:
+                        self.assertFalse(lifecycle.finish(**teardown))
+
+            def flush():
+                if not seen:
+                    self.assertFalse(lifecycle.acknowledged.is_set())
+                seen.append('flush_ack')
+
+            credential = owner_credential(opened.folder)
+            client = OwnerClient(credential, PORT, fixture.origin, request_connection(channel, send, flush),
+                                 format_version=storage.FORMAT_VERSION, reader=storage.CURRENT_READER)
+            self.assertFalse(lifecycle.finish(**teardown))
+            self.assertTrue(client.request_stop())
+            self.assertEqual(client.status()['state'], 'stopping')
+            self.assertTrue(client.request_stop())
+            self.assertEqual(seen, ['flush_ack', 'flush_ack'])
+            self.assertTrue(lifecycle.finish(**teardown))
+            self.assertTrue(lifecycle.finish(**teardown))
+            self.assertEqual(seen[2:], list(steps))
+
+    def test_stop_needs_authority_identity_and_empty_arguments(self):
+        fixture = self.storage_fixture()
+        lifecycle = ServiceStop()
+        replies = []
+        with storage.open_checked(str(fixture.partner)) as opened:
+            channel = open_owner(opened, PORT, '2.3.4', ServiceHealth(lambda: None, Mock()), stop=lifecycle)
+            credential = owner_credential(opened.folder)
+            exchange = request_connection(channel, lambda path, code, body: replies.append((code, json.loads(body))))
+            options = dict(format_version=storage.FORMAT_VERSION, reader=storage.CURRENT_READER)
+            wrong_key = Credential(credential.ident, '0' * 64)
+            with self.assertRaises(OwnerUnavailable):
+                OwnerClient(wrong_key, PORT, fixture.origin, exchange, **options).request_stop()
+            with self.assertRaises(OwnerIncompatible):
+                OwnerClient(credential, PORT, fixture.origin + 1, exchange, **options).request_stop()
+            client = OwnerClient(credential, PORT, fixture.origin, exchange, **options)
+            with self.assertRaises(OwnerUnavailable):
+                client._request('rpc', {'method': 'service.stop', 'params': {'unexpected': True}})
+            self.assertEqual(replies[-1], (400, {'error': 'Duplum did not understand this request. Nothing was changed.'}))
+            self.assertFalse(lifecycle.requested.is_set())
+
+    def test_stop_ack_alone_never_confirms_exit_or_unlock(self):
+        client, exited, lock_held = Mock(), Mock(return_value=False), Mock(return_value=True)
+        status = RunningStatus(client, lock_held, exited)
+        client.request_stop.side_effect = OwnerUnavailable()
+        self.assertFalse(status.stop())
+        exited.assert_not_called()
+        client.request_stop.side_effect = None
+        client.request_stop.return_value = True
+        self.assertFalse(status.stop())
+        lock_held.return_value = False
+        self.assertFalse(status.stop())
+        lock_held.return_value = True
+        exited.return_value = True
+        self.assertFalse(status.stop())
+        lock_held.return_value = False
+        self.assertTrue(status.stop())

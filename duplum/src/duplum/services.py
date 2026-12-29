@@ -8,7 +8,9 @@ import stat
 from threading import Lock
 
 from duplum import private_storage
-from duplum.service_config import COMMAND_DISABLED, MissingProgram, RELEASE_VERSION, ReleaseError, SETUP_UNAVAILABLE
+from duplum.service_config import (
+    COMMAND_DISABLED, MissingProgram, OnlineStatusError, RELEASE_VERSION, ReleaseError, SETUP_UNAVAILABLE,
+)
 from duplum.service_managers import ManagerUnavailable
 
 
@@ -195,6 +197,8 @@ class Service:
         except FileConflict as error:
             self.log(error)
             return self._refuse(action, CONFLICT if action == 'install' else CHANGED_ENTRY)
+        except OnlineStatusError as error:
+            return self._refuse(action, str(error))
         except (OSError, ReleaseError) as error:
             self.log(error)
         return self._refuse(action, SETUP_UNAVAILABLE)
