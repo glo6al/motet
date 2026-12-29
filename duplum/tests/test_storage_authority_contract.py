@@ -20,7 +20,7 @@ def _checker():
 checker = _checker()
 PATH = 'duplum/src/duplum/storage.py'
 READ_NAMES = frozenset({'synchronous', 'journal_mode', 'host_application_id', 'host_user_version',
-    'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id'})
+    'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id', 'integrity_check', 'application_id_schema', 'user_version_schema'})
 CONTROL_NAMES = frozenset({'set_full_sync', 'secure_delete_on', 'set_proof_origin', 'attach_recovery_scope', 'attach_partner'})
 GATES = frozenset({'_delete_mode', '_read_meta', 'read_host_marker'})
 # Existing authority/lifetime boundaries: no new transaction or commit owner.
@@ -64,7 +64,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
         self.assertEqual(access.STORAGE_IMPLEMENTATION_WRITERS, controls)
-        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (10, 5, 3, 4))
+        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (13, 5, 3, 4))
         self.assertTrue({(PATH, name) for name in GATES} <= access.CLOSED_READERS)
         self.assertTrue({(PATH, name) for name in BOUNDARIES} <= access.CLOSED_BOUNDARIES)
         self.assertFalse({(PATH, name) for name in GATES | BOUNDARIES} & remaining)
@@ -82,7 +82,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         self.assertEqual([ast.dump(node, include_attributes=False) for node in fields],
                          [ast.dump(ast.parse("__slots__ = ('db',)").body[0], include_attributes=False)])
         methods = {node.name: node for node in nodes if isinstance(node, ast.FunctionDef)}
-        self.assertEqual(set(methods), {'__init__'} | set(EXPRESSIONS))
+        self.assertEqual(set(methods), {'__init__', 'integrity_check', 'application_id_schema', 'user_version_schema'} | set(EXPRESSIONS))
         self.assertEqual([ast.dump(node, include_attributes=False) for node in _body(methods['__init__'])],
                          [ast.dump(ast.parse('self.db = db').body[0], include_attributes=False)])
         self.assertEqual([argument.arg for argument in methods['__init__'].args.args], ['self', 'db'])
@@ -100,6 +100,22 @@ class StorageAuthorityContractTests(unittest.TestCase):
                 self.assertFalse(method.decorator_list)
                 self.assertFalse(method.args.defaults)
                 self.assertFalse(method.args.kwonlyargs)
+
+    def test_backup_verification_queries_have_exact_alias_guards_and_readonly_sql(self):
+        source = Path(storage.__file__).read_text(encoding='utf-8')
+        methods = {node.name: node for node in _class(source).body if isinstance(node, ast.FunctionDef)}
+        for name, suffix in (('integrity_check', '.integrity_check'),
+                             ('application_id_schema', '.application_id'),
+                             ('user_version_schema', '.user_version')):
+            expected = ast.parse("def checked(self, schema='main'):\n"
+                                 "    if schema not in ('main', 'duplum', 'host'):\n"
+                                 "        raise ValueError('schema')\n"
+                                 "    return self.db.execute('PRAGMA ' + schema + " + repr(suffix) + ")\n").body[0]
+            actual = methods[name]
+            self.assertEqual(ast.dump(actual.args, include_attributes=False), ast.dump(expected.args, include_attributes=False))
+            self.assertEqual([ast.dump(node, include_attributes=False) for node in _body(actual)],
+                             [ast.dump(node, include_attributes=False) for node in _body(expected)])
+            self.assertFalse(actual.decorator_list)
 
     def test_local_closed_wrappers_reject_raw_access_and_unknown_forwarding(self):
         source = Path(storage.__file__).read_text(encoding='utf-8')

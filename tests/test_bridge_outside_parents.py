@@ -3581,6 +3581,9 @@ class OutsideParentInventoryTests(unittest.TestCase):
                     names = [node.args[0].value]
                 else: continue
                 if {'officer_owner_admission', 'officer_move_preflight'} & set(names): imports.append(path)
+                if any(isinstance(name, str) and name.rsplit('.', 1)[-1] in ('backup', 'storage_backup')
+                       for name in names):
+                    imports.append(path)
         self.assertEqual(imports, [])
         for key, (status, reason) in OUTSIDE_PARENTS.items():
             if key[0] in ('src/officer_owner_admission.py', 'src/officer_owner_mirror.py'):

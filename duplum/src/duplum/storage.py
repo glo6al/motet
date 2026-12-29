@@ -5,7 +5,7 @@ before attaching the second database. SQLite creates superjournals with that
 mask; recovery refuses companions that were not created privately.
 """
 from collections import namedtuple
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import errno
 import json
 import os
@@ -159,6 +159,21 @@ class StorageOperations:
 
     def __init__(self, db):
         self.db = db
+
+    def integrity_check(self, schema='main'):
+        if schema not in ('main', 'duplum', 'host'):
+            raise ValueError('schema')
+        return self.db.execute('PRAGMA ' + schema + '.integrity_check')
+
+    def application_id_schema(self, schema='main'):
+        if schema not in ('main', 'duplum', 'host'):
+            raise ValueError('schema')
+        return self.db.execute('PRAGMA ' + schema + '.application_id')
+
+    def user_version_schema(self, schema='main'):
+        if schema not in ('main', 'duplum', 'host'):
+            raise ValueError('schema')
+        return self.db.execute('PRAGMA ' + schema + '.user_version')
 
     def set_full_sync(self, schema):
         return self.db.execute('PRAGMA ' + schema + '.synchronous=FULL')
@@ -680,3 +695,155 @@ def recover(host_state_dir, reader=CURRENT_READER):
             return _report(recovered_host, recovered_partner, reader)
         finally:
             db.close()
+
+
+@contextmanager
+def check_pair_offline(state_dir, reader=CURRENT_READER):
+    """Pin the complete backup cohort and hold all existing locks without writes."""
+    from duplum import backup_layout as layout
+    stack = ExitStack()
+    files, identities, paths, folder_pins = {}, {}, [], []
+    running = []
+
+    def pin(parent, leaf, relative):
+        fd = parent.open(leaf, private=True, single_link=True)
+        stack.callback(os.close, fd)
+        files[relative] = fd
+        identities[relative] = private_storage.file_identity(fd)
+        paths.append((os.path.join(directory, *relative.split('/')), identities[relative][:2]))
+        return fd
+
+    def hold_lock(parent, leaf, program):
+        checked = parent.open(leaf, private=True, single_link=True)
+        try:
+            identity = private_storage.file_identity(checked)[:2]
+            fd = private_storage.open_private_rw(os.path.join(parent.path, leaf))
+        finally:
+            os.close(checked)
+        stack.callback(private_storage.close_lock, fd)
+        if private_storage.file_identity(fd)[:2] != identity:
+            raise StorageError('changed', 'Backup source changed.')
+        if not private_storage.try_lock(fd) and program not in running:
+            running.append(program)
+
+    def database_ready(parent, leaf, fd, program):
+        if any(name.startswith(leaf + '-') for name in parent.names()):
+            error = StorageError('journal', 'Backup source was not closed cleanly.')
+            error.program = program
+            raise error
+        os.lseek(fd, 0, os.SEEK_SET)
+        header = os.read(fd, 100)
+        if len(header) != 100 or header[:16] != b'SQLite format 3\0':
+            raise StorageError('marker', 'Backup source markers are unavailable.')
+        if header[18:20] != b'\x01\x01':
+            error = StorageError('journal', 'Backup source was not closed cleanly.')
+            error.program = program
+            raise error
+        os.lseek(fd, 0, os.SEEK_SET)
+
+    def require_names():
+        _require_paths(paths)
+        for parent, name, held in folder_pins:
+            if not os.path.samestat(parent.child_stat(name), held.stat()):
+                raise StorageError('changed', 'Backup source changed.')
+
+    try:
+        directory = _canonical(state_dir)
+        folder = stack.enter_context(private_storage.open_folder(directory, private=True, listing=True, alone=True))
+        hold_lock(folder, HOST_LOCK, 'Motet')
+
+        def refuse_running(probe_partner=False, probe_attachments=False):
+            # Busy source data may be torn: inspect only existing lock metadata.
+            probes = []
+            if probe_partner:
+                probes.append(('duplum', LOCK_FILE, 'Duplum'))
+            if probe_attachments:
+                probes.append((layout.ATTACHMENT_DIRECTORY, layout.WRITER_LOCK, 'Motet'))
+            for child, lock_name, program in probes:
+                try:
+                    held = stack.enter_context(folder.folder(child, private=True))
+                    hold_lock(held, lock_name, program)
+                except OSError:
+                    pass
+            error = StorageError('running', 'Backup source is running.')
+            error.running = tuple(running)
+            raise error
+
+        if running:
+            refuse_running(probe_partner=True, probe_attachments=True)
+        host_fd = pin(folder, HOST_DATABASE, HOST_DATABASE)
+        host = read_host_header(host_fd, reader)
+        partner = None
+        if host is not None:
+            partner_folder = stack.enter_context(folder.folder('duplum', private=True, listing=True))
+            folder_pins.append((folder, 'duplum', partner_folder))
+            hold_lock(partner_folder, LOCK_FILE, 'Duplum')
+            if running:
+                refuse_running(probe_attachments=True)
+        attachments = stack.enter_context(folder.folder(layout.ATTACHMENT_DIRECTORY, private=True, listing=True))
+        folder_pins.append((folder, layout.ATTACHMENT_DIRECTORY, attachments))
+        hold_lock(attachments, layout.WRITER_LOCK, 'Motet')
+        if running:
+            refuse_running()
+        if host is not None:
+            partner_fd = pin(partner_folder, DATABASE, 'duplum/' + DATABASE)
+            pin(partner_folder, ORIGIN_FILE, 'duplum/' + ORIGIN_FILE)
+        ledger_fd = pin(attachments, layout.LEDGER, layout.LEDGER_PATH)
+        objects = stack.enter_context(attachments.folder(layout.OBJECTS, private=True, listing=True))
+        folder_pins.append((attachments, layout.OBJECTS, objects))
+        database_ready(folder, HOST_DATABASE, host_fd, 'Motet')
+        database_ready(attachments, layout.LEDGER, ledger_fd, 'Motet')
+        if host is not None:
+            database_ready(partner_folder, DATABASE, partner_fd, 'Duplum')
+            origin = _origin(partner_folder)
+            if origin != host['origin']:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            _header_origin(partner_fd, origin)
+            require_names()
+            with closing(_connect(os.path.join(directory, 'duplum', DATABASE), readonly=True, immutable=True)) as db:
+                partner = _read_meta(db, reader)
+            if partner['origin'] != origin:
+                raise StorageError('origin', 'Duplum records do not match their origin.')
+            _same_markers(host, partner)
+        require_names()
+        with closing(_connect(os.path.join(directory, HOST_DATABASE), readonly=True, immutable=True)) as db:
+            _delete_mode(db)
+            _same_markers(host, read_host_marker(db, reader))
+        require_names()
+        for fd in files.values():
+            os.lseek(fd, 0, os.SEEK_SET)
+        cohort = {'files': files, 'report': _report(host, partner, reader), 'objects': objects,
+                  'identities': identities, 'folder': folder, '_offline_active': True}
+    except StorageError:
+        stack.close()
+        raise
+    except FileNotFoundError:
+        stack.close()
+        raise StorageError('missing', 'Backup source files are unavailable.') from None
+    except OSError:
+        stack.close()
+        raise StorageError('verification', 'Backup source files could not be checked safely.') from None
+    except sqlite3.Error:
+        stack.close()
+        raise StorageError('marker', 'Backup source markers are unavailable.') from None
+    except BaseException:
+        stack.close()
+        raise
+    try:
+        yield cohort
+        try:
+            require_names()
+            database_ready(folder, HOST_DATABASE, host_fd, 'Motet')
+            database_ready(attachments, layout.LEDGER, ledger_fd, 'Motet')
+            if host is not None:
+                database_ready(partner_folder, DATABASE, partner_fd, 'Duplum')
+            for relative, fd in files.items():
+                if private_storage.file_identity(fd) != identities[relative]:
+                    raise StorageError('changed', 'Backup source changed.')
+        except OSError as error:
+            if isinstance(error, StorageError):
+                raise
+            raise StorageError('changed', 'Backup source changed.') from None
+    finally:
+        cohort['_offline_active'] = False
+        stack.close()

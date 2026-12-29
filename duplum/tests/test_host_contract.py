@@ -1,5 +1,6 @@
 """Check the bridge's declared dependencies without importing its host."""
 import ast
+from functools import lru_cache
 from pathlib import Path
 import re
 import unittest
@@ -228,10 +229,35 @@ def _adapter_contract(tree, parents):
     return failures
 
 
-def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
-    """Return line/reason pairs. This catches accidental dependencies, not evasion."""
+@lru_cache(maxsize=256)
+def _host_syntax(source):
+    """Private immutable-source syntax; module permissions are evaluated later."""
     tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    nodes = tuple(ast.walk(tree))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    # Every branch below starts from one of these syntax kinds. Keep their
+    # original walk order, including nodes nested inside unrelated statements.
+    candidates = tuple(node for node in nodes if isinstance(node, (
+        ast.Name, ast.Attribute, ast.Call, ast.Assign, ast.AnnAssign,
+        ast.NamedExpr, ast.Delete, ast.AugAssign, ast.Constant)))
+    return tree, candidates, parents
+
+
+def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
+    # Caller-owned trees remain uncached, because callers can edit them in place.
+    syntax = _host_syntax(source) if isinstance(source, (str, bytes)) else None
+    return _check_host_contract(source, forbid_host_sql=forbid_host_sql,
+                                module_path=module_path, syntax=syntax)
+
+
+def _check_host_contract(source, *, forbid_host_sql=True, module_path=None, syntax=None):
+    """Return line/reason pairs. This catches accidental dependencies, not evasion."""
+    if syntax is None:
+        tree = ast.parse(source)
+        nodes = tuple(ast.walk(tree))
+        parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    else:
+        tree, nodes, parents = syntax
     failures = _adapter_contract(tree, parents) if module_path == 'peer_bridge.py' else []
     permitted_sql = set()
     if forbid_host_sql and module_path == 'peer_recovery.py':
@@ -249,7 +275,7 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
         permitted_sql.update(_storage_data_sql(tree))
     allowed = set(HOST_MEMBERS) | set(HOST_CALLS)
     constructor_references = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Attribute) and _store(node.value):
             if node.attr not in allowed:
                 failures.append((node.lineno, 'unlisted store member: ' + node.attr))
@@ -342,6 +368,36 @@ def check_host_contract(source, *, forbid_host_sql=True, module_path=None):
 
 
 class HostContractTests(unittest.TestCase):
+    def test_syntax_cache_keeps_path_policy_and_source_changes_independent(self):
+        global HOST_MEMBERS
+        sources = ('store.fictional', 'store.available',
+                   'store.requests.read()', 'value = "SELECT id FROM controls"',
+                   'store = alias', 'store.available += 1', 'del store.available')
+        for source in sources:
+            for path in (None, 'peer_bridge.py', 'peer_recovery.py', 'storage.py'):
+                for forbid in (False, True):
+                    with self.subTest(source=source, path=path, forbid=forbid):
+                        self.assertEqual(check_host_contract(source, module_path=path, forbid_host_sql=forbid),
+                            _check_host_contract(source, module_path=path, forbid_host_sql=forbid))
+        original = HOST_MEMBERS
+        try:
+            self.assertTrue(check_host_contract('store.fictional'))
+            HOST_MEMBERS = set(HOST_MEMBERS) | {'fictional'}
+            self.assertEqual(check_host_contract('store.fictional'), [])
+        finally:
+            HOST_MEMBERS = original
+        self.assertTrue(check_host_contract('store.fictional'))
+
+    def test_syntax_cache_does_not_capture_caller_owned_mutable_trees(self):
+        source = 'store.available'
+        self.assertEqual(check_host_contract(source), [])
+        caller_tree = ast.parse(source)
+        caller_tree.body[0].value.attr = 'fictional'
+        self.assertTrue(check_host_contract(caller_tree))
+        caller_tree.body[0].value.attr = 'available'
+        self.assertEqual(check_host_contract(caller_tree), [])
+        self.assertEqual(check_host_contract(source), [])
+
     def test_package_reads_only_declared_host_members(self):
         failures = []
         for path in sorted(PACKAGE.rglob('*.py')):
