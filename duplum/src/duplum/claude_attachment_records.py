@@ -18,10 +18,10 @@ TABLES = {
         request_id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, start TEXT NOT NULL,
         chat TEXT NOT NULL UNIQUE, expires_at REAL NOT NULL, retry_at REAL NOT NULL, facts TEXT NOT NULL)''',
     ASKS: f'''CREATE TABLE {ASKS} (
-        call_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL, chat TEXT NOT NULL,
+        call_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL UNIQUE, chat TEXT NOT NULL,
         cutoff REAL NOT NULL, facts TEXT NOT NULL, reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes=262144))''',
     HOLDS: f'''CREATE TABLE {HOLDS} (
-        request_id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, chat TEXT NOT NULL,
+        ordinal INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, chat TEXT NOT NULL,
         call_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL, admission_digest TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('handed_out','released(ended)')), facts TEXT NOT NULL,
         handed_out_at REAL NOT NULL, released_at REAL, recorded_at REAL,
@@ -41,7 +41,6 @@ TABLES = {
 INDEXES = {
     'claude_attachment_one_busy': f'''CREATE UNIQUE INDEX claude_attachment_one_busy
         ON {HOLDS}(chat) WHERE state='handed_out' ''',
-    'claude_attachment_asks_by_request': f'''CREATE INDEX claude_attachment_asks_by_request ON {ASKS}(request_id)''',
     'claude_attachment_one_accepted_place': f'''CREATE UNIQUE INDEX claude_attachment_one_accepted_place
         ON {RECEIPTS}(request_id,verdict) WHERE verdict IN ('first','collision')''',
 }
@@ -99,13 +98,16 @@ class RelayRecords:
         self.db.execute(f'DELETE FROM main.{OFFERS} WHERE request_id=?', (request_id,))
 
     def clear(self, owner, starts, now):
-        rows = self.db.execute(f'SELECT request_id,start FROM main.{OFFERS} WHERE owner=?', (owner,)).fetchall()
-        targets = set(starts) if starts else {start for _, start in rows}
-        for start in targets:
-            self.db.execute(f'INSERT OR IGNORE INTO main.{RETIRED} VALUES (?,?,?)', (owner, start, now + 900))
-        for request_id, start in rows:
-            if start in targets:
-                self.clear_offer(request_id)
+        offers = asks = retired = 0
+        for start in starts:
+            retired += self.db.execute(f'INSERT OR IGNORE INTO main.{RETIRED} VALUES (?,?,?)',
+                                       (owner, start, now + 900)).rowcount
+            asks += self.db.execute(f'DELETE FROM main.{ASKS} WHERE request_id IN ('
+                                    f'SELECT request_id FROM main.{OFFERS} WHERE owner=? AND start=?)',
+                                    (owner, start)).rowcount
+            offers += self.db.execute(f'DELETE FROM main.{OFFERS} WHERE owner=? AND start=?',
+                                      (owner, start)).rowcount
+        return offers, asks, retired
 
     def retired(self, owner, start):
         return self.db.execute(f'SELECT 1 FROM main.{RETIRED} WHERE owner=? AND start=?', (owner, start)).fetchone()
@@ -116,8 +118,10 @@ class RelayRecords:
         self.db.execute(f'DELETE FROM main.{OFFERS} WHERE expires_at<=?', (now,))
         self.db.execute(f'DELETE FROM main.{RETIRED} WHERE expires_at<=?', (now,))
 
-    def pending(self, request_id):
-        return self.db.execute(f'SELECT 1 FROM main.{ASKS} WHERE request_id=? LIMIT 1', (request_id,)).fetchone()
+    def pending(self, request_id, call_id=None, *, owner=None):
+        return self.db.execute(f'''SELECT 1 FROM main.{ASKS} AS a LEFT JOIN main.{OFFERS} AS o USING(request_id)
+            WHERE a.request_id=? AND (? IS NULL OR a.call_id=?) AND (? IS NULL OR o.owner=?)''',
+                               (request_id, call_id, call_id, owner, owner)).fetchone() is not None
 
     def ask(self, call_id, request_id, chat, cutoff, facts):
         self.db.execute(f'INSERT INTO main.{ASKS} VALUES (?,?,?,?,?,262144)',
@@ -145,7 +149,9 @@ class RelayRecords:
         return dict(zip(keys, row), request_id=request_id, facts=json.loads(row[6]))
 
     def handout(self, offer, call_id, attempt, facts, now):
-        self.db.execute(f'''INSERT INTO main.{HOLDS} VALUES
+        self.db.execute(f'''INSERT INTO main.{HOLDS}
+            (request_id,owner,chat,call_id,attempt_id,admission_digest,state,facts,handed_out_at,released_at,
+             recorded_at,host_recording,recording_code,reserved_bytes,enrollment,compact_at) VALUES
             (?,?,?,?,?,?,'handed_out',?,?,NULL,NULL,'awaiting',NULL,262144,?,NULL)''',
                         (offer.request_id, offer.owner, offer.chat, call_id, attempt,
                          offer.admission_digest, encode(facts), now, offer.enrollment))
@@ -168,7 +174,7 @@ class RelayRecords:
             EXISTS(SELECT 1 FROM main.{HOLDS} WHERE chat=? AND host_recording='refused'),
             EXISTS(SELECT 1 FROM main.{RECEIPTS} WHERE request_id=h.request_id AND verdict='refused'),
             EXISTS(SELECT 1 FROM main.{RECEIPTS} WHERE request_id=h.request_id AND verdict IN ('first','collision'))
-            FROM main.{HOLDS} AS h WHERE chat=? ORDER BY h.rowid DESC LIMIT 1''', (chat, chat)).fetchone()
+            FROM main.{HOLDS} AS h WHERE chat=? ORDER BY h.ordinal DESC LIMIT 1''', (chat, chat)).fetchone()
         if row and (row[0] or (row[1] and not row[2])):
             return 'blocked'
         return 'busy' if self.ordinary_busy(chat) or self.unchecked(chat) else 'ready'
@@ -187,10 +193,10 @@ class RelayRecords:
                   UNION ALL SELECT chat,body_bytes FROM main.{RECEIPTS} WHERE verdict IS NULL)''',
                                (chat, chat)).fetchone()
 
-    def unrecorded(self, owner, after):
-        return self.db.execute(f"""SELECT rowid,request_id FROM main.{HOLDS}
-            WHERE owner=? AND rowid>? AND host_recording<>'recorded' ORDER BY rowid LIMIT 65""",
-                               (owner, after)).fetchall()
+    def unrecorded(self, owner, after, limit):
+        return self.db.execute(f"""SELECT ordinal,request_id FROM main.{HOLDS}
+            WHERE owner=? AND ordinal>? AND host_recording<>'recorded' ORDER BY ordinal LIMIT ?""",
+                               (owner, after, limit + 1)).fetchall()
 
     def replay(self, request_id, key):
         row = self.db.execute(f'''SELECT ordinal,verdict,verdict_at,witness,refused_at,refusal,body_bytes>0
@@ -227,12 +233,14 @@ class RelayRecords:
             AND r.ordinal>? AND r.verdict IS ? AND r.body_bytes>0 ORDER BY r.ordinal LIMIT 2
         )
         SELECT r.ordinal,r.request_id,h.attempt_id,r.receipt_key,r.body,r.received_at,r.refused_at,r.refusal,
+            r.chat,h.enrollment,
             (SELECT count(*) FROM eligible) FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
             WHERE r.ordinal=(SELECT min(ordinal) FROM eligible)''',
             (owner, enrollment, enrollment, after, 'refused' if refused else None)).fetchone()
         if row is None:
             return None, None
-        fields = ('ordinal', 'request_id', 'attempt_id', 'receipt_key', 'body', 'received_at', 'refused_at', 'refusal')
+        fields = ('ordinal', 'request_id', 'attempt_id', 'receipt_key', 'body', 'received_at', 'refused_at', 'refusal',
+                  'chat', 'enrollment')
         return dict(zip(fields, row)), row[0] if row[-1] == 2 else None
 
     def decide_receipt(self, request_id, key, outcome, witness, now):
@@ -272,7 +280,7 @@ class RelayRecords:
         for request_id, saved in rows:
             facts = json.loads(saved)
             if 'offer' in facts:
-                entry = {key: facts['entry'][key] for key in ('chat', 'enrollment', 'grant', 'project')}
+                entry = {key: facts['entry'][key] for key in ('agent', 'id', 'grant_id', 'project')}
                 facts = {'entry': entry, 'offer_fingerprint': sha256(encode(facts['offer']).encode()).hexdigest()}
             self.db.execute(f'UPDATE main.{HOLDS} SET compact_at=?,facts=? WHERE request_id=?',
                             (now, encode(facts), request_id))

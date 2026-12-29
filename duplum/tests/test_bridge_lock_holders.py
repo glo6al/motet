@@ -207,6 +207,8 @@ HOLDERS = {
     # Dormant C2a relay. The callback is outside these D-only regions.
     ('duplum/src/duplum/claude_attachment_relay.py', 'Relay._writer', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Fixture-bound relay writer. It reserves and decides using D facts only.'),
+    ('duplum/src/duplum/claude_attachment_relay.py', 'Relay.clear', 'lock', 'self.lock', 1):
+        ('one-side, needs no H', 'Retire volatile callback addresses after the local clear commits.'),
     ('duplum/src/duplum/claude_attachment_relay.py', 'Relay.lookup', 'acquire', 'self.lock', 1):
         ('one-side, needs no H', 'Nonblocking exact handout lookup without a host or provider call.'),
     ('duplum/src/duplum/alone.py', 'AloneStore.__init__', 'context', 'transaction', 1):

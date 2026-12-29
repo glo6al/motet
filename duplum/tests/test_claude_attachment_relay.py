@@ -1,14 +1,17 @@
 """The dormant Claude file relay with a fixture plugin, host and clock."""
-from dataclasses import asdict, replace
+from contextlib import closing
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 from threading import RLock, Thread
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+from duplum import claude_attachment_relay as relay_module
 from duplum.claude_attachment_records import encode, RECEIPTS
 from duplum.claude_attachment_relay import (
     CallbackUnavailable, Enrollment, Offer, Poll, ReceiptDeferred, ReceiptRejected, Relay, RelayConflict,
@@ -37,9 +40,39 @@ class RelayFixture:
         self.before_reply = lambda: None
         self.binding = self.enrollment(0)
         self.offer = self.reserve(0)
-        self.relay = Relay(self.db, self.lock, self.authenticate, self.blocked.__contains__,
-                           self.callback, clock=lambda: self.now)
-        self.relay.initialize()
+        self.elapsed = 0
+        self.relay = self.open_relay(self.db)
+
+    def open_relay(self, db):
+        relay = self.make_relay(db)
+        relay.initialize()
+        return relay
+
+    def make_relay(self, db):
+        return Relay(db, self.lock, self.authenticate, self.blocked.__contains__, self.callback,
+                     clock=lambda: self.now, monotonic=lambda: self.elapsed,
+                     enrollment_for_chat=self.enrollment_for_chat)
+
+    def enrollment_for_chat(self, chat):
+        return self.binding if chat == self.binding.chat else None
+
+    def put(self, offer, *, expires_at=None, register=True):
+        if register:
+            self.relay.register_start(offer.owner, offer.start, 9012, digest('fictional start'))
+        return self.relay.put(offer.owner, offer.request_id, offer.start, offer.chat, offer.enrollment,
+                              offer.grant, offer.project, offer.admission_digest, offer.envelope_digest,
+                              offer.created_at, offer.expires_at if expires_at is None else expires_at)
+
+    def lookup(self, request_id, *, owner=None, call_id=None):
+        owner = owner or self.offer.owner
+        hold = self.relay.lookup(owner, request_id, call_id)
+        if hold['state'] in ('handed_out', 'released', 'compact'):
+            return dict(hold, owner=owner, request_id=request_id)
+        return hold
+
+    def check(self, chat):
+        return self.relay.check(self.offer.owner, chat, self.binding.enrollment, self.binding.grant,
+                                self.binding.project)
 
     def enrollment(self, offset):
         return Enrollment('c:' + ident(100 + offset), ident(2000 + offset), ident(3), str(Path.cwd()),
@@ -57,9 +90,10 @@ class RelayFixture:
     def authenticate(self, token):
         return self.binding if token == 'fixture token' else None
 
-    def callback(self, offer, call, entry, cutoff):
+    def callback(self, offer, call, entry, cutoff, address):
         self.assertFalse(self.lock._is_owned())
         self.assertFalse(self.db.in_transaction)
+        self.assertEqual(address, (9012, digest('fictional start')))
         self.calls.append((offer, call, cutoff))
         self.before_reply()
         attempt = ident(UUID(call).int ^ 1)
@@ -81,66 +115,238 @@ class RelayFixture:
 class RelayTests(RelayFixture, unittest.TestCase):
     def test_overlapping_poll_has_one_atomic_handout_and_readback(self):
         request = self.offer.request_id
-        self.assertEqual(self.relay.put(self.offer), 'offered')
-        self.assertEqual(self.relay.put(self.offer), 'offered')
-        with self.assertRaises(RelayConflict):
-            self.relay.put(replace(self.offer, admission_digest=digest('other admission')))
+        self.assertEqual(self.put(self.offer), {'state': 'accepted'})
+        self.assertEqual(self.put(self.offer), {'state': 'replayed'})
+        self.assertEqual(self.put(replace(self.offer, admission_digest=digest('other admission'))),
+                         {'state': 'refused', 'reason': 'changed'})
 
-        def check_chat_budget():
-            self.assertEqual(self.charges('asks'), [(262144,), (262144,)])
-            self.before_reply = lambda: self.fail('A third ask would exceed the chat byte budget.')
-            self.assertIsNone(self.poll()['claim'])
-
-        def finish_second_poll_first():
-            self.assertEqual(self.relay.lookup(request)['state'], 'pending')
+        def try_second_poll():
+            self.assertEqual(self.lookup(request), {'state': 'pending'})
+            self.assertEqual(self.lookup(request, call_id=self.calls[0][1]), {'state': 'pending'})
+            self.assertEqual(self.lookup(request, call_id=ident(29)), {'state': 'none'})
             self.assertEqual(self.charges('asks'), [(262144,)])
-            self.before_reply = check_chat_budget
-            result = self.poll()
-            self.assertEqual(result['heartbeat'], 'kept')
-            self.assertEqual(result['claim']['request_id'], request)
-            self.assertNotIn('proof_expires_at', result['claim'])
-            self.assertEqual(self.relay.lookup(request)['attempt_id'], result['claim']['attempt_id'])
+            self.before_reply = lambda: self.fail('The same request cannot run two callbacks.')
+            self.assertIsNone(self.poll()['claim'])
+            self.assertEqual(self.charges('asks'), [(262144,)])
 
-        self.before_reply = finish_second_poll_first
-        self.assertIsNone(self.poll()['claim'])
+        self.before_reply = try_second_poll
+        result = self.poll()
+        self.assertEqual(result['heartbeat'], 'kept')
+        self.assertEqual(result['claim']['request_id'], request)
+        self.assertNotIn('proof_expires_at', result['claim'])
         self.assertEqual(self.charges('asks'), [])
         self.assertEqual(self.charges('holds'), [(262144,)])
-        self.assertEqual(self.relay.put(self.offer), 'handed_out')
+        self.assertEqual(self.put(self.offer), {
+            'state': 'handed_out', 'hold': self.relay.lookup(self.offer.owner, request),
+        })
         self.assertIsNone(self.poll()['claim'])
-        self.assertEqual(len(self.calls), 2)
-        facts = self.relay.lookup(request)
+        self.assertEqual(len(self.calls), 1)
+        facts = self.lookup(request)
         self.assertEqual(facts['state'], 'handed_out')
-        self.assertEqual(facts['call_id'], self.calls[1][1])
+        self.assertEqual(facts['call_id'], self.calls[0][1])
+        self.assertEqual(facts['attempt_id'], result['claim']['attempt_id'])
         self.assertEqual(facts['admission_digest'], self.offer.admission_digest)
 
     def test_ordinary_work_wins_before_and_after_file_check(self):
-        self.relay.put(self.offer)
+        self.put(self.offer)
         ordinary = {'claim': {'request_id': ident(9)}, 'heartbeat': 'kept'}
         self.assertEqual(self.poll(result=dict(ordinary)), ordinary)
         self.assertIsNone(self.poll(accept=False)['claim'])
         self.assertIsNone(self.poll(native_id=ident(9))['claim'])
+        self.blocked.add(self.offer.chat)
+        self.assertIsNone(self.poll()['claim'])
         self.assertEqual(self.calls, [])
+        self.assertEqual(self.charges('asks'), [])
+        self.blocked.clear()
         self.before_reply = lambda: self.blocked.add(self.offer.chat)
         self.assertIsNone(self.poll()['claim'])
-        self.assertEqual(self.relay.lookup(self.offer.request_id)['state'], 'none')
+        self.assertEqual(self.lookup(self.offer.request_id)['state'], 'none')
         self.assertEqual(self.charges('asks'), [])
         self.blocked.clear()
         self.before_reply = lambda: None
         self.assertIsNotNone(self.poll()['claim'])
 
     def test_final_authentication_rejects_changed_enrollment(self):
-        self.relay.put(self.offer)
+        self.put(self.offer)
         original = self.binding
         for change in ({'generation': ident(9)}, {'client': ident(9)}, {'receipt_only': True}):
             with self.subTest(change=change):
                 self.binding = original
                 self.before_reply = lambda: setattr(self, 'binding', replace(original, **change))
                 self.assertIsNone(self.poll()['claim'])
-                self.assertEqual(self.relay.lookup(self.offer.request_id)['state'], 'none')
+                self.assertEqual(self.lookup(self.offer.request_id)['state'], 'none')
         self.assertEqual(len(self.calls), 3)
 
+    def test_ready_check_runs_again_inside_put_after_copying(self):
+        chat = self.offer.chat
+        self.assertEqual(self.check(chat), {'state': 'ready', 'reason': None})
+        self.blocked.add(chat)
+        self.assertEqual(self.put(self.offer), {
+            'state': 'refused', 'reason': 'not_ready', 'check': {'state': 'uncertain', 'reason': None},
+        })
+        self.blocked.clear()
+        self.assertEqual(self.check(chat), {'state': 'ready', 'reason': None})
+
+    def test_poll_refuses_before_ordinary_result_when_called_inside_a_writer(self):
+        self.put(self.offer)
+        ordinary = {'claim': {'request_id': ident(9)}}
+        with self.lock, self.assertRaises(RelayUnavailable):
+            self.poll(result=ordinary)
+        self.db.execute('BEGIN')
+        try:
+            with self.assertRaises(RelayUnavailable):
+                self.poll(accept=False)
+            self.assertTrue(self.db.in_transaction)
+        finally:
+            self.db.rollback()
+        self.assertEqual(self.calls, [])
+        self.assertIsNotNone(self.poll()['claim'])
+
+    def test_late_callback_cannot_hand_out_after_refusal_even_if_wall_clock_rewinds(self):
+        with TemporaryDirectory() as root, closing(sqlite3.connect(Path(root) / 'relay.sqlite')) as db:
+            self.db = db
+            self.db.execute(FOREIGN_SQL)
+            self.offer = self.reserve(0)
+            self.relay = self.open_relay(db)
+            self.put(self.offer)
+            observed = []
+
+            def after_cutoff():
+                _, call, cutoff = self.calls[-1]
+                self.now = cutoff + .001
+
+                def refuse_in_other_writer():
+                    try:
+                        with closing(sqlite3.connect(Path(root) / 'relay.sqlite')) as other:
+                            writer = self.make_relay(other)
+                            observed.append(writer.lookup(self.offer.owner, self.offer.request_id, call))
+                    except Exception as error:
+                        observed.append(error)
+
+                worker = Thread(target=refuse_in_other_writer, daemon=True)
+                worker.start()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(observed, [{'state': 'none'}])
+                self.assertEqual(self.charges('asks'), [])
+                # Wall time would now permit handout. The committed deletion must win.
+                self.now = cutoff - 27
+
+            self.before_reply = after_cutoff
+            self.assertIsNone(self.poll()['claim'])
+            self.assertEqual(self.charges('holds'), [])
+            self.assertEqual(self.lookup(self.offer.request_id), {'state': 'none'})
+            self.before_reply = lambda: None
+            self.assertIsNotNone(self.poll()['claim'])
+
+    def test_startup_reclaims_an_ask_only_after_the_cutoff_and_refunds_it(self):
+        class Interrupted(BaseException):
+            pass
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / 'relay.sqlite'
+            with closing(sqlite3.connect(path)) as db:
+                self.db = db
+                db.execute(FOREIGN_SQL)
+                self.offer = self.reserve(0)
+                self.relay = self.open_relay(db)
+                self.put(self.offer)
+
+                def interrupt():
+                    raise Interrupted()
+
+                self.before_reply = interrupt
+                with self.assertRaises(Interrupted):
+                    self.poll()
+                offer, call, cutoff = self.calls[-1]
+                self.assertEqual(self.charges('asks'), [(262144,)])
+            for now, expected in ((cutoff - .001, [(262144,)]), (cutoff + .001, [])):
+                with self.subTest(now=now), closing(sqlite3.connect(path)) as db:
+                    self.now = now
+                    self.db = db
+                    self.relay = self.open_relay(db)
+                    self.assertEqual(self.charges('asks'), expected)
+                    self.assertEqual(self.relay.records.budgets(offer.chat),
+                                     (1, 262144, 262144) if expected else (0, 0, 0))
+                    self.assertEqual(self.lookup(offer.request_id, call_id=call),
+                                     {'state': 'pending' if expected else 'none'})
+                    self.assertEqual(self.charges('holds'), [])
+
+    def test_proof_and_offer_expiry_boundaries(self):
+        for offset, drift in enumerate((.001, -.001)):
+            with self.subTest(drift=drift):
+                self.now = 1200 + 20 * offset
+                self.binding = self.enrollment(offset)
+                offer = self.offer if offset == 0 else self.reserve(offset)
+                self.assertEqual(self.put(offer), {'state': 'accepted'})
+                expiry = self.now + 2
+                self.reply = lambda claim: json.dumps(dict(claim, proof_expires_at=expiry)).encode()
+                self.before_reply = lambda: setattr(self, 'now', expiry + drift)
+                self.assertEqual(self.poll()['claim'] is not None, drift < 0)
+
+        self.before_reply = lambda: None
+        self.reply = lambda claim: json.dumps(claim).encode()
+        for offset, drift in enumerate((.001, -.001), start=2):
+            with self.subTest(offer_expiry=drift):
+                self.now = 3000 + 1000 * offset
+                self.binding = self.enrollment(offset)
+                offer = self.reserve(offset)
+                expected_expiry = offer.created_at + 900
+                self.assertEqual(offer.expires_at, expected_expiry)
+                self.now = expected_expiry + drift
+                self.binding = replace(self.binding, last_seen=self.now)
+                answer = self.put(offer, expires_at=expected_expiry)
+                self.assertEqual(answer, {'state': 'accepted'} if drift < 0 else
+                                 {'state': 'refused', 'reason': 'expired'})
+                self.assertEqual(self.poll()['claim'] is not None, drift < 0)
+
+    def test_callback_byte_limit_accepts_valid_json_only_inside_the_cap(self):
+        self.assertEqual(self.put(self.offer), {'state': 'accepted'})
+        for length in (32769, 32767):
+            with self.subTest(length=length):
+                self.reply = lambda claim: json.dumps(claim).encode().ljust(length)
+                self.assertEqual(self.poll()['claim'] is not None, length < 32768)
+
+    def test_a_retired_start_remains_fenced_for_900_seconds(self):
+        start, owner = self.offer.start, self.offer.owner
+        self.put(self.offer)
+        retired_at = self.now
+        self.assertEqual(self.relay.clear(owner, [start]),
+                         {'state': 'cleared', 'offers': 1, 'asks': 0, 'retired': 1})
+        self.now = retired_at + 899.999
+        self.assertEqual(self.relay.register_start(owner, start, 9012, digest('fictional start')),
+                         {'state': 'refused', 'reason': 'retired_start'})
+        self.assertEqual(self.put(self.offer, register=False),
+                         {'state': 'refused', 'reason': 'retired_start'})
+        self.now = retired_at + 900.001
+        self.assertEqual(self.relay.register_start(owner, start, 9012, digest('fictional start')),
+                         {'state': 'registered'})
+        # Expiring the retirement row never revives an offer from that start.
+        self.assertEqual(self.put(self.offer, register=False), {'state': 'refused', 'reason': 'expired'})
+
+    def test_first_reservation_at_both_byte_budget_boundaries(self):
+        for offset, (budget, drift) in enumerate((('chat', 1), ('chat', -1), ('total', 1), ('total', -1))):
+            with self.subTest(budget=budget, drift=drift):
+                self.binding = self.enrollment(offset)
+                offer = self.offer if offset == 0 else self.reserve(offset)
+                self.assertEqual(self.put(offer), {'state': 'accepted'})
+                if budget == 'chat':
+                    local = total = 524288 - 262144 + drift
+                else:
+                    local, total = 0, 33554432 - 262144 + drift
+                with patch.object(self.relay.records, 'budgets', return_value=(0, local, total)):
+                    self.assertEqual(self.poll()['claim'] is not None, drift < 0)
+
+    def test_dormant_store_enforces_only_one_busy_hold_per_chat(self):
+        self.put(self.offer)
+        self.assertIsNotNone(self.poll()['claim'])
+        another = replace(self.offer, request_id=ident(27))
+        with self.assertRaises(sqlite3.IntegrityError), self.db:
+            self.relay.records.handout(another, ident(28), ident(29), {}, self.now)
+        self.assertEqual(self.charges('holds'), [(262144,)])
+
     def test_fetch_lease_proof_and_answer_shape_are_final_checks(self):
-        self.relay.put(self.offer)
+        self.put(self.offer)
         for field, bad in (('proof_expires_at', self.now - 1), ('expires_at', self.offer.expires_at + 1),
                            ('generation', ident(9)), ('native_id', ident(9)), ('request_id', ident(9)),
                            ('attempt_id', 'bad ID'), ('envelope', 'changed question'),
@@ -159,38 +365,39 @@ class RelayTests(RelayFixture, unittest.TestCase):
         self.before_reply = lambda: setattr(self, 'now', 1301)
         self.assertIsNone(self.poll(received=1273)['claim'])
         self.assertEqual(self.calls[-1][2], 1301)
-        self.assertEqual(self.relay.lookup(self.offer.request_id)['state'], 'none')
+        self.assertEqual(self.lookup(self.offer.request_id)['state'], 'none')
 
     def test_expiry_and_clear_fence_late_callbacks_and_replayed_puts(self):
         for clear in (False, True):
             with self.subTest(clear=clear):
                 offer = self.offer if not clear else self.reserve(1)
                 self.binding = self.enrollment(int(clear))
-                self.relay.put(offer)
+                self.put(offer)
 
                 def remove_during_callback():
                     if clear:
-                        self.relay.clear(offer.owner, offer.start)
+                        self.relay.clear(offer.owner, [offer.start])
                     else:
                         self.now = offer.expires_at
                         self.relay.upkeep()
-                    self.assertEqual(self.relay.lookup(offer.request_id)['state'], 'none')
+                    self.assertEqual(self.lookup(offer.request_id)['state'], 'none')
 
                 self.before_reply = remove_during_callback
                 self.assertIsNone(self.poll()['claim'])
                 self.assertEqual(self.charges('asks'), [])
-                with self.assertRaises(RelayConflict):
-                    self.relay.put(offer)
+                self.assertEqual(self.put(offer), {
+                    'state': 'refused', 'reason': 'retired_start' if clear else 'expired',
+                })
         self.assertEqual(len(self.calls), 2)
 
     def test_unavailable_host_refunds_ask_and_backs_off_only_ten_seconds(self):
         def unavailable():
             raise CallbackUnavailable()
 
-        self.relay.put(self.offer)
+        self.put(self.offer)
         self.before_reply = unavailable
         self.assertIsNone(self.poll()['claim'])
-        self.assertEqual(self.relay.lookup(self.offer.request_id)['state'], 'none')
+        self.assertEqual(self.lookup(self.offer.request_id)['state'], 'none')
         self.assertEqual(self.charges('asks'), [])
         self.before_reply = lambda: None
         self.now += 9
@@ -200,14 +407,14 @@ class RelayTests(RelayFixture, unittest.TestCase):
         self.assertIsNotNone(self.poll()['claim'])
 
     def test_lookup_remains_pending_during_late_uncommitted_handout(self):
-        self.relay.put(self.offer)
+        self.put(self.offer)
         request = self.offer.request_id
         handout = self.relay.records.handout
         observed = []
 
         def lookup():
             try:
-                observed.append(self.relay.lookup(request)['state'])
+                observed.append(self.lookup(request)['state'])
             except Exception as exc:
                 observed.append(exc)
 
@@ -221,26 +428,31 @@ class RelayTests(RelayFixture, unittest.TestCase):
 
         with patch.object(self.relay.records, 'handout', side_effect=stalled_commit):
             self.assertEqual(self.poll()['claim']['request_id'], request)
-        self.assertEqual(self.relay.lookup(request)['state'], 'handed_out')
+        self.assertEqual(self.lookup(request)['state'], 'handed_out')
 
     def test_recorded_binds_exact_handout_and_remains_recoverable_after_release(self):
-        self.relay.put(self.offer)
+        self.put(self.offer)
         claim = self.poll()['claim']
         request = self.offer.request_id
         args = (self.offer.owner, request, self.calls[0][1], claim['attempt_id'], self.offer.admission_digest)
         with self.assertRaises(RelayConflict):
             self.relay.recorded(*args[:3], ident(9), args[4])
+        with self.assertRaises(RelayConflict):
+            self.relay.recorded(*args, outcome='refused', code='invalid_request')
+        self.assertEqual(self.lookup(request)['host_recording'], 'awaiting')
         refusal = self.relay.recorded(*args, outcome='refused', code='protected_claude_conflict')
-        self.assertEqual(refusal, 'refused')
-        self.assertEqual(self.relay.check(self.offer.chat), 'blocked')
+        self.assertEqual(refusal, {'state': 'refused', 'code': 'protected_claude_conflict'})
+        self.assertEqual(self.check(self.offer.chat)['state'], 'blocked')
         for _ in range(2):
-            self.assertEqual(self.relay.recorded(*args), 'recorded')
-        self.assertEqual(self.relay.check(self.offer.chat), 'busy')
+            self.assertEqual(self.relay.recorded(*args), {'state': 'recorded'})
+        with self.assertRaises(RelayConflict):
+            self.relay.recorded(*args, outcome='refused', code='protected_claude_conflict')
+        self.assertEqual(self.check(self.offer.chat)['state'], 'busy')
         with self.db:
             self.db.execute("UPDATE claude_attachment_holds SET state='released(ended)', released_at=?, "
                             'reserved_bytes=0 WHERE request_id=?', (self.now, request))
-        facts = self.relay.lookup(request)
-        self.assertEqual(facts['state'], 'released(ended)')
+        facts = self.lookup(request)
+        self.assertEqual(facts['state'], 'released')
         self.assertEqual((facts['call_id'], facts['attempt_id']), args[2:4])
         self.assertEqual(facts['host_recording'], 'recorded')
 
@@ -248,24 +460,25 @@ class RelayTests(RelayFixture, unittest.TestCase):
         for index in range(128):
             self.binding = self.enrollment(index)
             offer = self.offer if index == 0 else self.reserve(index)
-            self.relay.put(replace(offer, owner=ident(9)) if index == 1 else offer)
+            self.put(replace(offer, owner=ident(9)) if index == 1 else offer)
             self.assertIsNotNone(self.poll()['claim'])
-        first = self.relay.lookup(self.offer.request_id)
+        first = self.lookup(self.offer.request_id)
         self.relay.recorded(first['owner'], first['request_id'], first['call_id'],
                             first['attempt_id'], first['admission_digest'])
-        page, cursor = self.relay.unrecorded(self.offer.owner)
-        self.assertEqual([m['request_id'] for m in page], [ident(n) for n in range(1002, 1066)])
-        self.assertIsNotNone(cursor)
-        page, end = self.relay.unrecorded(self.offer.owner, after=cursor)
-        self.assertEqual([m['request_id'] for m in page], [ident(n) for n in range(1066, 1128)])
-        self.assertNotIn(self.envelope, json.dumps(page))
-        self.assertIsNone(end)
+        cursor, seen = 0, []
+        while cursor is not None:
+            page = self.relay.unrecorded(self.offer.owner, after=cursor)
+            self.assertLessEqual(len(page['holds']), 50)
+            self.assertNotIn(self.envelope, json.dumps(page))
+            seen.extend(hold['offer']['request_id'] for hold in page['holds'])
+            cursor = page['next']
+        self.assertEqual(seen, [ident(n) for n in range(1002, 1128)])
         self.binding = self.enrollment(128)
         extra = self.reserve(128)
-        self.relay.put(extra)
+        self.put(extra)
         self.assertIsNone(self.poll()['claim'])
         self.assertEqual(len(self.calls), 128)
-        self.assertEqual(self.relay.lookup(extra.request_id)['state'], 'none')
+        self.assertEqual(self.lookup(extra.request_id)['state'], 'none')
 
     def test_envelope_limit_counts_unicode_characters_and_offer_survives_to_minute_14(self):
         self.reply = lambda claim: json.dumps(claim, ensure_ascii=False).encode()
@@ -274,7 +487,7 @@ class RelayTests(RelayFixture, unittest.TestCase):
                 self.envelope = '🌱' * length
                 self.binding = self.enrollment(index)
                 offer = self.reserve(index)
-                self.relay.put(offer)
+                self.put(offer)
                 self.now += 840
                 self.binding = replace(self.binding, last_seen=self.now)
                 self.assertEqual(self.poll()['claim'] is not None, length == 4000)
@@ -288,16 +501,17 @@ FINISHED = 'Finished. Motet has not read the reply yet.'
 class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
     def handout(self, offer=None):
         offer = offer or self.offer
-        self.assertEqual(self.relay.put(offer), 'offered')
+        self.assertEqual(self.put(offer), {'state': 'accepted'})
         claim = self.poll()['claim']
         self.assertEqual(claim['request_id'], offer.request_id)
-        return self.relay.lookup(offer.request_id)
+        return self.lookup(offer.request_id)
 
     def another_handout(self, number):
         request = ident(5000 + number)
         with self.db:
             self.db.execute('INSERT INTO foreign_ids VALUES (?,?)', (request, 'attachment'))
-        return self.handout(replace(self.offer, request_id=request, created_at=self.now))
+        return self.handout(replace(self.offer, request_id=request, created_at=self.now,
+                                    expires_at=int((self.now + 900) * 1000) / 1000))
 
     def completed_handout(self, hold):
         self.recorded(hold)
@@ -317,12 +531,12 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.assertEqual(self.relay.event(token, data),
                          dict(request_id=data['request_id'], state='unknown', turn_id=''))
 
-    def rejected(self, data, token=TOKEN, status=409):
+    def rejected(self, data, token=TOKEN, status=409, code='receipt_rejected'):
         with self.assertRaises(ReceiptRejected) as error:
             self.relay.event(token, data)
         self.assertEqual(error.exception.status, status)
         if status == 409:
-            self.assertEqual(error.exception.code, 'receipt_rejected')
+            self.assertEqual(error.exception.code, code)
 
     def deferred(self, data):
         with self.assertRaises(ReceiptDeferred) as error:
@@ -331,16 +545,18 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
 
     def pages(self, *, refused=False, owner=None, enrollment=None):
         cursor = 0
+        owner = owner or self.offer.owner
         while cursor is not None:
-            page, next_cursor = self.relay.receipts(owner or self.offer.owner, cursor, refused=refused,
-                                                    enrollment=enrollment)
-            self.assertLessEqual(len(page), 1)
-            self.assertLessEqual(len(encode((page, next_cursor)).encode('utf-8')), 278528)
-            if next_cursor is not None:
-                self.assertGreater(next_cursor, cursor)
-                self.assertEqual(len(page), 1)
-            yield from page
-            cursor = next_cursor
+            page = (self.relay.refused_receipts(owner, cursor, enrollment) if refused else
+                    self.relay.pending_receipts(owner, cursor))
+            self.assertLessEqual(len(encode(page).encode('utf-8')), 278528)
+            self.assertEqual(set(page), {'receipt', 'next'})
+            if page['next'] is not None:
+                self.assertGreater(page['next'], cursor)
+                self.assertIsNotNone(page['receipt'])
+            if page['receipt'] is not None:
+                yield page['receipt']
+            cursor = page['next']
 
     def keys(self, request_id):
         return [
@@ -349,8 +565,12 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         ]
 
     def post(self, hold, key, outcome, witness=None, *, owner=None):
+        stored = self.relay.records.replay(hold['request_id'], key)
+        repairs = None
+        if stored and stored['refusal'] is not None and outcome in ('first', 'collision'):
+            repairs = {'refusal': stored['refusal'], 'refused_at': stored['refused_at']}
         return self.relay.verdict(owner or hold['owner'], hold['request_id'], hold['attempt_id'], key, outcome,
-                                  witness or (REFUSAL if outcome == 'refused' else digest(key)))
+                                  witness or (REFUSAL if outcome == 'refused' else digest(key)), repairs=repairs)
 
     def recorded(self, hold):
         return self.relay.recorded(*(hold[key] for key in
@@ -366,15 +586,20 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.recorded(hold)
         original_page = list(self.pages())
         self.assertEqual(len(original_page), 1)
-        self.assertEqual(original_page[0]['body'], {'event': data, 'entry': asdict(self.binding)})
-        self.assertEqual(original_page[0]['received_at'], self.now)
+        self.assertEqual(original_page[0]['body'], data)
+        self.assertEqual(original_page[0]['entry'], {
+            'id': self.binding.enrollment, 'agent': self.binding.chat, 'project': self.binding.project,
+            'grant_id': self.binding.grant, 'generation': self.binding.generation, 'client_id': self.binding.client,
+            'last_seen': self.binding.last_seen, 'active': 1, 'lifecycle_protocol': 2, 'receipt_only': False,
+        })
+        self.assertEqual(original_page[0]['committed_at'], self.now)
         self.binding = replace(self.binding, generation=ident(902), client=ident(903), receipt_only=True)
         self.now += 13
         replay = dict(data, generation=ident(902), client_id=ident(903))
         self.rejected(replay, token='wrong token', status=403)
         self.submit(replay)
         self.submit(data)
-        self.rejected(dict(replay, answer='Changed answer.'))
+        self.rejected(dict(replay, answer='Changed answer.'), code='invalid_request')
         self.rejected(dict(replay, native_id=ident(904)))
         self.rejected(dict(replay, attempt_id=ident(904)))
         self.rejected(dict(replay, extra_field='Extra fields cannot borrow an acknowledged key.'))
@@ -391,12 +616,16 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         hold = self.handout()
         data = self.completion(hold, 1)
         original = self.binding
+        for change, code in (({'generation': ident(993)}, 'stale_connection'),
+                             ({'client': ident(994)}, 'host_conflict'),
+                             ({'last_seen': self.now - 12}, 'invalid_request'),
+                             ({'lifecycle': 1}, 'invalid_request')):
+            with self.subTest(change=change):
+                self.binding = replace(original, **change)
+                self.rejected(data, code=code)
+                self.assertTrue(self.relay.ordinary_blocked_by_attachment(hold['chat']))
         for binding_change, body_change in (
-            ({'last_seen': self.now - 12}, {}),
-            ({'lifecycle': 1}, {}),
             ({'grant': ident(992)}, {}),
-            ({'generation': ident(993)}, {}),
-            ({'client': ident(994)}, {}),
             ({}, {'attempt_id': ident(995)}),
             ({}, {'request_id': self.reserve(50).request_id}),
             ({}, {'outcome': ['answered']}),
@@ -419,12 +648,34 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
                 self.assertTrue(self.relay.ordinary_blocked_by_attachment(hold['chat']))
         self.assertIsNone(self.relay.event(TOKEN, dict(data, request_id=ident(996))))
         self.binding = replace(original, generation=ident(998), client=ident(999),
-                               last_seen=hold['facts']['offer']['created_at'] + 903, receipt_only=True)
+                               last_seen=hold['offer']['created_at'] + 903, receipt_only=True)
         self.now = self.binding.last_seen
         valid = self.completion(hold, 2, answer='Structurally valid without a reply marker.', occurred_at=2**53 - 1)
         self.submit(valid)
         self.assertEqual(len(self.keys(hold['request_id'])), 1)
         self.assertFalse(self.relay.ordinary_blocked_by_attachment(hold['chat']))
+
+    def test_stored_body_byte_limit_is_checked_before_release(self):
+        hold = self.handout()
+        completion = self.completion(hold, 1)
+        for target in (262145, 262143):
+            with self.subTest(target=target):
+                def padded_encoding(fields):
+                    raw = encode(fields)
+                    if isinstance(fields, dict) and fields.get('event') == completion:
+                        return raw.ljust(target)
+                    return raw
+
+                with patch.object(relay_module, 'encode', side_effect=padded_encoding):
+                    if target > 262144:
+                        self.rejected(completion)
+                        self.assertEqual(self.charges('holds'), [(262144,)])
+                        self.assertEqual(self.keys(hold['request_id']), [])
+                    else:
+                        self.submit(completion)
+                        self.assertEqual(self.charges('holds'), [(0,)])
+                        self.assertEqual(self.db.execute('SELECT body_bytes FROM ' + RECEIPTS).fetchone(),
+                                         (target,))
 
     def test_only_completion_releases_and_receipt_write_rolls_back_with_release(self):
         hold = self.handout()
@@ -449,12 +700,12 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
             self.deferred(data)
         self.assertEqual(self.keys(hold['request_id']), [])
         self.assertEqual(self.charges('holds'), [(262144,)])
-        self.assertEqual(self.relay.lookup(hold['request_id'])['state'], 'handed_out')
+        self.assertEqual(self.lookup(hold['request_id'])['state'], 'handed_out')
         self.assertTrue(self.relay.ordinary_blocked_by_attachment(hold['chat']))
 
         self.now += 1
         self.submit(data)
-        self.assertEqual(self.relay.lookup(hold['request_id'])['released_at'], self.now)
+        self.assertEqual(self.lookup(hold['request_id'])['released_at'], self.now)
         self.assertEqual(self.charges('holds'), [(0,)])
         self.assertFalse(self.relay.ordinary_blocked_by_attachment(hold['chat']))
         self.recorded(hold)
@@ -469,6 +720,10 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.deferred(bodies[3])
         first, second, third = self.keys(request)
         self.recorded(hold)
+        with self.assertRaises(RelayConflict):
+            self.post(hold, second, 'first')
+        self.assertEqual(self.relay.records.replay(request, first)['verdict'], None)
+        self.assertEqual(self.relay.records.replay(request, second)['verdict'], None)
         self.post(hold, first, 'first')
         self.deferred(bodies[3])
         self.post(hold, second, 'refused')
@@ -489,11 +744,19 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.submit(self.completion(hold, 1))
         first, = self.keys(hold['request_id'])
         self.post(hold, first, 'first')
+        self.now += 86400
+        self.relay.upkeep()
+        self.assertEqual(self.lookup(hold['request_id'])['state'], 'compact')
+        self.binding = replace(self.binding, last_seen=self.now)
         second_hold = self.another_handout(1)
         late = self.completion(hold, 2)
         self.submit(late)
         self.submit(late)
-        self.assertEqual(self.relay.lookup(second_hold['request_id'])['state'], 'handed_out')
+        compact = self.lookup(hold['request_id'])
+        self.assertEqual(compact['state'], 'compact')
+        self.assertNotIn('offer', compact)
+        self.assertNotIn('entry', compact)
+        self.assertEqual(self.lookup(second_hold['request_id'])['state'], 'handed_out')
         self.assertTrue(self.relay.ordinary_blocked_by_attachment(hold['chat']))
 
     def test_chat_places_count_the_reserved_first_body_but_transfer_its_place(self):
@@ -553,7 +816,7 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.post(hold, key, 'first')
         self.assertFalse(self.relay.ordinary_blocked_by_attachment(hold['chat']))
         self.assertEqual(len(list(self.pages(refused=True))), 1)
-        self.assertEqual(self.relay.check(hold['chat']), 'ready')
+        self.assertEqual(self.check(hold['chat'])['state'], 'ready')
         self.assertEqual(self.relay.records.replay(request, key)['refused_at'], refused_at)
         self.assertEqual(self.relay.records.replay(request, key)['refusal'], REFUSAL)
         self.assertEqual(self.relay.records.replay(request, key)['verdict_at'], self.now)
@@ -580,10 +843,10 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
 
         self.db.set_authorizer(metadata_only)
         try:
-            self.assertEqual(self.relay.check(hold['chat']), 'busy')
+            self.assertEqual(self.check(hold['chat'])['state'], 'busy')
             self.assertEqual(self.relay.status(hold['chat'])['message'], FINISHED)
-            self.assertEqual(self.relay.lookup(request)['state'], 'released(ended)')
-            self.assertEqual(self.relay.unrecorded(self.offer.owner), ([], None))
+            self.assertEqual(self.lookup(request)['state'], 'released')
+            self.assertEqual(self.relay.unrecorded(self.offer.owner), {'holds': [], 'next': None})
             self.assertFalse(self.relay.disk_copy_check())
             self.submit(self.completion(hold, 1))
             with self.assertRaises(RelayUnavailable):
@@ -606,24 +869,27 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.assertTrue(self.relay.disk_copy_check())
         self.submit(self.completion(hold, 1))
         self.assertEqual(list(self.pages()), [])
-        self.assertEqual(self.relay.check(hold['chat']), 'blocked')
+        self.assertEqual(self.check(hold['chat'])['state'], 'blocked')
 
     def test_owner_page_has_a_wire_size_guard_even_when_a_row_grows(self):
         hold = self.handout()
         self.recorded(hold)
         self.submit(self.completion(hold, 1))
         row, cursor = self.relay.records.receipt_page(hold['owner'], 0, False)
-        decoded, _ = self.relay.receipts(hold['owner'])
-        overhead = len(encode(([dict(decoded[0], fixture_padding='')], cursor)).encode('utf-8'))
-        room = 278528 - overhead
-        with patch.object(self.relay.records, 'receipt_page',
-                          return_value=(dict(row, fixture_padding='x' * room), cursor)):
-            page, after = self.relay.receipts(hold['owner'])
-            self.assertEqual(len(encode((page, after)).encode('utf-8')), 278528)
-        with patch.object(self.relay.records, 'receipt_page',
-                          return_value=(dict(row, fixture_padding='x' * (room + 1)), cursor)):
-            with self.assertRaises(RelayUnavailable):
-                self.relay.receipts(hold['owner'])
+        page = self.relay.pending_receipts(hold['owner'])
+        room = 278528 - len(encode(page).encode('ascii')) + len(page['receipt']['body']['answer'])
+        for target in (278528, 278529):
+            with self.subTest(target=target):
+                stored = json.loads(row['body'])
+                stored['event']['answer'] = 'x' * (room + target - 278528)
+                with patch.object(self.relay.records, 'receipt_page',
+                                  return_value=(dict(row, body=encode(stored).encode('ascii')), cursor)):
+                    if target > 278528:
+                        with self.assertRaises(RelayUnavailable):
+                            self.relay.pending_receipts(hold['owner'])
+                    else:
+                        page = self.relay.pending_receipts(hold['owner'])
+                        self.assertEqual(len(encode(page).encode('ascii')), target)
 
     def test_refused_byte_ceiling_evicts_bodies_globally_in_arrival_order(self):
         reports = []
@@ -674,7 +940,7 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.assertFalse(can_move())
         self.recorded(hold)
         self.post(hold, key, 'refused')
-        self.assertEqual(self.relay.check(chat), 'blocked')
+        self.assertEqual(self.check(chat)['state'], 'blocked')
         self.assertFalse(can_move())
         self.post(hold, key, 'first')
         self.assertNotIn(FINISHED, encode(self.relay.status(chat)))
@@ -695,15 +961,18 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         verified_at = self.now
         self.now = verified_at + 86399
         self.relay.upkeep()
-        self.assertIsNone(self.relay.lookup(request)['compact_at'])
+        self.assertIsNone(self.relay.records.hold(request)['compact_at'])
         self.now += 1
         self.relay.upkeep()
-        compact = self.relay.lookup(request)
-        self.assertEqual(compact['state'], 'released(ended)')
-        self.assertEqual(compact['compact_at'], self.now)
-        self.assertNotIn(self.binding.client, encode(compact['facts']))
+        compact = self.lookup(request)
+        self.assertEqual(compact['state'], 'compact')
+        self.assertEqual(self.relay.records.hold(request)['compact_at'], self.now)
+        self.assertNotIn('offer', compact)
+        self.assertNotIn('entry', compact)
         self.assertEqual(self.keys(request), [key])
-        self.assertEqual(self.relay.put(self.offer), 'handed_out')
+        self.assertEqual(self.put(self.offer), {
+            'state': 'handed_out', 'hold': self.relay.lookup(self.offer.owner, request),
+        })
         self.submit(data)
         with self.assertRaises(RelayConflict):
             self.relay.prune(self.offer.owner, request, retention_confirmed=False)
@@ -711,10 +980,9 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         self.assertEqual(self.keys(request), [key])
         self.relay.prune(self.offer.owner, request, retention_confirmed=True)
         self.assertEqual(self.keys(request), [])
-        self.assertEqual(self.relay.lookup(request)['state'], 'none')
+        self.assertEqual(self.lookup(request)['state'], 'none')
         self.rejected(data)
-        with self.assertRaises(RelayConflict):
-            self.relay.put(self.offer)
+        self.assertEqual(self.put(self.offer), {'state': 'refused', 'reason': 'expired'})
 
     def test_pending_collision_fences_compaction_pruning_and_disk_copy(self):
         hold = self.completed_handout(self.handout())
@@ -723,12 +991,12 @@ class AttachmentReceiptTests(RelayFixture, unittest.TestCase):
         first, collision = self.keys(request)
         self.now += 7 * 86400
         self.relay.upkeep()
-        self.assertIsNone(self.relay.lookup(request)['compact_at'])
+        self.assertIsNone(self.relay.records.hold(request)['compact_at'])
         self.relay.prune(self.offer.owner, request, retention_confirmed=True)
         self.assertEqual(self.keys(request), [first, collision])
         self.assertFalse(self.relay.disk_copy_check())
-        self.assertEqual(list(self.pages())[0]['received_at'], self.now - 7 * 86400)
+        self.assertEqual(list(self.pages())[0]['committed_at'], self.now - 7 * 86400)
         self.post(hold, collision, 'collision')
         self.assertTrue(self.relay.disk_copy_check())
         self.relay.upkeep()
-        self.assertIsNone(self.relay.lookup(request)['compact_at'])
+        self.assertIsNone(self.relay.records.hold(request)['compact_at'])
