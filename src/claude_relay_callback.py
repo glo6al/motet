@@ -12,6 +12,7 @@ from claude_relay_bridge_client import BridgeFailure, _closed, _id, entry_facts
 
 MAX_REQUEST = 16384
 MAX_ANSWER = 32768
+MAX_ENVELOPE = 4000          # code points
 REFUSED = b''
 
 
@@ -41,7 +42,7 @@ def handle_claim(adapter, expected_key, key, raw):
     except BridgeFailure:
         return REFUSED
     answer = adapter.claim(value['call'], value['owner_request'], value['entry'], value['cutoff'])
-    if answer is None:
+    if answer is None or len(answer.get('envelope', '')) > MAX_ENVELOPE:
         return REFUSED
     encoded = json.dumps(answer, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
     if len(encoded) > MAX_ANSWER:
