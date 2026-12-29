@@ -14,7 +14,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = 'duplum.cli'
 
-from duplum import alone, codex_delivery, peer_bridge, private_storage
+from duplum import alone, codex_delivery, peer_bridge, private_storage, storage
 from duplum.alone_driver import Driver
 from duplum.codex_readiness import PinnedDirectory
 from duplum.listener import Listener
@@ -69,6 +69,7 @@ def _host_lock(path, port):
     try:
         if not private_storage.try_lock(descriptor):
             raise StartRefused('Nothing was started: the stated host messaging lock is held.')
+        storage.restore_gate(path)
         try:
             connection = socket.create_connection(('127.0.0.1', port), timeout=4)
         except OSError as error:

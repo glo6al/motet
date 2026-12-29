@@ -895,6 +895,7 @@ jobs:
           python tests/test_duplum_backup_layout.py || failed+=(tests/test_duplum_backup_layout.py)
           python tests/test_duplum_backup_namespace.py || failed+=(tests/test_duplum_backup_namespace.py)
           python tests/test_duplum_restore_dormant.py || failed+=(tests/test_duplum_restore_dormant.py)
+          python tests/test_restore_startup_gates.py || failed+=(tests/test_restore_startup_gates.py)
           python tests/test_antigravity_navigation.py || failed+=(tests/test_antigravity_navigation.py)
           python tests/test_antigravity_open.py || failed+=(tests/test_antigravity_open.py)
           python tests/test_claude_lineage.py || failed+=(tests/test_claude_lineage.py)

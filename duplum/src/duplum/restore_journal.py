@@ -37,11 +37,35 @@ def _folder(held,session,stack):
 
 def load(held):
     held.verify();session=state.find(held.root)
+    if session is not None:
+        _sync_authority(held,session)
     if session and session.identity is None:
         _publish(held.root,state.JOURNAL,state.encode(session.intent),'.restore-journal-')
-        session=state.find(held.root)
+    if session is not None:
+        current=state.find(held.root)
+        if (current is None or current.digest!=session.digest
+                or session.identity is not None and current.identity!=session.identity):raise RestoreError('changed')
+        session=current
     held.verify()
     return session
+
+
+def _sync_authority(held,session):
+    """A visible name left by an interrupted publisher is not yet durable."""
+    try:
+        with ExitStack() as stack:
+            folder=held.root;folder.sync()
+            for part in session.progress.split('/'):
+                folder=stack.enter_context(folder.folder(part,private=True,listing=True,writable=True))
+                if part==session.progress.split('/')[-1] and folder.identity()[:2]!=session.progress_identity:
+                    raise RestoreError('changed')
+                folder.sync()
+            try:child=folder.folder('receipts',private=True,writable=True)
+            except FileNotFoundError:return
+            with child:child.sync()
+    except OSError as error:
+        if isinstance(error,RestoreError):raise
+        raise RestoreError('io') from None
 
 
 def begin(held,descriptor):

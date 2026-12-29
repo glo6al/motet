@@ -1117,6 +1117,18 @@ OUTSIDE_PARENTS = {
         ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open now uses that same endpoint; its native verifier explicitly retains H and persistence remains 5b.'),
     ('src/peer_admin_host.py', 'waiting', 'argument', 'bridge_host.<object>', 1):
         ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open now uses that same endpoint; its native verifier explicitly retains H and persistence remains 5b.'),
+    ('src/attachments_files.py', '_restore_gate', 'appearance', 'package.storage.StorageError', 1):
+        ('one-side', 'Restore metadata refusal type only; no record access.'),
+    ('src/attachments_files.py', '_restore_gate', 'reference', 'package.storage.StorageError', 1):
+        ('one-side', 'Restore metadata refusal type only; no record access.'),
+    ('src/attachments_files.py', '_restore_gate', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata before record access, checked again under the attachment lifetime lock.'),
+    ('src/officer_messaging.py', '_restore_gate', 'appearance', 'package.storage.StorageError', 1):
+        ('one-side', 'Restore metadata refusal type only; no record access.'),
+    ('src/officer_messaging.py', '_restore_gate', 'reference', 'package.storage.StorageError', 1):
+        ('one-side', 'Restore metadata refusal type only; no record access.'),
+    ('src/officer_messaging.py', '_restore_gate', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata before record access, checked again under the messaging lifetime lock.'),
     ('src/officer_messaging.py', 'MessagingStore.__init__', 'appearance', 'antigravity.shared', 1):
         ('one-side', 'Assign the already constructed shared adapter reference only; no lock or SQL. Native namespace rebinding remains build 8 after builds 6 and 7, before activation in build 9.'),
     ('src/officer_messaging.py', 'MessagingStore._release_scanned_at', 'appearance', 'owner.scanned_at', 2):

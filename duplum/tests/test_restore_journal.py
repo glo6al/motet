@@ -327,6 +327,242 @@ with hold_restore_locks(path) as h:
                 pending = state.read_pending(self.path)
                 self.assertEqual(pending.revision if pending else None, None if cut == 'file' else 1)
 
+    def test_intent_published_between_absent_read_and_listing_is_accepted(self):
+        ready, missing, published = threading.Event(), threading.Event(), threading.Event()
+        deadline = 60 if os.name == 'nt' else 30
+        writer_errors, reader_errors = [], []
+        hits = {'absent': False, 'published': False}
+        reader_id = threading.get_ident()
+        original_publish, original_read = writer._publish, state._read
+
+        def publication(folder, name, raw, prefix):
+            if name == 'intent.json':
+                ready.set()
+                self.assertTrue(missing.wait(deadline))
+            result = original_publish(folder, name, raw, prefix)
+            if name == 'intent.json':
+                hits['published'] = True
+                published.set()
+            return result
+
+        def read(folder, name):
+            result = original_read(folder, name)
+            if name == 'intent.json' and threading.get_ident() == reader_id and result is None:
+                hits['absent'] = True
+                missing.set()
+                self.assertTrue(published.wait(deadline))
+            return result
+
+        def begin():
+            try:
+                with hold_restore_locks(self.path) as held:
+                    writer.begin(held, INTENT)
+            except BaseException as error:
+                writer_errors.append(error)
+
+        pending = None
+        with mock.patch.object(writer, '_publish', publication), mock.patch.object(state, '_read', read):
+            thread = threading.Thread(target=begin)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(deadline))
+                try:
+                    pending = state.read_pending(self.path)
+                except state.RestoreError as error:
+                    reader_errors.append(error)
+            finally:
+                missing.set()
+                published.set()
+                thread.join(deadline)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(hits, {'absent': True, 'published': True})
+        self.assertEqual(reader_errors, [])
+        self.assertEqual(pending.stage, 'begun')
+
+    def authority_folder_identities(self, pending):
+        folders = [self.path, self.path / 'restore-set-aside',
+                   self.path / 'restore-set-aside' / pending.set_aside]
+        receipts = folders[-1] / 'receipts'
+        if receipts.exists():
+            folders.append(receipts)
+        identities = []
+        for path in folders:
+            with private.open_folder(path, private=True) as folder:
+                identities.append(folder.identity()[:2])
+        return identities
+
+    def test_load_flushes_visible_intent_after_publication_parent_flush_failure(self):
+        for final_name in ('intent.json', state.JOURNAL):
+            with self.subTest(final_name=final_name):
+                self.fresh('flush-' + final_name.replace('.', '-'))
+                published, failed = [], []
+                publish, sync = private.publish_no_replace, private.NoLinkFolder.sync
+
+                def renamed(source, temporary, target, name):
+                    result = publish(source, temporary, target, name)
+                    if name == final_name:
+                        published.append(target.identity()[:2])
+                    return result
+
+                def interrupted(folder):
+                    if published and not failed and folder.identity()[:2] == published[-1]:
+                        failed.append(folder.identity()[:2])
+                        raise OSError('fictional parent flush failure')
+                    return sync(folder)
+
+                with hold_restore_locks(self.path) as held:
+                    with mock.patch.object(private, 'publish_no_replace', renamed), mock.patch.object(private.NoLinkFolder, 'sync', interrupted):
+                        with self.assertRaises(state.RestoreError):
+                            writer.begin(held, INTENT)
+                    self.assertEqual(len(published), 1)
+                    self.assertEqual(failed, published)
+                    with mock.patch.object(private.NoLinkFolder, 'sync', side_effect=AssertionError('Reader wrote a directory')):
+                        pending = state.read_pending(self.path)
+                    self.assertIsNotNone(pending)
+                    expected = self.authority_folder_identities(pending)
+                    flushed = []
+
+                    def successful(folder):
+                        result = sync(folder)
+                        flushed.append(folder.identity()[:2])
+                        return result
+
+                    with mock.patch.object(private.NoLinkFolder, 'sync', successful):
+                        recovered = writer.load(held)
+                    self.assertEqual(recovered.pending.restore_id, pending.restore_id)
+                    self.assertEqual(flushed[:len(expected)], expected)
+
+    def test_visible_prepare_replays_flush_all_parent_names_before_returning(self):
+        for operation in ('load', 'receipts', 'append_receipt'):
+            with self.subTest(operation=operation):
+                self.fresh('prepare-' + operation)
+                with hold_restore_locks(self.path) as held:
+                    session = self.session(held)
+                    metadata = self.receipt_metadata(session)
+                    path = 'officer-messages.sqlite3'
+                    name = hashlib.sha256(('aside.prepare\0' + path).encode()).hexdigest() + '.json'
+                    publish, sync = private.publish_no_replace, private.NoLinkFolder.sync
+                    published, failed = [], []
+
+                    def renamed(source, temporary, target, final):
+                        result = publish(source, temporary, target, final)
+                        if final == name:
+                            published.append(target.identity()[:2])
+                        return result
+
+                    def interrupted(folder):
+                        if published and not failed and folder.identity()[:2] == published[-1]:
+                            failed.append(folder.identity()[:2])
+                            raise OSError('fictional receipt parent flush failure')
+                        return sync(folder)
+
+                    with mock.patch.object(private, 'publish_no_replace', renamed), mock.patch.object(private.NoLinkFolder, 'sync', interrupted):
+                        with self.assertRaises(state.RestoreError):
+                            writer.append_receipt(held, session, 'aside.prepare', path, metadata)
+                    self.assertEqual(len(published), 1)
+                    self.assertEqual(failed, published)
+                    expected = self.authority_folder_identities(session.pending)
+                    flushed = []
+
+                    def successful(folder):
+                        result = sync(folder)
+                        flushed.append(folder.identity()[:2])
+                        return result
+
+                    with mock.patch.object(private.NoLinkFolder, 'sync', successful), mock.patch.object(private, 'publish_no_replace', side_effect=AssertionError('Existing receipt was replaced')):
+                        if operation == 'load':
+                            self.assertEqual(writer.load(held).digest, session.digest)
+                        elif operation == 'receipts':
+                            self.assertEqual(writer.receipts(held, session), ({'operation': 'aside.prepare', 'relative': path, 'metadata': metadata},))
+                        else:
+                            self.assertEqual(writer.append_receipt(held, session, 'aside.prepare', path, metadata), {'operation': 'aside.prepare', 'relative': path, 'metadata': metadata})
+                    self.assertEqual(flushed[:len(expected)], expected)
+
+    def receipt_metadata(self, session):
+        return dict(source='officer-messages.sqlite3', target=session.progress + '/original/officer-messages.sqlite3', kind='absent', identity=None, size=0, sha256=None)
+
+    def write_forged_receipt(self, session, operation, path, metadata):
+        raw = state.encode(dict(intent=session.digest, operation=operation, relative=path, metadata=metadata))
+        name = hashlib.sha256((operation + '\x00' + path).encode()).hexdigest() + '.json'
+        folder = self.path / session.progress / 'receipts'
+        with private.open_folder(folder, private=True, writable=True) as held:
+            with os.fdopen(held.create(name), 'wb') as stream:
+                stream.write(raw)
+
+    def test_markerless_undone_remains_pending_until_retirement(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+            self.undo_receipts(held, session)
+        (self.path / state.JOURNAL).unlink()
+        pending = state.read_pending(self.path)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.stage, 'undone')
+
+    def test_forged_done_without_prepare_is_refused_by_reader(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+        self.write_forged_receipt(session, 'aside.done', 'officer-messages.sqlite3', self.receipt_metadata(session))
+        with self.assertRaises(state.RestoreError):
+            state.read_pending(self.path)
+
+    def test_changed_root_identity_is_refused(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+        altered = dict(session.intent, root_identity=[0, 0])
+        raw = state.encode(altered)
+        (self.path / state.JOURNAL).write_bytes(raw)
+        (self.path / session.progress / 'intent.json').write_bytes(raw)
+        with self.assertRaises(state.RestoreError):
+            state.read_pending(self.path)
+
+    def test_forged_placed_without_all_completion_receipts_is_refused(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+        self.write_forged_receipt(session, 'placed', '', {})
+        with self.assertRaises(state.RestoreError):
+            state.read_pending(self.path)
+
+    def test_markerless_progress_root_disappearing_after_observation_is_refused(self):
+        with hold_restore_locks(self.path) as held:
+            self.session(held)
+        (self.path / state.JOURNAL).unlink()
+        original = private.NoLinkFolder.folder
+
+        def disappear(folder, name, *args, **kwargs):
+            if name == 'restore-set-aside':
+                raise FileNotFoundError('synthetic race')
+            return original(folder, name, *args, **kwargs)
+        with mock.patch.object(private.NoLinkFolder, 'folder', disappear), self.assertRaises(state.RestoreError):
+            state.read_pending(self.path)
+
+    def test_last_moment_foreign_receipt_is_preserved_and_gates(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+            path = 'officer-messages.sqlite3'
+            metadata = self.receipt_metadata(session)
+            name = hashlib.sha256(('aside.prepare\x00' + path).encode()).hexdigest() + '.json'
+            hit = []
+
+            def intercept(original):
+
+                def race(source, temporary, target, final):
+                    if final == name:
+                        hit.append(final)
+                        with os.fdopen(target.create(final), 'wb') as stream:
+                            stream.write(b'fictional owner receipt edit')
+                    return original(source, temporary, target, final)
+                return race
+            with mock.patch.object(private, 'publish_no_replace', intercept(private.publish_no_replace)), mock.patch.object(private, 'replace_child', intercept(private.replace_child)):
+                try:
+                    with self.assertRaises(state.RestoreError):
+                        writer.append_receipt(held, session, 'aside.prepare', path, metadata)
+                finally:
+                    self.assertEqual(hit, [name])
+            self.assertEqual((self.path / session.progress / 'receipts' / name).read_bytes(), b'fictional owner receipt edit')
+            with self.assertRaises(state.RestoreError):
+                state.read_pending(self.path)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -117,6 +117,8 @@ def _list_command(args):
 
 
 def _sentences(kind, details, args):
+    if kind == 'restore_pending':
+        return [wording.I25]
     if kind == 'running':
         names = tuple(name for name in ('Motet', 'Duplum') if name in details.get('running', ()))
         return [wording.I5[names]] if names else [wording.I8]

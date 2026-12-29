@@ -13,6 +13,7 @@ import stat
 import threading
 
 import private_storage as ps
+from duplum import storage as duplum_storage
 from attachments_types import AttachmentError, fail, ident
 
 
@@ -20,6 +21,13 @@ _MAX_WORKSPACE_PINS = 64
 # Strong process roots. Entries are only added or removed under the owning
 # PrivateFiles I/O lock. A quarantined entry has no in-process release path.
 _WORKSPACE_PINS = {}
+
+
+def _restore_gate(state_dir):
+    try:
+        duplum_storage.restore_gate(state_dir)
+    except duplum_storage.StorageError as error:
+        fail('restore_pending', str(error), 503)
 
 
 class _WorkspacePin:
@@ -145,6 +153,7 @@ class _BufferResultLease:
 
 class PrivateFiles:
     def __init__(self, state_dir):
+        _restore_gate(state_dir)
         self.root_fd = self.objects_fd = self.lock_fd = None
         self._io_lock, self._io, self._closing = threading.Lock(), {}, False
         self._io_condition = threading.Condition(self._io_lock)
@@ -222,6 +231,7 @@ class PrivateFiles:
         self.lock_identity = self.private_fd(self.lock_fd)[:2]
         if not ps.try_lock(self.lock_fd):
             raise BlockingIOError(errno.EWOULDBLOCK, 'Attachment storage is in use by another Motet.')
+        _restore_gate(self.parent)
         try:
             self._root.mkdir('objects')
         except FileExistsError:
