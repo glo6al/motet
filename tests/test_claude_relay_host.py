@@ -1104,6 +1104,15 @@ class RelayHostTests(unittest.TestCase):
             self.assertEqual(len(tries), first, 'not tried again in the same start')
         restarted.stop()
 
+    def test_a_put_answered_with_a_handout_starts_one_recorder_per_request(self):
+        gate = self.block('holds.lookup')
+        owner_id, _ = self.offered()
+        threads = [self.adapter._recording(owner_id) for _ in range(5)]   # five puts answered "handed out"
+        self.assertEqual(sum(t is not None for t in threads), 1, 'one recorder, however many puts')
+        gate.set()
+        next(t for t in threads if t is not None).join(10)
+        self.assertNotIn(owner_id, self.adapter._recorders, 'and it can start again once that one has ended')
+
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
         self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)

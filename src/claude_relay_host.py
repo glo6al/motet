@@ -60,7 +60,8 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         self._asks, self._live, self._fence, self._expires = {}, set(), set(), {}
         self._admission, self._in_flight, self._recovered = False, 0, False
         self._conflicted = set()                              # calls the bridge refused as conflicting
-        self._retried = set()                                 # holds refused for good, retried once this start
+        self._retried = set()
+        self._recorders = set()                               # requests with an ask-less recorder running                                 # holds refused for good, retried once this start
         self._receipt = threading.local()                     # the bridge's receipt time, on the verdict thread
         if self._mounted and self._owner.namespace.db is not self._db:
             _unavailable()
@@ -311,9 +312,23 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
 
     # Recording -------------------------------------------------------------------------------------------------
     def _recording(self, owner_id, ask=None):
-        thread = threading.Thread(target=self.record, args=(owner_id, ask), name='relay-record', daemon=True)
+        """One recorder per answered ask; without an ask (a put answered with a handout), one per request."""
+        if ask is None:
+            with self._lock:
+                if owner_id in self._recorders:
+                    return None
+                self._recorders.add(owner_id)
+        thread = threading.Thread(target=self._record, args=(owner_id, ask), name='relay-record', daemon=True)
         thread.start()
         return thread
+
+    def _record(self, owner_id, ask):
+        try:
+            return self.record(owner_id, ask)
+        finally:
+            if ask is None:
+                with self._lock:
+                    self._recorders.discard(owner_id)
 
     def record(self, owner_id, ask=None):
         """Learn what the bridge committed for this ask's own call (or, without one, for the request); record a
