@@ -1198,6 +1198,7 @@ class RelayHostTests(unittest.TestCase):
             self.entry['last_seen'] = self.now()          # the put is answered "handed out": offer starts it
             self.assertTrue(self.adapter.offer(request['id'], saved, self.binding, enrollment=self.entry))
             owner_id = self.f.mirror._expected(request['id']).admission.owner_request_id
+            self.assertEqual(started, ['relay-record'], 'started by the offer itself')
             for _ in range(4):                            # and any later put answered the same way does not
                 self.adapter._recording(owner_id)
         self.assertEqual(started, ['relay-record'], 'one recorder, however many puts')
