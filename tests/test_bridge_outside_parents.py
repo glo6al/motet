@@ -954,6 +954,11 @@ BRIDGE_TABLE_NAMES = frozenset({
     'sqlite_sequence',
 })
 
+# Optional C2a tables are never in the live map or host census.
+DORMANT_RELAY_TABLES = frozenset({
+    'claude_attachment_offers', 'claude_attachment_asks', 'claude_attachment_holds',
+    'claude_attachment_receipts', 'claude_attachment_retired_starts',
+})
 OUTSIDE_PARENTS = {
     ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'appearance', 'owner_protocol.ProtocolError()', 1):
         ('one-side', 'Pure fixed transaction-refusal error value at the dormant record boundary; no SQL, scope or compensation. The actual receipt lookup remains separately inventoried and unselected by daily ingress.'),
@@ -3444,6 +3449,22 @@ class OutsideParentInventoryTests(unittest.TestCase):
         cls.rows = tuple(site for path, tree in cls.trees.items() if path.startswith('src/')
                          for site in scan(tree, path, cls.tables, exports, cls.bindings))
         cls.rows += guard_declarations(cls.trees['src/attachments_owner_guards.py'], cls.tables)
+
+    def test_dormant_relay_has_no_host_import_or_table_access(self):
+        self.assertTrue(DORMANT_RELAY_TABLES.isdisjoint(self.tables))
+        relay_modules = {'duplum.claude_attachment_' + suffix for suffix in ('relay', 'records', 'callback')}
+        for path, tree in self.trees.items():
+            if source_module(path) in relay_modules:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertNotIn(node.module, relay_modules, path)
+                    self.assertTrue(all((node.module or '') + '.' + name.name not in relay_modules
+                                        for name in node.names), path)
+                elif isinstance(node, ast.Import):
+                    self.assertTrue(all(name.name not in relay_modules for name in node.names), path)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertTrue(all(table not in node.value for table in DORMANT_RELAY_TABLES), path)
 
     def test_worker_components_close_only_the_named_ordering_phase(self):
         self.assertEqual(len(WORKER_EVIDENCE), 15)

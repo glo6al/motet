@@ -3628,3 +3628,28 @@ SPLIT_HOST_PROTECTION_CALLS = {
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'): frozenset({'self.protection._captured'}),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._snapshot'): frozenset({'self.protection.classified_rows'}),
 }
+
+
+# Explicit D-only operations for the dormant relay layout.
+RELAY_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.offer'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.retired'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.pending'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.live'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.hold'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.file_gate'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.budgets'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.unrecorded'),
+})
+
+RELAY_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.schema'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.insert_offer'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.clear_offer'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.clear'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.upkeep'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.ask'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.refuse'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.handout'),
+    ('duplum/src/duplum/claude_attachment_records.py', 'RelayRecords.recorded'),
+})

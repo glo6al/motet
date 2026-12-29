@@ -193,7 +193,8 @@ class ProofNamespaceContractTests(unittest.TestCase):
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(),
                             MOVE_IMPLEMENTATION_READERS=frozenset(), MOVE_IMPLEMENTATION_WRITERS=frozenset(),
                             MOVE_IMPLEMENTATION_BOUNDARIES=frozenset(),
-                            NATIVE_IMPLEMENTATION_READERS=frozenset(), NATIVE_IMPLEMENTATION_WRITERS=frozenset(), INSPECTION_IMPLEMENTATION_READERS=frozenset(), INSPECTION_IMPLEMENTATION_BOUNDARIES=frozenset(), OFFLINE_IMPLEMENTATION_READERS=frozenset(), OFFLINE_IMPLEMENTATION_WRITERS=frozenset(), OFFLINE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset()):
+                            NATIVE_IMPLEMENTATION_READERS=frozenset(), NATIVE_IMPLEMENTATION_WRITERS=frozenset(), INSPECTION_IMPLEMENTATION_READERS=frozenset(), INSPECTION_IMPLEMENTATION_BOUNDARIES=frozenset(), OFFLINE_IMPLEMENTATION_READERS=frozenset(), OFFLINE_IMPLEMENTATION_WRITERS=frozenset(), OFFLINE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset(),
+                            RELAY_IMPLEMENTATION_READERS=frozenset(), RELAY_IMPLEMENTATION_WRITERS=frozenset()):
             self.assertEqual(checker.check_storage_access(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             changed[NAMESPACE_PATH] += '\ndef unrelated(db):\n    return db.execute("SELECT 1")\n'

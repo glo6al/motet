@@ -204,6 +204,11 @@ def holder_sites(tree, path):
 HOLDERS = {
     ('duplum/src/duplum/storage.py', 'prepare_production', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Offline preparation; host file untouched.'),
+    # Dormant C2a relay. The callback is outside these D-only regions.
+    ('duplum/src/duplum/claude_attachment_relay.py', 'Relay._writer', 'context', 'transaction', 1):
+        ('one-side, needs no H', 'Fixture-bound relay writer. It reserves and decides using D facts only.'),
+    ('duplum/src/duplum/claude_attachment_relay.py', 'Relay.lookup', 'acquire', 'self.lock', 1):
+        ('one-side, needs no H', 'Nonblocking exact handout lookup without a host or provider call.'),
     ('duplum/src/duplum/alone.py', 'AloneStore.__init__', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Explicitly shared proof-store binding; no independent host view or split authority.'),
     ('duplum/src/duplum/alone.py', 'AloneStore.close', 'lock', 'self.lock', 1):

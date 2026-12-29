@@ -322,7 +322,8 @@ class OfflineNativeContractTests(unittest.TestCase):
                             IMPLEMENTATION_BOUNDARIES=frozenset(), STORAGE_IMPLEMENTATION_READERS=frozenset(),
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(), PROOF_IMPLEMENTATION_READERS=frozenset(),
                             PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(), NAMESPACE_IMPLEMENTATION_READERS=frozenset(),
-                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset()):
+                            NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset(),
+                            RELAY_IMPLEMENTATION_READERS=frozenset(), RELAY_IMPLEMENTATION_WRITERS=frozenset()):
             self.assertEqual(checker.check_storage_access_cached(sources, remaining={}, closed=set(), allowed_calls={}), [])
             changed = dict(sources)
             path = 'duplum/src/duplum/offline_records.py'
