@@ -74,6 +74,7 @@ class MoveHostOperations:
         'owner_mirror_cursor': 'CREATE TABLE owner_mirror_cursor (singleton INTEGER PRIMARY KEY '
             'CHECK(singleton=1), cursor INTEGER NOT NULL)',
     }
+    MAX_DISPLAY_COPIES = 256
 
     def __init__(self, db):
         self.db = db
@@ -100,3 +101,58 @@ class MoveHostOperations:
 
     def identity(self, ident):
         return self.db.execute('SELECT identity FROM main.owner_record_identity WHERE id=?', (ident,))
+
+    def request_ids(self):
+        return self.db.execute('SELECT id FROM main.requests')
+
+    def delete_moved(self, ident):
+        return self.db.execute('DELETE FROM main.requests WHERE id=?', (ident,))
+
+    def write_copy(self, values):
+        return self.db.execute('INSERT INTO main.owner_copies VALUES (?,?,?,?,?,?,?,?) '
+                               'ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,created=excluded.created,'
+                               'expiry=excluded.expiry,rev=excluded.rev,data=excluded.data,'
+                               'annotations=excluded.annotations,local_unknown=excluded.local_unknown', values)
+
+    def write_cursor(self, frontier):
+        return self.db.execute('INSERT INTO main.owner_mirror_cursor VALUES (1,?) '
+                               'ON CONFLICT(singleton) DO UPDATE SET cursor=excluded.cursor', (frontier,))
+
+
+class MoveBridgeOperations:
+    """Offline statements using the coordinator's explicitly attached partner."""
+    __slots__ = ('db',)
+
+    def __init__(self, db):
+        self.db = db
+
+    def transaction_active(self):
+        return self.db.in_transaction
+
+    def requests(self):
+        return self.db.execute('SELECT id,data FROM duplum.requests')
+
+    def historical(self):
+        return self.db.execute('SELECT id,record FROM duplum.owner_historical_bindings')
+
+    def foreign_ids(self):
+        return self.db.execute('SELECT id,class FROM duplum.foreign_ids')
+
+    def frontier(self):
+        return self.db.execute("SELECT seq FROM duplum.sqlite_sequence WHERE name='owner_changes'")
+
+    def copy_request(self, ident):
+        return self.db.execute('INSERT INTO duplum.requests(id,data) '
+                               'SELECT id,data FROM main.requests WHERE id=?', (ident,))
+
+    def write_historical(self, ident, record):
+        return self.db.execute('INSERT INTO duplum.owner_historical_bindings VALUES (?,?)', (ident, record))
+
+    def reserve_host_id(self, ident):
+        return self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'host_kept')", (ident,))
+
+    def clear_frontier(self):
+        return self.db.execute("DELETE FROM duplum.sqlite_sequence WHERE name='owner_changes'")
+
+    def write_frontier(self, value):
+        return self.db.execute("INSERT INTO duplum.sqlite_sequence(name,seq) VALUES ('owner_changes',?)", (value,))

@@ -405,6 +405,10 @@ class GeneratorTests(unittest.TestCase):
         ('duplum/src/duplum/owner_records.py', 'historical_binding'),  # SELECT historical provenance
         ('duplum/src/duplum/namespace_records.py', '<module>'),   # the ID-space conflict lookups
         ('duplum/src/duplum/move_records.py', 'owner_admission_ids'),  # SELECT id FROM owner_admissions
+        ('duplum/src/duplum/move_records.py', 'admission'),     # read original owner admission
+        ('duplum/src/duplum/move_records.py', 'identity'),      # read original owner identity
+        ('duplum/src/duplum/move_records.py', 'historical'),    # verify the attached historical record
+        ('duplum/src/duplum/move_import.py', '_plan'),          # inspect presence of optional admission schema
         ('duplum/src/duplum/move_preflight.py', '<module>'),
         ('duplum/src/duplum/move_preflight.py', 'cross_column_ids'),
         ('duplum/src/duplum/namespace.py', '<module>'),           # the ID-space guard on admissions
@@ -425,6 +429,19 @@ class GeneratorTests(unittest.TestCase):
                 if fixtures.PLATFORM_CASES.get(case, sys.platform) != sys.platform:
                     continue
                 cls.built[case] = fixtures.build(Path(cls.temporary.name) / case, case)
+            # Record the offline writer against the same two-file fixture as
+            # its tests. This never writes an owner binding into the host file.
+            move_cases = runpy.run_path(str(ROOT / 'duplum' / 'tests' / 'test_move_import.py'))
+            move = move_cases['MoveFixture']()
+            try:
+                move.setUp()
+                move.seed(move_cases['owner'](1))
+                move.db.commit()
+                with move.window() as token:
+                    move.apply(token)
+                move.db.rollback()
+            finally:
+                move.doCleanups()
         finally:
             recorder.remove()
         cls.walk = recorder.dump()

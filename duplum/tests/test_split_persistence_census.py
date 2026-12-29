@@ -132,9 +132,19 @@ FAMILIES = {'1': ('5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
         'ClaudeMod.any_ready',
         'ClaudeMod.poll_call',
         'ClaudeMod.call')),
- '9': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain'))}
+ '9': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain')),
+ '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import',))}
 
-WRITERS = {('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchanged D',
+WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.copy_request'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.reserve_host_id'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_frontier'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_historical'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveHostOperations.delete_moved'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_copy'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_cursor'): '6b dormant offline',
+ ('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchanged D',
  ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'): '5b4',
  ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'): '5b4',
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'): '8',
@@ -331,8 +341,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = 'e6e8e9d1608e21b9519ef9bbb56c735110cbf75617190d91b7b9d6754a612c38'
-WRITER_SIGNATURE = 'e5003e453883f44fab0f49645e9ca43b3b751e22ba55be4fc51351b710be36e6'
+FAMILY_SIGNATURE = 'bb14a1ae71c36566adc691e9156b392b534c6806654adebb5b143e923cf9f92b'
+WRITER_SIGNATURE = '05ddf69ebfd407c39c76687fbe4fae548f97ffc9d99010e2dd22b62a04837952'
 PAIR_SIGNATURE = '3c5e8b531a1ee6375f10f8ec09531462bee41c82318df8a593b2d182d30ed9ae'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
@@ -586,10 +596,13 @@ def writers(sources):
  fs={p:facts(s) for p,s in sources.items()};found={};methods={}
  for p,(_,calls,sql) in fs.items():
   for owner,items in sql.items():
-   hits={_identifier(m.group('table')) for s,line in items for m in DML.finditer(s)}&TARGET_TABLES
+   tables = TARGET_TABLES
+   if p == 'duplum/src/duplum/move_records.py':
+    tables = tables | {'owner_copies', 'owner_mirror_cursor', 'sqlite_sequence'}
+   hits={_identifier(m.group('table')) for s,line in items for m in DML.finditer(s)}&tables
    if hits:
     found[p,owner]=('sql',tuple(sorted(hits)))
-    if p.endswith(('/delivery_records.py','/namespace_records.py','/offline_records.py','/owner_records.py','/owner_admin_records.py')) and '.' in owner:methods.setdefault(owner.rsplit('.',1)[-1],set()).add((p,owner))
+    if p.endswith(('/delivery_records.py','/namespace_records.py','/offline_records.py','/owner_records.py','/owner_admin_records.py','/move_records.py')) and '.' in owner:methods.setdefault(owner.rsplit('.',1)[-1],set()).add((p,owner))
  for p,(_,calls,sql) in fs.items():
   for owner,items in calls.items():
    for call,line,node in items:
@@ -633,11 +646,11 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(signature(PAIRS),PAIR_SIGNATURE)
   self.assertEqual(set(FAMILIES),{'1','2','3','4','5','5w','6','7','8','9','10a','10b','11','12',
       '13','14','15','16','17','18','19','20','21','22','23','24','25','26','27a','27b','28','29',
-      '30a','30b','31a','31b','31c','31d','31e','32','33','34','35'})
+      '30a','30b','31a','31b','31c','31d','31e','32','33','34','35','6b'})
   _,parsed,_=current_facts()
   for key,(category,path,owners) in FAMILIES.items():
    with self.subTest(family=key):
-    self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D'})
+    self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
     self.assertTrue(owners)
     for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
 
@@ -646,7 +659,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(set(found),set(WRITERS),
       'Unlisted or missing persistence owner(s): '+repr(sorted(set(found)^set(WRITERS))))
   for key,category in WRITERS.items():
-   with self.subTest(owner=key):self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D'})
+   with self.subTest(owner=key):self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
 
  def test_each_cross_side_pair_keeps_its_real_structural_anchors(self):
   _,parsed,_=current_facts()

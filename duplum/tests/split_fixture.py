@@ -39,10 +39,13 @@ HOST_TABLE_SQL = {
 }
 
 
-def rebound_definitions():
+def rebound_definitions(*, canonical_request_policy=False):
     result = {}
+    bridge_policy = namespace.trigger_definitions()
     for name, rule in storage.TRIGGER_MAP.items():
-        if 'bridge' in rule.owners and rule.transfer.startswith('rebind_'):
+        if canonical_request_policy and rule.transfer == 'rebind_request_policy':
+            result[name] = bridge_policy[name]
+        elif 'bridge' in rule.owners and rule.transfer.startswith('rebind_'):
             event = name.rsplit('_', 1)[1].upper()
             result[name] = (f'CREATE TRIGGER {name} BEFORE {event} ON {rule.table} '
                             "WHEN 0 BEGIN SELECT RAISE(ROLLBACK, 'fictional rebound guard'); END")
@@ -82,7 +85,7 @@ def _synthetic_host(db):
     db.commit()
 
 
-def build_split_pair(host_state_dir):
+def build_split_pair(host_state_dir, *, canonical_request_policy=False):
     """Validate copied DDL before tombstoning, then return a realistic split pair."""
     host = Path(host_state_dir)
     private_storage.make_private_folder(str(host))
@@ -101,7 +104,7 @@ def build_split_pair(host_state_dir):
             prepared = storage.prepare_production(str(host), host_lock_fd=host_lock)
             rows = list(host_db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema'))
             partner = host / 'duplum'
-            rebound = rebound_definitions()
+            rebound = rebound_definitions(canonical_request_policy=canonical_request_policy)
             with closing(sqlite3.connect(str(partner / prepared['database']))) as db, db:
                 existing = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
                 for kind, name, table, sql in rows:

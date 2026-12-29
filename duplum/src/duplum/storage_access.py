@@ -3309,6 +3309,7 @@ CONNECTION_CONTEXT_IMPLEMENTATIONS = frozenset({
 # The state probe exposes only the existing Connection.in_transaction property.
 TRANSACTION_STATE_IMPLEMENTATIONS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_transaction_active'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.transaction_active'),
     ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.transaction_active'),
     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.transaction_active'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.transaction_active'),
@@ -3482,6 +3483,11 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.foreign_ids'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.frontier'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.historical'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.requests'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.transaction_active'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.admission'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.copies'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.foreign_ids'),
@@ -3489,6 +3495,18 @@ MOVE_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.identity'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.mirror_cursor'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.mirror_schema'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.request_ids'),
+})
+
+MOVE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.copy_request'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.reserve_host_id'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_frontier'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_historical'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.delete_moved'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_copy'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_cursor'),
 })
 
 OFFLINE_IMPLEMENTATION_READERS = frozenset({

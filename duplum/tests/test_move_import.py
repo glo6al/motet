@@ -1,15 +1,17 @@
 """Two attached private databases with the 6a schema and masked fixture rows."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
+import math
 from pathlib import Path
 import runpy
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 
-from duplum import move_import, move_preflight, peer_lifecycle
+from duplum import historical_binding, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle
 from duplum.protection import HostProtectionOperation
 
 fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
@@ -37,7 +39,7 @@ class MoveFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.pair = build_split_pair(Path(tmp.name) / 'fictional-host')
+        self.pair = build_split_pair(Path(tmp.name) / 'fictional-host', canonical_request_policy=True)
         self.db = sqlite3.connect(self.pair['host_text'])
         self.addCleanup(self.db.close)
         self.db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
@@ -54,7 +56,7 @@ class MoveFixture(unittest.TestCase):
         return move_preflight.HostFacts(dict(self.memberships), self.pending, 0, 0, attachments)
 
     def plan(self, token):
-        return move_import.plan_import(self.db, token, payload_sql=self.payload, host_reader=self.facts)
+        return move_import.plan_import(self.db, token, payload_sql=self.payload, host_reader=self.facts, now=1001)
 
     def window(self):
         return move_preflight.inspection_window(self.db, self.lock, nullcontext())
@@ -130,7 +132,247 @@ class MoveFixture(unittest.TestCase):
                          ('not_quiet', (('delivery_open', 1),)))
 
     def test_unissued_window_refuses_before_host_facts_are_read(self):
-        def no_read(_):
-            self.fail('An unissued window must not read host facts.')
+        calls = []
+        def reader(kinds):
+            calls.append(kinds)
+            return self.facts(kinds)
+
         with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_read$'):
-            move_import.plan_import(self.db, object(), payload_sql=self.payload, host_reader=no_read)
+            move_import.plan_import(self.db, object(), payload_sql=self.payload, host_reader=reader, now=1001)
+        self.assertEqual(calls, [])
+
+    def test_ended_control_overlap_refuses_instead_of_reserving_a_moved_delivery(self):
+        self.seed(owner(1))
+        self.memberships = {uid(1): frozenset(('expired_controls.id',))}
+        before = self.db.total_changes
+        with self.window() as token, self.assertRaisesRegex(move_import.MoveImportRefused, '^ended_delivery_collision$'):
+            self.plan(token)
+        self.assertEqual(self.db.total_changes, before)
+
+    def apply(self, token):
+        plan = self.plan(token)
+        self.db.execute('BEGIN IMMEDIATE')
+        move_import.apply_import(self.db, plan)
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual(move_import.verify_import(self.db, plan), plan.summary)
+        return plan
+
+    def test_apply_keeps_exact_peer_and_owner_bytes_and_can_round_trip(self):
+        self.seed_all()
+        self.db.commit()
+        before = dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests'))
+        with self.window() as token:
+            plan = self.apply(token)
+            moved = dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM duplum.requests'))
+            self.assertEqual(moved, {uid(number): before[uid(number)] for number in (1, 2, 3, 4)})
+            self.assertEqual(dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests')),
+                             {uid(number): before[uid(number)] for number in (5, 6, 9)})
+            bindings = {ident: json.loads(raw) for ident, raw in
+                        self.db.execute('SELECT id,record FROM duplum.owner_historical_bindings')}
+            self.assertEqual(set(bindings), {uid(1), uid(2), uid(3)})
+            for ident, binding in bindings.items():
+                self.assertTrue(historical_binding.is_canonical(ident, binding))
+                digest, rev = self.db.execute('SELECT hash,rev FROM main.owner_copies WHERE id=?', (ident,)).fetchone()
+                self.assertEqual((digest, rev), (binding['record_hash'], 0))
+            for table in ('owner_admissions', 'owner_changes', 'owner_record_identity'):
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.' + table).fetchone(), (0,))
+            for ident, _ in plan.inverse.requests:
+                self.db.execute('INSERT INTO main.requests SELECT * FROM duplum.requests WHERE id=?', (ident,))
+                self.db.execute('DELETE FROM duplum.requests WHERE id=?', (ident,))
+            for ident, earlier in plan.inverse.copies:
+                self.assertIsNone(earlier)
+                self.db.execute('DELETE FROM main.owner_copies WHERE id=?', (ident,))
+            for ident in plan.inverse.reservations:
+                self.db.execute('DELETE FROM duplum.foreign_ids WHERE id=?', (ident,))
+            self.assertEqual(dict(self.db.execute('SELECT id,CAST(data AS BLOB) FROM main.requests')), before)
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.foreign_ids').fetchone(), (0,))
+
+    def test_kept_ids_trigger_all_delivery_columns_but_moved_id_and_peer_client_do_not(self):
+        original = self.seed_peer()
+        self.memberships = {uid(4): frozenset(('asks.id',)), uid(12): frozenset(('controls.id',))}
+        legacy = owner(5, agent='c:' + uid(100), runtime='claude', launched=False, state='failed',
+                       channel=dict(session_id=uid(7), instance_id=uid(8), port=19001, token_hash='a' * 64))
+        for field in ('path', 'inode', 'cursor'):
+            del legacy[field]
+        self.seed(legacy)
+        self.db.execute('INSERT INTO main.requests VALUES (?,?)', (uid(9), 'Fictional masked bytes'))
+        self.db.execute("INSERT INTO main.foreign_ids VALUES (?,'attachment')", (uid(9),))
+        self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'attachment')", (uid(9),))
+        self.db.execute('INSERT INTO duplum.shared_bridge_requests SELECT * FROM main.shared_bridge_requests')
+        self.db.commit()
+        with self.window() as token:
+            self.apply(token)
+            self.db.commit()
+        self.assertEqual(dict(self.db.execute('SELECT * FROM duplum.foreign_ids')),
+                         {uid(5): 'host_kept', uid(9): 'attachment', uid(12): 'host_kept'})
+        self.db.execute('UPDATE duplum.requests SET data=? WHERE id=?', (original, uid(4)))
+        self.db.commit()
+        self.assertEqual(self.db.execute('SELECT client_id,transport_id FROM duplum.shared_bridge_requests').fetchone(),
+                         (uid(73), uid(4)))
+        self.db.execute('INSERT INTO duplum.requests VALUES (?,?)', (uid(73), '{}'))
+        self.db.commit()
+        for statement in ('INSERT INTO duplum.requests VALUES (?,\'{}\')',
+                          "INSERT INTO duplum.peer_requests VALUES ('fictional', 'fictional', 'fictional', 'fictional', ?, 1, NULL)",
+                          "INSERT INTO duplum.shared_bridge_requests VALUES ('fictional', 'fictional', '{}', 'fictional', ?, 'fictional', 1, NULL, '')"):
+            with self.subTest(statement=statement), self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                self.db.execute(statement, (uid(5),))
+
+    def test_preserves_old_notes_and_expiry_and_uses_inclusive_expiry_for_new_history(self):
+        authored = owner(1)
+        self.seed(authored)
+        self.seed(owner(2))
+        with_no_author = owner(3)
+        del with_no_author['author']
+        self.seed(with_no_author)
+        notes = dict(warnings=['Fictional warning'], opened=[dict(at=1010, outcome='opened')])
+        self.db.execute('INSERT INTO main.owner_copies VALUES (?,?,?,?,?,?,?,?)',
+                        (uid(1), 'a' * 64, 1000, 4000, 7, json.dumps(dict(authored, reply='Earlier display')),
+                         json.dumps(notes), 0))
+        self.db.commit()
+        with self.window() as token:
+            self.apply(token)
+        digest, revision, expiry, data, annotations = self.db.execute(
+            'SELECT hash,rev,expiry,data,annotations FROM main.owner_copies WHERE id=?', (uid(1),)).fetchone()
+        self.assertEqual((digest, revision, expiry), ('a' * 64, 7, 4000))
+        self.assertEqual((json.loads(data), json.loads(annotations)), (authored, notes))
+        expiry, = self.db.execute('SELECT expiry FROM main.owner_copies WHERE id=?', (uid(2),)).fetchone()
+        self.assertEqual(expiry, math.nextafter(87400, math.inf))
+        raw, = self.db.execute('SELECT data FROM main.owner_copies WHERE id=?', (uid(3),)).fetchone()
+        self.assertEqual(json.loads(raw)['author'], 'unknown')
+        raw, = self.db.execute('SELECT data FROM duplum.requests WHERE id=?', (uid(3),)).fetchone()
+        self.assertNotIn('author', json.loads(raw))
+
+    def test_writer_required_rollback_leaves_both_files_exact_and_plan_cannot_reapply(self):
+        self.seed(owner(1))
+        self.db.commit()
+        paths = (self.pair['host_text'], self.pair['database'])
+        before = tuple(path.read_bytes() for path in paths)
+        with self.window() as token:
+            plan = self.plan(token)
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^writer_required$'):
+                move_import.apply_import(self.db, plan)
+            self.db.execute('BEGIN IMMEDIATE')
+            move_import.apply_import(self.db, plan)
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^plan_unavailable$'):
+                move_import.apply_import(self.db, plan)
+            self.db.rollback()
+        self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+        for path in paths:
+            with closing(sqlite3.connect(path)) as observer:
+                expected = 1 if path == paths[0] else 0
+                self.assertEqual(observer.execute('SELECT COUNT(*) FROM requests').fetchone(), (expected,))
+
+    def test_rechecks_bytes_and_host_membership_before_writing(self):
+        stored = self.seed(owner(1))
+        self.db.commit()
+        with self.window() as token:
+            for change in ('body', 'membership', 'open_work'):
+                with self.subTest(change=change):
+                    plan = self.plan(token)
+                    self.db.execute('BEGIN IMMEDIATE')
+                    if change == 'body':
+                        self.db.execute('UPDATE main.requests SET data=? WHERE id=?', (stored + '\n', uid(1)))
+                    elif change == 'membership':
+                        self.memberships[uid(13)] = frozenset(('asks.id',))
+                    else:
+                        self.pending = 1
+                    before = self.db.total_changes
+                    with self.assertRaises(move_import.MoveImportRefused) as failed:
+                        move_import.apply_import(self.db, plan)
+                    self.assertEqual(failed.exception.reason, 'not_quiet' if change == 'open_work' else 'source_changed')
+                    self.assertEqual(self.db.total_changes, before)
+                    self.db.rollback()
+                    self.memberships.clear()
+                    self.pending = 0
+
+    def test_carries_empty_log_counter_without_inventing_one_on_older_source(self):
+        for older in (False, True):
+            with self.subTest(older=older):
+                if older:
+                    for table in ('owner_admissions', 'owner_record_identity', 'owner_refusals', 'owner_changes'):
+                        self.db.execute('DROP TABLE main.' + table)
+                self.db.commit()
+                with self.window() as token:
+                    self.apply(token)
+                self.assertEqual(self.db.execute('SELECT cursor FROM main.owner_mirror_cursor').fetchone(),
+                                 (0 if older else fixture['OWNER_CHANGE_FRONTIER'],))
+                self.assertEqual(self.db.execute('SELECT COUNT(*) FROM duplum.owner_changes').fetchone(), (0,))
+                self.db.rollback()
+
+    def test_verify_checks_payloads_bindings_memberships_and_both_frontiers(self):
+        self.seed(owner(1))
+        self.memberships = {uid(14): frozenset(('asks.id',))}
+        self.db.commit()
+        for change in (
+            'UPDATE duplum.requests SET data=data||char(32)',
+            'DELETE FROM duplum.owner_historical_bindings',
+            'DELETE FROM duplum.foreign_ids',
+            'DELETE FROM main.owner_copies',
+            'DELETE FROM main.owner_mirror_cursor',
+            "UPDATE duplum.sqlite_sequence SET seq=0 WHERE name='owner_changes'",
+        ):
+            with self.subTest(change=change), self.window() as token:
+                plan = self.apply(token)
+                self.db.execute(change)
+                with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
+                    move_import.verify_import(self.db, plan)
+                self.db.rollback()
+
+    def test_existing_protocol_binding_is_preserved_in_plan_and_stops_apply_before_writing(self):
+        row = owner(1)
+        self.seed(row)
+        identity = owner_protocol.Identity(row)
+        encoded = json.dumps(identity.dump(), indent=2)
+        self.db.execute("INSERT INTO main.owner_admissions VALUES (?,?,'accepted',?,5)",
+                        (uid(1), identity.digest, 1001))
+        self.db.execute('INSERT INTO main.owner_record_identity VALUES (?,?)', (uid(1), encoded))
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            self.assertEqual(plan._owners[0]['bridge']['identity'], encoded)
+            self.assertEqual(plan._owners[0]['bridge']['admission']['rev'], 5)
+            self.db.execute('BEGIN IMMEDIATE')
+            before = self.db.total_changes
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^owner_binding_ruling$'):
+                move_import.apply_import(self.db, plan)
+            self.assertEqual(self.db.total_changes, before)
+
+    def test_absent_mirror_and_active_capacity_refuse_before_writing(self):
+        for number in range(1, 259):
+            if number != 9:
+                self.seed(owner(number))
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            self.db.execute('BEGIN IMMEDIATE')
+            before = self.db.total_changes
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_capacity$'):
+                move_import.apply_import(self.db, plan)
+            self.assertEqual(self.db.total_changes, before)
+            self.db.rollback()
+        for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
+            self.db.execute('DROP TABLE main.' + table)
+        self.db.commit()
+        with self.window() as token:
+            plan = self.plan(token)
+            self.db.execute('BEGIN IMMEDIATE')
+            before = self.db.total_changes
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_unprepared$'):
+                move_import.apply_import(self.db, plan)
+            self.assertEqual(self.db.total_changes, before)
+
+    def test_ten_thousand_rows_on_attached_files(self):
+        self.seed(owner(1))
+        sample = owner(2, launched=False, state='failed')
+        for field in ('path', 'inode', 'cursor', 'runtime'):
+            del sample[field]
+        self.db.executemany('INSERT INTO main.requests VALUES (?,?)',
+                            ((uid(number), json.dumps(dict(sample, request_id=uid(number))))
+                             for number in range(1000, 10999)))
+        self.db.commit()
+        with self.window() as token:
+            started = time.monotonic()
+            plan = self.apply(token)
+            self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(dict(plan.summary.kinds), {'owner_codex': 1, 'unsent': 9999})
+        self.assertEqual(plan.summary.reservations, 9999)

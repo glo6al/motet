@@ -189,11 +189,15 @@ class PeerStorageContractTests(unittest.TestCase):
 
     def test_transaction_state_is_only_one_exact_named_property_return(self):
         self.assertEqual(access.TRANSACTION_STATE_IMPLEMENTATIONS, {STATE,
+            ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.transaction_active'),
             ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.transaction_active'),
             ('duplum/src/duplum/offline_records.py', 'OfflineOperations.transaction_active'),
             ('duplum/src/duplum/owner_records.py', 'OwnerOperations.transaction_active'),
         })
-        self.assertTrue(access.TRANSACTION_STATE_IMPLEMENTATIONS <= (access.PRIVILEGED_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_READERS))
+        readers = (access.PRIVILEGED_IMPLEMENTATION_READERS | access.NAMESPACE_IMPLEMENTATION_READERS
+                   | access.OFFLINE_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_READERS
+                   | access.MOVE_IMPLEMENTATION_READERS)
+        self.assertTrue(access.TRANSACTION_STATE_IMPLEMENTATIONS <= readers)
         options = dict(remaining={}, implementation={STATE}, closed=set(), allowed_calls={})
         clean = 'class DeliveryRecords:\n    def peer_transaction_active(self):\n        return self.db.in_transaction\n'
         self.assertEqual(checker.check_storage_access_cached({PATH: clean}, **options), [])

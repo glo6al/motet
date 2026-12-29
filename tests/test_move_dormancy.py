@@ -26,9 +26,12 @@ class DormancyTests(unittest.TestCase):
                         names = [node.module or ''] + [alias.name for alias in node.names]
                     else:
                         continue
-                    if any(name.rsplit('.', 1)[-1] in ('move_preflight', 'officer_move_preflight', 'row_import')
-                           for name in names):
-                        found.append(path.relative_to(ROOT).as_posix())
+                    relative = path.relative_to(ROOT).as_posix()
+                    imports = {name.rsplit('.', 1)[-1] for name in names}
+                    if relative == 'duplum/src/duplum/move_import.py':
+                        imports -= {'move_preflight', 'row_import'}
+                    if imports & {'move_preflight', 'officer_move_preflight', 'row_import', 'move_import'}:
+                        found.append(relative)
         self.assertEqual(found, [])
 
 
