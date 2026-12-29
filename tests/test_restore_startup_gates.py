@@ -82,6 +82,8 @@ class StartupGateTests(unittest.TestCase):
             with self.assertRaises(backup.BackupError) as caught:backup.make_backup(str(self.state))
             self.assertEqual(caught.exception.kind,'restore_pending')
             with self.assertRaises(backup.BackupError):backup.remove_backup(str(self.state/'backups'),INTENT['backup_name'],state_dir=str(self.state))
+            with self.assertRaises(storage.StorageError) as caught:storage.recover(str(self.state))
+            self.assertEqual(caught.exception.kind,'restore')
         self.assertEqual(self.snapshot(),before)
     def test_cli_pending_and_malformed_status_use_approved_reasons(self):
         self.pending();output=io.StringIO();errors=io.StringIO()
@@ -99,8 +101,18 @@ class StartupGateTests(unittest.TestCase):
     def test_pending_blocks_duplum_before_origin_record_or_port_probe(self):
         self.pending()
         with patch.object(sqlite3,'connect',side_effect=AssertionError('opened records')),patch.object(serve.socket,'create_connection',side_effect=AssertionError('probed port')):
-            with self.assertRaises(storage.StorageError):storage.open_checked(str(self.state),layout=storage.PROOF_LAYOUT)
+            with self.assertRaises(storage.StorageError) as caught:storage.open_checked(str(self.state),layout=storage.PROOF_LAYOUT)
+            self.assertEqual(caught.exception.kind,'restore')
             with self.assertRaises(storage.StorageError):serve._host_lock(str(self.state),12345)
+    def test_duplum_checks_again_after_its_lifetime_lock(self):
+        self.pending();native=storage.restore_gate;calls=[]
+        with os.fdopen(private.create_private_file(str(self.state/storage.ORIGIN_FILE)),'wb') as marker:marker.write(b'{"version":1,"origin":173117}\n')
+        def gate(path):
+            calls.append(path)
+            if len(calls)>1:return native(path)
+        with patch.object(storage,'restore_gate',gate),patch.object(sqlite3,'connect',side_effect=AssertionError('opened records')):
+            with self.assertRaises(storage.StorageError) as caught:storage.open_checked(str(self.state),layout=storage.PROOF_LAYOUT)
+        self.assertEqual(caught.exception.kind,'restore');self.assertEqual(len(calls),2)
     def test_malformed_journal_also_blocks_all_record_opens(self):
         (self.state/'restore.json').write_bytes(b'fictional edited intent')
         with patch.object(sqlite3,'connect',side_effect=AssertionError('opened records')):
