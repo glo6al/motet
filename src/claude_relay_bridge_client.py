@@ -18,10 +18,14 @@ CHECK = {('ready', None), ('busy', 'hold'), ('busy', 'offer'), ('busy', 'uncheck
          ('blocked', None), ('refused', 'scope_changed')}
 PUT_REFUSALS = ('retired_start', 'expired', 'changed', 'not_protected', 'not_ready')
 CONFLICT_CODES = ('protected_claude_conflict', 'mirror_conflict')     # the two the bridge accepts (B3)
+REFUSAL_CODES = (*CONFLICT_CODES, 'claude_attachment_conflict')          # a verdict's, as the bridge's (C2a.2)
+VERDICTS = ('first', 'collision', 'refused')
 HOLD_KEYS = frozenset(('request_id', 'state', 'call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
                        'released_at', 'recorded_at', 'host_recording', 'recording_code', 'offer', 'entry'))
 OFFER_KEYS = frozenset(('request_id', 'start', 'chat', 'enrollment', 'grant', 'project', 'admission_digest',
                         'envelope_digest', 'created_ms', 'expires_ms'))
+RECEIPT_KEYS = frozenset(('request_id', 'attempt_id', 'key', 'ordinal', 'chat', 'enrollment', 'entry', 'committed_at',
+                          'body'))
 ENTRY_KEYS = frozenset(('id', 'agent', 'project', 'grant_id', 'generation', 'client_id', 'last_seen', 'active',
                         'lifecycle_protocol', 'receipt_only'))
 
@@ -143,6 +147,21 @@ def hold(value, request_id=None):
     return value
 
 
+def receipt(value):
+    """Section 1, a stored completion: one per page, its entry facts in section 3's projection."""
+    r = _closed(value, RECEIPT_KEYS)
+    for key in ('request_id', 'attempt_id', 'enrollment'):
+        _id(r[key])
+    _digest(r['key'])
+    _chat(r['chat'])
+    entry_facts(r['entry'])
+    _time(r['committed_at'])
+    if (type(r['ordinal']) is not int or not 0 <= r['ordinal'] <= MAX_MS or type(r['body']) is not dict
+            or (r['entry']['agent'], r['entry']['id']) != (r['chat'], r['enrollment'])):
+        _bad('receipt')
+    return r
+
+
 class BridgeClient:
     def __init__(self, transport, start):
         if not callable(transport):
@@ -220,6 +239,32 @@ class BridgeClient:
                 or answer['next'] is not None and (type(answer['next']) is not int or answer['next'] <= after)):
             _bad('page')
         return [hold(item) for item in answer['holds']], answer['next']
+
+    def receipts_pending(self, after=0, *, timeout=None):
+        """('receipt' or None, next): completions without a verdict, one per page, in the bridge's order."""
+        return self._receipts('receipts.pending', dict(after=after), after, timeout)
+
+    def receipts_refused(self, after=0, enrollment=None, *, timeout=None):
+        """Completions whose latest verdict is refused and whose body is kept (repair)."""
+        return self._receipts('receipts.refused', dict(after=after, enrollment=enrollment), after, timeout)
+
+    def _receipts(self, operation, arguments, after, timeout):
+        if type(after) is not int or after < 0:
+            raise ValueError('after')
+        answer = _closed(self._call(operation, arguments, timeout), ('receipt', 'next'))
+        if (answer['next'] is not None and (type(answer['next']) is not int or answer['next'] <= after)
+                or (answer['receipt'] is None) != (answer['next'] is None)):
+            _bad('receipts')
+        return None if answer['receipt'] is None else receipt(answer['receipt']), answer['next']
+
+    def receipts_verdict(self, *, request_id, attempt_id, key, outcome, witness, repairs=None, timeout=None):
+        if outcome not in VERDICTS or (witness in REFUSAL_CODES) != (outcome == 'refused'):
+            raise ValueError('verdict')
+        answer = self._call('receipts.verdict', dict(request_id=request_id, attempt_id=attempt_id, key=key,
+                                                     outcome=outcome, witness=witness, repairs=repairs), timeout)
+        if answer != {'state': outcome}:
+            _bad('verdict')
+        return outcome
 
     def holds_recorded(self, *, request_id, call_id, attempt_id, admission_digest, outcome='recorded', code=None,
                        timeout=None):
