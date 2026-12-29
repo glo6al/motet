@@ -141,12 +141,13 @@ class EngineTransportTests(unittest.TestCase):
                         os.kill(child, 0)
                     except ProcessLookupError:
                         break
-                    # Linux init can leave an exited orphan as a zombie.
+                    # Linux init can leave an exited orphan as a zombie. A process that disappears while its stat is
+                    # read is gone: the read raises FileNotFoundError, or ProcessLookupError (ESRCH) mid-read.
                     if sys.platform.startswith('linux'):
                         try:
                             if Path('/proc', str(child), 'stat').read_text().split(') ', 1)[1].startswith('Z '):
                                 break
-                        except FileNotFoundError:
+                        except (FileNotFoundError, ProcessLookupError):
                             break
                     self.assertLess(time.monotonic(), deadline, 'background sleep survived cleanup')
                     time.sleep(.01)
