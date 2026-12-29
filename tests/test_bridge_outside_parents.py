@@ -1,19 +1,21 @@
 """Checked host callers outside delivery regions, not a runtime isolation proof.
 
-Imports, direct assignments, constructor service attributes, literal getattr,
-named callbacks and finite SQL-string/table bindings are followed. Returned plain
+Imports, direct assignments, service attributes assigned in any method, literal
+getattr, named argument receivers and finite SQL-string/table bindings are followed. Returned plain
 data is not mistaken for another service. Runtime-built names, arbitrary helper
 returns, dynamic callbacks and nonliteral SQL remain outside this bounded check.
 Every discovered site has an explicit, reviewed class; no new site is approved
 from the code being scanned. The inventory is independent of the lock census.
 """
-import ast,re
+import ast,copy,re
 import unittest
 import tempfile
+from itertools import product
 from functools import lru_cache
 from collections import Counter
 from pathlib import Path
-MODULES={
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_ALIASES={
  'peer_admin':'owner','peer_admin_host':'owner_host','duplum.owner_api':'owner',
  'peer_bridge':'peer','duplum.peer_bridge':'peer',
  'claude_mod':'claude','duplum.claude_delivery':'claude',
@@ -29,8 +31,21 @@ MODULES={
  'duplum.protection':'protection','duplum.joint_records':'joint',
  'duplum.namespace':'namespace','duplum.namespace_records':'namespace_records',
 }
+
+def package_modules(root):
+ """Canonical modules come from source paths, including newly added modules."""
+ result={}
+ for path in (root/'duplum/src/duplum').rglob('*.py'):
+  parts=path.relative_to(root/'duplum/src').with_suffix('').parts
+  if parts[-1]=='__init__':parts=parts[:-1]
+  module='.'.join(parts)
+  result[module]=MODULE_ALIASES.get(module,'package.'+module.removeprefix('duplum.'))
+ result.update({name:family for name,family in MODULE_ALIASES.items() if not name.startswith('duplum.')})
+ return tuple(sorted(result.items()))
+
+MODULES=dict(package_modules(ROOT))
 OBJECTS={'mods':'claude','peers':'peer','shared':'shared','antigravity':'antigravity',
- 'reply_delivery':'reply','codex':'codex','bridge':'owner_client','namespace':'namespace'}
+ 'reply_delivery':'reply','codex':'codex','bridge':'owner_client','bridge_host':'bridge_host','namespace':'namespace'}
 # Named host relays that can carry bridge work despite having no D-looking name.
 RELAYS=frozenset({'_prune','_prune_rows','_unavailable_reason','snapshot','submit','owner_action',
  '_rows','_save','_write_request','_send','_poll','_hold_pruned_codex','_ordinary_row',
@@ -44,10 +59,20 @@ def dotted(node):
  if isinstance(node,ast.Call):return dotted(node.func)+'()'
  return ''
 
-def bridge_target(text):
+def bridge_target(text,modules=None):
+ modules=MODULES if modules is None else dict(modules)
+ for host in ('MessagingStore()', 'officer_messaging.MessagingStore()'):
+  if text==host:return None
+  if text.startswith(host+'.'):text='store'+text[len(host):];break
+ for proxy in ('BridgeHost()', 'officer_messaging.BridgeHost()'):
+  if text==proxy:return 'bridge_host.<object>'
+  if text.startswith(proxy+'.'):return 'bridge_host.'+text[len(proxy)+1:]
+ if text.startswith('attachments_native_namespace.NativeNamespaceFence()'):
+  return None  # Host-native authority, not a bridge namespace receiver.
  if ".views.bridge." in text or text.startswith("views.bridge."):return "binding.bridge."+text.split("views.bridge.",1)[1]
- for root,family in sorted(MODULES.items(),key=lambda row:-len(row[0])):
+ for root,family in sorted(modules.items(),key=lambda row:-len(row[0])):
   if text==root:return family+'.<object>'
+  if root=='duplum':continue
   if text.startswith(root+'.'):
    tail=text[len(root)+1:]
    while '().' in tail:
@@ -63,8 +88,155 @@ def bridge_target(text):
    return OBJECTS[part]+'.'+tail
  return None
 
+
+def bridge_value(text,modules=None):
+ """Values, not plain data returned by a lowercase operation or its alias.
+
+ Known class instances, _borrowed records and literal getattr results remain
+ named receivers. Calls producing plain data and hasattr booleans do not.
+ """
+ if text.rsplit('.',1)[-1].isupper():return None
+ if text.endswith('()'):
+  callee=text[:-2].rsplit('.',1)[-1]
+  if not (callee[:1].isupper() or callee=='_borrowed'):return None
+ return bridge_target(text,modules)
+
+def sql_statements(text):
+ """Split literal script statements without treating quoted semicolons as edges."""
+ out=[];part=[];quote=None;comment=None;i=0
+ while i<len(text):
+  value=text[i];next_value=text[i+1:i+2]
+  if comment=='line':
+   if value=='\n':comment=None;part.append(' ')
+  elif comment=='block':
+   if value=='*' and next_value=='/':comment=None;i+=1;part.append(' ')
+  elif quote:
+   part.append(value)
+   close=']' if quote=='[' else quote
+   if value==close:
+    if next_value==close:part.append(next_value);i+=1
+    else:quote=None
+  elif value=='-' and next_value=='-':comment='line';i+=1
+  elif value=='/' and next_value=='*':comment='block';i+=1
+  elif value in ('\'', '"', '`', '['):quote=value;part.append(value)
+  elif value==';':out.append(''.join(part));part=[]
+  else:part.append(value)
+  i+=1
+ out.append(''.join(part));return tuple(out)
+
+
+def source_module(path):
+ return path.removeprefix('src/').removeprefix('duplum/src/').removesuffix('.py').replace('/','.')
+
+
+@lru_cache(maxsize=16)
+def argument_bindings(trees,modules):
+ """Finite named plain/self calls only; no dynamic dispatch or helper execution.
+
+ Each possible bridge binding is retained. Unknown callees still have a handoff
+ site; their runtime bodies are not invented. The finite Cartesian bound refuses
+ an analysis it cannot finish instead of choosing one receiver arbitrarily.
+ """
+ scopes={};lookup={};class_values={};incoming={}
+ def resolve(node,aliases):
+  value=dotted(node)
+  if isinstance(node,ast.Call) and dotted(node.func)=='getattr' and len(node.args)>1 and isinstance(node.args[1],ast.Constant):
+   value=resolve(node.args[0],aliases)+'.'+str(node.args[1].value)
+  for _ in range(12):
+   hit=next((key for key in sorted(aliases,key=len,reverse=True)
+             if value==key or value.startswith(key+'.') or value.startswith(key+'()')),None)
+   if hit is None:break
+   replacement=aliases[hit]+value[len(hit):]
+   if replacement==value:break
+   value=replacement
+  return value
+ def collect(node):
+  result=[]
+  def visit(parent):
+   for child in ast.iter_child_nodes(parent):
+    if isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):continue
+    result.append(child);visit(child)
+  visit(node);return result
+ for path,tree in trees:
+  module=source_module(path)
+  def visit(node,owner='',inherited=None,parent_class=None):
+   aliases=dict(inherited or {})
+   nodes=collect(node)
+   for child in nodes:
+    if isinstance(child,ast.Import):
+     for item in child.names:aliases[item.asname or item.name]=item.name
+    elif isinstance(child,ast.ImportFrom):
+     for item in child.names:aliases[item.asname or item.name]=(child.module+'.' if child.module else '')+item.name
+   for child in getattr(node,'body',()):
+    if isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+     child_owner=(owner+'.' if owner else '')+child.name
+     aliases[child.name]=module+'.'+child_owner
+   if isinstance(node,(ast.Module,ast.FunctionDef,ast.AsyncFunctionDef)):
+    key=(path,owner or '<module>');scopes[key]=(node,nodes,aliases,parent_class,module)
+    if owner:lookup[module+'.'+owner]=key
+   for child in getattr(node,'body',()):
+    if isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+     child_owner=(owner+'.' if owner else '')+child.name
+     visit(child,child_owner,aliases,child_owner if isinstance(child,ast.ClassDef) else parent_class)
+  visit(tree)
+ def variants(key):
+  _,_,_,parent_class,_=scopes[key]
+  choices={name:set(values) for name,values in incoming.get(key,{}).items()}
+  for name,values in class_values.get((key[0],parent_class),{}).items():choices.setdefault(name,set()).update(values)
+  names=sorted(choices);options=[sorted(choices[name]) for name in names]
+  count=1
+  for values in options:count*=len(values)
+  if count>128:raise ValueError('Named bridge receiver flow exceeds its finite bound.')
+  return [dict(zip(names,values)) for values in product(*options)] if names else [{}]
+ for _ in range(16):
+  changed=False
+  for key,(function,nodes,base,parent_class,module) in scopes.items():
+   for bound in variants(key):
+    aliases=dict(base);aliases.update(bound)
+    for node in nodes:
+     if isinstance(node,(ast.Assign,ast.AnnAssign)):
+      for target in node.targets if isinstance(node,ast.Assign) else [node.target]:
+       if dotted(target) and resolve(node.value,aliases):aliases[dotted(target)]=resolve(node.value,aliases)
+    if parent_class:
+     for node in nodes:
+      if isinstance(node,(ast.Assign,ast.AnnAssign)):
+       for target in node.targets if isinstance(node,ast.Assign) else [node.target]:
+        name=dotted(target);value=resolve(node.value,aliases)
+        if name.startswith('self.') and value and (bridge_value(value,modules) or value.startswith('attachments_native_namespace.NativeNamespaceFence()')):
+         values=class_values.setdefault((key[0],parent_class),{}).setdefault(name,set())
+         if value not in values:values.add(value);changed=True
+    for node in nodes:
+     if not isinstance(node,ast.Call):continue
+     callee=resolve(node.func,aliases)
+     bound_self=callee.startswith('self.')
+     if bound_self and parent_class:callee=module+'.'+parent_class+'.'+callee[5:]
+     target=lookup.get(callee);constructor=False
+     if target is None and callee+'.__init__' in lookup:target=lookup[callee+'.__init__'];constructor=True
+     if target is None:continue
+     formal=scopes[target][0].args
+     positional=list(formal.posonlyargs)+list(formal.args)
+     if bound_self or constructor:positional=positional[1:]
+     pairs=list(zip((item.arg for item in positional),node.args))
+     pairs.extend((item.arg,item.value) for item in node.keywords if item.arg)
+     allowed={item.arg for item in list(formal.posonlyargs)+list(formal.args)+list(formal.kwonlyargs)}
+     for name,value in pairs:
+      resolved=resolve(value,aliases)
+      if name not in allowed or not bridge_value(resolved,modules):continue
+      values=incoming.setdefault(target,{}).setdefault(name,set())
+      if resolved not in values:values.add(resolved);changed=True
+  if not changed:break
+ else:raise ValueError('Named bridge receiver flow did not converge.')
+ return tuple((path,owner,tuple(sorted(value.items()))) for path,owner in sorted(scopes)
+              for value in variants((path,owner)))
+
+
 @lru_cache(maxsize=512)
-def scan(tree,path,tables,exports=()) :
+def scan(tree,path,tables,exports=(),bindings=None,modules=None) :
+ modules=tuple(sorted(MODULES.items())) if modules is None else modules
+ bindings=argument_bindings(((path,tree),),modules) if bindings is None else bindings
+ bound={}
+ for filename,owner,pairs in bindings:
+  if filename==path:bound.setdefault(owner,[]).append(dict(pairs))
  exported=dict(exports);sites=[];parents={id(child):node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
  def visit(scope,owner,inherited,constants):
   aliases=dict(inherited);literals=dict(constants);nodes=[];nested=[]
@@ -74,7 +246,7 @@ def scan(tree,path,tables,exports=()) :
     else:nodes.append(child);collect(child)
   collect(scope)
   def resolve(node):
-   if isinstance(node,ast.Call) and dotted(node.func) in ('getattr','hasattr') and len(node.args)>1 and isinstance(node.args[1],ast.Constant) and isinstance(node.args[1].value,str):return resolve(node.args[0])+'.'+node.args[1].value
+   if isinstance(node,ast.Call) and dotted(node.func)=='getattr' and len(node.args)>1 and isinstance(node.args[1],ast.Constant) and isinstance(node.args[1].value,str):return resolve(node.args[0])+'.'+node.args[1].value
    current=dotted(node)
    for _ in range(8):
     found=False
@@ -90,8 +262,10 @@ def scan(tree,path,tables,exports=()) :
    if isinstance(node,(ast.Tuple,ast.List,ast.Set)):return ' '.join(text(value) for value in node.elts)
    if isinstance(node,ast.Starred):return text(node.value)
    if isinstance(node,(ast.GeneratorExp,ast.ListComp,ast.SetComp)):return text(node.elt)
-   if isinstance(node,ast.Call):return ' '.join(text(v) for v in node.args)+' '.join(text(v.value) for v in node.keywords)
-   if isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add):return text(node.left)+text(node.right)
+   if isinstance(node,ast.Call):
+    template=text(node.func.value) if isinstance(node.func,ast.Attribute) and node.func.attr=='format' else ''
+    return template+' '+' '.join(text(v) for v in node.args)+' '.join(text(v.value) for v in node.keywords)
+   if isinstance(node,ast.BinOp) and isinstance(node.op,(ast.Add,ast.Mod)):return text(node.left)+' '+text(node.right)
    if isinstance(node,ast.JoinedStr):return ''.join(text(v.value) if isinstance(v,ast.FormattedValue) else text(v) for v in node.values)
    return ''
   for node in nodes:
@@ -120,30 +294,36 @@ def scan(tree,path,tables,exports=()) :
       if isinstance(target,ast.Name):literals[target.id]=text(node.iter)
   if isinstance(scope,ast.ClassDef):
    for method in scope.body:
-    if isinstance(method,ast.FunctionDef) and method.name=='__init__':
+    if isinstance(method,ast.FunctionDef):
      for node in ast.walk(method):
       if isinstance(node,ast.Assign):
        for target in node.targets:
-        if isinstance(target,ast.Attribute) and dotted(target).startswith('self.') and bridge_target(resolve(node.value)):aliases[dotted(target)]=resolve(node.value)
+        if (isinstance(target,ast.Attribute) and dotted(target).startswith('self.')
+            and (bridge_value(resolve(node.value),modules) or resolve(node.value).startswith('attachments_native_namespace.NativeNamespaceFence()'))):aliases[dotted(target)]=resolve(node.value)
   for node in nodes:
    if isinstance(node,ast.Call):
-    callee=resolve(node.func);target=bridge_target(callee)
-    if target:sites.append((owner,'call',target,node.lineno))
+    callee=resolve(node.func);target=bridge_target(callee,modules)
+    if target:sites.append((owner,'call',target,node.lineno,node.col_offset))
+    for value in list(node.args)+[keyword.value for keyword in node.keywords]:
+     passed=bridge_value(resolve(value),modules)
+     if passed:sites.append((owner,'argument',passed,value.lineno,value.col_offset))
     if node.args and callee.rsplit('.',1)[-1] in ('execute','executemany','executescript'):
      sql=text(node.args[0])
-     if re.match(r'\s*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b',sql,re.I):
-      named=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',sql,re.I))
-      if named:sites.append((owner,'sql',','.join(named),node.lineno))
+     statements=sql_statements(sql) if callee.rsplit('.',1)[-1]=='executescript' else (sql,)
+     for ordinal,statement in enumerate(statements):
+      if re.match(r'\s*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b',statement,re.I):
+       named=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',statement,re.I))
+       if named:sites.append((owner,'sql',','.join(named),node.lineno,node.col_offset+ordinal))
      if 'sqlite_master' in sql or 'sqlite_schema' in sql or 'sqlite_temp_master' in sql:
-      bound=' '.join(text(value) for value in node.args[1:]);names=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',bound,re.I))
-      if names:sites.append((owner,'schema',','.join(names),node.lineno))
+      bound_text=' '.join(text(value) for value in node.args[1:]);names=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',bound_text,re.I))
+      if names:sites.append((owner,'schema',','.join(names),node.lineno,node.col_offset))
     if isinstance(node.func,ast.Attribute):
      base=resolve(node.func.value);member=node.func.attr
      host=(base in HOSTS or base.endswith(('.MESSAGING','.messaging','.store','.__store','._store')) or base=='self' and path=='src/officer_messaging.py')
-     if member in RELAYS and host:sites.append((owner,'relay','MessagingStore.'+member,node.lineno))
+     if member in RELAYS and host:sites.append((owner,'relay','MessagingStore.'+member,node.lineno,node.col_offset))
    elif isinstance(node,ast.Attribute) and isinstance(node.ctx,ast.Load):
-    parent=parents.get(id(node));target=bridge_target(resolve(node))
-    if target and not target.endswith(('.<object>','()')) and node.attr not in ('setter','getter','deleter') and not (isinstance(parent,ast.Attribute) and parent.value is node) and not(isinstance(parent,ast.Call) and parent.func is node):sites.append((owner,'reference',target,node.lineno))
+    parent=parents.get(id(node));target=bridge_target(resolve(node),modules)
+    if target and not target.endswith(('.<object>','()')) and node.attr not in ('setter','getter','deleter') and not (isinstance(parent,ast.Attribute) and parent.value is node) and not(isinstance(parent,ast.Call) and parent.func is node):sites.append((owner,'reference',target,node.lineno,node.col_offset))
    if isinstance(node,(ast.Constant,ast.JoinedStr,ast.BinOp)):
     parent=parents.get(id(node))
     if isinstance(parent,(ast.JoinedStr,ast.FormattedValue,ast.BinOp)):continue
@@ -151,10 +331,13 @@ def scan(tree,path,tables,exports=()) :
     sql=text(node)
     if re.match(r'\s*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b',sql,re.I):
      named=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',sql,re.I))
-     if named:sites.append((owner,'sql_definition',','.join(named),node.lineno))
-  for node in nested:visit(node,owner+'.'+node.name if owner else node.name,aliases,literals)
+     if named:sites.append((owner,'sql_definition',','.join(named),node.lineno,node.col_offset))
+  for node in nested:
+   next_owner=owner+'.'+node.name if owner else node.name
+   for incoming in bound.get(next_owner.removeprefix('<module>.'),[{}]):
+    visit(node,next_owner,dict(aliases,**incoming),literals)
  visit(tree,'<module>',{},{});counts=Counter();result=[]
- for owner,kind,target,line in sorted(sites,key=lambda row:(row[3],row[0],row[1],row[2])):
+ for owner,kind,target,line,column in sorted(set(sites),key=lambda row:(row[3],row[4],row[0],row[1],row[2])):
   key=(path,owner.removeprefix('<module>.'),kind,target);counts[key]+=1;result.append((key+(counts[key],),line))
  return tuple(result)
 
@@ -235,7 +418,6 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-ROOT = Path(__file__).resolve().parents[1]
 STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b',
                       'open: later'})
@@ -244,6 +426,80 @@ def inventory_failures(rows, expected):
     actual = {key for key, _ in rows}
     return ([(key, 'unlisted') for key in sorted(actual - expected.keys())]
             + [(key, 'missing') for key in sorted(expected.keys() - actual)])
+
+
+@lru_cache(maxsize=512)
+def source_functions(tree):
+ result={}
+ def visit(node,owner=''):
+  if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+   owner=(owner+'.' if owner else '')+node.name
+   if not isinstance(node,ast.ClassDef):result[owner]=node
+  for child in ast.iter_child_nodes(node):visit(child,owner)
+ visit(tree);return result
+
+
+def ordered_site_failures(trees,rows,classes,evidence=None):
+ """Finite qualified components, not a licence for every caller of a callee.
+
+ Passive bindings and dispatchers name their checked route. Its real entrance
+ and call topology are required independently of the classification tag. Open
+ worker/wake parents do not acquire that classification by calling the callee.
+ """
+ evidence=ORDERED_EVIDENCE if evidence is None else evidence
+ functions={path:source_functions(tree) for path,tree in trees.items()}
+ def local_nodes(node):
+  if node is None:return
+  yield node
+  for child in ast.iter_child_nodes(node):
+   if not isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda)):
+    yield from local_nodes(child)
+ def function(path,owner):return functions.get(path,{}).get(owner)
+ def withs(path,owner,items):
+  node=function(path,owner)
+  return [part for part in local_nodes(node) if isinstance(part,ast.With)
+          and tuple(ast.unparse(item.context_expr) for item in part.items)==items] if node else []
+ def calls(node,callee):
+  return [part for part in local_nodes(node) if isinstance(part,ast.Call) and ast.unparse(part.func)==callee] if node else []
+ valid={}
+ for group,path,owner,items,count in EVIDENCE_SCOPES:
+  valid[group]=valid.get(group,True) and len(withs(path,owner,items))==count
+ for group,path,owner,callee,count in EVIDENCE_CALLS:
+  valid[group]=valid.get(group,True) and len(calls(function(path,owner),callee))==count
+ for group,path,owner,items,callee,count in EVIDENCE_CONTAINED_CALLS:
+  found=[call for node in withs(path,owner,items) for call in calls(node,callee)]
+  valid[group]=valid.get(group,True) and len(found)==count
+ for group,path,owner,callee,keywords in EVIDENCE_KEYWORDS:
+  found=calls(function(path,owner),callee)
+  valid[group]=valid.get(group,True) and len(found)==1 and tuple((item.arg,ast.unparse(item.value)) for item in found[0].keywords)==keywords
+ for group,path,owner,outer,inner in EVIDENCE_NESTED:
+  valid[group]=valid.get(group,True) and any(len(node.body)==1 and isinstance(node.body[0],ast.With)
+      and tuple(ast.unparse(item.context_expr) for item in node.body[0].items)==inner for node in withs(path,owner,outer))
+ for group,path,owner,body in EVIDENCE_BODIES:
+  node=function(path,owner);original=ast.parse('def original():\n'+''.join('    '+line+'\n' for line in body.splitlines())).body[0]
+  valid[group]=valid.get(group,True) and node is not None and [ast.dump(part) for part in node.body]==[ast.dump(part) for part in original.body]
+ for group,path,owner,items,callees in EVIDENCE_ORDERED_CALLS:
+  selected=withs(path,owner,items);positions=[]
+  for callee in callees:
+   found=calls(selected[0],callee) if len(selected)==1 else []
+   if len(found)!=1:positions=[];break
+   positions.append((found[0].lineno,found[0].col_offset))
+  valid[group]=valid.get(group,True) and len(positions)==len(callees) and positions==sorted(positions)
+ available={name:all(valid.get(group,False) for group in groups) for name,groups in EVIDENCE_ROUTES.items()}
+ row_lines=dict(rows);actual=set(row_lines);failures=[]
+ for key,(status,_) in classes.items():
+  if not status.startswith('ordered:'):continue
+  proof=evidence.get(key)
+  if key not in actual or proof is None or status!=proof[0] or not available.get(proof[1],False):
+   failures.append((key,'ordered site lacks its finite structural entrance/route'))
+  elif key in EVIDENCE_NESTED_ARGUMENTS:
+   line=row_lines[key];nested=[]
+   for outer in withs(key[0],key[1],('self.views.host.lock',)):
+    if len(outer.body)==1 and isinstance(outer.body[0],ast.With) and tuple(ast.unparse(item.context_expr) for item in outer.body[0].items)==('self.views.bridge.lock',):nested.append(outer.body[0])
+   if not any(isinstance(node,ast.Attribute) and ast.unparse(node)=='self.views.bridge.db' and node.lineno==line
+              for inner in nested for statement in inner.body for node in local_nodes(statement)):
+    failures.append((key,'D argument is outside its actual nested H/D observation'))
+ return failures
 
 
 class OutsideScannerTests(unittest.TestCase):
@@ -324,6 +580,104 @@ class OutsideScannerTests(unittest.TestCase):
                 path.write_text(damaged, encoding='utf-8')
                 with self.assertRaises(ValueError):
                     bridge_tables(root)
+
+    def test_bridge_arguments_and_named_receiving_parameters_are_both_sites(self):
+        source = ('def helper(delivery):\n    return delivery.maintain()\n'
+                  'def outer(store):\n    helper(store.mods)\n    helper(delivery=store.mods)\n')
+        rows = self.sites(source)
+        self.assertIn(('helper', 'call', 'claude.maintain'), [key[1:4] for key, _ in rows])
+        self.assertEqual(sum(key[1:4] == ('outer', 'argument', 'claude.<object>') for key, _ in rows), 2)
+        module = self.sites('def helper(delivery):\n    delivery.maintain()\nhelper(store.mods)\n')
+        self.assertIn(('helper', 'call', 'claude.maintain'), [key[1:4] for key, _ in module])
+        trees = (('src/helper.py', ast.parse('def receive(delivery):\n    delivery.maintain()\n')),
+                 ('src/caller.py', ast.parse('from helper import receive as invoke\ndef outer(store):\n    invoke(store.mods)\n')))
+        bindings = argument_bindings(trees, tuple(sorted(MODULES.items())))
+        receiver = scan(trees[0][1], trees[0][0], frozenset(), bindings=bindings)
+        self.assertIn(('receive', 'call', 'claude.maintain'), [key[1:4] for key, _ in receiver])
+
+    def test_returned_plain_data_and_its_alias_are_not_bridge_handoffs(self):
+        source = ('import peer_bridge\ndef helper(value):\n    return value.get("name")\n'
+                  'def outer(store):\n    credential = peer_bridge.service_credential(store.db)\n'
+                  '    alias = credential\n    helper(alias)\n')
+        rows = self.sites(source)
+        self.assertIn(('outer', 'call', 'peer.service_credential'), [key[1:4] for key, _ in rows])
+        self.assertFalse(any(key[2] == 'argument' for key, _ in rows))
+        self.assertFalse(any(key[1] == 'helper' for key, _ in rows))
+        constants = self.sites('import peer_bridge\ndef outer():\n    helper(peer_bridge.DB_TIMEOUT)\n')
+        self.assertFalse(any(key[2] == 'argument' for key, _ in constants))
+        proxy = self.sites('from officer_messaging import BridgeHost\n'
+                           'def helper(delivery):\n    delivery.requests.rows()\n'
+                           'def outer(store):\n    proxy = BridgeHost(store)\n    helper(proxy)\n')
+        self.assertIn(('outer', 'argument', 'bridge_host.<object>'), [key[1:4] for key, _ in proxy])
+        self.assertIn(('helper', 'call', 'bridge_host.requests.rows'), [key[1:4] for key, _ in proxy])
+        host = self.sites('from officer_messaging import MessagingStore\n'
+                          'def helper(delivery):\n    delivery.maintain()\n'
+                          'def outer():\n    store = MessagingStore("fictional")\n    helper(store.mods)\n')
+        self.assertIn(('outer', 'argument', 'claude.<object>'), [key[1:4] for key, _ in host])
+        self.assertIn(('helper', 'call', 'claude.maintain'), [key[1:4] for key, _ in host])
+        getter = self.sites('def helper(delivery):\n    delivery.maintain()\n'
+                            'def outer(store):\n    helper(getattr(store, "mods"))\n    helper(hasattr(store, "mods"))\n')
+        self.assertEqual(sum(key[2:4] == ('argument', 'claude.<object>') for key, _ in getter), 1)
+        constructed = self.sites('from duplum.delivery_records import DeliveryRecords\n'
+                                 'def helper(delivery):\n    delivery.get_request(ident)\n'
+                                 'def outer(db):\n    helper(DeliveryRecords(db))\n')
+        self.assertIn(('outer', 'argument', 'records.DeliveryRecords()'), [key[1:4] for key, _ in constructed])
+        self.assertIn(('helper', 'call', 'records.get_request'), [key[1:4] for key, _ in constructed])
+
+    def test_service_attributes_from_later_methods_do_not_disappear(self):
+        source = ('class Adapter:\n    def bind(self, store):\n        self.delivery = store.mods\n'
+                  '    def extra(self):\n        self.delivery.maintain()\n')
+        self.assertIn(('Adapter.extra', 'call', 'claude.maintain'), [key[1:4] for key, _ in self.sites(source)])
+        native = ('from attachments_native_namespace import NativeNamespaceFence\n'
+                  'class Adapter:\n    def bind(self, root):\n        self.namespace = NativeNamespaceFence(root)\n'
+                  '    def extra(self):\n        self.namespace.admission(db, ident)\n')
+        self.assertFalse(any(key[3].startswith('namespace.') for key, _ in self.sites(native)))
+        rebound = native.replace('    def extra(self):',
+                                 '    def rebind(self, store):\n        self.namespace = store.mods\n    def extra(self):')
+        self.assertIn(('Adapter.extra', 'call', 'claude.admission'), [key[1:4] for key, _ in self.sites(rebound)])
+
+    def test_every_script_statement_and_finite_sql_format_is_seen(self):
+        source = ('def extra(db):\n'
+                  '    db.executescript("BEGIN; DELETE FROM peer_execution; SELECT data FROM requests; COMMIT;")\n'
+                  '    db.execute("SELECT * FROM %s" % "peer_execution")\n'
+                  '    db.execute("SELECT * FROM {}".format("requests"))\n')
+        rows = self.sites(source)
+        self.assertEqual(Counter(key[3] for key, _ in rows if key[2] == 'sql'),
+                         {'peer_execution': 2, 'requests': 2})
+        self.assertEqual(sql_statements("SELECT ';'; DELETE FROM requests;"),
+                         ("SELECT ';'", ' DELETE FROM requests', ''))
+
+    def test_canonical_package_modules_come_from_files_including_new_modules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / 'duplum/src/duplum'
+            package.mkdir(parents=True)
+            (package / '__init__.py').write_text('', encoding='utf-8')
+            before = package_modules(root)
+            (package / 'fictional_cleanup.py').write_text('def purge(db):\n    pass\n', encoding='utf-8')
+            after = package_modules(root)
+            self.assertNotIn('duplum.fictional_cleanup', dict(before))
+            self.assertEqual(dict(after)['duplum.fictional_cleanup'], 'package.fictional_cleanup')
+            tree = ast.parse('from duplum import fictional_cleanup as cleanup\ndef extra(db):\n    cleanup.purge(db)\n')
+            rows = scan(tree, 'src/fictional.py', frozenset(), modules=after)
+            self.assertIn(('extra', 'call', 'package.fictional_cleanup.purge'), [key[1:4] for key, _ in rows])
+
+    def test_receiver_variant_bound_refuses_instead_of_discarding_a_binding(self):
+        names = ','.join('p'+str(index) for index in range(8))
+        source = 'def helper('+names+'):\n    p0.maintain()\n'
+        source += 'helper('+','.join(['store.mods']*8)+')\n'
+        source += 'helper('+','.join(['store.shared']*8)+')\n'
+        with self.assertRaisesRegex(ValueError, 'finite bound'):
+            argument_bindings((('src/fictional.py', ast.parse(source)),), tuple(sorted(MODULES.items())))
+
+    def test_receiver_fixed_point_refuses_before_an_unbounded_analysis(self):
+        functions = []
+        for index in reversed(range(20)):
+            action = 'delivery.maintain()' if index == 19 else 'f'+str(index+1)+'(delivery)'
+            functions.append('def f'+str(index)+'(delivery):\n    '+action+'\n')
+        source = ''.join(functions)+'f0(store.mods)\n'
+        with self.assertRaisesRegex(ValueError, 'did not converge'):
+            argument_bindings((('src/fictional.py', ast.parse(source)),), tuple(sorted(MODULES.items())))
 
 
 # Reviewed literal sites; never approve or rebuild from test output.
@@ -416,8 +770,6 @@ OUTSIDE_PARENTS = {
     # src/attachments_native_composition.py
     ('src/attachments_native_composition.py', 'NativeAttachmentComposition.stop', 'call', 'codex.stop', 1):
         ('one-side', 'Separate native attachment controller shutdown; no D-held callback.'),
-    ('src/attachments_native_composition.py', '_NativePermission.admission_fence', 'call', 'namespace.admission', 1):
-        ('open: later', 'Existing bounded H/native fence; namespace authority is not rebound until builds 6-9.'),
     # src/attachments_owner_directory.py
     ('src/attachments_owner_directory.py', 'OwnerAttachmentDirectory.rebuild_step', 'sql', 'requests', 1):
         ('open: later', 'Shared attachment directory/namespace reconstruction is rebound in builds 6-9.'),
@@ -1492,6 +1844,280 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1):
         ('open: 5b', 'U1 selects a bridge table through H; order is 4d3, storage ownership is 5b and cannot be repaired by a lock.'),
+    ('src/antigravity.py', '__getattr__', 'argument', 'package.antigravity.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/antigravity_messages.py', '__getattr__', 'argument', 'antigravity.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/antigravity_messages_install.py', '__getattr__', 'argument', 'antigravity_installer.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'package.storage_views._crossing_scope', 1):
+        ('ordered: 4d2', 'Existing U3 entrance exposed by its canonical helper symbol; native fence stays outside D and final record routing remains 5b.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'package.storage_views._crossing_scope', 1):
+        ('ordered: 4d2', 'Existing U3 entrance exposed by its canonical helper symbol; native fence stays outside D and final record routing remains 5b.'),
+    ('src/attachments_native_composition.py', 'NativeAttachmentComposition._claude_delivery_scope', 'call', 'package.storage_views._crossing_scope', 1):
+        ('one-side', 'Bound context factory returns a typed lock-only context; the separately checked adapter consumer owns entry, with no SQL authority here.'),
+    ('src/chat_directory.py', '__getattr__', 'argument', 'package.chat_directory.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/claude_channel.py', 'pinned', 'call', 'package.channel_checks.discover', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'pinned', 'call', 'package.channel_checks.ChannelError', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'any_configured', 'call', 'package.channel_checks.channel_available', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'any_configured', 'call', 'package.channel_checks.is_uuid', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'any_configured', 'call', 'package.channel_checks.discover', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.is_uuid', 1):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 2):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 3):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 4):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 5):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_channel.py', 'exchange', 'call', 'package.channel_checks.ChannelError', 6):
+        ('one-side', 'Legacy native-channel validation/discovery and error handling; no shared delivery records or H/D transaction.'),
+    ('src/claude_delivery_host.py', 'OwnerPin.prepare', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error-value construction/translation, without a delivery statement or host callback.'),
+    ('src/claude_delivery_host.py', 'OwnerPin.check', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error-value construction/translation, without a delivery statement or host callback.'),
+    ('src/claude_delivery_host.py', 'Attachments.event', 'call', 'package.storage_views._crossing_scope', 1):
+        ('ordered: 4c1', 'Existing native Claude event entrance holds H then D; separate attachment observations stay detached.'),
+    ('src/claude_delivery_host.py', 'Attachments.event', 'call', 'package.claude_receipts.ModError', 1):
+        ('one-side', 'Pure error-value construction/translation, without a delivery statement or host callback.'),
+    ('src/claude_mod.py', '__getattr__', 'argument', 'claude.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/codex_transcript.py', '__getattr__', 'argument', 'package.codex_transcript.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/continuation_storage.py', '__getattr__', 'argument', 'package.continuation_storage.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/continued_chats.py', '__getattr__', 'argument', 'package.continued_chats.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'argument', 'binding.bridge.db', 1):
+        ('ordered: 4b', 'Bound D handle is passed to PayloadRecords at the checked nested H-before-D observation; no atomic-pair claim.'),
+    ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 1):
+        ('ordered: 4b', 'Bound D handle is passed to PayloadRecords at the checked nested H-before-D observation; no atomic-pair claim.'),
+    ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 2):
+        ('ordered: 4b', 'Bound D handle is passed to PayloadRecords at the checked nested H-before-D observation; no atomic-pair claim.'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 1):
+        ('ordered: 4b', 'Bound D handle is passed to PayloadRecords at the checked nested H-before-D observation; no atomic-pair claim.'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 2):
+        ('ordered: 4b', 'Bound D handle is passed to PayloadRecords at the checked nested H-before-D observation; no atomic-pair claim.'),
+    ('src/new_chat_folder_chooser_windows.py', '<module>', 'reference', 'package.windows_paths.windows_path', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', '<module>', 'reference', 'package.windows_paths.drive_type', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', '<module>', 'reference', 'package.windows_paths.remote_drive', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', '_PathModule.__getattribute__', 'argument', 'package.windows_paths.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/new_chat_folder_chooser_windows.py', '_PathModule.__setattr__', 'argument', 'package.windows_paths.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/new_chat_folder_chooser_windows.py', '_PathModule.__delattr__', 'argument', 'package.windows_paths.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/new_chat_folder_chooser_windows.py', 'initial_folder', 'call', 'package.windows_paths.windows_path', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', 'initial_folder', 'call', 'package.windows_paths.remote_drive', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', 'initial_folder', 'call', 'package.windows_paths.windows_path', 2):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/new_chat_folder_chooser_windows.py', 'helper', 'call', 'package.windows_paths.windows_path', 1):
+        ('one-side', 'Host Windows path validation/native chooser utility or compatibility patch forwarding, not a delivery record.'),
+    ('src/officer_messaging.py', '_Reservation.host_scope', 'call', 'package.storage_views._host_scope', 1):
+        ('one-side', 'Bound typed lock-only context factory; the named caller owns entry and its separately checked region, with no SQL authority here.'),
+    ('src/officer_messaging.py', '_Requests.rows', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', '_Requests.save', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', '_Requests.put', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore._storage_views', 'call', 'package.storage_views.StorageViews.shared', 1):
+        ('one-side', 'Passive shared binding borrows the live connection and mutex without opening or writing either store.'),
+    ('src/officer_messaging.py', 'MessagingStore._antigravity_delivery_scope', 'call', 'package.storage_views._crossing_scope', 1):
+        ('one-side', 'Bound typed lock-only context factory; the named caller owns entry and its separately checked region, with no SQL authority here.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'call', 'package.storage.read_host_header', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.StorageError', 1):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.READER_REFUSAL', 1):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.HOST_START_REFUSED', 1):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.HOST_START_REFUSED', 2):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'call', 'package.storage.read_host_marker', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.StorageError', 2):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.READER_REFUSAL', 2):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.HOST_START_REFUSED', 3):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'reference', 'package.storage.HOST_START_REFUSED', 4):
+        ('one-side', 'Scalar/error start refusal only; no record access.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 2):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 3):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'codex.CodexDelivery()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 4):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 5):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'peer.PeerBridge()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'codex.CodexDelivery()', 2):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'antigravity.Messages()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'claude.ClaudeMod()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'bridge_host.<object>', 6):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'peer.SharedBridge()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'peer.PeerBridge()', 2):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'argument', 'reply.ReplyDelivery()', 1):
+        ('open: later', 'Construction/startup gates and component composition precede producers; separate-file startup binding remains builds 6-9.'),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 1):
+        ('open: 5b', 'Host writer hands its bridge-host service to progress persistence; independent authoritative save/commit remains 5b.'),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 2):
+        ('open: 5b', 'Host writer hands its bridge-host service to progress persistence; independent authoritative save/commit remains 5b.'),
+    ('src/officer_messaging.py', 'MessagingStore._row_classification_count', 'call', 'package.row_classifier.classify_row', 1):
+        ('one-side', 'Pure row classifier consumes already-read values; no database or provider program is opened by it.'),
+    ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'argument', 'claude.ClaudeMod()', 1):
+        ('open: 4d3', 'U4 live H parent hands Claude setup to its reader; outer producer remains open through 4d3.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'argument', 'peer.PeerError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'argument', 'peer.PeerError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'argument', 'peer.QuietCheckLimit', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore._refuse_continued', 'argument', 'shared.<object>', 1):
+        ('one-side', 'In-memory published continuation/directory cache lookup, with no delivery transaction or H callback.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'argument', 'peer.PeerError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'argument', 'codex.MessagingError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'argument', 'codex.MessagingError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'argument', 'peer.PeerError', 1):
+        ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight._registered_store', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight.inspection_window', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', '_object', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 2):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts.add', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 3):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.HostFacts', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 4):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._check_id', 'argument', 'owner_protocol.id', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._check_id', 'argument', 'owner_protocol.id', 2):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.prepare', 'argument', 'owner_protocol.Identity()', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'argument', 'owner_protocol.id', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.id', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.id', 2):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'argument', 'owner_protocol.id', 2):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.id', 3):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.row', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.row', 2):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'argument', 'owner_protocol.id', 3):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.id', 4):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'argument', 'owner_protocol.Identity()', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'argument', 'owner_protocol.row', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.row', 3):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.id', 5):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'reference', 'owner_protocol.digest', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'call', 'owner_protocol.dump', 1):
+        ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
+    ('src/peer_admin.py', '<module>', 'argument', 'owner.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_admin.py', '_OwnerModule.__getattribute__', 'argument', 'owner.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_admin.py', '_OwnerModule.__setattr__', 'argument', 'owner.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_admin.py', '_OwnerModule.__delattr__', 'argument', 'owner.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_admin_host.py', 'caught_up', 'argument', 'owner._pinned_log', 1):
+        ('ordered: 4d1', 'Existing owner/Click callback or entrance; full host route and final owner client wiring remain 5a.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'package.storage_views._crossing_scope', 1):
+        ('ordered: 4d1', 'Existing owner/Click callback or entrance; full host route and final owner client wiring remain 5a.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 1):
+        ('ordered: 4d1', 'Existing owner/Click callback or entrance; full host route and final owner client wiring remain 5a.'),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 2):
+        ('ordered: 4d1', 'Existing owner/Click callback or entrance; full host route and final owner client wiring remain 5a.'),
+    ('src/peer_bridge.py', '__getattr__', 'argument', 'peer.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_inbox.py', '__getattr__', 'argument', 'inbox.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_lifecycle.py', '__getattr__', 'argument', 'lifecycle.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_progress.py', '__getattr__', 'argument', 'progress.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_recovery.py', '__getattr__', 'argument', 'package.peer_recovery.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/peer_reply_delivery.py', '__getattr__', 'argument', 'reply.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/private_storage.py', '__getattr__', 'argument', 'package.private_storage.<object>', 1):
+        ('one-side', 'Compatibility module forwarding/patch routing only; actual callable authority belongs to its separately listed producer.'),
+    ('src/server.py', 'continuation_snapshot', 'argument', 'shared.<object>', 1):
+        ('one-side', 'Published directory/continuation cache snapshot or directory composition, without a delivery transaction or H callback.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.<object>', 1):
+        ('ordered: 4d2', 'HTTP passes Antigravity to its exact ordered poll/report dispatcher; physical record routing remains 5b.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1):
+        ('open: 5b', 'Existing full-host Claude HTTP remains shared-file until persistence wiring; internal C regions are ordered.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'reply.<object>', 1):
+        ('one-side', 'Separate D-only reply dispatcher or directory-cache handoff, with no H request callback.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'shared.<object>', 1):
+        ('ordered: 4c2', 'HTTP passes a bridge object to its exact R dispatcher; final physical record routing remains 5b.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'peer.<object>', 1):
+        ('ordered: 4c2', 'HTTP passes a bridge object to its exact R dispatcher; final physical record routing remains 5b.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'shared.<object>', 2):
+        ('one-side', 'Separate D-only reply dispatcher or directory-cache handoff, with no H request callback.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.writer', 1):
+        ('ordered: 4d2', 'U5 passes the existing writer to explicitly scoped setup; final routing remains 5b.'),
+    ('src/server.py', 'configure_shared_directory', 'argument', 'shared.<object>', 1):
+        ('one-side', 'Published directory/continuation cache snapshot or directory composition, without a delivery transaction or H callback.'),
 }
 
 
@@ -1523,6 +2149,10 @@ QUALIFIED_4D1_PARENTS = frozenset({
     ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1),
     ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1),
+    ('src/peer_admin_host.py', 'caught_up', 'argument', 'owner._pinned_log', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'package.storage_views._crossing_scope', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 1),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 2),
 })
 
 
@@ -1533,7 +2163,236 @@ QUALIFIED_4D2_PARENTS = frozenset({
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1),
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1),
     ('src/server.py', 'H.do_POST', 'reference', 'antigravity.writer', 1),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'package.storage_views._crossing_scope', 1),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'package.storage_views._crossing_scope', 1),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.<object>', 1),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.writer', 1),
 })
+
+
+# Finite component evidence, independent of classification tags.
+ORDERED_EVIDENCE = {
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1): ('ordered: 4d2', 'attachment.target'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1): ('ordered: 4d2', 'attachment.refuse'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'call', 'protection.PayloadRecords', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'call', 'protection.PayloadRecords', 2): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'call', 'protection.encoding', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'call', 'protection.encoding', 2): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'reference', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'reference', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection._facts', 'sql', 'requests', 1): ('ordered: 4b', 'protected.facts'),
+    ('src/host_protection.py', 'HostProtection._facts', 'sql_definition', 'requests', 1): ('ordered: 4b', 'protected.facts'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.PayloadRecords', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.PayloadRecords', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.PayloadRecords', 3): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.cells', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.encoding', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'call', 'protection.encoding', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'reference', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'reference', 'binding.bridge.db', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'reference', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'sql', 'requests', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'sql', 'requests', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'sql_definition', 'requests', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'sql_definition', 'requests', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.PayloadRecords', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.PayloadRecords', 2): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.PayloadRecords', 3): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.cell', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.encoding', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'call', 'protection.encoding', 2): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'reference', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'reference', 'binding.bridge.db', 2): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'reference', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'relay', 'MessagingStore._peer_payload', 1): ('ordered: 4b', 'protected.point'),
+    ('src/officer_messaging.py', 'MessagingStore._peer_payload', 'call', 'joint.JointRecords', 1): ('ordered: 4b', 'protected.wrapper'),
+    ('src/officer_messaging.py', 'MessagingStore._peer_payload', 'call', 'joint.protected_payload', 1): ('ordered: 4b', 'protected.wrapper'),
+    ('src/officer_messaging.py', 'MessagingStore._queue_row', 'call', 'claude.capability', 1): ('ordered: 4c1', 'claude.capability'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'call', 'claude.capability', 1): ('ordered: 4c1', 'claude.capability'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'call', 'claude.capability', 1): ('ordered: 4c1', 'claude.capability'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'call', 'claude.setup_status', 1): ('ordered: 4c1', 'claude.capability'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'peer.transaction', 1): ('ordered: 4d2', 'ag.writer'),
+    ('src/officer_messaging.py', '_Reservation.payload', 'relay', 'MessagingStore._peer_payload', 1): ('ordered: 4b', 'protected.wrapper'),
+    ('src/peer_admin.py', '_caught_up', 'call', 'owner_host.caught_up', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', '_waiting_public', 'call', 'owner_host.waiting_public', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', 'handle_http', 'call', 'owner_host.handle_http', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', 'held', 'call', 'owner_host.held', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', 'open_waiting', 'call', 'owner_host.open_waiting', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', 'release_overdue', 'call', 'owner_host.release_overdue', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin.py', 'waiting', 'call', 'owner_host.waiting', 1): ('ordered: 4d1', 'owner.compat'),
+    ('src/peer_admin_host.py', 'caught_up', 'call', 'owner.caught_up', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'caught_up', 'reference', 'owner._pinned_log', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.dismiss_waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.held', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.inspect', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.open_waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.retire', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'reference', 'owner.waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'held', 'call', 'owner._waiting_public', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'held', 'call', 'owner.held_state', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.prepare_open', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.record_opened', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'owner.verify_open', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'reference', 'owner._caught_up', 2): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'release_overdue', 'call', 'owner.release_due', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'waiting', 'call', 'owner._waiting_public', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'waiting', 'call', 'owner.waiting_state', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1): ('ordered: 4d1', 'owner.http'),
+    ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1): ('ordered: 4d2', 'ag.http'),
+    ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1): ('ordered: 4d2', 'ag.setup'),
+    ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1): ('ordered: 4d1', 'owner.http'),
+    ('src/server.py', 'H.do_POST', 'call', 'peer.handle_http', 1): ('ordered: 4c2', 'peer.http'),
+    ('src/server.py', 'H.do_POST', 'call', 'peer.handle_shared_http', 1): ('ordered: 4c2', 'peer.http'),
+    ('src/server.py', 'H.do_POST', 'reference', 'antigravity.writer', 1): ('ordered: 4d2', 'ag.setup'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'package.storage_views._crossing_scope', 1): ('ordered: 4d2', 'attachment.target'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'package.storage_views._crossing_scope', 1): ('ordered: 4d2', 'attachment.refuse'),
+    ('src/claude_delivery_host.py', 'Attachments.event', 'call', 'package.storage_views._crossing_scope', 1): ('ordered: 4c1', 'native.event'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'argument', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 2): ('ordered: 4b', 'protected.point'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 2): ('ordered: 4b', 'protected.bulk'),
+    ('src/peer_admin_host.py', 'caught_up', 'argument', 'owner._pinned_log', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'call', 'package.storage_views._crossing_scope', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'open_waiting', 'argument', 'owner._caught_up', 2): ('ordered: 4d1', 'owner.page'),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.<object>', 1): ('ordered: 4d2', 'ag.http'),
+    ('src/server.py', 'H.do_POST', 'argument', 'shared.<object>', 1): ('ordered: 4c2', 'peer.http'),
+    ('src/server.py', 'H.do_POST', 'argument', 'peer.<object>', 1): ('ordered: 4c2', 'peer.http'),
+    ('src/server.py', 'H.do_POST', 'argument', 'antigravity.writer', 1): ('ordered: 4d2', 'ag.setup'),
+}
+
+E_OWNER = 'duplum/src/duplum/owner_api.py'
+E_PAGE = 'src/peer_admin_host.py'
+E_HOST = 'src/officer_messaging.py'
+E_AG = 'duplum/src/duplum/antigravity_delivery.py'
+E_PEER = 'duplum/src/duplum/peer_bridge.py'
+E_CLAUDE = 'duplum/src/duplum/claude_delivery.py'
+E_PROTECTION = 'src/host_protection.py'
+E_ATTACHMENT = 'src/attachments_claude_service.py'
+EVIDENCE_ROUTES = {
+ 'protected.binding': ('protected.binding',), 'protected.point': ('protected.point',),
+ 'protected.bulk': ('protected.bulk',), 'protected.facts': ('protected.facts', 'protected.point'),
+ 'protected.wrapper': ('protected.wrapper', 'protected.point'),
+ 'owner.compat': ('owner.entries', 'owner.compatibility', 'owner.pagecalls'),
+ 'owner.page': ('owner.entries', 'owner.pagecalls'),
+ 'owner.http': ('owner.entries', 'owner.compatibility', 'owner.pagecalls', 'owner.server'),
+ 'claude.capability': ('claude.entries',), 'peer.http': ('peer.entries', 'peer.http'),
+ 'ag.writer': ('ag.entries', 'ag.setup', 'ag.binding', 'ag.writer'),
+ 'ag.http': ('ag.entries', 'ag.binding', 'ag.http'),
+ 'ag.setup': ('ag.entries', 'ag.setup', 'ag.binding', 'ag.writer'),
+ 'attachment.target': ('attachment.target',), 'attachment.refuse': ('attachment.refuse',),
+ 'native.event': ('native.event',),
+}
+EVIDENCE_SCOPES = (
+ ('native.event', 'src/claude_delivery_host.py', 'Attachments.event', ('_crossing_scope(self.store._storage_views)', 'self.store.lock'), 1),
+ ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), 1),
+ ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), 1),
+ ('owner.entries', E_OWNER, 'retire', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), 1),
+ ('owner.entries', E_OWNER, 'waiting_state', ('store.reservation.host_scope()', 'store.lock'), 1),
+ ('owner.entries', E_OWNER, 'waiting_items', ('store.reservation.host_scope()', 'store.lock'), 1),
+ ('owner.entries', E_OWNER, 'record_opened', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db)'), 1),
+ ('owner.entries', E_OWNER, 'dismiss_waiting', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), 1),
+ ('owner.entries', E_OWNER, 'release_due', ('store.reservation.host_scope()', 'store.lock'), 1),
+ ('owner.entries', E_OWNER, 'release_due', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), 1),
+ ('owner.entries', E_OWNER, '_automatic_retire', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), 1),
+ ('owner.entries', E_PAGE, 'open_waiting', ('_crossing_scope(store._storage_views)', 'store.lock'), 1),
+ ('ag.entries', E_AG, 'Messages.poll', ('self._delivery_scope()', 'self.store.lock'), 1),
+ ('ag.entries', E_AG, 'Messages.poll', ('self._delivery_scope()', 'writer(self.store)'), 1),
+ ('ag.entries', E_AG, 'Messages.report', ('self._delivery_scope()', 'writer(self.store)'), 1),
+ ('ag.entries', E_AG, 'Messages.capture', ('self._delivery_scope()', 'self.store.lock'), 1),
+ ('ag.entries', E_AG, 'Messages.tick', ('self._delivery_scope()', 'self.store.lock'), 3),
+ ('ag.setup', E_OWNER, 'enable_antigravity', ('delivery_scope()', 'writer(store)'), 1),
+ ('peer.entries', E_PEER, 'PeerBridge.rpc', ('self.store.reservation.host_scope()', 'self.store.lock'), 2),
+ ('peer.entries', E_PEER, 'SharedBridge.rpc', ('self.store.reservation.host_scope()', 'self.store.lock'), 2),
+ ('peer.entries', E_PEER, 'PeerBridge.send', ('self.store.reservation.host_scope()', 'self.store.lock'), 2),
+ ('peer.entries', E_PEER, 'PeerBridge.send', ('self.store.reservation.host_scope()', 'transaction(db, self.store.lock)'), 1),
+ ('peer.entries', E_PEER, 'SharedBridge.send', ('self.store.reservation.host_scope()', 'self.store.lock'), 1),
+ ('peer.entries', E_PEER, 'SharedBridge.send', ('self.store.reservation.host_scope()', 'transaction(self.store.db, self.store.lock)'), 1),
+ ('claude.entries', E_CLAUDE, 'ClaudeMod.capability', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
+ ('claude.entries', E_CLAUDE, 'ClaudeMod.setup_status', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
+ ('protected.facts', E_PROTECTION, 'HostProtection.classify_request_ids', ('self.views.host.lock',), 1),
+ ('protected.wrapper', E_HOST, 'MessagingStore._peer_payload', ('self.lock',), 1),
+ ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('self.messaging.lock',), 1),
+ ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('_crossing_scope(self.messaging._storage_views)',), 1),
+ ('attachment.refuse', E_ATTACHMENT, 'ClaudeAttachmentService._refuse_blocked_send', ('_crossing_scope(self.messaging._storage_views)', 'self.messaging.lock'), 1),
+)
+
+
+EVIDENCE_CALLS = (
+ ('owner.pagecalls', E_PAGE, 'caught_up', 'admin.caught_up', 1),
+ ('owner.compatibility', 'src/peer_admin.py', 'held', 'peer_admin_host.held', 1),
+ ('owner.compatibility', 'src/peer_admin.py', 'waiting', 'peer_admin_host.waiting', 1),
+ ('owner.compatibility', 'src/peer_admin.py', '_waiting_public', 'peer_admin_host.waiting_public', 1),
+ ('owner.compatibility', 'src/peer_admin.py', '_caught_up', 'peer_admin_host.caught_up', 1),
+ ('owner.compatibility', 'src/peer_admin.py', 'open_waiting', 'peer_admin_host.open_waiting', 1),
+ ('owner.compatibility', 'src/peer_admin.py', 'release_overdue', 'peer_admin_host.release_overdue', 1),
+ ('owner.compatibility', 'src/peer_admin.py', 'handle_http', 'peer_admin_host.handle_http', 1),
+ ('owner.pagecalls', E_PAGE, 'held', 'admin.held_state', 1),
+ ('owner.pagecalls', E_PAGE, 'waiting', 'admin.waiting_state', 1),
+ ('owner.pagecalls', E_PAGE, 'release_overdue', 'admin.release_due', 1),
+ ('owner.pagecalls', E_PAGE, 'open_waiting', 'admin.prepare_open', 1),
+ ('owner.pagecalls', E_PAGE, 'open_waiting', 'admin.record_opened', 1),
+ ('owner.pagecalls', E_PAGE, 'handle_http', 'operations[handler.path]', 1),
+ ('owner.server', 'src/server.py', 'H.do_GET', 'peer_admin.handle_http', 1),
+ ('owner.server', 'src/server.py', 'H.do_POST', 'peer_admin.handle_http', 1),
+ ('ag.writer', E_AG, 'Messages.__init__', 'writer', 1),
+ ('ag.writer', E_AG, 'Messages.poll', 'writer', 1),
+ ('ag.writer', E_AG, 'Messages.report', 'writer', 1),
+ ('ag.writer', E_OWNER, 'enable_antigravity', 'writer', 1),
+ ('ag.http', E_AG, 'handle_http', 'service.poll', 1),
+ ('ag.http', E_AG, 'handle_http', 'service.report', 1),
+ ('peer.http', E_PEER, 'handle_http', 'bridge.rpc', 1),
+ ('peer.http', E_PEER, 'handle_shared_http', 'bridge.rpc', 1),
+ ('protected.wrapper', E_HOST, '_Reservation.payload', 'self.__store._peer_payload', 1),
+)
+EVIDENCE_CONTAINED_CALLS = (
+ ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), '_selection', 1),
+ ('owner.entries', E_OWNER, 'retire', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), '_selection', 1),
+ ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), '_held_item', 1),
+ ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), '_waiting', 1),
+ ('owner.entries', E_OWNER, 'waiting_state', ('store.reservation.host_scope()', 'store.lock'), '_waiting', 1),
+ ('owner.entries', E_OWNER, 'waiting_items', ('store.reservation.host_scope()', 'store.lock'), '_waiting', 1),
+ ('owner.entries', E_OWNER, 'record_opened', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db)'), 'lifecycle.record_event', 1),
+ ('owner.entries', E_OWNER, 'dismiss_waiting', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), '_waiting_item', 1),
+ ('owner.entries', E_OWNER, 'release_due', ('store.reservation.host_scope()', 'store.lock'), '_release_candidates', 1),
+ ('owner.entries', E_OWNER, 'release_due', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), 'OwnerAdminOperations(store.db).update_release_evidence', 1),
+ ('owner.entries', E_OWNER, '_automatic_retire', ('store.reservation.host_scope()', 'peer_bridge.transaction(store.db, store.lock)'), '_automatic_retire_in_transaction', 1),
+ ('protected.facts', E_PROTECTION, 'HostProtection.classify_request_ids', ('self.views.host.lock',), 'self._facts', 1),
+ ('protected.facts', E_PROTECTION, 'HostProtection.point', ('self.views.host.lock',), 'self._facts', 1),
+ ('protected.wrapper', E_HOST, 'MessagingStore._peer_payload', ('self.lock',), 'self.host_protection.point', 1),
+ ('attachment.target', E_ATTACHMENT, 'ClaudeAttachmentService._current', ('_crossing_scope(self.messaging._storage_views)',), 'self.messaging.mods.attachment_entry', 1),
+ ('attachment.refuse', E_ATTACHMENT, 'ClaudeAttachmentService._refuse_blocked_send', ('_crossing_scope(self.messaging._storage_views)', 'self.messaging.lock'), 'peer_lifecycle.blockers', 1),
+)
+
+
+EVIDENCE_KEYWORDS = (
+ ('ag.setup', 'src/server.py', 'H.do_POST', 'peer_admin.enable_antigravity', (('delivery_scope', 'MESSAGING._antigravity_delivery_scope'),)),
+ ('ag.binding', E_HOST, 'MessagingStore.__init__', 'antigravity_messages.Messages', (('delivery_scope', 'self._antigravity_delivery_scope'),)),
+)
+EVIDENCE_NESTED = (
+ ('protected.binding', E_PROTECTION, 'HostProtection.__init__', ('self.views.host.lock',), ('self.views.bridge.lock',)),
+ ('protected.point', E_PROTECTION, 'HostProtection.point', ('self.views.host.lock',), ('self.views.bridge.lock',)),
+ ('protected.bulk', E_PROTECTION, 'HostProtection.classified_rows', ('self.views.host.lock',), ('self.views.bridge.lock',)),
+)
+EVIDENCE_BODIES = (
+ ('ag.binding', E_HOST, 'MessagingStore._antigravity_delivery_scope', 'return _crossing_scope(self._storage_views)'),
+ ('ag.writer', E_AG, 'writer', 'with store.requests.writer() as proof:\n    schema(store)\n    yield proof'),
+)
+EVIDENCE_ORDERED_CALLS = (
+ ('owner.entries', E_PAGE, 'open_waiting', ('_crossing_scope(store._storage_views)', 'store.lock'),
+  ('admin.prepare_open', 'admin.verify_open', 'launch', 'admin.record_opened')),
+)
+EVIDENCE_NESTED_ARGUMENTS = frozenset({
+ ('src/host_protection.py', 'HostProtection.__init__', 'argument', 'binding.bridge.db', 1),
+ ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 1),
+ ('src/host_protection.py', 'HostProtection.point', 'argument', 'binding.bridge.db', 2),
+ ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 1),
+ ('src/host_protection.py', 'HostProtection.classified_rows', 'argument', 'binding.bridge.db', 2),
+})
+
+
 
 
 class OutsideParentInventoryTests(unittest.TestCase):
@@ -1545,8 +2404,10 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 cls.trees[prefix + path.relative_to(folder).as_posix()] = ast.parse(path.read_text(encoding='utf-8'))
         cls.tables = bridge_tables(ROOT)
         exports = literal_exports(cls.trees)
+        cls.bindings = argument_bindings(tuple((path, tree) for path, tree in cls.trees.items()
+                                               if path.startswith('src/')), tuple(sorted(MODULES.items())))
         cls.rows = tuple(site for path, tree in cls.trees.items() if path.startswith('src/')
-                         for site in scan(tree, path, cls.tables, exports))
+                         for site in scan(tree, path, cls.tables, exports, cls.bindings))
         cls.rows += guard_declarations(cls.trees['src/attachments_owner_guards.py'], cls.tables)
 
     def test_every_outside_parent_and_sql_root_has_an_explicit_class(self):
@@ -1556,8 +2417,94 @@ class OutsideParentInventoryTests(unittest.TestCase):
             self.assertIn(status, STATUSES)
             self.assertTrue(reason.strip())
 
+    def test_every_ordered_site_has_independent_structural_route_evidence(self):
+        self.assertEqual(ordered_site_failures(self.trees, self.rows, OUTSIDE_PARENTS), [])
+        self.assertEqual(set(ORDERED_EVIDENCE), {key for key, (status, _) in OUTSIDE_PARENTS.items()
+                                               if status.startswith('ordered:')})
+
+    def test_an_open_wake_or_cache_site_cannot_be_qualified_by_relabelling(self):
+        keys = (('src/officer_wake.py', '_candidate', 'call', 'owner.waiting_items', 1),
+                ('src/server.py', 'H.do_GET', 'call', 'antigravity.status', 1))
+        for key in keys:
+            self.assertNotIn(key, ORDERED_EVIDENCE)
+            for phase in ('ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2'):
+                changed = dict(OUTSIDE_PARENTS)
+                changed[key] = (phase, 'A tag alone supplies no entrance.')
+                self.assertIn(key, {key for key, _ in ordered_site_failures(self.trees, self.rows, changed)})
+
+    def test_removing_each_real_scope_invalidates_its_mapped_ordered_sites(self):
+        for group, path, owner, items, _ in EVIDENCE_SCOPES:
+            tree = copy.deepcopy(self.trees[path])
+            function = source_functions(tree)[owner]
+            selected = next(node for node in ast.walk(function) if isinstance(node, ast.With)
+                            and tuple(ast.unparse(item.context_expr) for item in node.items) == items)
+            if len(selected.items) > 1:
+                selected.items = selected.items[1:]
+            else:
+                selected.items[0].context_expr = ast.Name(id='unrelated_lock', ctx=ast.Load())
+            expected = {key for key, (_, route) in ORDERED_EVIDENCE.items() if group in EVIDENCE_ROUTES[route]}
+            self.assertTrue(expected, group)
+            with self.subTest(group=group, path=path, owner=owner):
+                failures = ordered_site_failures(dict(self.trees, **{path: tree}), self.rows, OUTSIDE_PARENTS)
+                self.assertTrue(expected <= {key for key, _ in failures})
+
+    def test_each_named_dispatch_or_contained_semantic_call_is_required(self):
+        edits = [(group, path, owner, callee) for group, path, owner, callee, _ in EVIDENCE_CALLS]
+        edits += [(group, path, owner, callee) for group, path, owner, _, callee, _ in EVIDENCE_CONTAINED_CALLS]
+        for group, path, owner, callee in edits:
+            tree = copy.deepcopy(self.trees[path])
+            function = source_functions(tree)[owner]
+            node = next(node for node in ast.walk(function) if isinstance(node, ast.Call)
+                        and ast.unparse(node.func) == callee)
+            node.func = ast.Name(id='unlisted_dispatcher', ctx=ast.Load())
+            expected = {key for key, (_, route) in ORDERED_EVIDENCE.items() if group in EVIDENCE_ROUTES[route]}
+            self.assertTrue(expected, group)
+            with self.subTest(group=group, path=path, owner=owner, callee=callee):
+                failures = ordered_site_failures(dict(self.trees, **{path: tree}), self.rows, OUTSIDE_PARENTS)
+                self.assertTrue(expected <= {key for key, _ in failures})
+
+    def test_nested_dead_code_cannot_supply_an_entrance(self):
+        tree = copy.deepcopy(self.trees[E_OWNER])
+        function = source_functions(tree)['inspect']
+        scope = next(node for node in function.body if isinstance(node, ast.With))
+        function.body.remove(scope)
+        function.body.append(ast.FunctionDef(name='unused', args=ast.arguments(posonlyargs=[], args=[],
+            vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[]), body=[scope], decorator_list=[]))
+        failures = ordered_site_failures(dict(self.trees, **{E_OWNER: ast.fix_missing_locations(tree)}), self.rows, OUTSIDE_PARENTS)
+        self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('owner.') for key, _ in failures))
+
+    def test_delivery_argument_and_open_proof_order_are_not_passive_labels(self):
+        tree = copy.deepcopy(self.trees[E_PROTECTION])
+        function = source_functions(tree)['HostProtection.point']
+        outer = next(node for node in function.body if isinstance(node, ast.With))
+        inner = outer.body[0]
+        cell = next(node for node in inner.body if isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Call) and ast.unparse(node.value.func).endswith('.cell'))
+        inner.body.remove(cell); function.body.insert(0, cell)
+        failures = ordered_site_failures(dict(self.trees, **{E_PROTECTION: tree}), self.rows, OUTSIDE_PARENTS)
+        self.assertIn((E_PROTECTION, 'HostProtection.point', 'argument', 'binding.bridge.db', 1),
+                      {key for key, _ in failures})
+        tree = copy.deepcopy(self.trees[E_PAGE])
+        function = source_functions(tree)['open_waiting']
+        region = next(node for node in function.body if isinstance(node, ast.With))
+        verify = next(node for node in region.body if any(isinstance(call, ast.Call)
+                      and ast.unparse(call.func) == 'admin.verify_open' for call in ast.walk(node)))
+        launch = next(node for node in region.body if any(isinstance(call, ast.Call)
+                      and ast.unparse(call.func) == 'launch' for call in ast.walk(node)))
+        region.body.remove(launch); region.body.insert(region.body.index(verify), launch)
+        tree = ast.parse(ast.unparse(tree))
+        failures = ordered_site_failures(dict(self.trees, **{E_PAGE: tree}), self.rows, OUTSIDE_PARENTS)
+        self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('owner.') for key, _ in failures))
+        tree = copy.deepcopy(self.trees[E_PAGE])
+        function = source_functions(tree)['caught_up']
+        statement = next(node for node in function.body if isinstance(node, ast.Return))
+        statement.value = ast.Lambda(args=ast.arguments(posonlyargs=[], args=[], vararg=None,
+            kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[]), body=statement.value)
+        failures = ordered_site_failures(dict(self.trees, **{E_PAGE: ast.fix_missing_locations(tree)}), self.rows, OUTSIDE_PARENTS)
+        self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('owner.') for key, _ in failures))
+
     def test_owner_page_components_are_exactly_qualified_without_claiming_final_routing(self):
-        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 27)
+        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 31)
         self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d1'},
                          QUALIFIED_4D1_PARENTS)
         self.assertFalse(any(status == 'open: 4d1' for status, _ in OUTSIDE_PARENTS.values()))
@@ -1570,7 +2517,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
         self.assertTrue({'requests', 'owner_historical_bindings', 'duplum_meta', 'sqlite_sequence'} <= self.tables)
 
     def test_antigravity_and_attachment_closures_are_exact_without_claiming_native_guard_rebinding(self):
-        self.assertEqual(len(QUALIFIED_4D2_PARENTS), 6)
+        self.assertEqual(len(QUALIFIED_4D2_PARENTS), 10)
         self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d2'},
                          QUALIFIED_4D2_PARENTS)
         self.assertFalse(any(status == 'open: 4d2' for status, _ in OUTSIDE_PARENTS.values()))
@@ -1666,11 +2613,13 @@ class OutsideParentInventoryTests(unittest.TestCase):
                       and node.args and isinstance(node.args[0], ast.Constant)):
                     names = [node.args[0].value]
                 else: continue
-                if 'officer_owner_admission' in names: imports.append(path)
+                if {'officer_owner_admission', 'officer_move_preflight'} & set(names): imports.append(path)
         self.assertEqual(imports, [])
         for key, (status, reason) in OUTSIDE_PARENTS.items():
             if key[0] in ('src/officer_owner_admission.py', 'src/officer_owner_mirror.py'):
                 self.assertEqual(status, 'open: 5a')
+            if key[0] == 'src/officer_move_preflight.py':
+                self.assertEqual(status, 'open: later')
 
     def test_readiness_thread_wake_and_live_control_parents_remain_reachable(self):
         server = self.trees['src/server.py']

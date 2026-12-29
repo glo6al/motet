@@ -4,9 +4,11 @@ This is a bounded source regression check, not Python flow analysis or a claim
 that the later worker, opener or independent-persistence cuts are qualified.
 """
 import ast
+import copy
 from collections import Counter
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -83,6 +85,16 @@ CLOSED_OWNER_SCOPES = {
     (OWNER, '_waiting_item'): '4d1: qualified O/OP component; full-host routing stays 5a and wake ancestors remain 4d3.',
 }
 
+# These helpers inherit their caller's already-qualified region. A new local
+# caller is refused even if it has the same spelling as a public wrapper.
+INHERITED_CALLERS = {
+    '_held_item': Counter({'held_state': 1}),
+    '_waiting': Counter({'held_state': 1, 'waiting_state': 1, 'waiting_items': 1, '_waiting_item': 1}),
+    '_waiting_item': Counter({'prepare_open': 1, 'dismiss_waiting': 1}),
+    '_automatic_retire_in_transaction': Counter({'_automatic_retire': 1}),
+}
+
+
 OPEN_PARENTS = {
     (CLAUDE, 'ClaudeMod.__init__'): 'later: constructor normalization remains under startup exclusion.',
     (CLAUDE, 'ClaudeMod.maintain'): '4d/5b: worker calls retain their outer save/transaction qualification.',
@@ -138,6 +150,16 @@ def call_name(node):
 
 def calls(node):
     return [call_name(part.func) for part in ast.walk(node) if isinstance(part, ast.Call)]
+
+
+def inherited_call_count(node, callee):
+    """Count bare names and qualified final names conservatively.
+
+    A receiver ending in the private helper name is counted without proving its
+    identity, so an unrelated same-named method is conservatively refused too.
+    Aliases that rename the helper, reflection and runtime flow are not followed.
+    """
+    return sum(name.rsplit('.', 1)[-1] == callee for name in calls(node))
 
 
 def regions(node):
@@ -200,6 +222,9 @@ class CrossingAncestryTests(unittest.TestCase):
             for (path, owner), reason in HOST_CLOSED_PARENTS.items():
                 self.assertIn(owner, self.host_scopes[path])
                 self.assertIn('5a', reason)
+                if not any(file == path and name == owner for file, name, _ in HOST_ENTRANCES):
+                    self.assertFalse(any(name.endswith('.reservation.host_scope')
+                                         for name in calls(self.host_scopes[path][owner])))
             self.assertIn(('officer_wake.py', '_candidate'), HOST_OPEN_PARENTS)
             self.assertIn('4d3', HOST_OPEN_PARENTS['officer_wake.py', '_candidate'])
 
@@ -248,6 +273,80 @@ class CrossingAncestryTests(unittest.TestCase):
                     self.assertTrue(reason)
                     self.assertFalse(any(name.endswith('.reservation.host_scope')
                                          for name in calls(self.host_scopes[path][owner])))
+
+    def _assert_inherited_callers(self, scopes):
+        self.assertEqual(set(INHERITED_CALLERS), {
+            '_held_item', '_waiting', '_waiting_item', '_automatic_retire_in_transaction'})
+        for callee, expected in INHERITED_CALLERS.items():
+            actual = Counter({owner: inherited_call_count(function, callee) for owner, function in scopes.items()})
+            self.assertEqual(+actual, expected, callee)
+
+    def test_inherited_owner_helpers_keep_their_exact_real_callers(self):
+        self._assert_inherited_callers(self.scopes[OWNER])
+
+    def test_inherited_helper_registry_cannot_omit_or_add_a_name(self):
+        original = dict(INHERITED_CALLERS)
+        changes = []
+        for callee in original:
+            changed = dict(original)
+            changed.pop(callee)
+            changes.append((callee, changed))
+        changes.append(('extra', dict(original, _fictional_helper=Counter())))
+        for name, changed in changes:
+            with self.subTest(name=name), patch.dict(INHERITED_CALLERS, changed, clear=True):
+                with self.assertRaises(AssertionError):
+                    self._assert_inherited_callers(self.scopes[OWNER])
+
+    def test_new_unlocked_callers_of_each_inherited_helper_are_rejected(self):
+        plants = {
+            '_held_item': 'def fictional_held_reader(store, candidate): return _held_item(store, candidate, 0.0)',
+            '_waiting': 'def fictional_waiting_reader(store): return _waiting(store, 0.0)',
+            '_waiting_item': 'def fictional_item_reader(store, data): return _waiting_item(store, data)',
+            '_automatic_retire_in_transaction':
+                'def fictional_retire_writer(store, ident): return _automatic_retire_in_transaction(store, ident, 0.0)',
+        }
+        for callee, source in plants.items():
+            with self.subTest(callee=callee):
+                changed = dict(self.scopes[OWNER])
+                changed.update(functions(ast.parse(source)))
+                with self.assertRaisesRegex(AssertionError, 'fictional_'):
+                    self._assert_inherited_callers(changed)
+
+    def test_qualified_callers_of_each_inherited_helper_are_rejected(self):
+        arguments = {
+            '_held_item': 'store, None, 0.0', '_waiting': 'store, 0.0',
+            '_waiting_item': 'store, {}', '_automatic_retire_in_transaction': 'store, None, 0.0',
+        }
+        for callee, args in arguments.items():
+            with self.subTest(callee=callee):
+                source = ('def fictional_qualified_reader(store):\n'
+                          '    from duplum import owner_api as api\n'
+                          f'    return api.{callee}({args})')
+                changed = dict(self.scopes[OWNER])
+                changed.update(functions(ast.parse(source)))
+                with self.assertRaisesRegex(AssertionError, 'fictional_'):
+                    self._assert_inherited_callers(changed)
+
+    def test_closed_host_wrappers_reject_a_planted_late_host_entrance(self):
+        if self.host_scopes is None:
+            self.skipTest('Host source is absent from the isolated package.')
+        original = self.host_scopes
+        for owner in ('held', 'waiting', 'release_overdue', 'handle_http'):
+            with self.subTest(owner=owner):
+                changed = dict(original)
+                changed['peer_admin_host.py'] = dict(original['peer_admin_host.py'])
+                planted = copy.deepcopy(original['peer_admin_host.py'][owner])
+                planted.body = [ast.With(items=[ast.withitem(
+                    context_expr=ast.parse('store.reservation.host_scope()', mode='eval').body,
+                    optional_vars=None)], body=planted.body, type_comment=None)]
+                ast.fix_missing_locations(planted)
+                changed['peer_admin_host.py'][owner] = planted
+                self.host_scopes = changed
+                try:
+                    with self.assertRaisesRegex(AssertionError, 'True is not false'):
+                        self.test_click_parent_and_closed_owner_components_keep_exact_scope_and_routing_limits()
+                finally:
+                    self.host_scopes = original
 
     def test_antigravity_regions_and_supplied_setup_writer_keep_their_exact_entrances(self):
         self.assertEqual(len(ANTIGRAVITY_ENTRANCES), 7)
