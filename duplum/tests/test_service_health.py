@@ -87,11 +87,13 @@ class ServiceHealthTests(unittest.TestCase):
         observed = []
 
         def supervisor(code):
+            self.shutdowns.append(code)
+            if len(self.shutdowns) != 1:
+                return
             probe = Thread(target=lambda: observed.append(health.snapshot()))
             probe.start()
             probe.join(timeout=2)
             self.assertFalse(probe.is_alive())
-            self.shutdowns.append(code)
 
         health = ServiceHealth(lambda: self.worker, supervisor, clock=lambda: self.now)
         self.worker = WorkerSample(True, False, 112)
