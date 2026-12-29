@@ -18,15 +18,16 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: later'})
-LOCKS = frozenset({'self.store.lock', 'store.lock', 'ledger.lock',
+LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
 CONNECTIONS = frozenset({'db', 'conn', 'connection', 'self.db', 'self.conn',
                          'self.connection', 'store.db', 'self.store.db',
                          'ledger.db', 'self.ledger.db'})
+SCOPE_CONTEXTS = frozenset({'_crossing_scope', '_delivery_scope', '_worker_delivery_scope', '_worker_maintenance_scope'})
 CONTEXTS = frozenset({'transaction', '_transaction', 'claude_connection_context',
-                      'reply_tick_context', 'writer', '_crossing_scope', '_delivery_scope', 'delivery_scope'})
+                      'reply_tick_context', 'writer', 'delivery_scope'}) | SCOPE_CONTEXTS
 
 
 def product_sources():
@@ -181,7 +182,7 @@ def holder_sites(tree, path):
                         found = kind(value)
                         if found and (path.startswith('duplum/src/') or
                                       selected_bridge(value) or
-                                      found[1] in ('_crossing_scope', '_delivery_scope')):
+                                      found[1] in SCOPE_CONTEXTS):
                             sites.append((owner, *found, node.lineno))
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and node.func.attr == 'acquire'):
@@ -581,6 +582,30 @@ for _key in QUALIFIED_4D2_HOLDERS:
                      'Qualified H-then-D entrance or exact AG writer ancestry; shared statements and commits stay unchanged, final persistence remains 5b.')
     ORDERED_PHASES[_key] = 'ordered in 4d2'
 
+WORKER_MAINTENANCE_CALLERS = frozenset({
+    ('src/officer_messaging.py', 'MessagingStore.tick'),
+    ('src/server.py', 'shared_directory_snapshot'),
+})
+WORKER_MAINTENANCE_KEYS = frozenset({
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'connection', 'self._storage_views.bridge.db', 1),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'context', '_worker_maintenance_scope', 1),
+    ('src/server.py', 'shared_directory_snapshot', 'context', '_worker_maintenance_scope', 1),
+})
+QUALIFIED_4D3_HOLDERS = frozenset(
+    {('src/officer_messaging.py', owner, 'context', '_worker_delivery_scope', occurrence)
+     for owner, occurrence in (('MessagingStore._worker_current', 1),
+                               ('MessagingStore.tick', 1), ('MessagingStore.tick', 2), ('MessagingStore.tick', 3),
+                               ('MessagingStore.tick', 4), ('MessagingStore.tick', 5), ('MessagingStore.tick', 6),
+                               ('MessagingStore.submit', 1), ('MessagingStore._unavailable_reason', 1),
+                               ('MessagingStore._reconcile_fulfillments', 1), ('MessagingStore._reconcile_fulfillments', 2))}
+    | {('src/officer_wake.py', 'tick', 'context', '_worker_delivery_scope', occurrence) for occurrence in (1, 2, 3)}
+    | {('src/server.py', 'shared_directory_snapshot', 'context', '_worker_delivery_scope', 1)}
+    | WORKER_MAINTENANCE_KEYS)
+for _key in QUALIFIED_4D3_HOLDERS:
+    HOLDERS[_key] = ('ordered in 4d3',
+                     'Exact worker/wake observation or finite two-caller maintenance region; shared routing stays unchanged, owner routing remains 5a and physical persistence 5b.')
+    ORDERED_PHASES[_key] = 'ordered in 4d3'
+
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
         ('open: later', 'Construction/startup exclusion; request put/progress binding remains later.'),
@@ -696,6 +721,78 @@ def antigravity_writer_failures(trees):
     return failures
 
 
+@lru_cache(maxsize=512)
+def maintenance_reference_index(tree):
+    """Immutable AST index only; every supplied product tree is still checked."""
+    scopes, references = {}, []
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+            if not isinstance(node, ast.ClassDef): scopes[owner] = node
+        direct = isinstance(node, ast.Attribute) and node.attr == '_worker_maintenance_scope'
+        literal_getter = (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'getattr'
+                          and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                          and node.args[1].value == '_worker_maintenance_scope')
+        if direct or literal_getter:
+            references.append((owner, node))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    return scopes, tuple(references)
+
+
+def worker_maintenance_failures(trees):
+    """Pin exact attributes and literal getattr in every supplied product tree.
+
+    The sole inherited D context has two exact, already-ordered callers.
+    Runtime-built names and reflection remain outside this bounded check.
+    """
+    found, failures, scopes = set(), [], {}
+    for path in ('src/officer_messaging.py', 'src/server.py'):
+        if path not in trees:
+            failures.append((path, 'maintenance source missing'))
+    for path, tree in trees.items():
+        functions, references = maintenance_reference_index(tree)
+        scopes.update(((path, owner), node) for owner, node in functions.items())
+        if not references:
+            continue
+        _, parents, _ = tree_index(tree)
+        for owner, node in references:
+            found.add((path, owner))
+            call = parents.get(id(node)); item = parents.get(id(call))
+            statement = parents.get(id(item)) if isinstance(item, ast.withitem) else None
+            prefix = 'self' if path.endswith('officer_messaging.py') else 'store'
+            if (not isinstance(statement, ast.With)
+                    or tuple(ast.unparse(value.context_expr) for value in statement.items) != (prefix + '._worker_maintenance_scope()',)
+                    or [ast.unparse(value) for value in statement.body] != [prefix + '.mods.maintain()']):
+                failures.append(((path, owner), 'maintenance callback or context changed'))
+            elif path.endswith('officer_messaging.py'):
+                connection = parents.get(id(statement)); attempt = parents.get(id(connection))
+                outer = parents.get(id(attempt))
+                if (not isinstance(connection, ast.With)
+                        or tuple(ast.unparse(value.context_expr) for value in connection.items) != ('self.db',)
+                        or not isinstance(attempt, ast.Try) or not isinstance(outer, ast.With)
+                        or tuple(ast.unparse(value.context_expr) for value in outer.items) != ('self._worker_delivery_scope()', 'self.lock')
+                        or connection not in attempt.body or statement not in connection.body):
+                    failures.append(((path, owner), 'maintenance lost its exact worker H parent'))
+            else:
+                outer = parents.get(id(statement))
+                if (not isinstance(outer, ast.With)
+                        or tuple(ast.unparse(value.context_expr) for value in outer.items) != ('store._worker_delivery_scope()', 'store.lock', 'store.db')):
+                    failures.append(((path, owner), 'maintenance lost its exact readiness H parent'))
+    if found != WORKER_MAINTENANCE_CALLERS:
+        failures.append((WORKER_MAINTENANCE_KEYS, 'maintenance caller set changed'))
+    source = 'src/officer_messaging.py'
+    helper = scopes.get((source, 'MessagingStore._worker_maintenance_scope'))
+    original = ast.parse("def helper(self):\n    views = self._storage_views\n    if views.mode == 'shared':\n        yield\n    else:\n        with views.bridge.db:\n            yield\n").body[0]
+    body = helper.body[1:] if helper and isinstance(helper.body[0], ast.Expr) and isinstance(helper.body[0].value, ast.Constant) and isinstance(helper.body[0].value.value, str) else helper.body if helper else []
+    if [ast.dump(node) for node in body] != [ast.dump(node) for node in original.body]:
+        failures.append((source, 'shared-inert/split-D maintenance body changed'))
+    factory = scopes.get((source, 'MessagingStore._worker_delivery_scope'))
+    if factory is None or [ast.unparse(node) for node in factory.body] != ['return _crossing_scope(self._storage_views)']:
+        failures.append((source, 'worker factory is not its live bound crossing'))
+    return failures
+
+
 def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
     """Check each ordered statement, not merely the owner's list membership.
 
@@ -703,6 +800,7 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
     it is not a general licence to infer an H lock anywhere in an ancestor.
     """
     failures = []
+    maintenance = None
     for path, tree in trees.items():
         _, parents, statements = tree_index(tree)
         counts = Counter()
@@ -718,7 +816,7 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
             entrance = None
             # These scopes themselves carry the entrance, including native H+D.
             for index, item in enumerate(items):
-                if item.endswith(('.reservation.host_scope()', '._delivery_scope()')) or item == '_crossing_scope()':
+                if item.endswith(('.reservation.host_scope()', '._delivery_scope()', '._worker_delivery_scope()')) or item == '_crossing_scope()':
                     entrance = index
                     break
             index = next((index for index, item in enumerate(statement.items)
@@ -734,6 +832,9 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                     'delivery_scope()', 'writer(store)')
             if key == AG_WRITER:
                 ordered = not antigravity_writer_failures(trees)
+            if key in WORKER_MAINTENANCE_KEYS:
+                if maintenance is None: maintenance = not worker_maintenance_failures(trees)
+                ordered = maintenance
             if key == OP01_ENTRANCE:
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
@@ -1235,9 +1336,9 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 30)
-        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19})
-        for phase in ('ordered in 4d1', 'ordered in 4d2'):
+        self.assertEqual(len(ORDERED_PHASES), 48)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18})
+        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3'):
             self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
                              {key for key, (status, _) in HOLDERS.items() if status == phase})
         for owner in ('record', 'held_acceptance', 'release_eligible'):
@@ -1259,6 +1360,50 @@ class BridgeLockHolderTests(unittest.TestCase):
                 tree = ast.parse('def open_waiting(store):\n    with ' + contexts + ':\n        pass\n')
                 self.assertEqual(bool(ordered_entrance_failures(
                     {path: tree}, {OP01_ENTRANCE: HOLDERS[OP01_ENTRANCE]})), wrong)
+
+    def test_worker_maintenance_is_gated_by_its_exact_two_ordered_callers(self):
+        self.assertEqual(len(QUALIFIED_4D3_HOLDERS), 18)
+        self.assertFalse(any(status.startswith('open: 4d') for status, _ in HOLDERS.values()))
+        if not self.host_source_present:
+            self.skipTest('Host producer source is absent from the isolated package.')
+        self.assertEqual(worker_maintenance_failures(self.trees), [])
+        changed = dict(self.trees, **{'src/fictional_maintenance.py': ast.parse(
+            'def borrow(store):\n    return store._worker_maintenance_scope()\n')})
+        self.assertTrue(worker_maintenance_failures(changed))
+        changed = dict(self.trees, **{'src/fictional_maintenance.py': ast.parse(
+            "def borrow(store):\n    return getattr(store, '_worker_maintenance_scope')()\n")})
+        self.assertTrue(worker_maintenance_failures(changed))
+        changed = dict(self.trees)
+        path = 'src/server.py'
+        changed[path] = ast.parse(ast.unparse(changed[path]) + '\ndef extra(store):\n    with store._worker_maintenance_scope():\n        store.mods.maintain()\n')
+        self.assertTrue(worker_maintenance_failures(changed))
+        changed = dict(self.trees)
+        changed[path] = ast.parse(ast.unparse(changed[path]) + '\ndef extra(store):\n    held = store._worker_maintenance_scope\n    with held():\n        store.mods.maintain()\n')
+        self.assertTrue(worker_maintenance_failures(changed))
+        changed = dict(self.trees)
+        changed[path] = ast.parse(ast.unparse(changed[path]) + '\ndef extra(store):\n    with store._worker_delivery_scope(), store.lock, store.db:\n        with store._worker_maintenance_scope():\n            store.mods.maintain()\n')
+        self.assertTrue(worker_maintenance_failures(changed))
+        path = 'src/officer_messaging.py'
+        source = ast.unparse(self.trees[path])
+        changed = dict(self.trees, **{path: ast.parse(source.replace("if views.mode == 'shared':", 'if False:', 1))})
+        self.assertTrue(worker_maintenance_failures(changed))
+
+    def test_handler_delivery_lock_and_whole_antigravity_tick_scope_are_unlisted(self):
+        tree = copy.deepcopy(self.trees[AG_PATH])
+        handler = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'handle_http')
+        handler.body = [ast.With(items=[ast.withitem(context_expr=ast.parse('service.store.lock', mode='eval').body)], body=handler.body)]
+        changed = dict(self.trees, **{AG_PATH: ast.fix_missing_locations(tree)})
+        self.assertIn(((AG_PATH, 'handle_http', 'lock', 'service.store.lock', 1), 'unlisted'), census_failures(changed))
+        if not self.host_source_present:
+            return
+        path = 'src/officer_messaging.py'
+        tree = copy.deepcopy(self.trees[path])
+        store = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MessagingStore')
+        tick = next(node for node in store.body if isinstance(node, ast.FunctionDef) and node.name == 'tick')
+        attempt = next(node for node in tick.body if isinstance(node, ast.Try))
+        attempt.body[0] = ast.With(items=[ast.withitem(context_expr=ast.parse('self._worker_delivery_scope()', mode='eval').body)], body=[attempt.body[0]])
+        changed = dict(self.trees, **{path: ast.fix_missing_locations(tree)})
+        self.assertIn(((path, 'MessagingStore.tick', 'context', '_worker_delivery_scope', 7), 'unlisted'), census_failures(changed))
 
     def test_authorize_mod_claim_has_only_the_final_poll_caller(self):
         expected = [('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll')]

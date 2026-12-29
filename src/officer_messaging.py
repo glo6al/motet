@@ -434,6 +434,19 @@ class MessagingStore:
     def _antigravity_delivery_scope(self):
         return _crossing_scope(self._storage_views)
 
+    def _worker_delivery_scope(self):
+        return _crossing_scope(self._storage_views)
+
+    @contextmanager
+    def _worker_maintenance_scope(self):
+        """Borrow the existing context in shared mode; settle only D in split."""
+        views = self._storage_views
+        if views.mode == 'shared':
+            yield
+        else:
+            with views.bridge.db:
+                yield
+
     @property
     def _release_scanned_at(self):
         return self._owner_release_clock.scanned_at
@@ -1121,7 +1134,8 @@ class MessagingStore:
     def _unavailable_reason(self):
         # Off a Mac only Codex is out of reach: say how Claude chats become reachable instead.
         if self.reason == CODEX_NEEDS_MAC:
-            set_up = peer_admin.claude_setup_present(self.mods)
+            with self._worker_delivery_scope():
+                set_up = peer_admin.claude_setup_present(self.mods)
             return CODEX_NEEDS_MAC + ' ' + (CLAUDE_CONNECT_HINT if set_up else CLAUDE_SETUP_HINT)
         return self.reason
 
@@ -1396,7 +1410,8 @@ class MessagingStore:
                     raise MessageNotSubmitted(503, _not_sent_reason(queue['reason']))
             now = time.time()
             guard = self._attachment_guard
-            rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get('origin') != 'peer']
+            with self._worker_delivery_scope():
+                rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get('origin') != 'peer']
             active = [r for r in rows if r['state'] in ACTIVE]
             # An unresolved request is not a lock on the whole conversation.
             # A distinct explicit instruction gets its own delivery/reply identity.
@@ -1782,7 +1797,8 @@ class MessagingStore:
         separate table cannot be overwritten by tick's in-flight request copy.
         Unknown routing anywhere inside the authority interval fails closed.
         """
-        requests = self._rows()
+        with self._worker_delivery_scope():
+            requests = self._rows()
         controls = self._controls()
         asks = {rid: (text, created, decision) for rid, text, created, decision in self.db.execute(
             f'SELECT id, user_text, created, decision FROM asks WHERE {self._unreserved("asks.id")}')}
@@ -1877,7 +1893,8 @@ class MessagingStore:
                 # was malformed and isolated by _rows(). Reservation may predate
                 # the authority interval, so compare durable launch time instead.
                 try:
-                    peer_launches = peer_admin.launches(self, agent, source[1])
+                    with self._worker_delivery_scope():
+                        peer_launches = peer_admin.launches(self, agent, source[1])
                 except peer_admin.ReadUnavailable:
                     continue  # Unknown interference cannot satisfy an owner's pause.
                 if any(not self._timestamp(meta['launched_at']) or source[1] <= meta['launched_at'] <= ended
@@ -2072,7 +2089,7 @@ class MessagingStore:
     def _worker_current(self, row):
         # A detached worker selection is never sufficient to launch a protected
         # ID. Guarded launches must still name their exact durable ordinary row.
-        with self.lock:
+        with self._worker_delivery_scope(), self.lock:
             if self._attachment_reserved(row['request_id']):
                 return False
             if self._attachment_guard is None:
@@ -2097,10 +2114,11 @@ class MessagingStore:
         except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
             return  # A competing ordinary writer never kills delivery.
         # A competing owner CLI transaction is transient; never kill the owner worker.
-        with self.lock:
+        with self._worker_delivery_scope(), self.lock:
             try:
                 with self.db:
-                    self.mods.maintain()
+                    with self._worker_maintenance_scope():
+                        self.mods.maintain()
                     peer_inbox.cleanup(self.db)
                 rows = self._prune(self._rows(), time.time())
             except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):
@@ -2141,10 +2159,10 @@ class MessagingStore:
                                 reason = (str(error) if isinstance(error, MessagingError) else
                                           'The selected chat could not be checked; nothing was sent.')
                                 row.update(state='failed', error=reason)
-                                with self.lock:
+                                with self._worker_delivery_scope(), self.lock:
                                     self._save(row)
                                 continue
-                        with self.lock:
+                        with self._worker_delivery_scope(), self.lock:
                             row['launched'] = True
                             self._save(row)
                     if not self._worker_current(row):
@@ -2157,7 +2175,7 @@ class MessagingStore:
                     # A post-launch persistence failure cannot authorize a second send.
                     row.update(state='unknown', error='Delivery outcome could not be persisted. Motet will not resend.')
                 if row['state'] in ACTIVE and row['state'] != 'sending' and not row.get('tracking_stopped'):
-                    with self.lock:
+                    with self._worker_delivery_scope(), self.lock:
                         if self._attachment_reserved(row['request_id']):
                             continue
                     observed = self._poll(row)
@@ -2178,7 +2196,7 @@ class MessagingStore:
                     reason = (str(error) if isinstance(error, peer_bridge.PeerError) else reason) + ' Nothing was sent.'
                 row.update(state='unknown' if row.get('launched') else 'failed', reply='', candidate_reply='', tracking_stopped=True,
                            error=reason)
-            with self.lock:
+            with self._worker_delivery_scope(), self.lock:
                 try:
                     if self._attachment_reserved(row['request_id']):
                         continue
@@ -2188,7 +2206,7 @@ class MessagingStore:
                     self._save(row, observations=observations or (), hold_observed=peer)
                 except (sqlite3.OperationalError, OwnerGuardError):
                     self.db.rollback()
-        with self.lock:
+        with self._worker_delivery_scope(), self.lock:
             try:
                 current = [row for row in self._rows() if not self._attachment_reserved(row['request_id'])]
                 if self._peer_capture_safe():

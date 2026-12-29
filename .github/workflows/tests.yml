@@ -576,6 +576,12 @@ jobs:
           python tests/test_owner_progress_ordered_regions.py
           python tests/test_owner_interface_ordered_regions.py
           python tests/test_antigravity_ordered_regions.py
+      - name: Check worker and idle opener crossing order
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tests/test_worker_wake_ordered_regions.py
       - name: Check common delivery storage writes
         if: ${{ !cancelled() }}
         timeout-minutes: 5

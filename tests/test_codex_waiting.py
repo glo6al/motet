@@ -14,6 +14,7 @@ import subprocess
 import time
 import unittest
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
@@ -799,7 +800,8 @@ class QuietMarkTests(unittest.TestCase):
 
     def test_soft_links_keep_real_codex_readiness_and_stale_process_refusals(self):
         store = Mock(available=True, codex_available=True, worker_failed=False,
-                     lock=threading.RLock(), db=MagicMock())
+                     lock=threading.RLock(), db=MagicMock(),
+                     _worker_delivery_scope=nullcontext, _worker_maintenance_scope=nullcontext)
         store.db.execute.return_value = []
         agent = 'x:' + str(uuid.uuid4()); parent = 'x:' + str(uuid.uuid4())
         for relation, allowed in (({}, True), ({'parent': parent, 'soft': True}, True),
@@ -820,7 +822,7 @@ class QuietMarkTests(unittest.TestCase):
 
     def test_the_snapshot_marks_only_the_ready_outside_room_fallback(self):
         store = Mock(available=True, codex_available=True, worker_failed=False, lock=__import__('threading').RLock(),
-                     db=MagicMock())
+                     db=MagicMock(), _worker_delivery_scope=nullcontext, _worker_maintenance_scope=nullcontext)
         store.db.execute.return_value = []
         store.mods.maintain = lambda: None
         def snapshot(scanned, desktop):

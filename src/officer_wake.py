@@ -139,11 +139,11 @@ def tick(store):
     idle = idle_seconds()
     if idle is None or not math.isfinite(idle) or idle < 900:
         return
-    with store.lock:
+    with store._worker_delivery_scope(), store.lock:
         candidates = [row['request_id'] for row in store._rows() if _candidate(store, row, time.time()) is not None]
     for request_id in candidates:
         try:
-            with _writer(store) as proof:
+            with store._worker_delivery_scope(), _writer(store) as proof:
                 now = time.time()
                 row = next((row for row in store._rows() if row['request_id'] == request_id), None)
                 if row is None or _candidate(store, row, now) is None:
@@ -156,7 +156,7 @@ def tick(store):
                                   (request_id, row['agent'], now, 'attempted')).rowcount
             if inserted:
                 # A crash here consumes the attempt. Nothing sends or opens twice.
-                with store.lock:
+                with store._worker_delivery_scope(), store.lock:
                     current = next((item for item in store._rows() if item['request_id'] == request_id), None)
                     if (current is None or any(current.get(key) != row.get(key) for key in BINDING)
                             or _candidate(store, current, time.time()) is None):

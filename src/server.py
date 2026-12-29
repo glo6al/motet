@@ -8185,8 +8185,9 @@ def shared_directory_snapshot(store):
                 and not agent.get('observed') and ready and desktop):
             # In the room but marked stale: the process list could not be read, not idle.
             result[aid] = {'capability': 'unverified', 'reason': CODEX_PROCESS_UNREADABLE}
-    with store.lock, store.db:
-        store.mods.maintain()
+    with store._worker_delivery_scope(), store.lock, store.db:
+        with store._worker_maintenance_scope():
+            store.mods.maintain()
         entries = [store.mods.get(row[0]) for row in store.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1')]
         for entry in entries:
             aid = entry['agent']

@@ -1,5 +1,5 @@
 """Real fictional crossings; two-file cases qualify order and refusals only."""
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import json
 from pathlib import Path
 import sqlite3
@@ -181,7 +181,16 @@ class AntigravityOrderTests(unittest.TestCase):
                 self.assertTrue(seen)
                 self.clean(f)
 
-    def host_first(self, f):
+    def require_factory(self, f):
+        factory = getattr(f.service, '_delivery_scope', None)
+        if factory is not None:
+            # Fail before creating any waiter when the issued factory is inert
+            # in split mode; repeated schedules must never amplify a timeout.
+            with factory():
+                self.locked(f)
+
+    def host_first(self, f, probe=region_probe):
+        self.require_factory(f)
         entered, release, attempted = (threading.Event() for _ in range(3))
         errors, calls = [], []
         def holder():
@@ -195,10 +204,11 @@ class AntigravityOrderTests(unittest.TestCase):
                 errors.append(error)
         def run():
             try:
-                with region_probe(f, lambda: (self.locked(f), calls.append(True))):
+                with probe(f, lambda: (self.locked(f), calls.append(True))):
                     region_action(f)()
             except BaseException as error:
                 errors.append(error)
+                attempted.set()
         actor = threading.Thread(target=run, daemon=True)
         def before_host():
             if threading.current_thread() is actor and not f.h.depth:
@@ -209,6 +219,7 @@ class AntigravityOrderTests(unittest.TestCase):
         try:
             thread.start(); self.assertTrue(entered.wait(3))
             actor.start(); self.assertTrue(attempted.wait(3))
+            self.assertEqual(errors, [], repr(errors))
             self.assertEqual(calls, [])
             release.set(); actor.join(3); thread.join(3)
         finally:
@@ -222,6 +233,7 @@ class AntigravityOrderTests(unittest.TestCase):
         self.assertEqual(calls, [True])
 
     def actor_first(self, f, probe=region_probe):
+        self.require_factory(f)
         paused, release, attempted, entered = (threading.Event() for _ in range(4))
         errors, calls = [], []
         def body():
@@ -275,6 +287,15 @@ class AntigravityOrderTests(unittest.TestCase):
                         f.restore(); self.actor_first(f)
                 self.clean(f)
 
+    def test_noop_split_factory_fails_before_a_waiter_is_created(self):
+        with antigravity_fixture(True, 'AG01') as f:
+            with patch.object(f.service, '_delivery_scope', nullcontext), \
+                    patch.object(threading, 'Thread', side_effect=AssertionError('No waiter may start.')):
+                with self.assertRaisesRegex(AssertionError, 'The crossing lacks H'):
+                    self.host_first(f)
+                with self.assertRaisesRegex(AssertionError, 'The crossing lacks H'):
+                    self.actor_first(f)
+
     def test_http_poll_report_and_owner_setup_use_the_original_real_paths(self):
         with antigravity_fixture(False) as f:
             with patch.object(f.service, 'tick', delivery.Messages.tick.__get__(f.service)), \
@@ -294,6 +315,71 @@ class AntigravityOrderTests(unittest.TestCase):
                     self.assertEqual(f.case.http(port, '/antigravity-messages/setup',
                         headers=(('X-Live-Room-Key', 'fictional-owner-key'),))[0], 200)
                     self.assertEqual(install.call_count, 1)
+            self.clean(f)
+
+    def test_two_file_http_authentication_body_and_poll_report_dispatch_are_detached(self):
+        with antigravity_fixture(True, 'AG02') as f:
+            authentication, bodies, entries, configuration_reads, digests = [], [], [], [], []
+            installer = native.antigravity_messages_install
+            with installer._folder(f.case.f.home, ('.live-room', 'antigravity-messages'), True) as folder:
+                installer._write(folder, 'connection.json', json.dumps(dict(version=1, port=19001, key='a' * 64)).encode(), None)
+            read, digest = installer._read, delivery.hmac.compare_digest
+            setup = native.server.H.setup
+            authenticate, poll, report = f.service.authenticate, f.service.poll, f.service.report
+            def depths():
+                return f.h.depth, f.d.depth
+            def checked_setup(handler):
+                setup(handler)
+                original = handler.rfile
+                class BodyReader:
+                    def __getattr__(self, name):
+                        return getattr(original, name)
+                    def read(self, *args, **kwargs):
+                        bodies.append((handler.path, depths()))
+                        return original.read(*args, **kwargs)
+                handler.rfile = BodyReader()
+            def config_read(*args, **kwargs):
+                configuration_reads.append(depths())
+                return read(*args, **kwargs)
+            def compared(*args, **kwargs):
+                digests.append(depths())
+                return digest(*args, **kwargs)
+            def authenticated(*args, **kwargs):
+                authentication.append(depths())
+                result = authenticate(*args, **kwargs)
+                authentication.append(depths())
+                return result
+            def detached_poll():
+                observed = depths()
+                entries.append(('poll', observed))
+                # Fail outside the HTTP thread before a planted outer D lock
+                # can enter the real H-first body and turn a failure into a hang.
+                return None if observed != (0, 0) else poll()
+            def detached_report(*args, **kwargs):
+                observed = depths()
+                entries.append(('report', observed))
+                return None if observed != (0, 0) else report(*args, **kwargs)
+            with patch.object(native.server.H, 'setup', checked_setup), \
+                    patch.object(installer, 'configuration', f.case.read_configuration), \
+                    patch.object(installer, '_read', side_effect=config_read), \
+                    patch.object(delivery.hmac, 'compare_digest', side_effect=compared), \
+                    patch.object(f.service, 'authenticate', side_effect=authenticated), \
+                    patch.object(f.service, 'poll', side_effect=detached_poll), \
+                    patch.object(f.service, 'report', side_effect=detached_report), \
+                    f.case.http_fixture() as (port, _):
+                auth = (('Authorization', 'Bearer ' + 'a' * 64),)
+                self.assertEqual(f.case.http(port, '/antigravity-messages/poll', headers=auth),
+                                 (200, {'claim': None}))
+                self.assertEqual(f.case.http(port, '/antigravity-messages/report', headers=auth,
+                    body=dict(request_id=f.ident, token='b' * 64, result='accepted'))[0], 403)
+            self.assertEqual(authentication, [(0, 0)] * 4)
+            self.assertEqual(configuration_reads, [(0, 0)] * 2)
+            self.assertEqual(digests, [(0, 0)] * 2)
+            self.assertEqual(bodies, [('/antigravity-messages/poll', (0, 0)),
+                                      ('/antigravity-messages/report', (0, 0))])
+            self.assertEqual(entries, [('poll', (0, 0)), ('report', (0, 0))])
+            self.assertFalse(f.case.row(f.ident)['launched'])
+            self.assertEqual(f.db.execute('SELECT COUNT(*) FROM antigravity_message_claims').fetchone(), (0,))
             self.clean(f)
 
     def test_http_setup_binds_the_real_live_host_factory_to_the_policy_writer(self):
@@ -447,6 +533,7 @@ def attachment_fixture(test, split=False):
 
 class AttachmentTargetOrderTests(unittest.TestCase):
     locked = AntigravityOrderTests.locked
+    require_factory = AntigravityOrderTests.require_factory
     clean = AntigravityOrderTests.clean
     host_first = AntigravityOrderTests.host_first
     actor_first = AntigravityOrderTests.actor_first

@@ -1,7 +1,7 @@
 """Checked host callers outside delivery regions, not a runtime isolation proof.
 
 Imports, direct assignments, service attributes assigned in any method, literal
-getattr, named argument receivers and finite SQL-string/table bindings are followed. Returned plain
+getattr, named argument receivers, bridge-value appearances and finite SQL-string/table bindings are followed. Returned plain
 data is not mistaken for another service. Runtime-built names, arbitrary helper
 returns, dynamic callbacks and nonliteral SQL remain outside this bounded check.
 Every discovered site has an explicit, reviewed class; no new site is approved
@@ -69,6 +69,7 @@ def bridge_target(text,modules=None):
   if text.startswith(proxy+'.'):return 'bridge_host.'+text[len(proxy)+1:]
  if text.startswith('attachments_native_namespace.NativeNamespaceFence()'):
   return None  # Host-native authority, not a bridge namespace receiver.
+ if '._storage_views.bridge.' in text:return 'binding.bridge.'+text.split('._storage_views.bridge.',1)[1]
  if ".views.bridge." in text or text.startswith("views.bridge."):return "binding.bridge."+text.split("views.bridge.",1)[1]
  for root,family in sorted(modules.items(),key=lambda row:-len(row[0])):
   if text==root:return family+'.<object>'
@@ -238,6 +239,26 @@ def scan(tree,path,tables,exports=(),bindings=None,modules=None) :
  for filename,owner,pairs in bindings:
   if filename==path:bound.setdefault(owner,[]).append(dict(pairs))
  exported=dict(exports);sites=[];parents={id(child):node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+ alias_rhs=set()
+ def alias_values(target,value):
+  if isinstance(target,(ast.Name,ast.Attribute)):return {id(value)}
+  if (isinstance(target,(ast.Tuple,ast.List)) and isinstance(value,(ast.Tuple,ast.List))
+      and len(target.elts)==len(value.elts) and all(isinstance(item,(ast.Name,ast.Attribute)) for item in target.elts)):
+   return {id(item) for item in value.elts}
+  return None
+ for node in ast.walk(tree):
+  if isinstance(node,(ast.Assign,ast.AnnAssign)) and node.value is not None:
+   groups=[alias_values(target,node.value) for target in (node.targets if isinstance(node,ast.Assign) else [node.target])]
+   if all(group is not None for group in groups):
+    for group in groups:alias_rhs.update(group)
+ def used_receiver_or_argument(node):
+  root=node;parent=parents.get(id(root))
+  while isinstance(parent,ast.Attribute) and parent.value is root:
+   root=parent;parent=parents.get(id(root))
+  if isinstance(parent,ast.Call) and parent.func is root:return True
+  parent=parents.get(id(node))
+  return (isinstance(parent,ast.Call) and node in parent.args
+          or isinstance(parent,ast.keyword) and parent.value is node)
  def visit(scope,owner,inherited,constants):
   aliases=dict(inherited);literals=dict(constants);nodes=[];nested=[]
   def collect(node):
@@ -332,6 +353,12 @@ def scan(tree,path,tables,exports=(),bindings=None,modules=None) :
     if re.match(r'\s*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b',sql,re.I):
      named=sorted(table for table in tables if re.search(r'(?<![\w])'+re.escape(table)+r'(?![\w])',sql,re.I))
      if named:sites.append((owner,'sql_definition',','.join(named),node.lineno,node.col_offset))
+   if isinstance(node,(ast.Name,ast.Attribute,ast.Call)) and (not hasattr(node,'ctx') or isinstance(node.ctx,ast.Load)):
+    parent=parents.get(id(node))
+    maximal=not (isinstance(parent,ast.Attribute) and parent.value is node)
+    value=bridge_value(resolve(node),modules) if maximal else None
+    if value and id(node) not in alias_rhs and not used_receiver_or_argument(node):
+     sites.append((owner,'appearance',value,node.lineno,node.col_offset))
   for node in nested:
    next_owner=owner+'.'+node.name if owner else node.name
    for incoming in bound.get(next_owner.removeprefix('<module>.'),[{}]):
@@ -418,7 +445,7 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b',
                       'open: later'})
 
@@ -437,6 +464,161 @@ def source_functions(tree):
    if not isinstance(node,ast.ClassDef):result[owner]=node
   for child in ast.iter_child_nodes(node):visit(child,owner)
  visit(tree);return result
+
+
+# Exact current worker/wake windows, independent of each site's class tag.
+# Index is the entered crossing With in its function, not arbitrary ancestry.
+WORKER_EVIDENCE = (
+ ('src/officer_messaging.py','MessagingStore._worker_current',1,('self._worker_delivery_scope()','self.lock'),(('self._attachment_reserved',1),)),
+ ('src/officer_messaging.py','MessagingStore.tick',1,('self._worker_delivery_scope()','self.lock'),(('self.mods.maintain',1),('peer_inbox.cleanup',1),('self._prune',1),('self._rows',1))),
+ ('src/officer_messaging.py','MessagingStore.tick',2,('self._worker_delivery_scope()','self.lock'),(('self._save',1),)),
+ ('src/officer_messaging.py','MessagingStore.tick',3,('self._worker_delivery_scope()','self.lock'),(('self._save',1),)),
+ ('src/officer_messaging.py','MessagingStore.tick',4,('self._worker_delivery_scope()','self.lock'),(('self._attachment_reserved',1),)),
+ ('src/officer_messaging.py','MessagingStore.tick',5,('self._worker_delivery_scope()','self.lock'),(('self._save',1),('self.peers.owner_warning',1),('self._attachment_reserved',1))),
+ ('src/officer_messaging.py','MessagingStore.tick',6,('self._worker_delivery_scope()','self.lock'),(('self._save',1),('self.peers.reconcile',1),('self._rows',1),('self._attachment_reserved',2))),
+ ('src/officer_messaging.py','MessagingStore.submit',1,('self._worker_delivery_scope()',),(('self._prune',1),)),
+ ('src/officer_messaging.py','MessagingStore._unavailable_reason',1,('self._worker_delivery_scope()',),(('peer_admin.claude_setup_present',1),)),
+ ('src/officer_messaging.py','MessagingStore._reconcile_fulfillments',1,('self._worker_delivery_scope()',),(('self._rows',1),)),
+ ('src/officer_messaging.py','MessagingStore._reconcile_fulfillments',2,('self._worker_delivery_scope()',),(('peer_admin.launches',1),)),
+ ('src/officer_wake.py','tick',1,('store._worker_delivery_scope()','store.lock'),(('store._rows',1),('_candidate',1))),
+ ('src/officer_wake.py','tick',2,('store._worker_delivery_scope()','_writer(store)'),(('store._rows',1),('_candidate',1),('_ready',1))),
+ ('src/officer_wake.py','tick',3,('store._worker_delivery_scope()','store.lock'),(('store._rows',1),('_candidate',1),('_ready',1),('store.codex_wake_open',1))),
+ ('src/server.py','shared_directory_snapshot',1,('store._worker_delivery_scope()','store.lock','store.db'),(('store.mods.maintain',1),('store.mods.get',1),('store.mods.readiness_cause',1))),
+)
+WORKER_CALLERS = {
+ ('src/officer_messaging.py','self._reconcile_fulfillments'): {'MessagingStore.__init__':1,'MessagingStore.submit_control':1},
+ ('src/officer_messaging.py','self._unavailable_reason'): {'MessagingStore.snapshot':1},
+ ('src/officer_wake.py','_candidate'): {'tick':3},
+ ('src/officer_wake.py','_ready'): {'tick':2},
+}
+
+
+@lru_cache(maxsize=4096)
+def worker_local_nodes(node):
+ result=[]
+ def visit(part):
+  result.append(part)
+  for child in ast.iter_child_nodes(part):
+   if not isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda)):
+    visit(child)
+ visit(node)
+ return tuple(result)
+
+
+@lru_cache(maxsize=4096)
+def worker_call_names(node):
+ return tuple(ast.unparse(part.func) for part in worker_local_nodes(node) if isinstance(part,ast.Call))
+
+
+@lru_cache(maxsize=512)
+def maintenance_reference_index(tree):
+ """Exact private references by immutable AST identity, without file filtering."""
+ references=[]
+ def visit(node,owner=''):
+  if isinstance(node,(ast.ClassDef,ast.FunctionDef,ast.AsyncFunctionDef)):
+   owner=(owner+'.' if owner else '')+node.name
+  direct=isinstance(node,ast.Attribute) and node.attr=='_worker_maintenance_scope'
+  literal_getter=(isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='getattr'
+                  and len(node.args)>=2 and isinstance(node.args[1],ast.Constant)
+                  and node.args[1].value=='_worker_maintenance_scope')
+  if direct or literal_getter:references.append((owner,node))
+  for child in ast.iter_child_nodes(node):visit(child,owner)
+ visit(tree)
+ return tuple(references)
+
+
+@lru_cache(maxsize=512)
+def worker_parent_index(tree):
+ return {id(child):parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+
+@lru_cache(maxsize=512)
+def worker_local_parent_index(function):
+ return {id(child):parent for parent in worker_local_nodes(function) for child in ast.iter_child_nodes(parent)}
+
+
+def worker_component_failures(trees):
+ """Finite source topology, not general call-graph or cross-file atomicity proof."""
+ failures=[]
+ local=worker_local_nodes
+ names=worker_call_names
+ scopes={path:source_functions(tree) for path,tree in trees.items()}
+ def selected(path,owner):
+  return sorted((part for part in local(scopes[path][owner]) if isinstance(part,ast.With)
+                 and any(isinstance(item.context_expr,ast.Call) and ast.unparse(item.context_expr.func).endswith('._worker_delivery_scope') for item in part.items)),key=lambda node:node.lineno)
+ expected=Counter((path,owner) for path,owner,_,_,_ in WORKER_EVIDENCE)
+ actual=Counter((path,owner) for path,owners in scopes.items() if path.startswith('src/') for owner,node in owners.items()
+                for name in names(node) if name.endswith('._worker_delivery_scope'))
+ if actual!=expected:failures.append('worker crossing caller/count set changed')
+ for path,owner,index,items,contained in WORKER_EVIDENCE:
+  if path not in scopes or owner not in scopes[path]:failures.append((path,owner,'missing owner'));continue
+  regions=selected(path,owner)
+  if len(regions)<index:failures.append((path,owner,index,'missing crossing'));continue
+  region=regions[index-1]
+  if tuple(ast.unparse(item.context_expr) for item in region.items)!=items:failures.append((path,owner,index,'context order changed'))
+  for callee,count in contained:
+   if names(region).count(callee)!=count:failures.append((path,owner,index,callee,'semantic work left crossing'))
+ for (path,callee),wanted in WORKER_CALLERS.items():
+  actual=Counter({owner:sum(name.rsplit('.',1)[-1]==callee.rsplit('.',1)[-1] for name in names(node)) for owner,node in scopes.get(path,{}).items()})
+  if +actual!=Counter(wanted):failures.append((path,callee,'inherited caller set changed'))
+ host='src/officer_messaging.py';server='src/server.py';wake='src/officer_wake.py'
+ # The short helpers inherit only the original H callers, never a late H
+ # acquisition under D. Construction is the explicit U6 startup exception.
+ for path,owner,callee,required in (
+  (host,'MessagingStore.snapshot','self._unavailable_reason',('self.lock',)),
+  (host,'MessagingStore.submit_control','self._reconcile_fulfillments',('self.lock','self.db'))):
+  function=scopes[path][owner];parents=worker_local_parent_index(function)
+  found=[part for part in local(function) if isinstance(part,ast.Call) and ast.unparse(part.func)==callee]
+  if len(found)!=1:failures.append((owner,callee,'missing inherited H call'));continue
+  held=set();parent=parents.get(id(found[0]))
+  while parent is not None:
+   if isinstance(parent,ast.With):held.update(ast.unparse(item.context_expr) for item in parent.items)
+   parent=parents.get(id(parent))
+  if not set(required)<=held:failures.append((owner,callee,'inherited H boundary changed'))
+ # Pin U2/U4/U6 to short observations, excluding native preparation/transcripts.
+ for owner,index,wanted in (
+  ('MessagingStore.submit',1,'rows = [r for r in self._prune(rows, now, ordinary_only=guard is not None) if r.get(\'origin\') != \'peer\']'),
+  ('MessagingStore._unavailable_reason',1,'set_up = peer_admin.claude_setup_present(self.mods)'),
+  ('MessagingStore._reconcile_fulfillments',1,'requests = self._rows()'),
+  ('MessagingStore._reconcile_fulfillments',2,'peer_launches = peer_admin.launches(self, agent, source[1])')):
+  regions=selected(host,owner)
+  if len(regions)<index or [ast.dump(part) for part in regions[index-1].body]!=[ast.dump(part) for part in ast.parse(wanted).body]:
+   failures.append((owner,index,'short read-only body changed'))
+ # Maintenance adds only D's connection context and may only be entered by the
+ # two named parents that already entered H/D; an alias is still a reference.
+ references=[]
+ for path,tree in trees.items():
+  references.extend((path,owner) for owner,_ in maintenance_reference_index(tree))
+ if Counter(references)!=Counter({(host,'MessagingStore.tick'):1,(server,'shared_directory_snapshot'):1}):failures.append('maintenance callers/aliases changed')
+ for path,owner,prefix in ((host,'MessagingStore.tick','self'),(server,'shared_directory_snapshot','store')):
+  tree=trees[path];parents=worker_parent_index(tree)
+  found=[part for part in local(scopes[path][owner]) if isinstance(part,ast.With) and tuple(ast.unparse(item.context_expr) for item in part.items)==(prefix+'._worker_maintenance_scope()',)]
+  if len(found)!=1 or [ast.unparse(part) for part in found[0].body]!=[prefix+'.mods.maintain()']:
+   failures.append((owner,'maintenance semantic body changed'));continue
+  parent=parents.get(id(found[0]))
+  if path==host:
+   attempt=parents.get(id(parent));outer=parents.get(id(attempt))
+   okay=(isinstance(parent,ast.With) and tuple(ast.unparse(item.context_expr) for item in parent.items)==('self.db',)
+         and isinstance(attempt,ast.Try) and isinstance(outer,ast.With)
+         and tuple(ast.unparse(item.context_expr) for item in outer.items)==('self._worker_delivery_scope()','self.lock'))
+  else:okay=isinstance(parent,ast.With) and tuple(ast.unparse(item.context_expr) for item in parent.items)==('store._worker_delivery_scope()','store.lock','store.db')
+  if not okay:failures.append((owner,'maintenance lost exact entered H parent'))
+ factory=scopes[host]['MessagingStore._worker_delivery_scope']
+ if [ast.unparse(part) for part in factory.body]!=['return _crossing_scope(self._storage_views)']:failures.append('worker factory binding changed')
+ helper=scopes[host]['MessagingStore._worker_maintenance_scope']
+ body=helper.body[1:] if helper.body and isinstance(helper.body[0],ast.Expr) and isinstance(helper.body[0].value,ast.Constant) and isinstance(helper.body[0].value.value,str) else helper.body
+ expected_body=ast.parse("views = self._storage_views\nif views.mode == 'shared':\n    yield\nelse:\n    with views.bridge.db:\n        yield\n").body
+ if [ast.dump(part) for part in body]!=[ast.dump(part) for part in expected_body]:failures.append('maintenance Shared-inert/split-D body changed')
+ tick=scopes[host]['MessagingStore.tick'];parentmap=worker_parent_index(tick)
+ # Slow provider calls and initial AG loop stay outside every crossing context.
+ for part in local(tick):
+  if not isinstance(part,ast.Call) or ast.unparse(part.func) not in ('self.antigravity.tick','self._send','self._poll'):continue
+  parent=parentmap.get(id(part))
+  while parent is not None:
+   if isinstance(parent,ast.With) and any(isinstance(item.context_expr,ast.Call) and ast.unparse(item.context_expr.func).endswith('._worker_delivery_scope') for item in parent.items):failures.append('detached provider call moved inside crossing')
+   parent=parentmap.get(id(parent))
+ return failures
+
 
 
 def ordered_site_failures(trees,rows,classes,evidence=None):
@@ -461,7 +643,7 @@ def ordered_site_failures(trees,rows,classes,evidence=None):
           and tuple(ast.unparse(item.context_expr) for item in part.items)==items] if node else []
  def calls(node,callee):
   return [part for part in local_nodes(node) if isinstance(part,ast.Call) and ast.unparse(part.func)==callee] if node else []
- valid={}
+ valid={'worker.windows': not worker_component_failures(trees)}
  for group,path,owner,items,count in EVIDENCE_SCOPES:
   valid[group]=valid.get(group,True) and len(withs(path,owner,items))==count
  for group,path,owner,callee,count in EVIDENCE_CALLS:
@@ -505,6 +687,23 @@ def ordered_site_failures(trees,rows,classes,evidence=None):
 class OutsideScannerTests(unittest.TestCase):
     def sites(self, source, path='src/fictional.py'):
         return scan(ast.parse(source), path, frozenset({'requests', 'peer_execution', 'claude_mod_enrollments'}))
+
+    def test_bridge_values_carried_in_containers_are_explicit_appearance_sites(self):
+        source = ('def extra(store):\n    alias = store.mods\n    box = {"m": alias}\n'
+                  '    box["m"].maintain()\n    helper([store.mods])\n'
+                  '    box["later"] = getattr(store, "mods")\n    return (store.peers,)\n')
+        rows = self.sites(source)
+        self.assertEqual(Counter(key[3] for key, _ in rows if key[2] == 'appearance'),
+                         {'claude.<object>': 3, 'peer.<object>': 1})
+        self.assertTrue(any(reason == 'unlisted' for _, reason in inventory_failures(rows, {})))
+
+    def test_receiver_argument_and_simple_alias_uses_need_no_extra_appearance(self):
+        source = ('def extra(store):\n    alias = store.mods\n    helper(alias)\n    alias.maintain()\n'
+                  '    first, second = (store.mods, store.peers)\n    helper(first)\n    second.rpc(body)\n')
+        rows = self.sites(source)
+        self.assertFalse(any(key[2] == 'appearance' for key, _ in rows))
+        self.assertIn(('extra', 'argument', 'claude.<object>'), [key[1:4] for key, _ in rows])
+        self.assertIn(('extra', 'call', 'claude.maintain'), [key[1:4] for key, _ in rows])
 
     def test_import_aliases_and_named_nested_callback_references_are_seen(self):
         source = ('from duplum import owner_api as admin\n'
@@ -926,11 +1125,11 @@ OUTSIDE_PARENTS = {
         ('open: 5b', 'Managed HTTP owner-ID collision checks read mixed requests; future delivery membership is a 5b storage-owner seam.'),
     # src/officer_actions.py
     ('src/officer_actions.py', 'Session._execute', 'relay', 'MessagingStore.owner_action', 1):
-        ('open: 4d3', 'Host relay into snapshot or owner_action/submit reaches U4 or U2; parent remains explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/officer_actions.py', 'Session._execute_many', 'relay', 'MessagingStore.owner_action', 1):
-        ('open: 4d3', 'Host relay into snapshot or owner_action/submit reaches U4 or U2; parent remains explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/officer_actions.py', 'receipts', 'relay', 'MessagingStore.snapshot', 1):
-        ('open: 4d3', 'Host relay into snapshot or owner_action/submit reaches U4 or U2; parent remains explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     # src/officer_messaging.py
     ('src/officer_messaging.py', 'MessagingStore.__init__', 'call', 'antigravity.Messages', 1):
         ('open: later', 'Current H/native ID binding or exclusive construction before producers; physical namespace/startup binding stays in builds 6-9.'),
@@ -1077,15 +1276,15 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'codex.valid_uuid', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.begin_hold_episode', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.exact_admission', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'reference', 'lifecycle.CODEX_RETENTION_HOLD', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution,requests', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._metadata', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1):
@@ -1105,35 +1304,35 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._previous_codex_terminal', 'call', 'codex._previous_codex_terminal', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.exact_admission', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.get', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.valid_payload', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._hold_pruned_codex', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
     ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay', 'MessagingStore._attachment_reserved', 1):
         ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
     ('src/officer_messaging.py', 'MessagingStore._queue_codex', 'call', 'codex._queue_codex', 1):
@@ -1157,11 +1356,11 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'codex.valid_uuid', 6):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'owner.launches', 1):
-        ('open: 4d3', 'U6 is live under submit_control as well as startup; launches and mixed-row reads require the 4d3 parent closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'reference', 'owner.ReadUnavailable', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1):
-        ('open: 4d3', 'U6 is live under submit_control as well as startup; launches and mixed-row reads require the 4d3 parent closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore._refuse_continued', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._reject_attachment_reservation', 'call', 'codex.MessagingError', 1):
@@ -1207,7 +1406,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._timestamp', 'call', 'codex.timestamp', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore._withhold_codex_peer_end', 'call', 'codex.CodexDelivery._withhold_codex_peer_end', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current', 'relay', 'MessagingStore._attachment_reserved', 1):
@@ -1363,7 +1562,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.owner_action', 'call', 'codex.MessagingError', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.owner_action', 'relay', 'MessagingStore.submit', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'call', 'antigravity.owner_target', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'call', 'antigravity.status', 1):
@@ -1389,21 +1588,21 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.relay_chains', 'call', 'codex.valid_uuid', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'call', 'antigravity.status', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Antigravity published status cache read only; no delivery transaction or H callback.'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'call', 'claude.any_ready', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4c1', 'Claude any_ready owns its existing H-first connection context; outer owner client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5a', 'Full-host owner snapshot/membership routing remains owner-client wiring in 5a; native guard authority stays with H.'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._rows', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5a', 'Full-host owner snapshot/membership routing remains owner-client wiring in 5a; native guard authority stays with H.'),
     ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.start', 'call', 'shared.ensure_directory', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Directory discovery scheduling/cache facade; readiness callback owns its separately qualified U1 region.'),
     ('src/officer_messaging.py', 'MessagingStore.start', 'reference', 'shared.enabled', 1):
         ('one-side', 'In-memory shared enable flag; no owner-page call, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'antigravity.owner_target', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Detached native target verification and published directory facts; no H/D crossing lock spans its subprocess work.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 2):
@@ -1421,7 +1620,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.valid_uuid', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'reference', 'owner_admission.OwnerAdmissionError', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'reference', 'peer.PeerError', 1):
@@ -1429,17 +1628,17 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.submit', 'reference', 'peer.PeerError', 2):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 2):
@@ -1453,29 +1652,29 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.valid_uuid', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reconcile_fulfillments', 1):
-        ('open: 4d3', 'Live submit_control reconciliation parent U6; existing H transaction must cover the 4d3 D read interval.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
         ('open: later', 'Real native ID namespace read, including ask/decision/chain callers; current guard binding remains builds 6-9.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'antigravity.tick', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'claude.maintain', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'inbox.cleanup', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'owner.release_overdue', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.PeerError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.authorize', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Legacy D-only authorization/recheck with its own D transaction; native preflight remains detached from worker H/D scopes.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.owner_warning', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.reconcile', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'reply.tick', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'D-only reply delivery loop, called after the worker H/D windows; no host callback is added.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'shared.authorize', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Shared D-only authorization/recheck with its own D transaction; native preflight remains detached from worker H/D scopes.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'reference', 'claude.TRANSPORT', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'reference', 'peer.PeerError', 1):
@@ -1487,33 +1686,33 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore.tick', 'reference', 'shared.enabled', 1):
         ('one-side', 'In-memory shared enable flag; no owner-page call, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 3):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 4):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._poll', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Detached native provider observation; the worker crossing scopes end before this provider/subprocess interval.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._prune', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._rows', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._rows', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 4):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('open: 5b', 'Current ordinary/retry authoritative row persistence remains on the shared connection until 5b; the independent delivery commit is not activated.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._send', 1):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Detached native provider send; the worker crossing scopes end before this provider/subprocess interval.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._send', 2):
-        ('open: 4d3', 'U1/U2/U4 or W/OP parent can hold H across bridge work; 4d3 qualifies order, not final storage routing.'),
+        ('one-side', 'Detached native provider send; the worker crossing scopes end before this provider/subprocess interval.'),
     ('src/officer_messaging.py', '_Requests.put', 'call', 'records.DeliveryRecords._borrowed', 1):
         ('open: 5b', 'Mixed row ownership/read/write/capacity seam: caller locks do not activate a new D connection or commit before 5b.'),
     ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1):
@@ -1628,23 +1827,23 @@ OUTSIDE_PARENTS = {
         ('open: 5a', 'Dormant mirror reached only from the unimported owner admission module; activation remains 5a.'),
     # src/officer_wake.py
     ('src/officer_wake.py', '_candidate', 'call', 'owner.waiting_items', 1):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_wake.py', '_candidate', 'call', 'peer.is_uuid', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_wake.py', '_ready', 'call', 'owner._caught_up', 1):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_wake.py', '_ready', 'call', 'shared._quiet_evidence', 1):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_wake.py', '_writer', 'call', 'peer.transaction', 1):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('one-side', 'Host-owned motet_codex_opens journal transaction only; initialize is also a caller, so this writer is not a generic delivery entrance.'),
     ('src/officer_wake.py', 'tick', 'reference', 'peer.PeerError', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 1):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 2):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 3):
-        ('open: 4d3', 'Step-away O05 parent with existing H writer/readiness/launch intervals; 4d3 owns this inherited caller closure.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     # src/peer_admin.py
     ('src/peer_admin.py', '_caught_up', 'call', 'owner_host.caught_up', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
@@ -1729,7 +1928,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_GET', 'relay', 'MessagingStore.snapshot', 1):
-        ('open: 4d3', 'HTTP relay to snapshot/submission reaches U4/U2 and remains a checked parent through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.configuration', 1):
         ('one-side', 'Native helper configuration is read before its delivery-cache update and before setup enters the ordered policy writer.'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1):
@@ -1791,11 +1990,11 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'native_sources', 'call', 'antigravity.inventory', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'officer_chain_tick', 'relay', 'MessagingStore.owner_action', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'officer_chain_tick', 'relay', 'MessagingStore.owner_action', 2):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'officer_chain_tick', 'relay', 'MessagingStore.snapshot', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1):
         ('open: 5b', 'Host never-sent records share requests today; persistence ownership is resolved in 5b.'),
     ('src/server.py', 'officer_message_target', 'call', 'shared.directory.list_agents', 1):
@@ -1813,7 +2012,7 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1):
         ('open: 5b', 'Host never-sent records share requests today; persistence ownership is resolved in 5b.'),
     ('src/server.py', 'officer_retry_admission', 'relay', 'MessagingStore._reject_attachment_reservation', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('open: later', 'Host attachment safeguard/namespace membership relay keeps native H authority; binding to the separate records remains builds 6-9.'),
     ('src/server.py', 'owner_target_call', 'call', 'claude.metadata_item', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'owner_target_call', 'call', 'shared.directory.claude_metadata', 1):
@@ -1825,15 +2024,15 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'owner_target_call', 'reference', 'shared.directory', 1):
         ('one-side', 'Provider/room observations, directory leaf-cache facts or detached transport status; no delivery write transaction.'),
     ('src/server.py', 'owner_target_call.invoke', 'relay', 'MessagingStore.owner_action', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('open: 5a', 'Owner UI/server relay retains the existing full-host route; U2/U4 components are ordered, owner-client wiring remains 5a.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'antigravity.status', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('one-side', 'Antigravity published status cache read only; no delivery transaction or H callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.get', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_cause', 1):
-        ('open: 4d3', 'Live server readiness or owner send/snapshot parent: U1/U2/U4 remain explicit through 4d3.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_reason', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_reason', 2):
@@ -1997,7 +2196,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._row_classification_count', 'call', 'package.row_classifier.classify_row', 1):
         ('one-side', 'Pure row classifier consumes already-read values; no database or provider program is opened by it.'),
     ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'argument', 'claude.ClaudeMod()', 1):
-        ('open: 4d3', 'U4 live H parent hands Claude setup to its reader; outer producer remains open through 4d3.'),
+        ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'argument', 'peer.PeerError', 1):
         ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'argument', 'peer.PeerError', 1):
@@ -2118,10 +2317,484 @@ OUTSIDE_PARENTS = {
         ('ordered: 4d2', 'U5 passes the existing writer to explicitly scoped setup; final routing remains 5b.'),
     ('src/server.py', 'configure_shared_directory', 'argument', 'shared.<object>', 1):
         ('one-side', 'Published directory/continuation cache snapshot or directory composition, without a delivery transaction or H callback.'),
+    ('src/antigravity.py', '<module>', 'appearance', 'package.antigravity.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/antigravity_messages.py', '<module>', 'appearance', 'antigravity.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/antigravity_messages_install.py', '<module>', 'appearance', 'antigravity_installer.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._adapter', 'appearance', 'codex.<object>', 1):
+        ('one-side', 'Native attachment controller presence/selection value; attachment authority remains H/A and this value is not a bridge delivery-record operation.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._codex_target', 'appearance', 'codex.<object>', 1):
+        ('one-side', 'Native attachment controller presence/selection value; attachment authority remains H/A and this value is not a bridge delivery-record operation.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService._scope', 'appearance', 'codex.<object>', 1):
+        ('one-side', 'Native attachment controller presence/selection value; attachment authority remains H/A and this value is not a bridge delivery-record operation.'),
+    ('src/attachments_claude_service.py', 'ClaudeAttachmentService.target', 'appearance', 'codex.<object>', 1):
+        ('one-side', 'Native attachment controller presence/selection value; attachment authority remains H/A and this value is not a bridge delivery-record operation.'),
+    ('src/attachments_owner_guards.py', '_install_protection', 'appearance', 'namespace.NamespaceError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger.admit', 'appearance', 'namespace.NamespaceError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/chat_directory.py', '<module>', 'appearance', 'package.chat_directory.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/claude_channel.py', 'any_configured', 'appearance', 'package.channel_checks.ChannelError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'exchange', 'appearance', 'package.channel_checks.ChannelError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_channel.py', 'pinned', 'appearance', 'package.channel_checks.ChannelError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_delivery_host.py', 'Attachments.event', 'appearance', 'package.claude_receipts.ModError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_delivery_host.py', 'OwnerPin.check', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_delivery_host.py', 'OwnerPin.check', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_delivery_host.py', 'OwnerPin.prepare', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/claude_mod.py', '<module>', 'appearance', 'claude.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/codex_transcript.py', '<module>', 'appearance', 'package.codex_transcript.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/continuation_storage.py', '<module>', 'appearance', 'package.continuation_storage.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/continued_chats.py', '<module>', 'appearance', 'package.continued_chats.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/host_protection.py', 'HostProtection', 'appearance', 'protection.HostProtectionOperation', 1):
+        ('one-side', 'Canonical protection interface/base or exact StorageViews type identity used for validation; no delivery observation is performed by this type value.'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'appearance', 'binding.bridge.lock', 1):
+        ('ordered: 4b', 'Actual D lock appearance in the exact nested H-then-D protected observation; raw observation and client routing claims are unchanged.'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'appearance', 'package.storage_views.StorageViews', 1):
+        ('one-side', 'Canonical protection interface/base or exact StorageViews type identity used for validation; no delivery observation is performed by this type value.'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'appearance', 'binding.bridge.lock', 1):
+        ('ordered: 4b', 'Actual D lock appearance in the exact nested H-then-D protected observation; raw observation and client routing claims are unchanged.'),
+    ('src/host_protection.py', 'HostProtection.point', 'appearance', 'binding.bridge.lock', 1):
+        ('ordered: 4b', 'Actual D lock appearance in the exact nested H-then-D protected observation; raw observation and client routing claims are unchanged.'),
+    ('src/new_chat_folder_chooser_windows.py', 'initial_folder', 'appearance', 'package.windows_paths.drive_type', 1):
+        ('one-side', 'Windows drive-type callback used by folder selection only; no delivery storage or host callback.'),
+    ('src/officer_messaging.py', 'MessageNotSubmitted', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'appearance', 'package.storage.StorageError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'appearance', 'package.storage.StorageError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._check_directory_owner', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore._check_directory_owner', 'appearance', 'shared.directory.lock', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore._check_owner_slots', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._check_owner_slots', 'appearance', 'owner_admission.OwnerAdmissionError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 7):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 8):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 9):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 10):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 11):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 12):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._control_target', 'appearance', 'codex.MessagingError()', 13):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'appearance', 'codex.MessagingError()', 7):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._legacy_control_completion', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._metadata', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prepare_directory_owner', 'appearance', 'peer.PeerRetry', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._queue_row', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'appearance', 'codex.MessagingError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'appearance', 'owner.ReadUnavailable', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._refuse_continued', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._refuse_continued', 'appearance', 'shared.<object>', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore._refuse_continued', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore._reject_attachment_reservation', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reject_attachment_reservation', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reject_attachment_reservation', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reject_attachment_reservation', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._reject_expired_control', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._release_scanned_at', 'appearance', 'owner.scanned_at', 1):
+        ('one-side', 'In-memory owner scan timestamp property; no record read, transaction or delivery lock.'),
+    ('src/officer_messaging.py', 'MessagingStore._run', 'appearance', 'owner.ReadUnavailable', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._target_log', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_delivery_scope', 'call', 'package.storage_views._crossing_scope', 1):
+        ('one-side', 'Return the lazy typed crossing factory only; the separately enumerated consuming With statements acquire its locks.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'appearance', 'binding.bridge.db', 1):
+        ('ordered: 4d3', 'D connection context is inherited only from the exact two ordered worker/readiness callers; Shared is inert and this helper is not a generic H entrance.'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'reference', 'binding.bridge.db', 1):
+        ('ordered: 4d3', 'D connection context is inherited only from the exact two ordered worker/readiness callers; Shared is inert and this helper is not a generic H entrance.'),
+    ('src/officer_messaging.py', 'MessagingStore.antigravity', 'appearance', 'antigravity.setter', 1):
+        ('one-side', 'In-memory enable flag or Python property descriptor; no delivery record is reached by this value.'),
+    ('src/officer_messaging.py', 'MessagingStore.antigravity', 'appearance', 'shared.<object>', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.close', 'appearance', 'shared.directory_thread', 1):
+        ('one-side', 'Directory worker thread handle used for shutdown/join; no delivery storage acquisition occurs at this appearance.'),
+    ('src/officer_messaging.py', 'MessagingStore.close', 'appearance', 'shared.readiness_thread', 1):
+        ('one-side', 'Directory worker thread handle used for shutdown/join; no delivery storage acquisition occurs at this appearance.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_app_running', 'appearance', 'codex.app_running', 1):
+        ('one-side', 'Native adapter capability/status callable value; execution belongs to the detached native status facade, not delivery persistence.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_available', 'appearance', 'codex.available', 1):
+        ('one-side', 'Native adapter capability/status callable value; execution belongs to the detached native status facade, not delivery persistence.'),
+    ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerError', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerRetry', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerRetry()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/officer_messaging.py', 'MessagingStore.end_chain', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_action', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_action', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'appearance', 'codex.MessagingError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.snapshot', 'appearance', 'antigravity.<object>', 1):
+        ('one-side', 'Antigravity adapter presence/cache guard before its separately listed status read; no SQL or crossing is entered by this value.'),
+    ('src/officer_messaging.py', 'MessagingStore.start', 'appearance', 'shared.enabled', 1):
+        ('one-side', 'In-memory enable flag or Python property descriptor; no delivery record is reached by this value.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'owner_admission.OwnerAdmissionError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'package.host.RequestStorageError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'package.host.RequestStorageError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'package.host.RequestStorageError', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'package.host.RequestStorageError', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'peer.PeerError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'peer.PeerRetry', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'peer.PeerRetry', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'appearance', 'shared.enabled', 1):
+        ('one-side', 'In-memory enable flag or Python property descriptor; no delivery record is reached by this value.'),
+    ('src/officer_messaging.py', '_Requests.put', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', '_Requests.rows', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', '_Requests.save', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'package.host.RequestStorageError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'validate_question', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'validate_question', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'validate_target', 'appearance', 'codex.MessagingError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'validate_target', 'appearance', 'codex.MessagingError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'validate_target', 'appearance', 'codex.MessagingError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_move_preflight.py', '_object', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'inspection_window', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.HostFacts()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 2):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 3):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 4):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts.add', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._check_id', 'appearance', 'owner_protocol.id', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.digest', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.id', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.id', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.row', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._stage', 'appearance', 'owner_protocol.row', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions._writer', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.begin', 'appearance', 'owner_protocol.Identity', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.begin', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.begin', 'appearance', 'owner_protocol.ProtocolError()', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.prepare', 'appearance', 'owner_protocol.Identity()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.prepare', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_client.lock', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError()', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.recover', 'appearance', 'owner_protocol.ProtocolError()', 3):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_client.lock', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 2):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 3):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.settle', 'appearance', 'owner_protocol.ProtocolError()', 4):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'HostAdmissions.transport_failed', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_admission.py', 'initialize', 'appearance', 'owner_protocol.ProtocolError()', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_mirror.py', 'HostMirror.refresh', 'appearance', 'owner_client.lock', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_owner_mirror.py', '_row', 'appearance', 'owner_protocol.RecordError', 1):
+        ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),
+    ('src/officer_wake.py', 'tick', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.dismiss_waiting', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.held', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.open_waiting', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.waiting', 1):
+        ('ordered: 4d1', 'Fixed owner action dispatch-table callable; exact operations[handler.path] topology and owner component entrances are pinned, full host wiring remains 5a.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 3):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 4):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 5):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'peer.PeerError()', 6):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/peer_bridge.py', '<module>', 'appearance', 'peer.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/peer_inbox.py', '<module>', 'appearance', 'inbox.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/peer_lifecycle.py', '<module>', 'appearance', 'lifecycle.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/peer_progress.py', '<module>', 'appearance', 'progress.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/peer_recovery.py', '<module>', 'appearance', 'package.peer_recovery.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/peer_reply_delivery.py', '<module>', 'appearance', 'reply.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/private_storage.py', '<module>', 'appearance', 'package.private_storage.<object>', 1):
+        ('one-side', 'Compatibility module object registration/reexport only; importing the object does not acquire delivery storage or invoke a provider.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'claude.ModError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'claude.ModError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'claude.ModError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'peer.PeerError()', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'shared.enabled', 1):
+        ('one-side', 'In-memory enable flag or Python property descriptor; no delivery record is reached by this value.'),
+    ('src/server.py', 'configure_shared_directory', 'appearance', 'shared.readiness_snapshot', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'configure_shared_directory.capture', 'appearance', 'shared.readiness_snapshot', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'configure_shared_directory.factory', 'appearance', 'shared.readiness_snapshot', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'continuation_snapshot', 'appearance', 'shared.<object>', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'continuation_snapshot', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'peer.PeerError', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'peer.PeerError', 2):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'shared.<object>', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'shared.<object>', 2):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'officer_message_target', 'appearance', 'shared.directory', 2):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'owner_target_call', 'appearance', 'shared.directory', 1):
+        ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
+    ('src/server.py', 'shared_directory_snapshot', 'appearance', 'antigravity.<object>', 1):
+        ('one-side', 'Antigravity adapter presence/cache guard before its separately listed status read; no SQL or crossing is entered by this value.'),
 }
 
 
 QUALIFIED_4D1_PARENTS = frozenset({
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.held', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.waiting', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.open_waiting', 1),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.dismiss_waiting', 1),
     ('src/peer_admin.py', '_caught_up', 'call', 'owner_host.caught_up', 1),
     ('src/peer_admin.py', '_waiting_public', 'call', 'owner_host.waiting_public', 1),
     ('src/peer_admin.py', 'handle_http', 'call', 'owner_host.handle_http', 1),
@@ -2261,6 +2934,47 @@ ORDERED_EVIDENCE = {
     ('src/server.py', 'H.do_POST', 'argument', 'shared.<object>', 1): ('ordered: 4c2', 'peer.http'),
     ('src/server.py', 'H.do_POST', 'argument', 'peer.<object>', 1): ('ordered: 4c2', 'peer.http'),
     ('src/server.py', 'H.do_POST', 'argument', 'antigravity.writer', 1): ('ordered: 4d2', 'ag.setup'),
+    ('src/host_protection.py', 'HostProtection.__init__', 'appearance', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.binding'),
+    ('src/host_protection.py', 'HostProtection.classified_rows', 'appearance', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.bulk'),
+    ('src/host_protection.py', 'HostProtection.point', 'appearance', 'binding.bridge.lock', 1): ('ordered: 4b', 'protected.point'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'owner.launches', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'argument', 'claude.ClaudeMod()', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'appearance', 'binding.bridge.db', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope', 'reference', 'binding.bridge.db', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.snapshot', 'call', 'claude.any_ready', 1): ('ordered: 4c1', 'claude.ready'),
+    ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reconcile_fulfillments', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'antigravity.tick', 1): ('ordered: 4d3', 'worker.ag'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'claude.maintain', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'inbox.cleanup', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'owner.release_overdue', 1): ('ordered: 4d3', 'worker.release'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.owner_warning', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'call', 'peer.reconcile', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 2): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 3): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._attachment_reserved', 4): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._prune', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._rows', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._rows', 2): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', '_candidate', 'call', 'owner.waiting_items', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', '_ready', 'call', 'owner._caught_up', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', '_ready', 'call', 'shared._quiet_evidence', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 2): ('ordered: 4d3', 'worker.windows'),
+    ('src/officer_wake.py', 'tick', 'relay', 'MessagingStore._rows', 3): ('ordered: 4d3', 'worker.windows'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.dismiss_waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.held', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.open_waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.waiting', 1): ('ordered: 4d1', 'owner.page'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.get', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1): ('ordered: 4d3', 'worker.windows'),
+    ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_cause', 1): ('ordered: 4d3', 'worker.windows'),
 }
 
 E_OWNER = 'duplum/src/duplum/owner_api.py'
@@ -2283,9 +2997,10 @@ EVIDENCE_ROUTES = {
  'ag.http': ('ag.entries', 'ag.binding', 'ag.http'),
  'ag.setup': ('ag.entries', 'ag.setup', 'ag.binding', 'ag.writer'),
  'attachment.target': ('attachment.target',), 'attachment.refuse': ('attachment.refuse',),
- 'native.event': ('native.event',),
+ 'native.event': ('native.event',), 'worker.windows': ('worker.windows',), 'worker.release': ('worker.windows','owner.entries','owner.pagecalls'), 'worker.ag': ('worker.windows','ag.entries','ag.binding'), 'claude.ready': ('claude.ready',),
 }
 EVIDENCE_SCOPES = (
+ ('claude.ready', E_CLAUDE, 'ClaudeMod.any_ready', ('self.store.reservation.host_scope()', 'self.store.lock', 'DeliveryRecords._borrowed(self.db).claude_connection_context()'), 1),
  ('native.event', 'src/claude_delivery_host.py', 'Attachments.event', ('_crossing_scope(self.store._storage_views)', 'self.store.lock'), 1),
  ('owner.entries', E_OWNER, 'inspect', ('store.reservation.host_scope()', 'store.lock'), 1),
  ('owner.entries', E_OWNER, 'held_state', ('store.reservation.host_scope()', 'store.lock'), 1),
@@ -2410,6 +3125,98 @@ class OutsideParentInventoryTests(unittest.TestCase):
                          for site in scan(tree, path, cls.tables, exports, cls.bindings))
         cls.rows += guard_declarations(cls.trees['src/attachments_owner_guards.py'], cls.tables)
 
+    def test_worker_components_close_only_the_named_ordering_phase(self):
+        self.assertEqual(len(WORKER_EVIDENCE), 15)
+        self.assertEqual(worker_component_failures(self.trees), [])
+        self.assertFalse(any(status.startswith('open: 4d') for status, _ in OUTSIDE_PARENTS.values()))
+        expected = {
+            ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1),
+            ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1),
+            ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1),
+        }
+        for key in expected:
+            self.assertEqual(OUTSIDE_PARENTS[key][0], 'open: 5b')
+        cache = ('src/server.py', 'configure_shared_directory', 'appearance', 'shared.readiness_snapshot', 1)
+        self.assertEqual(OUTSIDE_PARENTS[cache][0], 'one-side')
+        self.assertNotIn(cache, ORDERED_EVIDENCE)
+
+    def test_short_worker_reads_and_inherited_host_parents_cannot_be_widened_or_removed(self):
+        path = 'src/officer_messaging.py'
+        for owner in ('MessagingStore.submit', 'MessagingStore._unavailable_reason', 'MessagingStore._reconcile_fulfillments'):
+            tree = copy.deepcopy(self.trees[path]); function = source_functions(tree)[owner]
+            selected = next(node for node in ast.walk(function) if isinstance(node, ast.With)
+                            and tuple(ast.unparse(item.context_expr) for item in node.items) == ('self._worker_delivery_scope()',))
+            selected.body.append(ast.Expr(value=ast.Call(func=ast.Name(id='fictional_slow_work', ctx=ast.Load()), args=[], keywords=[])))
+            with self.subTest(owner=owner, change='widened'):
+                self.assertTrue(worker_component_failures(dict(self.trees, **{path: ast.fix_missing_locations(tree)})))
+        for owner, callee in (('MessagingStore.snapshot', 'self._unavailable_reason'),
+                              ('MessagingStore.submit_control', 'self._reconcile_fulfillments')):
+            tree = copy.deepcopy(self.trees[path]); function = source_functions(tree)[owner]
+            parents = {id(child): parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
+            selected = next(node for node in ast.walk(function) if isinstance(node, ast.Call) and ast.unparse(node.func) == callee)
+            parent = parents[id(selected)]
+            while parent is not None:
+                if isinstance(parent, ast.With):
+                    for item in parent.items:
+                        if ast.unparse(item.context_expr) == 'self.lock':
+                            item.context_expr = ast.Name(id='fictional_unheld_lock', ctx=ast.Load())
+                parent = parents.get(id(parent))
+            with self.subTest(owner=owner, change='inherited H'):
+                self.assertTrue(worker_component_failures(dict(self.trees, **{path: ast.fix_missing_locations(tree)})))
+
+    def test_each_worker_window_requires_its_entrance_and_its_semantic_work(self):
+        for path, owner, index, items, contained in WORKER_EVIDENCE:
+            for change in ('prefix', 'semantic', 'order'):
+                tree = copy.deepcopy(self.trees[path]); function = source_functions(tree)[owner]
+                regions = sorted((node for node in ast.walk(function) if isinstance(node, ast.With)
+                                  and any(isinstance(item.context_expr, ast.Call) and ast.unparse(item.context_expr.func).endswith('._worker_delivery_scope')
+                                          for item in node.items)), key=lambda node: node.lineno)
+                region = regions[index - 1]
+                if change == 'prefix':
+                    region.items[0].context_expr = ast.Name(id='fictional_unentered_scope', ctx=ast.Load())
+                elif change == 'order':
+                    if len(region.items) > 1:
+                        region.items.reverse()
+                    else:
+                        region.items.append(ast.withitem(context_expr=ast.Name(id='fictional_extra_context', ctx=ast.Load())))
+                else:
+                    call = next(node for node in ast.walk(region) if isinstance(node, ast.Call)
+                                and ast.unparse(node.func) == contained[0][0])
+                    call.func = ast.Name(id='fictional_removed_work', ctx=ast.Load())
+                changed = dict(self.trees, **{path: ast.fix_missing_locations(tree)})
+                with self.subTest(path=path, owner=owner, index=index, change=change):
+                    self.assertTrue(worker_component_failures(changed))
+                    failures = ordered_site_failures(changed, self.rows, OUTSIDE_PARENTS)
+                    self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('worker.') for key, _ in failures))
+
+    def test_maintenance_alias_and_new_u6_or_wake_callers_do_not_inherit_a_crossing(self):
+        changed = dict(self.trees, **{'src/fictional_maintenance.py': ast.parse(
+            'def borrow(store):\n    return store._worker_maintenance_scope()\n')})
+        self.assertTrue(worker_component_failures(changed))
+        changed = dict(self.trees, **{'src/fictional_maintenance.py': ast.parse(
+            "def borrow(store):\n    return getattr(store, '_worker_maintenance_scope')()\n")})
+        self.assertTrue(worker_component_failures(changed))
+        plants = (
+            ('src/server.py', 'def extra(store):\n    held = store._worker_maintenance_scope\n    with held():\n        store.mods.maintain()\n'),
+            ('src/officer_messaging.py', 'def extra(store):\n    return store._reconcile_fulfillments()\n'),
+            ('src/officer_wake.py', 'def extra(store, row):\n    return _candidate(store, row, 0)\n'),
+        )
+        for path, source in plants:
+            changed = dict(self.trees, **{path: ast.parse(ast.unparse(self.trees[path]) + '\n' + source)})
+            with self.subTest(path=path):
+                self.assertTrue(worker_component_failures(changed))
+        tree = copy.deepcopy(self.trees['src/officer_messaging.py'])
+        function = source_functions(tree)['MessagingStore._worker_maintenance_scope']
+        condition = next(node for node in function.body if isinstance(node, ast.If))
+        condition.test = ast.Constant(value=False)
+        changed = dict(self.trees, **{'src/officer_messaging.py': ast.fix_missing_locations(tree)})
+        self.assertTrue(worker_component_failures(changed))
+        tree = copy.deepcopy(self.trees['src/officer_messaging.py'])
+        factory = source_functions(tree)['MessagingStore._worker_delivery_scope']
+        factory.body = ast.parse('return nullcontext()').body
+        changed = dict(self.trees, **{'src/officer_messaging.py': ast.fix_missing_locations(tree)})
+        self.assertTrue(worker_component_failures(changed))
+
     def test_every_outside_parent_and_sql_root_has_an_explicit_class(self):
         self.assertEqual(len(self.rows), len({key for key, _ in self.rows}))
         self.assertEqual(inventory_failures(self.rows, OUTSIDE_PARENTS), [])
@@ -2423,7 +3230,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
                                                if status.startswith('ordered:')})
 
     def test_an_open_wake_or_cache_site_cannot_be_qualified_by_relabelling(self):
-        keys = (('src/officer_wake.py', '_candidate', 'call', 'owner.waiting_items', 1),
+        keys = (('src/officer_wake.py', '_writer', 'call', 'peer.transaction', 1),
                 ('src/server.py', 'H.do_GET', 'call', 'antigravity.status', 1))
         for key in keys:
             self.assertNotIn(key, ORDERED_EVIDENCE)
@@ -2504,7 +3311,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
         self.assertTrue(any(ORDERED_EVIDENCE[key][1].startswith('owner.') for key, _ in failures))
 
     def test_owner_page_components_are_exactly_qualified_without_claiming_final_routing(self):
-        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 31)
+        self.assertEqual(len(QUALIFIED_4D1_PARENTS), 37)
         self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d1'},
                          QUALIFIED_4D1_PARENTS)
         self.assertFalse(any(status == 'open: 4d1' for status, _ in OUTSIDE_PARENTS.values()))
@@ -2561,17 +3368,17 @@ class OutsideParentInventoryTests(unittest.TestCase):
 
     def test_u1_to_u6_and_transitive_host_relays_keep_their_named_builds(self):
         cases = (
-            ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1, 'open: 4d3'),
+            ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.maintain', 1, 'ordered: 4d3'),
             ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1, 'open: 5b'),
-            ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1, 'open: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._prune', 1, 'ordered: 4d3'),
             ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1, 'ordered: 4d2'),
             ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1, 'ordered: 4d2'),
-            ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1, 'open: 4d3'),
-            ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1, 'open: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore.snapshot', 'relay', 'MessagingStore._unavailable_reason', 1, 'ordered: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore._unavailable_reason', 'call', 'owner.claude_setup_present', 1, 'ordered: 4d3'),
             ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1, 'ordered: 4d2'),
-            ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reconcile_fulfillments', 1, 'open: 4d3'),
-            ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'owner.launches', 1, 'open: 4d3'),
-            ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1, 'open: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore.submit_control', 'relay', 'MessagingStore._reconcile_fulfillments', 1, 'ordered: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'call', 'owner.launches', 1, 'ordered: 4d3'),
+            ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'relay', 'MessagingStore._rows', 1, 'ordered: 4d3'),
         )
         actual = {key for key, _ in self.rows}
         for *fields, wanted in cases:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reported Claude Desktop launches from fictional transcripts."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -221,7 +221,8 @@ class ClaudeLineageTests(unittest.TestCase):
                                           grant_id='fictional-grant', peer_protocol=1, receipt_only=False,
                                           generation='fictional-generation', last_seen=time.time()))
         store = SimpleNamespace(available=False, codex_available=False, worker_failed=False,
-                                lock=threading.RLock(), db=db, mods=mods)
+                                lock=threading.RLock(), db=db, mods=mods,
+                                _worker_delivery_scope=nullcontext, _worker_maintenance_scope=nullcontext)
         mods.store = store
         server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
         self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')

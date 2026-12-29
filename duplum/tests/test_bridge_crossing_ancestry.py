@@ -1,7 +1,7 @@
 """Pin qualified entrances and the still-open producer ancestry.
 
 This is a bounded source regression check, not Python flow analysis or a claim
-that the later worker, opener or independent-persistence cuts are qualified.
+that independent persistence or full owner-client routing is qualified.
 """
 import ast
 import copy
@@ -97,7 +97,7 @@ INHERITED_CALLERS = {
 
 OPEN_PARENTS = {
     (CLAUDE, 'ClaudeMod.__init__'): 'later: constructor normalization remains under startup exclusion.',
-    (CLAUDE, 'ClaudeMod.maintain'): '4d/5b: worker calls retain their outer save/transaction qualification.',
+    (CLAUDE, 'ClaudeMod.maintain'): '5b: the two 4d3 worker/readiness parents are ordered; physical shared persistence is unchanged.',
     (ALONE, 'AloneStore._write_request'): 'shared proof only: no independent host view is activated.',
 }
 
@@ -110,20 +110,45 @@ HOST_CLOSED_PARENTS = {
 }
 
 HOST_OPEN_PARENTS = {
-    ('officer_messaging.py', '_Requests.save'): '5b: host request writer forwards to the authoritative save closure.',
-    ('officer_messaging.py', 'MessagingStore._save'): '5b: current host retry/ordinary writer must finish before an independent D commit.',
-    ('officer_messaging.py', 'MessagingStore._write_request'): '5b: host payload/lifecycle/progress persistence is not split-qualified.',
-    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: initial maintenance, per-row saves and final reconciliation remain outer regions.',
+    ('officer_messaging.py', '_Requests.save'): '5b: authoritative save remains on the existing connection.',
+    ('officer_messaging.py', 'MessagingStore._save'): '5b: retry/ordinary writer finishes before an independent D commit.',
+    ('officer_messaging.py', 'MessagingStore._write_request'): '5b: payload/lifecycle/progress physical persistence is not split-qualified.',
     ('officer_messaging.py', 'MessagingStore.__init__'): 'later: startup retained-row normalization remains under construction exclusion.',
-    ('officer_wake.py', '_candidate'): '4d3: step-away selection reaches the authoritative waiting reader.',
-    ('officer_wake.py', 'tick'): '4d3: reservation and final proof-before-launch retain separate existing regions.',
-    ('officer_messaging.py', 'MessagingStore.submit'): '4d3: U2 prunes under the existing H owner-send parent.',
-    ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: U4 reaches the H-held setup read.',
-    ('officer_messaging.py', 'MessagingStore._unavailable_reason'): '4d3: U4 Claude setup read remains open.',
-    ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: U6 live completion reconciles under H and its transaction.',
-    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: U6 is live, not startup-only.',
-    ('server.py', 'shared_directory_snapshot'): '4d3: U1 maintenance remains under H and its transaction.',
 }
+
+# These are exact component qualifications; full host routes still belong to 5a
+# and physical shared-file saves/deletes still belong to 5b.
+WORKER_ENTRANCES = {
+    ('officer_messaging.py', 'MessagingStore._worker_current', 1): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 1): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 2): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 3): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 4): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 5): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 6): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.submit', 1): ('self._worker_delivery_scope()',),
+    ('officer_messaging.py', 'MessagingStore._unavailable_reason', 1): ('self._worker_delivery_scope()',),
+    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 1): ('self._worker_delivery_scope()',),
+    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 2): ('self._worker_delivery_scope()',),
+    ('officer_wake.py', 'tick', 1): ('store._worker_delivery_scope()', 'store.lock'),
+    ('officer_wake.py', 'tick', 2): ('store._worker_delivery_scope()', '_writer(store)'),
+    ('officer_wake.py', 'tick', 3): ('store._worker_delivery_scope()', 'store.lock'),
+    ('server.py', 'shared_directory_snapshot', 1): ('store._worker_delivery_scope()', 'store.lock', 'store.db'),
+}
+HOST_WORKER_PARENTS = {
+    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: six exact H-first worker windows; detached provider calls remain outside them, physical persistence is 5b.',
+    ('officer_messaging.py', 'MessagingStore._worker_current'): '4d3: exact current-row observation window; physical read routing remains 5b.',
+    ('officer_messaging.py', 'MessagingStore.submit'): '4d3: only the prune expression is crossed; owner client routing remains 5a and native preparation stays outside D.',
+    ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: its original H scope reaches the single crossed setup read; full snapshot client routing remains 5a.',
+    ('officer_messaging.py', 'MessagingStore._unavailable_reason'): '4d3: exact setup read only, inherited H from snapshot; client routing remains 5a.',
+    ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: original H transaction reaches two narrow fulfilment observations; host/control writer stays physical 5b.',
+    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: two short reads only; transcript parsing stays outside D and physical writer remains 5b.',
+    ('officer_wake.py', '_candidate'): '4d3: exact three tick callers inherit their entered scope; owner client routing stays 5a.',
+    ('officer_wake.py', '_ready'): '4d3: exact two tick callers retain the existing bounded readiness interval; client routing stays 5a.',
+    ('officer_wake.py', 'tick'): '4d3: exact three snapshot/reservation/proof regions; journal remains host-owned.',
+    ('server.py', 'shared_directory_snapshot'): '4d3: exact maintenance/readiness scope; direct table routing remains physical 5b.',
+}
+
 
 
 def functions(tree):
@@ -179,7 +204,7 @@ class CrossingAncestryTests(unittest.TestCase):
                       for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE, ANTIGRAVITY)}
         host = PACKAGE.parent / 'src'
         cls.host_scopes = ({path: functions(ast.parse((host / path).read_text(encoding='utf-8')))
-                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _ in HOST_4D2_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
+                            for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _ in HOST_4D2_PARENTS} | {path for path, _ in HOST_WORKER_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
                            if host.is_dir() else None)
 
     def test_all_twenty_three_entrances_precede_the_same_delivery_region(self):
@@ -225,8 +250,8 @@ class CrossingAncestryTests(unittest.TestCase):
                 if not any(file == path and name == owner for file, name, _ in HOST_ENTRANCES):
                     self.assertFalse(any(name.endswith('.reservation.host_scope')
                                          for name in calls(self.host_scopes[path][owner])))
-            self.assertIn(('officer_wake.py', '_candidate'), HOST_OPEN_PARENTS)
-            self.assertIn('4d3', HOST_OPEN_PARENTS['officer_wake.py', '_candidate'])
+            self.assertIn(('officer_wake.py', '_candidate'), HOST_WORKER_PARENTS)
+            self.assertIn('4d3', HOST_WORKER_PARENTS['officer_wake.py', '_candidate'])
 
     def test_open_parents_do_not_add_a_late_first_host_entrance(self):
         for (path, owner), reason in OPEN_PARENTS.items():
@@ -372,8 +397,50 @@ class CrossingAncestryTests(unittest.TestCase):
                              for node in ast.walk(setup)))
         for owner in ('Messages.__init__', 'Messages.configuration', 'Messages.status'):
             self.assertNotIn('self._delivery_scope', calls(self.scopes[ANTIGRAVITY][owner]))
-        self.assertIn(('officer_messaging.py', 'MessagingStore.tick'), HOST_OPEN_PARENTS)
+        self.assertIn(('officer_messaging.py', 'MessagingStore.tick'), HOST_WORKER_PARENTS)
         self.assertNotIn((OWNER, 'enable_antigravity'), OPEN_PARENTS)
+
+    def _assert_worker_entrances(self, scopes):
+        self.assertEqual(len(WORKER_ENTRANCES), 15)
+        expected = Counter((path, owner) for path, owner, _ in WORKER_ENTRANCES)
+        actual = Counter()
+        for path, owners in scopes.items():
+            for owner, function in owners.items():
+                actual[path, owner] = sum(name.endswith('._worker_delivery_scope') for name in calls(function))
+        self.assertEqual(+actual, expected)
+        for (path, owner, index), items in WORKER_ENTRANCES.items():
+            entered = sorted((node for node in ast.walk(scopes[path][owner]) if isinstance(node, ast.With)
+                              and any(isinstance(item.context_expr, ast.Call) and call_name(item.context_expr.func).endswith('._worker_delivery_scope')
+                                      for item in node.items)), key=lambda node: node.lineno)
+            self.assertEqual(tuple(ast.unparse(item.context_expr) for item in entered[index - 1].items), items)
+
+    def test_worker_wake_and_readiness_entrances_are_exact_and_physical_writers_stay_open(self):
+        if self.host_scopes is None:
+            self.skipTest('Host source is absent from the isolated package.')
+        self._assert_worker_entrances(self.host_scopes)
+        self.assertFalse(any('4d' in reason for reason in HOST_OPEN_PARENTS.values()))
+        for (path, owner), reason in HOST_WORKER_PARENTS.items():
+            self.assertIn(owner, self.host_scopes[path])
+            self.assertIn('4d3', reason)
+        for owner in ('MessagingStore.tick', 'MessagingStore._run'):
+            found = [node for node in ast.walk(self.host_scopes['officer_messaging.py'][owner]) if isinstance(node, ast.With)
+                     and tuple(ast.unparse(item.context_expr) for item in node.items) == ('self.lock',)
+                     and [ast.unparse(part) for part in node.body] == ['self.db.rollback()']]
+            self.assertEqual(len(found), 1, owner)
+
+    def test_each_worker_prefix_is_required_in_its_own_named_region(self):
+        if self.host_scopes is None:
+            self.skipTest('Host source is absent from the isolated package.')
+        for path, owner, index in WORKER_ENTRANCES:
+            changed = {file: dict(owners) for file, owners in self.host_scopes.items()}
+            function = copy.deepcopy(changed[path][owner]); changed[path][owner] = function
+            entered = sorted((node for node in ast.walk(function) if isinstance(node, ast.With)
+                              and any(isinstance(item.context_expr, ast.Call) and call_name(item.context_expr.func).endswith('._worker_delivery_scope')
+                                      for item in node.items)), key=lambda node: node.lineno)
+            entered[index - 1].items[0].context_expr = ast.Name(id='fictional_unentered_scope', ctx=ast.Load())
+            with self.subTest(path=path, owner=owner, index=index):
+                with self.assertRaises(AssertionError):
+                    self._assert_worker_entrances(changed)
 
     def test_attachment_target_scope_follows_the_fence_and_refusal_releases_before_attachment_write(self):
         if self.host_scopes is None:
