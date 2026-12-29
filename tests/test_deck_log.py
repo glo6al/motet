@@ -641,6 +641,7 @@ class DeckTests(unittest.TestCase):
     def spill(self, database):
         """An unfinished transaction big enough that SQLite writes pages to the main file: a hot rollback journal."""
         database.execute('PRAGMA cache_size=2')
+        database.execute('PRAGMA cache_spill=2')    # macOS's own SQLite keeps a large spill threshold otherwise
         database.execute('BEGIN')
         for _ in range(100):
             database.execute('INSERT INTO fixture_spill VALUES (?)', (os.urandom(3000),))
@@ -756,7 +757,9 @@ class DeckTests(unittest.TestCase):
         """Mid-commit, the main file can hold a half-written settings page; rolling the journal back repairs it."""
         self.closed_archive(d.SCHEMA_VERSION)
         def torn(database):
+            # Both, because some SQLite builds (macOS's own) keep a large spill threshold apart from the cache size.
             database.execute('PRAGMA cache_size=2')
+            database.execute('PRAGMA cache_spill=2')
             database.execute('BEGIN')
             database.execute("UPDATE settings SET value='{torn' WHERE key='schema_version'")
             for _ in range(100):

@@ -33,3 +33,8 @@ class MemoryInProcessTests(fixtures.OfficerMemoryTests):
             return code, data
         handler.send = send
         return handler.do_POST() if body is not None else handler.do_GET()
+
+
+if __name__ == '__main__':
+    import unittest
+    unittest.main()

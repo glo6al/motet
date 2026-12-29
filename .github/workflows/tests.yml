@@ -839,3 +839,39 @@ jobs:
       - run: node tests/test_officer_documents_http.js
         if: ${{ !cancelled() }}
         timeout-minutes: 5
+      # Test files no earlier step ran. Each runs even after another fails; the step fails if any did.
+      # tests/test_workflow_test_listing.py fails when a tests/test_*.py file is named in no step.
+      - name: Check test files listed in no other step
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          failed=()
+          check() { python "$1" || failed+=("$1"); }
+          check tests/test_workflow_test_listing.py
+          check tests/test_antigravity_navigation.py
+          check tests/test_antigravity_open.py
+          check tests/test_claude_lineage.py
+          check tests/test_claude_readiness_refusals.py
+          check tests/test_hook_key.py
+          check tests/test_install_antigravity_open.py
+          check tests/test_officer_busy_room.py
+          check tests/test_officer_check_diagnostics.py
+          check tests/test_officer_legacy_projection.py
+          check tests/test_officer_memory_inprocess.py
+          check tests/test_officer_room_tools.py
+          check tests/test_officer_screen_actions.py
+          check tests/test_officer_supply_limits.py
+          check tests/test_peer_auto_release.py
+          check tests/test_peer_refusal_boundaries.py
+          check tests/test_pinned_target_read.py
+          check tests/test_pinned_target_read_safety.py
+          # Off on Windows: their fake engines are scripts started through a #! line, which Windows cannot start,
+          # and Motet refuses Codex engine runs on Windows (engines.run_codex).
+          if [ "$RUNNER_OS" != Windows ]; then
+            check tests/test_engines.py
+            check tests/test_engines_codex.py
+            check tests/test_engine_hardening.py
+            check tests/test_engine_transport.py
+          fi
+          if [ ${#failed[@]} -ne 0 ]; then echo "Failed: ${failed[*]}"; exit 1; fi

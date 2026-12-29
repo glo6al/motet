@@ -143,3 +143,7 @@ class SupplyLimitTests(unittest.TestCase):
         self.assertNotIn(secret, str(result))
         self.assertEqual(result['cites'], [])
         self.assertEqual(f.history.db.execute('SELECT count(*) FROM officer_entries').fetchone()[0], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

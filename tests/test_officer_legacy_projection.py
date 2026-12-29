@@ -109,3 +109,7 @@ class LegacyProjectionTests(unittest.TestCase):
 
     def test_parallel_agents_and_timeline_accept_busy_structural_events(self):
         self.busy_case('agent_timeline', dict(agent='Corvin'), parallel=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

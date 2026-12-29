@@ -409,3 +409,7 @@ class HardeningTests(unittest.TestCase):
             manager.prepare(lambda c: None)
             manager.stop('claude', engines.EngineFailure('allowance', 0))
             manager.retry('claude', automatic=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

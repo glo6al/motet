@@ -1937,3 +1937,7 @@ class EngineSocketTests(unittest.TestCase):
                 self.assertEqual(out['result'], 'Fictional answer.')
             finally:
                 srv.shutdown(); srv.server_close()
+
+
+if __name__ == '__main__':
+    unittest.main()

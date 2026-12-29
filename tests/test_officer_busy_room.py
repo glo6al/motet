@@ -149,3 +149,6 @@ class BusyRoomTests(unittest.TestCase):
         self.assertEqual(len(f.calls), 2)
         self.assertEqual(result['verification'], 'supported')
 
+
+if __name__ == '__main__':
+    unittest.main()

@@ -225,8 +225,12 @@ class ClaudeLineageTests(unittest.TestCase):
         mods.store = store
         server.describe(CHILD_AID, runtime='Claude', cwd=str(self.root), parent=PARENT_AID, via=VIA)
         self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')
+        # A guessed link from a matched launch is not a recorded parent either (effd3a5); a recorded one still is.
         server.describe(CHILD_AID, parent=PARENT_AID, via='matched launch', soft=True)
-        self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'unavailable')
+        self.assertEqual(server.shared_directory_snapshot(store)[CHILD_AID]['capability'], 'reachable')
+        server.describe(CHILD_AID, parent=PARENT_AID, via='runtime')
+        recorded = server.shared_directory_snapshot(store)[CHILD_AID]
+        self.assertEqual((recorded['capability'], recorded['readiness_cause']), ('unavailable', 'room_mismatch'))
 
     def test_loading_cycle_discards_reports_in_either_file_order(self):
         for reverse in (False, True):
