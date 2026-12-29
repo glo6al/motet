@@ -1,272 +1,376 @@
-"""Run the shared bridge/host contract on a disposable relay database."""
+"""Drive the v1.1 host/bridge fixture through a scratch relay database."""
+from contextlib import closing
+from dataclasses import asdict
 import hashlib
 import json
+import math
 from pathlib import Path
+import posixpath
 import runpy
 import sqlite3
 import tempfile
-from threading import RLock
+from threading import Event, RLock, Thread
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from duplum.claude_attachment_callback import CallbackClient
-from duplum.claude_attachment_records import ASKS, HOLDS, RECEIPTS, RETIRED
-from duplum.claude_attachment_relay import (
-    Enrollment, Poll, Relay, RelayConflict, RelayUnavailable,
-)
+from duplum.claude_attachment_callback import CallbackClient, entry_facts
+from duplum.claude_attachment_records import HOLDS, RECEIPTS, encode
+from duplum.claude_attachment_relay import Enrollment, Offer, Poll, Relay, RelayOwnerChannel
+from duplum.claude_delivery import digest
 from duplum.namespace import FOREIGN_SQL
 
 
-FIXTURES = Path(__file__).with_name('fixtures')
-CALLBACK = 'POST /attachment-relay/v1/claim'
+FIXTURE = Path(__file__).with_name('fixtures') / 'relay_contract_v1.json'
+CALLBACK = 'callback.claim'
 OPERATIONS = {
-    'starts.register': 'register_start',
-    'offers.check': 'check',
-    'offers.put': 'put',
-    'offers.clear': 'clear',
-    'holds.lookup': 'lookup',
-    'holds.unrecorded': 'unrecorded',
-    'holds.recorded': 'recorded',
-    'receipts.pending': 'pending_receipts',
-    'receipts.refused': 'refused_receipts',
-    'receipts.verdict': 'verdict',
+    'starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup',
+    'holds.unrecorded', 'holds.recorded', 'receipts.pending', 'receipts.refused',
+    'receipts.verdict', CALLBACK,
 }
-
-
-def uid(value):
-    return str(UUID(int=value, version=4))
-
-
-def wire(value):
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':')).encode('ascii')
-
-
-OWNER = uid(6)
+HOST_WIRE_CASES = {'wire_malformed_answer', 'wire_unknown_key'}
+LOCK_WAIT_CASE = 'lookup_busy_not_in_flight_unavailable'
 TOKEN = 'fixture enrollment'
-START = uid(7)
-BASE_PROJECT = '//relay-fixture/project'
-ENVELOPE = 'Describe the fictional fixture.'
 
 
-def enrollment(i=0, *, project=BASE_PROJECT):
-    return Enrollment('c:' + uid(100 + i), uid(2000 + i), uid(3), project, uid(4), uid(5), 1200.0)
-
-
-def hold_batch(i, project):
-    binding = enrollment(i, project=project)
-    admission = hashlib.sha256(b'fixture admission').hexdigest()
-    offer = {
-        'request_id': uid(1000 + i), 'start': START, 'chat': binding.chat, 'enrollment': binding.enrollment,
-        'grant': binding.grant, 'project': project, 'admission_digest': admission,
-        'envelope_digest': hashlib.sha256(ENVELOPE.encode()).hexdigest(), 'created_at': 1200.0, 'expires_at': 2100.0,
-    }
-    return {
-        'state': 'handed_out', 'call_id': uid(20 + 2 * i), 'attempt_id': uid(21 + 2 * i),
-        'admission_digest': admission, 'chat': binding.chat, 'enrollment': binding.enrollment,
-        'handed_out_at': 1200.0, 'released_at': None, 'recorded_at': None,
-        'host_recording': 'awaiting', 'recording_code': None, 'offer': offer,
-        'entry': {
-            'id': binding.enrollment, 'agent': binding.chat, 'grant_id': binding.grant, 'project': project,
-            'generation': binding.generation, 'client_id': binding.client, 'last_seen': binding.last_seen,
-            'active': 1, 'lifecycle_protocol': 2, 'receipt_only': False,
-        },
-    }
+def uid(n):
+    return str(UUID(int=n, version=4))
 
 
 class ContractCase:
-    def __init__(self, verifies, db, case):
-        self.verifies, self.db, self.case = verifies, db, case
-        self.now, self.ordinary, self.sent = 1200.0, False, []
-        self.binding = enrollment()
+    def __init__(self, test, db, values):
+        self.test, self.db, self.values = test, db, values
+        self.clock_ms = values['t0_ms']
+        self.binding = None
+        self.blocked = set()
+        self.receipts = []
         self.lock = RLock()
-        self.callback_answer, self.callback_size = None, None
-        self.oversized_page, self.during_callback, self.probe_result = None, False, None
+        self.callback = None
+        db.execute(FOREIGN_SQL)
         self.relay = Relay(
             db, self.lock, lambda token: self.binding if token == TOKEN else None,
-            lambda chat: self.ordinary, CallbackClient(self.exchange, clock=lambda: self.now),
-            clock=lambda: self.now, monotonic=lambda: self.now,
-            enrollment_for_chat=lambda chat: self.binding if chat == self.binding.chat else None,
+            self.blocked.__contains__, CallbackClient(self.exchange, clock=self.now),
+            clock=self.now, monotonic=self.now, enrollment_for_chat=self.enrollment_for_chat,
         )
-        db.execute(FOREIGN_SQL)
         self.relay.initialize()
+        self.channel = RelayOwnerChannel(self.relay)
 
-    def exchange(self, address, port, path, key, body, cutoff, cap):
-        verify = self.verifies
-        verify.assertFalse(self.lock._is_owned())
-        verify.assertFalse(self.db.in_transaction)
-        verify.assertEqual((address, port, path, key, cap),
-                           ('127.0.0.1', 8912, '/attachment-relay/v1/claim',
-                            hashlib.sha256(b'fixture callback key').hexdigest(), 32768))
-        request = json.loads(body)
-        verify.assertEqual(request['cutoff'], cutoff)
-        self.sent.append(request)
-        if self.during_callback:
-            verify.assertEqual(self.relay.lookup(OWNER, request['owner_request'], request['call']), {'state': 'pending'})
-            self.probe_result = self.call(self.case['op'], self.case['args'])
-            return b''
-        verify.assertIsNotNone(self.callback_answer)
-        raw = wire(self.callback_answer)
-        return raw.ljust(self.callback_size or len(raw), b' ')
+    def now(self):
+        return self.clock_ms / 1000
 
-    def insert_hold(self, value, *, owner=OWNER):
-        seed = hold_batch(0, BASE_PROJECT)
-        offer = value.get('offer', seed['offer'])
-        entry = value.get('entry', seed['entry'])
-        state = value['state']
-        facts = {'offer': {'owner': owner, **offer}, 'entry': entry}
-        with self.db:
-            self.db.execute(f'''INSERT INTO {HOLDS}
-                (request_id,owner,chat,call_id,attempt_id,admission_digest,state,facts,handed_out_at,
-                 released_at,recorded_at,host_recording,recording_code,reserved_bytes,enrollment,compact_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (offer['request_id'], owner, value['chat'], value['call_id'], value['attempt_id'],
-                 value['admission_digest'], 'handed_out' if state == 'handed_out' else 'released(ended)',
-                 wire(facts).decode('ascii'), value['handed_out_at'], value['released_at'], value['recorded_at'],
-                 value['host_recording'], value['recording_code'], 262144 if state == 'handed_out' else 0,
-                 value['enrollment'], self.now if state == 'compact' else None))
+    def enrollment_for_chat(self, chat):
+        if self.binding is not None and self.binding.chat == chat:
+            return self.binding
+        return None
 
-    def insert_receipt(self, item, outcome, evicted):
-        raw = None if evicted else wire({'entry': item['entry'], 'event': item['body']})
-        when = item['committed_at']
-        with self.db:
-            self.db.execute(f'''INSERT INTO {RECEIPTS}
-                (ordinal,request_id,receipt_key,chat,body,body_bytes,received_at,verdict,verdict_at,witness,refused_at,refusal)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (item['ordinal'], item['request_id'], item['key'], item['chat'], raw, len(raw or b''), when,
-                 outcome, when if outcome else None,
-                 hashlib.sha256(b'fixture witness').hexdigest() if outcome in ('first', 'collision') else None,
-                 when if outcome == 'refused' else None, 'protected_claude_conflict' if outcome == 'refused' else None))
+    def resolve(self, value):
+        """Resolve the fixture's named and computed inputs before each call."""
+        if isinstance(value, dict):
+            return {key: self.resolve(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [self.resolve(child) for child in value]
+        if not isinstance(value, str):
+            return value
+        if value.startswith('$'):
+            return self.values[value[1:]]
+        if value.startswith('<digest-of:'):
+            return digest(self.values[value[11:-1]])
+        if value.startswith('<ms-as-seconds:'):
+            return self.values[value[15:-1]] / 1000
+        if value.startswith('<receipt-key:'):
+            return self.receipts[int(value[13:-1]) - 1][1]
+        if value.startswith('<refused-at:'):
+            return self.relay.records.replay(*self.receipts[int(value[12:-1]) - 1])['refused_at']
+        return value
 
-    def setup(self):
-        self.during_callback = any(step.get('during_callback', False) for step in self.case['setup'])
-        for step in self.case['setup']:
-            if 'call' in step:
-                self.verifies.assertEqual(self.call(step['call'], step['args']), step['expect'])
-            elif 'reserve' in step:
-                with self.db:
-                    self.db.execute('INSERT INTO foreign_ids VALUES (?, ?)', (step['reserve'], 'attachment'))
-            elif 'retire' in step:
-                with self.db:
-                    self.db.execute(f'INSERT INTO {RETIRED} VALUES (?,?,?)', (OWNER, step['retire'], self.now + 900))
-            elif 'hold' in step:
-                self.insert_hold(step['hold'])
-            elif 'foreign_hold' in step:
-                self.insert_hold(step['foreign_hold'], owner=uid(9))
-            elif 'hold_batch' in step:
-                batch = step['hold_batch']
-                for i in range(batch['count']):
-                    self.insert_hold(hold_batch(i, batch['project']))
-            elif 'receipt' in step:
-                self.insert_receipt(step['receipt'], step['verdict'], step.get('evicted', False))
-            elif 'ask' in step:
-                if not self.during_callback:
-                    ask = step['ask']
-                    with self.db:
-                        self.db.execute(f'INSERT INTO {ASKS} VALUES (?,?,?,?,?,?)',
-                                        (ask['call_id'], ask['request_id'], self.binding.chat,
-                                         ask['cutoff'], wire(ask['entry']).decode('ascii'), 262144))
-            elif 'time' in step:
-                self.now = step['time']
-            elif 'ordinary' in step:
-                self.ordinary = step['ordinary']
-            elif 'during_callback' in step:
-                continue
-            elif 'callback_answer' in step:
-                self.callback_answer = step['callback_answer']
-                self.callback_size = step.get('wire_bytes')
-            elif 'oversized_page' in step:
-                self.oversized_page = step['oversized_page']
+    def verify(self, actual, expected):
+        """Check closed objects, array lengths, and every literal or placeholder."""
+        test = self.test
+        if isinstance(expected, str) and expected.startswith('<any:'):
+            kind = expected[5:-1]
+            if kind == 'time':
+                test.assertTrue(type(actual) in (int, float) and math.isfinite(actual), actual)
+            elif kind == 'int':
+                test.assertTrue(type(actual) is int and actual >= 0, actual)
+            elif kind == 'object':
+                test.assertIs(type(actual), dict)
+            elif kind == 'digest':
+                test.assertIs(type(actual), str)
+                test.assertRegex(actual, r'\A[0-9a-f]{64}\Z')
+            elif kind.startswith('list-shorter-than:'):
+                test.assertIs(type(actual), list)
+                test.assertLess(len(actual), int(kind.split(':', 1)[1]))
             else:
-                self.verifies.fail(f'Unknown setup entry: {tuple(step)}')
-
-    def call(self, op, args):
-        method = getattr(self.relay, OPERATIONS[op])
-        try:
-            return method(OWNER, **args)
-        except RelayConflict:
-            return {'error': 'conflict'}
-        except RelayUnavailable:
-            return {'error': 'unavailable'}
-
-    def poll(self, call):
-        poll = Poll(self.binding.generation, self.binding.client, self.binding.chat[2:], True, self.binding.project)
-        with patch('duplum.claude_attachment_relay.uuid4', return_value=UUID(call)):
-            return self.relay.poll(self.now, TOKEN, poll, {'claim': None})
-
-    def assert_result(self):
-        verify, case = self.verifies, self.case
-        op, args, expected = case['op'], case['args'], case['expect']
-        if self.during_callback:
-            self.poll(uid(20))
-            verify.assertEqual(len(self.sent), 1)
-            verify.assertEqual(self.probe_result, expected)
-        elif op == CALLBACK:
-            if self.callback_answer is None:
-                self.callback_answer = expected
-            result = self.poll(args['call'])
-            verify.assertEqual(self.sent, [args])
-            if 'claim' in expected:
-                verify.assertEqual(result, expected)
-                verify.assertEqual(self.relay.lookup(OWNER, args['owner_request']), {'state': 'none'})
-            else:
-                verify.assertEqual(result, {'claim': {key: value for key, value in expected.items()
-                                                     if key != 'proof_expires_at'}})
-        elif self.oversized_page is not None:
-            page, cursor = self.relay.records.receipt_page(OWNER, 0, False)
-            raw = json.loads(page['body'])
-            raw['event']['answer'] = 'X' * self.oversized_page
-            with patch.object(self.relay.records, 'receipt_page',
-                              return_value=(dict(page, body=wire(raw)), cursor)):
-                verify.assertEqual(self.call(op, args), expected)
+                test.fail(f'Unknown fixture wildcard {kind}')
+        elif isinstance(expected, dict):
+            test.assertIs(type(actual), dict)
+            test.assertEqual(actual.keys(), expected.keys())
+            for key, child in expected.items():
+                with test.subTest(field=key):
+                    self.verify(actual[key], child)
+        elif isinstance(expected, list):
+            test.assertIs(type(actual), list)
+            test.assertEqual(len(actual), len(expected))
+            for item, child in zip(actual, expected):
+                self.verify(item, child)
         else:
-            actual = self.call(op, args)
-            verify.assertEqual(actual, expected)
-            if case['name'] == 'unrecorded-byte-ceiling':
-                verify.assertLessEqual(len(wire(actual)), 278528)
-                verify.assertLess(len(actual['holds']), 50)
-                next_hold = hold_batch(len(actual['holds']), case['setup'][0]['hold_batch']['project'])
-                verify.assertGreater(len(wire({'holds': actual['holds'] + [next_hold], 'next': actual['next']})),
-                                     278528)
+            if type(expected) in (int, bool):
+                test.assertIs(type(actual), type(expected))
+            test.assertEqual(actual, expected)
+
+    def call(self, operation, args):
+        return self.channel.call(self.values['owner'], operation, **self.resolve(args))
+
+    def reserve(self, request_id):
+        with self.db:
+            self.db.execute('INSERT INTO foreign_ids VALUES (?,?)', (request_id, 'attachment'))
+
+    def exchange(self, host, port, path, key, body, cutoff, cap):
+        self.test.assertFalse(self.lock._is_owned())
+        self.test.assertFalse(self.db.in_transaction)
+        self.test.assertEqual((host, port, path, key, cap),
+                              ('127.0.0.1', self.values['port'], '/attachment-relay/v1/claim',
+                               self.values['key'], 32768))
+        request = json.loads(body)
+        self.test.assertEqual(request['cutoff'], cutoff)
+        return self.callback(request)
+
+    def poll(self, call_id, callback):
+        self.callback = callback
+        entry = self.binding
+        poll = Poll(entry.generation, entry.client, entry.chat[2:], True, entry.project)
+        with patch('duplum.claude_attachment_relay.uuid4', return_value=UUID(call_id)):
+            return self.relay.poll(self.now(), TOKEN, poll, {'claim': None})
+
+    def valid_claim(self, attempt_id):
+        values = self.values
+        return {
+            'request_id': values['request'], 'attempt_id': attempt_id,
+            'native_id': self.binding.chat[2:], 'generation': self.binding.generation,
+            'envelope': values['envelope'], 'expires_at': values['expires_ms'] / 1000,
+            'lifecycle_protocol': 2, 'proof_expires_at': self.now() + 2,
+        }
+
+    def handout(self, call_id, attempt_id):
+        claim = self.valid_claim(attempt_id)
+        expected = {key: value for key, value in claim.items() if key != 'proof_expires_at'}
+        self.test.assertEqual(self.poll(call_id, lambda _: encode(claim).encode('ascii')),
+                              {'claim': expected})
+
+    def complete(self, request_id, attempt_id, answer):
+        entry = self.binding
+        event = dict(request_id=request_id, attempt_id=attempt_id, native_id=entry.chat[2:],
+                     generation=entry.generation, client_id=entry.client, kind='completed',
+                     turn_id='fixture turn', outcome='answered', answer=answer,
+                     event_id=uid(600 + len(self.receipts)), occurred_at=self.clock_ms)
+        ack = self.relay.event(TOKEN, event)
+        self.test.assertEqual(ack, {'request_id': request_id, 'state': 'unknown', 'turn_id': ''})
+        key, = self.db.execute(f'SELECT receipt_key FROM main.{RECEIPTS} WHERE request_id=? '
+                               'ORDER BY ordinal DESC LIMIT 1', (request_id,)).fetchone()
+        self.test.assertNotIn((request_id, key), self.receipts)
+        self.receipts.append((request_id, key))
+
+    def many_holds(self, count, facts_bytes):
+        # Two copies of the project fill most of the two facts objects.
+        project = '/' + 'x' * (facts_bytes // 2 - 513)
+        values = self.values
+        with self.relay._writer():
+            for index in range(count):
+                entry = Enrollment('c:' + uid(1000 + index), uid(2000 + index), values['grant'],
+                                   project, values['generation'], values['client'], self.now())
+                offer = Offer(values['owner'], values['start'], uid(3000 + index), entry.chat,
+                              entry.enrollment, entry.grant, project, values['admission_digest'],
+                              digest(values['envelope']), values['t0_ms'], values['expires_ms'])
+                facts = {'offer': asdict(offer), 'entry': entry_facts(entry)}
+                self.relay.records.handout(offer, uid(4000 + index), uid(5000 + index), facts, self.now())
+
+    def setup(self, steps):
+        for index, step in enumerate(steps):
+            if 'call' in step:
+                result = self.call(step['call'], step['args'])
+                self.test.assertNotIn('error', result)
+                continue
+            (action, value), = step.items()
+            value = self.resolve(value)
+            if action == 'clock_ms':
+                self.clock_ms = value
+            elif action == 'enroll':
+                self.binding = Enrollment(**value, last_seen=self.now())
+            elif action == 'reserve':
+                self.reserve(value)
+            elif action == 'handout':
+                self.handout(**value)
+            elif action == 'complete':
+                self.complete(**value)
+            elif action == 'ordinary_blocked':
+                self.blocked.add(value)
+            elif action == 'upkeep':
+                self.relay.upkeep()
+            elif action == 'many_holds':
+                self.many_holds(**value)
+            elif action == 'ask_refused':
+                self.test.assertEqual(self.poll(value['call_id'], lambda _: b''), {'claim': None})
+            elif action in ('ask_live', 'bridge_lock_held'):
+                self.test.assertEqual(index, len(steps) - 1)
+                return action, value
+            else:
+                self.test.fail(f'Unknown fixture step {action}')
+        return None, None
+
+    def paused_ask(self, call_id, operation, args):
+        results = []
+
+        def probe(request):
+            self.test.assertEqual(request['call'], call_id)
+            self.test.assertTrue(self.relay.records.pending(request['owner_request'], call_id))
+            results.append(self.call(operation, args))
+            return b''
+
+        self.test.assertEqual(self.poll(call_id, probe), {'claim': None})
+        result, = results
+        return result
+
+    def contended_call(self, operation, args):
+        acquired, waiting = Event(), Event()
+        lock = self.lock
+
+        class ObserveWait:
+            def acquire(self, blocking=True):
+                if blocking:
+                    waiting.set()
+                return lock.acquire(blocking=blocking)
+
+            def release(self):
+                lock.release()
+
+        def hold():
+            with lock:
+                acquired.set()
+                waiting.wait(2)
+
+        worker = Thread(target=hold)
+        worker.start()
+        try:
+            self.test.assertTrue(acquired.wait(2))
+            with patch.object(self.relay, 'lock', ObserveWait()):
+                result = self.call(operation, args)
+            self.test.assertTrue(waiting.is_set())
+            return result
+        finally:
+            waiting.set()
+            worker.join()
+
+    def check_callback(self, args, expected):
+        args, expected = self.resolve(args), self.resolve(expected)
+        requests = []
+
+        def answer(request):
+            requests.append(request)
+            body = expected['answer']
+            if expected['status'] != 200:
+                # The injected exchange represents a successful HTTP response by
+                # its bytes and a non-success status by an empty response body.
+                return b''
+            if type(body) is str and body.startswith('<bytes-longer-than:'):
+                return b' ' * (int(body[19:-1]) + 1)
+            if type(body) is dict and body['proof_expires_at'] == '<any:time>':
+                body = dict(body, proof_expires_at=self.now() + 2)
+            return encode(body).encode('ascii') if body is not None else b''
+
+        result = self.poll(args['call'], answer)
+        self.verify(requests, [args])
+        state = self.call('holds.lookup', {'request_id': self.values['request']})['state']
+        if expected['outcome'] == 'handed_out':
+            expected_claim = {key: value for key, value in expected['answer'].items() if key != 'proof_expires_at'}
+            self.verify(result, {'claim': expected_claim})
+            self.test.assertEqual(state, 'handed_out')
+        else:
+            self.test.assertEqual(expected['outcome'], 'no_claim')
+            self.verify(result, {'claim': None})
+            self.test.assertEqual(state, 'none')
+
+    def run(self, case):
+        operation, args, expected = case['op'], case['args'], case['expect']
+        action, value = self.setup(case['setup'])
+        if action == 'ask_live':
+            actual = self.paused_ask(value['call_id'], operation, args)
+        elif action == 'bridge_lock_held':
+            actual = self.contended_call(operation, args)
+            # Section 1 says to wait for the writer when this call is not in flight.
+            # The fixture instead expects an unavailable response for this schedule.
+            self.test.assertEqual(case['name'], LOCK_WAIT_CASE)
+            self.test.assertEqual(expected, {'error': 'unavailable'})
+            self.verify(actual, {'state': 'none'})
+            return
+        elif operation == CALLBACK:
+            self.check_callback(args, expected)
+            return
+        elif operation == 'wire':
+            if args['raised'] == 'unavailable':
+                self.db.execute(f'DROP TABLE main.{HOLDS}')
+            request_id = 'not-an-id' if args['raised'] == 'conflict' else self.values['request']
+            actual = self.call('holds.lookup', {'request_id': request_id})
+        else:
+            actual = self.call(operation, args)
+        self.verify(actual, self.resolve(expected))
+        if operation == 'holds.unrecorded' and 'holds' in expected:
+            self.test.assertLessEqual(len(encode(actual)), 278528)
 
 
 class RelayContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.raw = (FIXTURES / 'relay_contract_v1.json').read_bytes()
-        cls.cases = json.loads(cls.raw)
+        cls.raw = FIXTURE.read_bytes()
+        cls.contract = json.loads(cls.raw)
 
-    def test_fixture_has_one_pinned_version_and_covers_contract_states_and_reasons(self):
+    def test_fixture_has_one_pin_and_covers_the_contract(self):
         pin = runpy.run_path(str(Path(__file__).with_name('relay_contract_version.py')))
-        self.assertEqual(hashlib.sha256(self.raw).hexdigest(), pin['RELAY_CONTRACT_V1_SHA256'])
-        self.assertEqual({row['op'] for row in self.cases}, set(OPERATIONS) | {CALLBACK})
-        self.assertEqual(len({row['name'] for row in self.cases}), len(self.cases))
-        for row in self.cases:
-            self.assertEqual(set(row), {'name', 'op', 'setup', 'args', 'expect'})
-        by_op = {op:{(r['expect'].get('state'), r['expect'].get('reason'))
-                    for r in self.cases if r['op'] == op and 'state' in r['expect']} for op in OPERATIONS}
-        self.assertEqual(by_op['starts.register'], {('registered', None), ('refused', 'retired_start')})
-        self.assertEqual(by_op['offers.check'], {('ready', None), ('uncertain', None), ('blocked', None),
-                                                ('busy', 'hold'), ('busy', 'unchecked'), ('busy', 'offer'),
-                                                ('refused', 'scope_changed')})
-        self.assertEqual(by_op['offers.put'], {('accepted', None), ('replayed', None), ('handed_out', None),
-                                              ('refused', 'retired_start'), ('refused', 'expired'),
-                                              ('refused', 'changed'), ('refused', 'not_protected'), ('refused', 'not_ready')})
-        self.assertEqual(by_op['offers.clear'], {('cleared', None)})
-        self.assertEqual({result[0] for result in by_op['holds.lookup']},
-                         {'handed_out', 'released', 'compact', 'pending', 'none'})
-        self.assertEqual({result[0] for result in by_op['holds.recorded']}, {'recorded', 'refused'})
-        self.assertEqual({result[0] for result in by_op['receipts.verdict']}, {'first', 'collision', 'refused'})
-        self.assertTrue({'conflict', 'unavailable'} <= {row['expect'].get('error') for row in self.cases})
+        self.assertEqual(hashlib.sha256(self.raw).hexdigest(), pin['RELAY_CONTRACT_SHA256'])
+        self.assertEqual(self.contract['version'], '1.1')
+        self.assertEqual(set(self.contract['ops']), OPERATIONS)
+        cases = self.contract['cases']
+        self.assertEqual(len({case['name'] for case in cases}), len(cases))
+        self.assertEqual(len(cases), 70)
+        self.assertEqual({case['op'] for case in cases}, OPERATIONS | {'wire'})
+        expected = {
+            'starts.register': {('registered', None), ('refused', 'retired_start')},
+            'offers.check': {('ready', None), ('uncertain', None), ('blocked', None),
+                             ('busy', 'hold'), ('busy', 'unchecked'), ('busy', 'offer'),
+                             ('refused', 'scope_changed')},
+            'offers.put': {('accepted', None), ('replayed', None), ('handed_out', None),
+                           ('refused', 'retired_start'), ('refused', 'expired'), ('refused', 'changed'),
+                           ('refused', 'not_protected'), ('refused', 'not_ready')},
+            'offers.clear': {('cleared', None)},
+            'holds.lookup': {(state, None) for state in ('handed_out', 'released', 'compact', 'pending', 'none')},
+            'holds.recorded': {('recorded', None), ('refused', None)},
+            'receipts.verdict': {('first', None), ('collision', None), ('refused', None)},
+        }
+        for operation, states in expected.items():
+            recorded = {(case['expect']['state'], case['expect'].get('reason')) for case in cases
+                        if case['op'] == operation and 'state' in case['expect']}
+            self.assertEqual(recorded, states, operation)
+        errors = {case['expect']['error'] for case in cases if 'error' in case['expect']}
+        self.assertEqual(errors, set(self.contract['errors']))
+        self.assertEqual(errors, {'conflict', 'unavailable'})
+        self.assertEqual({case['name'] for case in cases if 'client_error' in case['expect']}, HOST_WIRE_CASES)
 
-    def test_each_shared_case_matches_the_real_bridge(self):
-        with tempfile.TemporaryDirectory(prefix='relay-contract-') as root:
-            for index, case in enumerate(self.cases):
-                with self.subTest(case=case['name']):
-                    db = sqlite3.connect(Path(root) / f'{index}.sqlite')
-                    try:
-                        fixture = ContractCase(self, db, case)
-                        fixture.setup()
-                        fixture.assert_result()
-                    finally:
-                        db.close()
+    def test_each_shared_bridge_case_runs_on_the_real_relay(self):
+        # These exact contract bytes name a fictional POSIX chat path on every OS.
+        with tempfile.TemporaryDirectory(prefix='relay-contract-') as root, \
+                patch('duplum.claude_delivery.PATH', posixpath):
+            for index, case in enumerate(self.contract['cases']):
+                if case['name'] in HOST_WIRE_CASES:
+                    continue
+                with self.subTest(case=case['name']), closing(sqlite3.connect(Path(root) / f'{index}.sqlite')) as db:
+                    ContractCase(self, db, self.contract['values']).run(case)
+
+    def test_wire_suppresses_unexpected_faults_and_rejects_caller_owner(self):
+        with tempfile.TemporaryDirectory(prefix='relay-wire-') as root, \
+                closing(sqlite3.connect(Path(root) / 'relay.sqlite')) as db:
+            fixture = ContractCase(self, db, self.contract['values'])
+            args = {'request_id': '$request'}
+            self.assertEqual(fixture.call('holds.lookup', args), {'state': 'none'})
+            self.assertEqual(fixture.call('holds.lookup', dict(args, owner='$owner')), {'error': 'unavailable'})
+            with patch.object(fixture.relay.records, 'hold', side_effect=RuntimeError('internal detail')):
+                self.assertEqual(fixture.call('holds.lookup', args), {'error': 'unavailable'})
+            self.assertFalse(db.in_transaction)

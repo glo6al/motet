@@ -1,3 +1,1 @@
-"""Checksum of the shared v1 relay contract fixture."""
-
-RELAY_CONTRACT_V1_SHA256 = "7c465ab59f256e25da3fa748c5995efc0fcdecbfd4010964eb79c516c86d622e"
+RELAY_CONTRACT_SHA256 = '1078a4d72df2ff135caaa3127b05e37f2f359ddf6c874ddf56d1a062d4dbb439'

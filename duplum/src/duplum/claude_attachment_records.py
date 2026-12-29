@@ -16,7 +16,7 @@ COMPACT_AFTER = 86400
 TABLES = {
     OFFERS: f'''CREATE TABLE {OFFERS} (
         request_id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, start TEXT NOT NULL,
-        chat TEXT NOT NULL UNIQUE, expires_at REAL NOT NULL, retry_at REAL NOT NULL, facts TEXT NOT NULL)''',
+        chat TEXT NOT NULL UNIQUE, expires_ms INTEGER NOT NULL, retry_at REAL NOT NULL, facts TEXT NOT NULL)''',
     ASKS: f'''CREATE TABLE {ASKS} (
         call_id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL UNIQUE, chat TEXT NOT NULL,
         cutoff REAL NOT NULL, facts TEXT NOT NULL, reserved_bytes INTEGER NOT NULL CHECK(reserved_bytes=262144))''',
@@ -55,6 +55,16 @@ def encode(value):
     return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(',', ':'))
 
 
+def clock_ms(seconds):
+    whole = int(seconds * 1000)
+    # A seconds float can round to either side when multiplied back to ms.
+    if seconds < whole / 1000:
+        return whole - 1
+    if seconds >= (whole + 1) / 1000:
+        return whole + 1
+    return whole
+
+
 class RelayRecords:
     """All methods borrow the relay's current writer or read lock."""
 
@@ -89,9 +99,9 @@ class RelayRecords:
         row = self.db.execute(sql, (value,)).fetchone()
         return (json.loads(row[0]), row[1]) if row else (None, 0)
 
-    def insert_offer(self, offer, expiry):
+    def insert_offer(self, offer, expires_ms):
         self.db.execute(f'INSERT INTO main.{OFFERS} VALUES (?,?,?,?,?,0,?)',
-                        (offer['request_id'], offer['owner'], offer['start'], offer['chat'], expiry, encode(offer)))
+                        (offer['request_id'], offer['owner'], offer['start'], offer['chat'], expires_ms, encode(offer)))
 
     def clear_offer(self, request_id):
         self.db.execute(f'DELETE FROM main.{ASKS} WHERE request_id=?', (request_id,))
@@ -113,9 +123,10 @@ class RelayRecords:
         return self.db.execute(f'SELECT 1 FROM main.{RETIRED} WHERE owner=? AND start=?', (owner, start)).fetchone()
 
     def upkeep(self, now):
+        now_ms = clock_ms(now)
         self.db.execute(f'DELETE FROM main.{ASKS} WHERE cutoff<=? OR request_id IN '
-                        f'(SELECT request_id FROM main.{OFFERS} WHERE expires_at<=?)', (now, now))
-        self.db.execute(f'DELETE FROM main.{OFFERS} WHERE expires_at<=?', (now,))
+                        f'(SELECT request_id FROM main.{OFFERS} WHERE expires_ms<=?)', (now, now_ms))
+        self.db.execute(f'DELETE FROM main.{OFFERS} WHERE expires_ms<=?', (now_ms,))
         self.db.execute(f'DELETE FROM main.{RETIRED} WHERE expires_at<=?', (now,))
 
     def pending(self, request_id, call_id=None, *, owner=None):
@@ -226,22 +237,21 @@ class RelayRecords:
             released_at=coalesce(released_at,?), compact_at=NULL WHERE request_id=?''', (now, request_id))
 
     def receipt_page(self, owner, after, refused, enrollment=None):
-        # Fetch two ordinals for the cursor, but borrow only the first body.
+        # Choose the ordinal before reading its body.
         row = self.db.execute(f'''WITH eligible AS (
             SELECT r.ordinal FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
             WHERE h.owner=? AND h.host_recording='recorded' AND (? IS NULL OR h.enrollment=?)
-            AND r.ordinal>? AND r.verdict IS ? AND r.body_bytes>0 ORDER BY r.ordinal LIMIT 2
+            AND r.ordinal>? AND r.verdict IS ? AND r.body_bytes>0 ORDER BY r.ordinal LIMIT 1
         )
         SELECT r.ordinal,r.request_id,h.attempt_id,r.receipt_key,r.body,r.received_at,r.refused_at,r.refusal,
-            r.chat,h.enrollment,
-            (SELECT count(*) FROM eligible) FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
-            WHERE r.ordinal=(SELECT min(ordinal) FROM eligible)''',
+            r.chat,h.enrollment FROM main.{RECEIPTS} AS r JOIN main.{HOLDS} AS h USING(request_id)
+            WHERE r.ordinal=(SELECT ordinal FROM eligible)''',
             (owner, enrollment, enrollment, after, 'refused' if refused else None)).fetchone()
         if row is None:
             return None, None
         fields = ('ordinal', 'request_id', 'attempt_id', 'receipt_key', 'body', 'received_at', 'refused_at', 'refusal',
                   'chat', 'enrollment')
-        return dict(zip(fields, row)), row[0] if row[-1] == 2 else None
+        return dict(zip(fields, row)), row[0]
 
     def decide_receipt(self, request_id, key, outcome, witness, now):
         if outcome == 'refused':

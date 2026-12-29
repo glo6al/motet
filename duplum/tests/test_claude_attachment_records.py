@@ -52,7 +52,7 @@ class AttachmentRecordsTests(unittest.TestCase):
                                  {'receipt_page', 'move_blocked'})
 
     def test_one_live_ask_per_request_and_exact_owner_scoped_lookup(self):
-        self.records.insert_offer(dict(request_id='request', owner='first', start='start', chat='chat'), 80)
+        self.records.insert_offer(dict(request_id='request', owner='first', start='start', chat='chat'), 80000)
         self.records.ask('call', 'request', 'chat', 40, {})
         with self.assertRaises(sqlite3.IntegrityError):
             self.records.ask('second-call', 'request', 'chat', 42, {})
@@ -65,7 +65,7 @@ class AttachmentRecordsTests(unittest.TestCase):
 
     def test_clear_counts_only_this_owner_and_does_not_extend_retirement_on_retry(self):
         for owner in ('first', 'second'):
-            self.records.insert_offer(dict(request_id=owner, owner=owner, start='start', chat=owner), 1800)
+            self.records.insert_offer(dict(request_id=owner, owner=owner, start='start', chat=owner), 1800000)
             self.records.ask(owner, owner, owner, 1500, {})
         self.assertEqual(self.records.clear('first', ['start'], 100), (1, 1, 1))
         self.assertEqual(self.records.clear('first', ['start'], 600), (0, 0, 0))
@@ -76,6 +76,20 @@ class AttachmentRecordsTests(unittest.TestCase):
         self.assertFalse(self.records.retired('second', 'start'))
         self.records.upkeep(1000.001)
         self.assertFalse(self.records.retired('first', 'start'))
+
+    def test_offer_storage_and_upkeep_use_integer_milliseconds(self):
+        offer = dict(request_id='request', owner='owner', start='start', chat='chat',
+                     created_ms=124003, expires_ms=1024003)
+        self.records.insert_offer(offer, offer['expires_ms'])
+        self.records.ask('call', 'request', 'chat', 1050, {})
+        self.assertEqual(self.db.execute(f'SELECT expires_ms,typeof(expires_ms) FROM {attachment.OFFERS}').fetchall(),
+                         [(1024003, 'integer')])
+        self.records.upkeep(1024.0029)
+        self.assertEqual(self.records.offer('request', 'request'), (offer, 0))
+        self.assertTrue(self.records.pending('request'))
+        self.records.upkeep(1024.003)
+        self.assertEqual(self.records.offer('request', 'request'), (None, 0))
+        self.assertFalse(self.records.pending('request'))
 
     def handout(self, request, chat):
         offer = SimpleNamespace(request_id=request, owner='owner', chat=chat, enrollment='enrollment',

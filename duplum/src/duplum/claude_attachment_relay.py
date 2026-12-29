@@ -9,13 +9,13 @@ from uuid import uuid4
 
 from duplum import claude_delivery
 from duplum.claude_attachment_callback import CALLBACK_BYTES, CallbackUnavailable, entry_facts, milliseconds
-from duplum.claude_attachment_records import RelayRecords, RelayUnavailable, encode
+from duplum.claude_attachment_records import RelayRecords, RelayUnavailable, clock_ms, encode
 from duplum.delivery_records import DeliveryRecords
 from duplum.peer_bridge import transaction
 from duplum.storage import StorageOperations
 
 
-OFFER_LIFE, POLL_WINDOW, CALLBACK_BACKOFF = 900, 28, 10
+OFFER_LIFE_MS, POLL_WINDOW, CALLBACK_BACKOFF = 900000, 28, 10
 PENDING_BODY_BYTES = 262144
 CHAT_BODIES, CHAT_BYTES, TOTAL_BYTES = 4, 524288, 33554432
 CONFLICT_CODES = frozenset({'protected_claude_conflict', 'mirror_conflict'})
@@ -47,10 +47,6 @@ def _time(value):
     return type(value) in (int, float) and 0 <= value <= 2**53 / 1000 and math.isfinite(value)
 
 
-def _wire_time(value):
-    return _time(value) and value == round(value * 1000) / 1000
-
-
 def _cursor(after):
     return type(after) is int and 0 <= after < 2**63
 
@@ -72,7 +68,7 @@ def _result(state, reason=None):
 
 
 def _hold_result(hold):
-    fields = ('call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
+    fields = ('request_id', 'call_id', 'attempt_id', 'admission_digest', 'chat', 'enrollment', 'handed_out_at',
               'released_at', 'recorded_at', 'host_recording', 'recording_code')
     result = {key: hold[key] for key in fields}
     facts = hold['facts']
@@ -121,18 +117,16 @@ class Offer:
     project: str
     admission_digest: str
     envelope_digest: str
-    created_at: float
-    expires_at: float = None
-
-    def __post_init__(self):
-        if self.expires_at is None:
-            object.__setattr__(self, 'expires_at', milliseconds(self.created_at + OFFER_LIFE))
+    created_ms: int
+    expires_ms: int
 
     def valid(self):
         return (_ids(self.owner, self.start, self.request_id, self.enrollment, self.grant)
                 and _chat(self.chat) and claude_delivery.project_text(self.project)
-                and _digest(self.admission_digest) and _digest(self.envelope_digest) and _wire_time(self.created_at)
-                and self.expires_at == milliseconds(self.created_at + OFFER_LIFE))
+                and _digest(self.admission_digest) and _digest(self.envelope_digest)
+                and type(self.created_ms) is int and type(self.expires_ms) is int
+                and 0 <= self.created_ms < self.expires_ms <= 2**53
+                and self.expires_ms == self.created_ms + OFFER_LIFE_MS)
 
 
 @dataclass(frozen=True)
@@ -178,11 +172,11 @@ def _claim(raw, offer, entry):
             return None, None
         expiry = answer.pop('proof_expires_at')
         envelope = answer['envelope']
-        if (not _wire_time(expiry) or not _ids(answer['attempt_id']) or not _wire_time(answer['expires_at'])
+        if (not _time(expiry) or not _ids(answer['attempt_id']) or not _time(answer['expires_at'])
                 or type(answer['lifecycle_protocol']) is not int
                 or (answer['request_id'], answer['native_id'], answer['generation'],
                     answer['expires_at'], answer['lifecycle_protocol'])
-                != (offer.request_id, entry.chat[2:], entry.generation, offer.expires_at, 2)
+                != (offer.request_id, entry.chat[2:], entry.generation, offer.expires_ms / 1000, 2)
                 or type(envelope) is not str or not 0 < len(envelope) <= 4000 or '\x00' in envelope
                 or claude_delivery.digest(envelope) != offer.envelope_digest):
             return None, None
@@ -242,7 +236,7 @@ class Relay:
         if result == 'busy':
             return _result('busy', 'hold' if self.records.ordinary_busy(chat) else 'unchecked')
         offer, _ = self.records.offer('chat', chat)
-        if offer and Offer(**offer).expires_at > self.clock():
+        if offer and offer['expires_ms'] > clock_ms(self.clock()):
             return _result('busy', 'offer')
         return _result('uncertain' if self.ordinary_blocked(chat) else 'ready')
 
@@ -265,11 +259,9 @@ class Relay:
             return {'state': 'registered'}
 
     def put(self, owner, request_id, start, chat, enrollment, grant, project,
-            admission_digest, envelope_digest, created_at, expires_at):
-        if not _wire_time(created_at) or not _wire_time(expires_at):
-            raise RelayConflict()
+            admission_digest, envelope_digest, created_ms, expires_ms):
         offer = Offer(owner, start, request_id, chat, enrollment, grant, project,
-                      admission_digest, envelope_digest, created_at, expires_at)
+                      admission_digest, envelope_digest, created_ms, expires_ms)
         if not offer.valid():
             raise RelayConflict()
         facts = asdict(offer)
@@ -287,7 +279,7 @@ class Relay:
                 return _result('refused', 'changed')
             if self.records.retired(owner, start):
                 return _result('refused', 'retired_start')
-            if not offer.created_at <= now < offer.expires_at:
+            if not offer.created_ms <= clock_ms(now) < offer.expires_ms:
                 return _result('refused', 'expired')
             if (owner, start) not in self._starts:
                 raise RelayConflict()
@@ -299,7 +291,7 @@ class Relay:
             check = self._check(chat, (enrollment, grant, project))
             if check['state'] != 'ready':
                 return dict(_result('refused', 'not_ready'), check=check)
-            self.records.insert_offer(facts, offer.expires_at)
+            self.records.insert_offer(facts, offer.expires_ms)
             return {'state': 'accepted'}
 
     def clear(self, owner, starts):
@@ -360,7 +352,7 @@ class Relay:
                         and self.records.file_gate(offer.chat) == 'ready'
                         and not self.ordinary_blocked(offer.chat))
             now = self.clock()
-            if (eligible and now < min(cutoff, offer.expires_at) and self.monotonic() < elapsed
+            if (eligible and now < cutoff and clock_ms(now) < offer.expires_ms and self.monotonic() < elapsed
                     and now <= expiry and now - claude_delivery.LEASE < entry.last_seen <= now
                     and now - claude_delivery.LEASE < current.last_seen <= now):
                 self.records.handout(offer, call_id, claim['attempt_id'],
@@ -546,7 +538,7 @@ class Relay:
                 or (not _digest(witness) if outcome != 'refused'
                     else type(witness) is not str or witness not in REFUSAL_CODES)
                 or (repairs is not None and (type(repairs) is not dict or set(repairs) != {'refusal', 'refused_at'}
-                                             or not _wire_time(repairs['refused_at'])))):
+                                             or not _time(repairs['refused_at'])))):
             raise RelayConflict()
         with self._writer():
             hold = self.records.hold(request_id)
@@ -618,3 +610,31 @@ class Relay:
     def disk_copy_check(self):
         with self._writer():
             return self.records.disk_copy_allowed()
+
+
+class RelayOwnerChannel:
+    """Translate dormant relay operations at the authenticated owner boundary."""
+
+    OPERATIONS = {
+        'starts.register': 'register_start',
+        'offers.check': 'check',
+        'offers.put': 'put',
+        'offers.clear': 'clear',
+        'holds.lookup': 'lookup',
+        'holds.unrecorded': 'unrecorded',
+        'holds.recorded': 'recorded',
+        'receipts.pending': 'pending_receipts',
+        'receipts.refused': 'refused_receipts',
+        'receipts.verdict': 'verdict',
+    }
+
+    def __init__(self, relay):
+        self.relay = relay
+
+    def call(self, owner, operation, /, **args):
+        try:
+            return getattr(self.relay, self.OPERATIONS[operation])(owner, **args)
+        except RelayConflict:
+            return {'error': 'conflict'}
+        except Exception:
+            return {'error': 'unavailable'}

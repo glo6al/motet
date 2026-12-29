@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from duplum import alone, storage
 from duplum.claude_attachment_callback import CallbackClient, CallbackUnavailable
 from duplum.claude_attachment_records import HOLDS, TABLES
-from duplum.claude_attachment_relay import Enrollment, Offer, Relay, RelayUnavailable, _wire_time
+from duplum.claude_attachment_relay import Enrollment, Offer, Relay, RelayUnavailable
 
 
 def layout(db):
@@ -16,10 +16,6 @@ def layout(db):
 
 
 class RelayLayoutTests(unittest.TestCase):
-    def test_wire_time_is_millisecond_precise_even_with_float_roundoff(self):
-        self.assertTrue(_wire_time(1.001))
-        self.assertFalse(_wire_time(1.0014))
-
     def test_normal_bootstrap_and_layout_do_not_create_optional_tables(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root).resolve()
@@ -48,7 +44,7 @@ class RelayLayoutTests(unittest.TestCase):
                 store.close()
 
     def test_callback_uses_only_registered_loopback_route_and_poll_window(self):
-        offer = Offer('owner', 'start', 'request', 'chat', 'enrollment', 'grant', '/example', '', '', 5)
+        offer = Offer('owner', 'start', 'request', 'chat', 'enrollment', 'grant', '/example', '', '', 5000, 905000)
         entry = Enrollment('chat', 'enrollment', 'grant', '/example', 'generation', 'client', 20.1239)
         exchange = Mock(return_value=b'answer')
         client = CallbackClient(exchange, clock=lambda: 20)
