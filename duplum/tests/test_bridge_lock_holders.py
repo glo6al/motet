@@ -19,7 +19,7 @@ import unittest
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
 STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'one-side, needs no H',
-                      'open: 4d', 'open: 5b', 'open: later'})
+                      'open: 4d', 'open: 5b', 'open: 6', 'open: 8'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
 CONNECTIONS = frozenset({'db', 'conn', 'connection', 'self.db', 'self.conn',
@@ -226,7 +226,7 @@ HOLDERS = {
     ('duplum/src/duplum/alone_driver.py', 'Driver.tick', 'lock', 'self.ledger.lock', 4):
         ('one-side, needs no H', 'Explicitly shared proof-store binding; no independent host view or split authority.'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__', 'context', 'writer', 1):
-        ('open: later', 'Construction owns exclusion; request-writer and claim-schema binding are not split-qualified.'),
+        ('open: 8', 'Build 8 binds split startup and cached adapters; builds 6/7 prepare the layouts, and build 9 alone activates them.'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.capture', 'lock', 'self.store.lock', 1):
         ('open: 4d', 'Real request rows/save or inherited H request writer; include HTTP poll as well as worker callers.'),
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.configuration', 'lock', 'self.store.lock', 1):
@@ -342,29 +342,29 @@ HOLDERS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_status', 'lock', 'self.store.lock', 1):
         ('ordered in 4c1', 'C01-C15: H scope precedes the existing D lock/context and its maintenance callbacks.'),
     ('duplum/src/duplum/cli/watch_peer.py', 'enroll_launch', 'context', 'transaction', 1):
-        ('open: later', 'Current command-line shared-file writer; split online/offline enrollment policy is not activated.'),
+        ('open: 8', 'Build 8 qualifies split enrollment and exclusive-opener wiring after builds 6/7; build 9 activates it. Current shared CLI behavior is unchanged.'),
     ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 1):
-        ('open: later', 'Current command-line shared-file writer; split online/offline enrollment policy is not activated.'),
+        ('open: 8', 'Build 8 qualifies split enrollment and exclusive-opener wiring after builds 6/7; build 9 activates it. Current shared CLI behavior is unchanged.'),
     ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 2):
-        ('open: later', 'Current command-line shared-file writer; split online/offline enrollment policy is not activated.'),
+        ('open: 8', 'Build 8 qualifies split enrollment and exclusive-opener wiring after builds 6/7; build 9 activates it. Current shared CLI behavior is unchanged.'),
     ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 3):
-        ('open: later', 'Current command-line shared-file writer; split online/offline enrollment policy is not activated.'),
+        ('open: 8', 'Build 8 qualifies split enrollment and exclusive-opener wiring after builds 6/7; build 9 activates it. Current shared CLI behavior is unchanged.'),
     ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 4):
-        ('open: later', 'Current command-line shared-file writer; split online/offline enrollment policy is not activated.'),
+        ('open: 8', 'Build 8 qualifies split enrollment and exclusive-opener wiring after builds 6/7; build 9 activates it. Current shared CLI behavior is unchanged.'),
     ('duplum/src/duplum/codex_delivery.py', 'CodexDelivery._previous_codex_envelope', 'lock', 'self.store.lock', 1):
         ('one-side, needs no H', 'Only exact immutable admission/execution reads; transcript preflight and I/O stay outside this lock.'),
     ('duplum/src/duplum/move_preflight.py', 'inspection_window', 'lock', 'lock', 1):
         ('one-side, needs no H', 'Read-only inspection evidence under the registered caller lock; no delivery write or callback.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.backfill', 'lock', 'self.lock', 1):
-        ('open: later', 'Shared native namespace today; physical rebind, idle-host gate and epoch accounting remain later.'),
+        ('open: 6', 'Build 6 prepares and backfills the offline D namespace; build 7 qualifies its inverse before build 8 binds it live.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.delivery_membership', 'lock', 'self.lock', 1):
         ('one-side, needs no H', 'Fixed bridge namespace/membership read on its already-bound connection.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.foreign_class', 'lock', 'self.lock', 1):
         ('one-side, needs no H', 'Fixed bridge namespace/membership read on its already-bound connection.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.lookup', 'lock', 'self.lock', 1):
-        ('open: later', 'Shared native namespace today; physical rebind, idle-host gate and epoch accounting remain later.'),
+        ('open: 8', 'Build 8 binds the live D namespace after builds 6/7; idle-H prefix commits and D-only epoch accounting are required before build 9 activation.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.reserve', 'lock', 'self.lock', 1):
-        ('open: later', 'Shared native namespace today; physical rebind, idle-host gate and epoch accounting remain later.'),
+        ('open: 8', 'Build 8 binds the live D namespace after builds 6/7; idle-H prefix commits and D-only epoch accounting are required before build 9 activation.'),
     ('duplum/src/duplum/owner_api.py', '_automatic_retire', 'context', 'transaction', 1):
         ('ordered in 4d1', 'O01-O10: H precedes the existing region when reached through the bridge host; current full-host routing stays shared until 5a.'),
     ('duplum/src/duplum/owner_api.py', 'dismiss_waiting', 'context', 'transaction', 1):
@@ -470,17 +470,17 @@ HOLDERS = {
     ('duplum/src/duplum/peer_bridge.py', '_project_result_terminal', 'lock', 'store.lock', 1):
         ('one-side, needs no H', 'Bridge schema/authentication/nonce/lifecycle facts only; any native preflight stays outside this region.'),
     ('duplum/src/duplum/peer_bridge.py', '_with_schema', 'context', 'transaction', 1):
-        ('open: later', 'Offline/current shared-file entry; split startup and exclusive-opener policy remain later.'),
+        ('open: 8', 'Build 8 binds split schema/enrollment and the exclusive opener after builds 6/7; build 9 activates it. Current shared-file behavior is unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'enroll', 'context', 'transaction', 1):
-        ('open: later', 'Offline/current shared-file entry; split startup and exclusive-opener policy remain later.'),
+        ('open: 8', 'Build 8 binds split schema/enrollment and the exclusive opener after builds 6/7; build 9 activates it. Current shared-file behavior is unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'initialize_service', 'context', 'transaction', 1):
-        ('open: later', 'Offline/current shared-file entry; split startup and exclusive-opener policy remain later.'),
+        ('open: 8', 'Build 8 binds split schema/enrollment and the exclusive opener after builds 6/7; build 9 activates it. Current shared-file behavior is unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'transaction', 'acquire', 'lock', 1):
         ('one-side, needs no H', 'Bridge schema/authentication/nonce/lifecycle facts only; any native preflight stays outside this region.'),
     ('duplum/src/duplum/peer_bridge.py', 'update_endpoint', 'context', 'transaction', 1):
-        ('open: later', 'Offline/current shared-file entry; split startup and exclusive-opener policy remain later.'),
+        ('open: 8', 'Build 8 binds split schema/enrollment and the exclusive opener after builds 6/7; build 9 activates it. Current shared-file behavior is unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'update_service_policy', 'context', 'transaction', 1):
-        ('open: later', 'Offline/current shared-file entry; split startup and exclusive-opener policy remain later.'),
+        ('open: 8', 'Build 8 binds split schema/enrollment and the exclusive opener after builds 6/7; build 9 activates it. Current shared-file behavior is unchanged.'),
     ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.rpc', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Inbox credential and message records only; native namespace facts are on the current connection.'),
     ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.rpc', 'lock', 'self.store.lock', 1):
@@ -608,8 +608,36 @@ for _key in QUALIFIED_4D3_HOLDERS:
 
 CONSTRUCTION_EXEMPTIONS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'):
-        ('open: later', 'Construction/startup exclusion; request put/progress binding remains later.'),
+        ('open: 8', 'Build 8 binds construction/startup request put and progress after builds 6/7; no live split writer is qualified here.'),
 }
+
+
+# Deferred classifications are independent of the editable holder reasons.
+DEFERRED_HOLDER_BUILDS = {
+    ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__', 'context', 'writer', 1): 'open: 8',
+    ('duplum/src/duplum/cli/watch_peer.py', 'enroll_launch', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 2): 'open: 8',
+    ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 3): 'open: 8',
+    ('duplum/src/duplum/cli/watch_peer.py', 'main', 'context', 'transaction', 4): 'open: 8',
+    ('duplum/src/duplum/namespace.py', 'Namespace.backfill', 'lock', 'self.lock', 1): 'open: 6',
+    ('duplum/src/duplum/namespace.py', 'Namespace.lookup', 'lock', 'self.lock', 1): 'open: 8',
+    ('duplum/src/duplum/namespace.py', 'Namespace.reserve', 'lock', 'self.lock', 1): 'open: 8',
+    ('duplum/src/duplum/peer_bridge.py', '_with_schema', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/peer_bridge.py', 'enroll', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/peer_bridge.py', 'initialize_service', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/peer_bridge.py', 'update_endpoint', 'context', 'transaction', 1): 'open: 8',
+    ('duplum/src/duplum/peer_bridge.py', 'update_service_policy', 'context', 'transaction', 1): 'open: 8',
+}
+
+
+def deferred_holder_failures(expected, required=None):
+    required = DEFERRED_HOLDER_BUILDS if required is None else required
+    failures = [(key, 'deferred build changed') for key, status in required.items()
+                if expected.get(key, (None,))[0] != status]
+    failures.extend((key, 'deferred build unassigned') for key, (status, _) in expected.items()
+                    if status.startswith('open:') and key not in required)
+    return failures
 
 
 def expected_holders(host_source_present):
@@ -642,11 +670,11 @@ BEGIN_SITES = {
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'):
         ('one-side, needs no H', 'Called inside the listed BridgeAdmissions._transaction lock.'),
     ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'):
-        ('open: later', 'Dormant fixture schema initialization, not a qualified live split writer.'),
+        ('open: 6', 'Build 6 supplies production initialization; this existing fixture initializer stays dormant and is not a live split writer.'),
     ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'):
-        ('open: later', 'Offline recovery holds the private owner file lock; no live split enrollment authority.'),
+        ('open: 6', 'Build 6 integrates offline recovery under lifetime exclusion before migration; build 7 qualifies inverse recovery, without live enrollment authority.'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'):
-        ('open: later', 'Dormant quiet snapshot requires the store-issued inspection exclusion; no daily caller.'),
+        ('open: 6', 'Build 6 consumes the dormant store-issued quiet snapshot for offline migration; no daily caller or activation is added.'),
 }
 UNHELD_BEGIN_CALLERS = {
     ('duplum/src/duplum/owner_protocol.py', 'initialize', 'begin_initialization'),
@@ -1071,6 +1099,24 @@ class BridgeLockHolderTests(unittest.TestCase):
             self.assertIn(status, STATUSES)
             self.assertTrue(reason)
 
+    def test_deferred_holders_keep_exact_builds_and_cannot_become_one_side(self):
+        self.assertEqual(len(DEFERRED_HOLDER_BUILDS), 14)
+        self.assertEqual(Counter(DEFERRED_HOLDER_BUILDS.values()), {'open: 6': 1, 'open: 8': 13})
+        self.assertEqual(deferred_holder_failures(HOLDERS), [])
+        for key in DEFERRED_HOLDER_BUILDS:
+            for status in ('one-side, needs no H', 'ordered in 4c1', 'open: 5b'):
+                with self.subTest(key=key, status=status):
+                    changed = dict(HOLDERS)
+                    changed[key] = (status, 'Incorrect relabel.')
+                    self.assertTrue(deferred_holder_failures(changed))
+        # The same rule protects an explicitly assigned persistence boundary.
+        key = ('duplum/src/duplum/fictional.py', 'save', 'context', 'transaction', 1)
+        required = {key: 'open: 5b'}
+        self.assertEqual(deferred_holder_failures({key: ('open: 5b', 'Persistence.')}, required), [])
+        for status in ('one-side, needs no H', 'ordered in 4c1'):
+            with self.subTest(persistence_status=status):
+                self.assertTrue(deferred_holder_failures({key: (status, 'Incorrect relabel.')}, required))
+
     def test_package_export_keeps_the_complete_package_census(self):
         self.assertIs(expected_holders(True), HOLDERS)
         package = {path: tree for path, tree in self.trees.items() if path.startswith('duplum/src/')}
@@ -1312,9 +1358,9 @@ class BridgeLockHolderTests(unittest.TestCase):
             ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.peer_begin'): 'one-side, needs no H',
             ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.begin_reservation'): 'one-side, needs no H',
             ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_transaction'): 'one-side, needs no H',
-            ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'): 'open: later',
-            ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'): 'open: later',
-            ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'): 'open: later',
+            ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'): 'open: 6',
+            ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'): 'open: 6',
+            ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'): 'open: 6',
         })
         callers = set()
         def visit(node, path, owner=''):
@@ -1433,7 +1479,7 @@ class BridgeLockHolderTests(unittest.TestCase):
                          {('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__')})
         self.assertEqual(CONSTRUCTION_EXEMPTIONS[
             'duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'],
-            ('open: later', 'Construction/startup exclusion; request put/progress binding remains later.'))
+            ('open: 8', 'Build 8 binds construction/startup request put and progress after builds 6/7; no live split writer is qualified here.'))
         claude = self.trees['duplum/src/duplum/claude_delivery.py']
         adapter = next(node for node in claude.body if isinstance(node, ast.ClassDef) and node.name == 'ClaudeMod')
         constructor = next(node for node in adapter.body
@@ -1446,7 +1492,7 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertEqual(len(QUALIFIED_4D2_HOLDERS), 19)
         self.assertEqual({key for key, (status, _) in HOLDERS.items() if status == 'ordered in 4d2'},
                          QUALIFIED_4D2_HOLDERS)
-        self.assertEqual(HOLDERS[(AG_PATH, 'Messages.__init__', 'context', 'writer', 1)][0], 'open: later')
+        self.assertEqual(HOLDERS[(AG_PATH, 'Messages.__init__', 'context', 'writer', 1)][0], 'open: 8')
         for owner in ('configuration', 'status'):
             self.assertEqual(HOLDERS[(AG_PATH, 'Messages.' + owner, 'lock', 'self.store.lock', 1)][0],
                              'one-side, needs no H')

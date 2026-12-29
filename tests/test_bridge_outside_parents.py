@@ -1,7 +1,7 @@
 """Checked host callers outside delivery regions, not a runtime isolation proof.
 
 Imports, direct assignments, service attributes assigned in any method, literal
-getattr, named argument receivers, bridge-value appearances and finite SQL-string/table bindings are followed. Returned plain
+getattr, named argument receivers, bridge-value appearances, attribute stores/augmented stores/deletes on bridge values, and finite SQL-string/table bindings are followed. Returned plain
 data is not mistaken for another service. Runtime-built names, arbitrary helper
 returns, dynamic callbacks and nonliteral SQL remain outside this bounded check.
 Every discovered site has an explicit, reviewed class; no new site is approved
@@ -342,6 +342,12 @@ def scan(tree,path,tables,exports=(),bindings=None,modules=None) :
      base=resolve(node.func.value);member=node.func.attr
      host=(base in HOSTS or base.endswith(('.MESSAGING','.messaging','.store','.__store','._store')) or base=='self' and path=='src/officer_messaging.py')
      if member in RELAYS and host:sites.append((owner,'relay','MessagingStore.'+member,node.lineno,node.col_offset))
+   elif isinstance(node,ast.Attribute) and isinstance(node.ctx,(ast.Store,ast.Del)):
+    # Resolve the receiver separately: a target alias may already name its RHS.
+    base=resolve(node.value)
+    if bridge_value(base,modules):
+     target=bridge_target(base+'.'+node.attr,modules)
+     if target:sites.append((owner,'appearance',target,node.lineno,node.col_offset))
    elif isinstance(node,ast.Attribute) and isinstance(node.ctx,ast.Load):
     parent=parents.get(id(node));target=bridge_target(resolve(node),modules)
     if target and not target.endswith(('.<object>','()')) and node.attr not in ('setter','getter','deleter') and not (isinstance(parent,ast.Attribute) and parent.value is node) and not(isinstance(parent,ast.Call) and parent.func is node):sites.append((owner,'reference',target,node.lineno,node.col_offset))
@@ -453,6 +459,11 @@ def inventory_failures(rows, expected):
     actual = {key for key, _ in rows}
     return ([(key, 'unlisted') for key in sorted(actual - expected.keys())]
             + [(key, 'missing') for key in sorted(expected.keys() - actual)])
+
+
+def persistence_phase_keys(classes):
+ """Finite5b obligations cannot silently become valid one-side entries."""
+ return frozenset(key for key,(status,_) in classes.items() if status=='open: 5b')
 
 
 @lru_cache(maxsize=512)
@@ -688,6 +699,34 @@ class OutsideScannerTests(unittest.TestCase):
     def sites(self, source, path='src/fictional.py'):
         return scan(ast.parse(source), path, frozenset({'requests', 'peer_execution', 'claude_mod_enrollments'}))
 
+    def test_attribute_store_augmented_store_and_delete_are_independent_sites(self):
+        cases = (
+            ('MESSAGING.mods.attachment_mount = None', 'claude.attachment_mount'),
+            ('MESSAGING.peers.count += 1', 'peer.count'),
+            ('del MESSAGING.shared.directory', 'shared.directory'),
+        )
+        for statement, endpoint in cases:
+            with self.subTest(statement=statement):
+                rows = self.sites('def planted():\n    ' + statement + '\n')
+                key = ('src/fictional.py', 'planted', 'appearance', endpoint, 1)
+                self.assertEqual([site for site, _ in rows], [key])
+                self.assertEqual(inventory_failures(rows, {}), [(key, 'unlisted')])
+
+    def test_attribute_targets_follow_receiver_aliases_instead_of_the_assigned_value(self):
+        source = ('def assign(delivery):\n    delivery.attachment_mount = None\n'
+                  'def extra(store):\n    view = store.mods\n    view.attachment_mount = None\n'
+                  '    getattr(store, "shared").directory += 1\n    del view.attachment_mount\n'
+                  '    assign(store.mods)\n')
+        rows = self.sites(source)
+        self.assertEqual(Counter((key[1], key[3]) for key, _ in rows if key[2] == 'appearance'),
+                         {('assign', 'claude.attachment_mount'): 1,
+                          ('extra', 'claude.attachment_mount'): 2,
+                          ('extra', 'shared.directory'): 1})
+
+    def test_host_attribute_targets_are_not_bridge_value_writes(self):
+        rows = self.sites('def extra(store):\n    store.note = None\n    store.count += 1\n    del store.note\n')
+        self.assertEqual(rows, ())
+
     def test_bridge_values_carried_in_containers_are_explicit_appearance_sites(self):
         source = ('def extra(store):\n    alias = store.mods\n    box = {"m": alias}\n'
                   '    box["m"].maintain()\n    helper([store.mods])\n'
@@ -916,6 +955,30 @@ BRIDGE_TABLE_NAMES = frozenset({
 })
 
 OUTSIDE_PARENTS = {
+    ('src/officer_messaging.py', 'MessagingStore.__init__', 'appearance', 'antigravity.shared', 1):
+        ('one-side', 'Assign the already constructed shared adapter reference only; no lock or SQL. Native namespace rebinding remains build 8 after builds 6 and 7, before activation in build 9.'),
+    ('src/officer_messaging.py', 'MessagingStore._release_scanned_at', 'appearance', 'owner.scanned_at', 2):
+        ('one-side', 'Write the process-local owner release clock scalar only; no delivery record, lock or SQL.'),
+    ('src/officer_messaging.py', 'MessagingStore.antigravity', 'appearance', 'shared.antigravity', 1):
+        ('one-side', 'Replace the process-local adapter reference only; no lock or SQL. Native namespace rebinding remains build 8 after builds 6 and 7, before activation in build 9.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_app_running', 'appearance', 'codex.app_running', 2):
+        ('one-side', 'Set or remove the process-local app-running callback only; no delivery record, lock or SQL.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_app_running', 'appearance', 'codex.app_running', 3):
+        ('one-side', 'Set or remove the process-local app-running callback only; no delivery record, lock or SQL.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_available', 'appearance', 'codex.available', 2):
+        ('one-side', 'Set or remove the process-local availability override only; no delivery record, lock or SQL.'),
+    ('src/officer_messaging.py', 'MessagingStore.codex_available', 'appearance', 'codex.available', 3):
+        ('one-side', 'Set or remove the process-local availability override only; no delivery record, lock or SQL.'),
+    ('src/server.py', 'configure_shared_directory', 'appearance', 'shared.directory_factory', 1):
+        ('one-side', 'Install the process-local directory factory callback only; its later calls are separately inventoried and this assignment takes no delivery lock or SQL.'),
+    ('src/server.py', 'configure_shared_directory', 'appearance', 'shared.readiness_snapshot', 2):
+        ('one-side', 'Publish the process-local readiness cache dictionary only; its later refresh reads are separately inventoried and this assignment takes no delivery lock or SQL.'),
+    ('src/server.py', 'configure_shared_directory.factory', 'appearance', 'shared.readiness_thread', 1):
+        ('one-side', 'Publish the process-local readiness worker reference only; its later refresh reads are separately inventoried and this assignment takes no delivery lock or SQL.'),
+    ('src/server.py', 'start_messaging', 'appearance', 'codex.app_running', 1):
+        ('one-side', 'Bind the process-local app-running callback before the worker starts; no delivery record, lock or SQL.'),
+    ('src/attachments_native_composition.py', 'NativeAttachmentComposition.bind_claude', 'appearance', 'claude.attachment_mount', 1):
+        ('one-side', 'The setter forwards only to the declared H attachment mount service; no lock or SQL. Native namespace rebinding remains build 8.'),
     # src/attachments_bridge_namespace.py
     ('src/attachments_bridge_namespace.py', 'bootstrap', 'call', 'lifecycle.has_admission', 1):
         ('open: later', 'Native namespace/guard binding stays in builds 6-9; current H admission/startup exclusion remains authoritative.'),
@@ -2788,6 +2851,90 @@ OUTSIDE_PARENTS = {
 }
 
 
+# Exact remaining5b keys at this preparation boundary; independent of new tags.
+EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({
+    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._existing_submission', 'sql', 'requests', 2),
+    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.begin_hold_episode', 1),
+    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.exact_admission', 1),
+    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution', 1),
+    ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution,requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 2),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.exact_admission', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.get', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 2),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.valid_payload', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._attachment_reserved', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._hold_pruned_codex', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 2),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay', 'MessagingStore._attachment_reserved', 1),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'owner.peer_ids', 1),
+    ('src/officer_messaging.py', 'MessagingStore._rows', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 1),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'relay', 'MessagingStore._write_request', 2),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'relay', 'MessagingStore._attachment_reserved', 1),
+    ('src/officer_messaging.py', 'MessagingStore._worker_current', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'argument', 'bridge_host.<object>', 2),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.get', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.project_terminal', 2),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'lifecycle.reconcile', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.ensure', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'progress.observe', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.DeliveryRecords._borrowed', 2),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_changed_request', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'call', 'records.replace_request', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._attachment_reserved', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'relay', 'MessagingStore._ordinary_row', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 1),
+    ('src/officer_messaging.py', 'MessagingStore._write_request', 'sql', 'requests', 2),
+    ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'relay', 'MessagingStore._rows', 1),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1),
+    ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 1),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 2),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 3),
+    ('src/officer_messaging.py', 'MessagingStore.tick', 'relay', 'MessagingStore._save', 4),
+    ('src/officer_messaging.py', '_Requests.put', 'call', 'records.DeliveryRecords._borrowed', 1),
+    ('src/officer_messaging.py', '_Requests.put', 'call', 'records.replace_request', 1),
+    ('src/officer_messaging.py', '_Requests.rows', 'relay', 'MessagingStore._rows', 1),
+    ('src/officer_messaging.py', '_Requests.save', 'relay', 'MessagingStore._save', 1),
+    ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1),
+    ('src/server.py', 'H.do_POST', 'argument', 'claude.<object>', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.handle_http', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.pair', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.revoke', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 2),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.schema', 3),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.setup_code', 1),
+    ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1),
+    ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1),
+    ('src/server.py', 'officer_record_unsent', 'relay', 'MessagingStore._reject_attachment_reservation', 1),
+    ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1),
+    ('src/server.py', 'shared_directory_snapshot', 'sql', 'claude_mod_enrollments', 1),
+})
+
+
 QUALIFIED_4D1_PARENTS = frozenset({
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.inspect', 1),
     ('src/peer_admin_host.py', 'handle_http', 'appearance', 'owner.retire', 1),
@@ -3223,6 +3370,19 @@ class OutsideParentInventoryTests(unittest.TestCase):
         for status, reason in OUTSIDE_PARENTS.values():
             self.assertIn(status, STATUSES)
             self.assertTrue(reason.strip())
+
+    def test_persistence_obligations_keep_the_exact_finite_key_set(self):
+        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 79)
+        self.assertEqual(persistence_phase_keys(OUTSIDE_PARENTS), EXPECTED_PERSISTENCE_PHASE_KEYS)
+
+    def test_one_side_or_other_build_relabel_cannot_hide_persistence_work(self):
+        for key in EXPECTED_PERSISTENCE_PHASE_KEYS:
+            for replacement in ('one-side', 'open: 5a', 'open: later'):
+                changed = dict(OUTSIDE_PARENTS)
+                changed[key] = (replacement, 'A relabel supplies no proof of completed persistence work.')
+                with self.subTest(key=key, replacement=replacement):
+                    self.assertEqual(persistence_phase_keys(changed), EXPECTED_PERSISTENCE_PHASE_KEYS - {key})
+                    self.assertNotEqual(persistence_phase_keys(changed), EXPECTED_PERSISTENCE_PHASE_KEYS)
 
     def test_every_ordered_site_has_independent_structural_route_evidence(self):
         self.assertEqual(ordered_site_failures(self.trees, self.rows, OUTSIDE_PARENTS), [])

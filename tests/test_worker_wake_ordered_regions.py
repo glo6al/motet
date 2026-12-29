@@ -784,8 +784,11 @@ class WakeOrderTests(unittest.TestCase):
     def test_reservation_gap_is_unlocked_and_a_changed_row_cannot_open(self):
         with wake_fixture(True, 'OP04') as f:
             original, exited, gap = f.store._worker_delivery_scope, [], []
+            later_entries = []
             @contextmanager
             def scope():
+                if len(exited) >= 2:
+                    later_entries.append((f.h.depth, f.d.depth, f.store.db.in_transaction))
                 with original():
                     yield
                 exited.append(True)
@@ -797,6 +800,8 @@ class WakeOrderTests(unittest.TestCase):
             with patch.object(f.store, '_worker_delivery_scope', scope):
                 f.action()
             self.assertEqual(gap, [(0, 0, False)])
+            self.assertEqual(later_entries, [(0, 0, False)],
+                'A worker scope was added or remained held across the reservation-to-open gap.')
             self.assertEqual(f.opened, [])
             self.assertEqual(f.store.db.execute('SELECT outcome FROM motet_codex_opens WHERE request_id=?',
                                                (f.ident,)).fetchall(), [('attempted',)])
