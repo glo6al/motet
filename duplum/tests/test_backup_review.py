@@ -23,7 +23,7 @@ class ReviewTests(unittest.TestCase):
     def make(self, **options):
         return Path(backup.make_backup(self.root, **options))
 
-    def object(self, name='proof-object'):
+    def object(self, name='a' * 32):
         path = self.root / 'attachments' / 'objects' / name
         self.write(path, b'fictional object payload')
         return path
@@ -165,7 +165,7 @@ class ReviewTests(unittest.TestCase):
             return write(fd, data)
         with patch.object(private.NoLinkFolder, 'create', checked_create), patch.object(os, 'write', checked_write):
             self.make()
-        self.assertIn('proof-object', seen)
+        self.assertIn('a' * 32, seen)
 
     def test_both_premove_backups_survive_four_manual_backups(self):
         paths = []
@@ -181,7 +181,7 @@ class ReviewTests(unittest.TestCase):
     def test_full_backup_and_public_verify_of_1000_files_under_256_descriptors(self):
         import resource
         for number in range(1000):
-            self.object('object-%04d' % number)
+            self.object('%032x' % number)
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 256), hard))
         try:
