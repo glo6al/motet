@@ -21,26 +21,58 @@ class Worker:
     def is_alive(self): return False
 
 
+def preparation_references(source, path):
+    forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture',
+                 'check_split_schema', 'production_schema'}
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None, expected_rebound=None):\n'
+        '    from duplum.production_schema import check_split_schema as check\n'
+        '    return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)\n').body[0]
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names = [node.module or ''] + [a.name for a in node.names]
+        elif isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.Call):
+            names = [node.func.attr] if isinstance(node.func, ast.Attribute) else (
+                [node.func.id] if isinstance(node.func, ast.Name) else [])
+        else:
+            continue
+        if not any(name.rsplit('.', 1)[-1] in forbidden for name in names):
+            continue
+        owner = parents.get(node)
+        if path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.ImportFrom) and isinstance(owner, ast.FunctionDef):
+            body = owner.body[1:] if (owner.body and isinstance(owner.body[0], ast.Expr)
+                and isinstance(owner.body[0].value, ast.Constant) and isinstance(owner.body[0].value.value, str)) else owner.body
+            if (owner in tree.body and owner.name == wrapper.name and not owner.decorator_list and owner.returns is None
+                    and ast.dump(owner.args) == ast.dump(wrapper.args)
+                    and [ast.dump(statement) for statement in body] == [ast.dump(statement) for statement in wrapper.body]):
+                continue
+        found.append(path)
+    return found
+
+
 class DormantPreparationTests(unittest.TestCase):
     def test_no_product_caller_or_test_fixture_import(self):
-        forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture'}
         found = []
         for folder in ('src', 'scripts', 'duplum/src'):
             for path in (ROOT / folder).rglob('*.py'):
-                tree = ast.parse(path.read_text(encoding='utf-8'))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ImportFrom):
-                        names = [node.module or ''] + [a.name for a in node.names]
-                    elif isinstance(node, ast.Import):
-                        names = [a.name for a in node.names]
-                    elif isinstance(node, ast.Call):
-                        names = [node.func.attr] if isinstance(node.func, ast.Attribute) else (
-                            [node.func.id] if isinstance(node.func, ast.Name) else [])
-                    else:
-                        continue
-                    if any(name.rsplit('.', 1)[-1] in forbidden for name in names):
-                        found.append(path.relative_to(ROOT).as_posix())
+                found.extend(preparation_references(path.read_text(encoding='utf-8'), path.relative_to(ROOT).as_posix()))
         self.assertEqual(found, [])
+
+    def test_only_the_exact_lazy_owning_wrapper_is_allowed(self):
+        source = (ROOT / 'duplum/src/duplum/storage.py').read_text(encoding='utf-8')
+        path = 'duplum/src/duplum/storage.py'
+        self.assertEqual(preparation_references(source, path), [])
+        self.assertTrue(preparation_references(source, 'duplum/src/duplum/fictional.py'))
+        for extra in ('\nfrom duplum import production_schema\n',
+                      '\ndef other(db):\n    return check_split_schema(db)\n',
+                      '\ndef other(db):\n    from duplum.production_schema import check_split_schema as check\n    return check(db)\n',
+                      '\ndef other():\n    def check_split_schema(db, schema="main", *, host_schema=None, expected_rebound=None):\n        from duplum.production_schema import check_split_schema as check\n        return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)\n    return check_split_schema\n'):
+            with self.subTest(extra=extra):
+                self.assertTrue(preparation_references(source + extra, path))
 
     def test_real_start_never_touches_partner_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

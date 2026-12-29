@@ -3,15 +3,14 @@ from collections.abc import Mapping
 import sqlite3
 
 from duplum import namespace
-from duplum.owner_records import OwnerOperations
-
-
-def _table_text(sql):
-    return namespace._normalized(sql).replace('createtableifnotexists', 'createtable', 1)
 
 
 def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=None):
-    """Return None or a fixed refusal kind; rebound authority is caller-supplied code."""
+    """Return None or a fixed refusal kind; rebound authority is caller-supplied.
+
+    Host-text comparison runs before the mover installs host tombstones. Both
+    prepared and split states are valid here; build 8 must require split at open.
+    """
     from duplum import storage
     if schema not in ('main', 'duplum', 'host') or host_schema not in (None, 'main', 'duplum', 'host'):
         return 'schema_unavailable'
@@ -22,10 +21,8 @@ def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=
         tables = {name: sql for kind, name, table, sql in rows if kind == 'table'}
         if set(tables) != expected_tables or any(kind == 'view' for kind, _, _, _ in rows):
             return 'schema_tables'
-        born = {statement.split('(')[0].split()[-1]: statement for statement in OwnerOperations._SCHEMA_SQL
-                if statement.split('(')[0].split()[-1] != 'requests'}
-        born.update(duplum_meta=storage.META_SQL, owner_historical_bindings=namespace.HISTORICAL_SQL)
-        if any(_table_text(tables[name]) != _table_text(sql) for name, sql in born.items()):
+        born = storage.BORN_TABLE_SQL
+        if any(tables[name] != sql for name, sql in born.items()):
             return 'schema_tables'
         indexes = {name: (table, sql) for kind, name, table, sql in rows if kind == 'index'}
         expected_indexes = {name: rule for name, rule in storage.INDEX_MAP.items() if rule.table in expected_tables}
@@ -63,11 +60,11 @@ def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=
             host_rows = list(operations.schema_rows(host_schema))
             host_tables = {name: sql for kind, name, _, sql in host_rows if kind == 'table'}
             for name in expected_tables - set(born) - {'sqlite_sequence'}:
-                if name not in host_tables or _table_text(tables[name]) != _table_text(host_tables[name]):
+                if name not in host_tables or tables[name] != host_tables[name]:
                     return 'schema_host_text'
             host_indexes = {name: sql for kind, name, _, sql in host_rows if kind == 'index'}
             for name, rule in expected_indexes.items():
-                if rule.creation == 'explicit' and namespace._normalized(indexes[name][1]) != namespace._normalized(host_indexes.get(name)):
+                if rule.creation == 'explicit' and indexes[name][1] != host_indexes.get(name):
                     return 'schema_host_text'
         return None
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):

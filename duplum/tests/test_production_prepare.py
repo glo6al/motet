@@ -1,5 +1,6 @@
 """Dormant preparation on fictional files only, with deterministic durable-boundary faults."""
 from contextlib import ExitStack, contextmanager, closing
+import ast
 import json
 import os
 from pathlib import Path
@@ -137,6 +138,18 @@ class PreparationTests(unittest.TestCase):
             for entry in self.partner.iterdir(): self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
         self.assert_host_unchanged(self.host)
 
+    def test_born_declarations_are_paired_by_name_after_creator_reordering(self):
+        tree = ast.parse(Path(storage.__file__).read_text(encoding='utf-8'))
+        declaration = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == 'BORN_TABLE_SQL' for target in node.targets))
+        environment = dict(vars(storage))
+        environment['OwnerOperations'] = SimpleNamespace(_SCHEMA_SQL=tuple(reversed(storage.OwnerOperations._SCHEMA_SQL)))
+        reordered = eval(compile(ast.Expression(declaration), '<fictional declarations>', 'eval'), environment)
+        self.assertEqual(dict(reordered), dict(storage.BORN_TABLE_SQL))
+        self.assertNotIn('requests', reordered)
+        for name, sql in reordered.items():
+            self.assertEqual(sql.split('(')[0].split()[-1], name)
+
     def test_prepare_and_discard_never_open_the_host_database_even_read_only(self):
         native_open=os.open
         native_connect=sqlite3.connect
@@ -257,7 +270,7 @@ class PreparationTests(unittest.TestCase):
 
     def test_foreign_final_or_companion_entry_refuses_before_removing_anything(self):
         for name in ('unrelated', storage.DATABASE, storage.ORIGIN_FILE,
-                     storage.PREPARING_DATABASE+'-journal', storage.PREPARING_DATABASE+'-wal',
+                     storage.PREPARING_DATABASE+'-wal',
                      storage.PREPARING_DATABASE+'-shm', storage.PREPARING_DATABASE+'-mj123'):
             with self.subTest(entry=name):
                 self.prepare()
@@ -269,6 +282,52 @@ class PreparationTests(unittest.TestCase):
                     self.assertEqual({p.name:p.read_bytes() for p in self.partner.iterdir()}, before)
                 entry.unlink(); self.discard()
         self.assert_host_unchanged(self.host)
+
+    def test_checked_temporary_journal_is_removed_last_and_alone_is_stale(self):
+        self.prepare()
+        journal = self.partner / storage.PREPARING_JOURNAL
+        with os.fdopen(private.create_private_file(str(journal)), 'wb') as stream:
+            stream.write(b'fictional stale journal')
+        removed = []
+        original = private.NoLinkFolder.remove
+        def remove(folder, name, *args, **kwargs):
+            result = original(folder, name, *args, **kwargs)
+            removed.append(name)
+            return result
+        with patch.object(private.NoLinkFolder, 'remove', remove), \
+                patch.object(sqlite3, 'connect', side_effect=AssertionError('Discard must not recover stale SQLite')):
+            self.assertTrue(self.discard())
+        self.assertEqual(removed, [storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL])
+        with os.fdopen(private.create_private_file(str(journal)), 'wb') as stream:
+            stream.write(b'fictional journal after database unlink')
+        self.assertTrue(self.discard())
+        self.assertFalse(journal.exists())
+        self.prepare()
+        self.assert_host_unchanged(self.host)
+
+    def test_temporary_journal_must_be_private_single_link_and_not_a_link(self):
+        self.prepare()
+        journal = self.partner / storage.PREPARING_JOURNAL
+        def refuse_without_deleting():
+            before = {path.name: path.lstat().st_ino for path in self.partner.iterdir()}
+            for operation in (self.discard, self.prepare):
+                with self.assertRaises(OSError): operation()
+                self.assertEqual({path.name: path.lstat().st_ino for path in self.partner.iterdir()}, before)
+        with os.fdopen(private.create_private_file(str(journal)), 'wb') as stream:
+            stream.write(b'fictional stale journal')
+        other = self.root / 'second-journal-name'
+        os.link(journal, other)
+        try: refuse_without_deleting()
+        finally: other.unlink()
+        if os.name != 'nt':
+            journal.chmod(0o644)
+            try: refuse_without_deleting()
+            finally: journal.chmod(0o600)
+        journal.unlink()
+        try: os.symlink(self.partner / storage.PREPARING_DATABASE, journal)
+        except OSError as error: self.skipTest('symbolic link unavailable: ' + str(error.errno))
+        refuse_without_deleting()
+        self.assertTrue(journal.is_symlink())
 
     def test_second_link_on_a_stale_file_is_refused_without_deleting_either_name(self):
         self.prepare(); path=self.partner/storage.PREPARING_DATABASE
@@ -293,9 +352,7 @@ class PreparationTests(unittest.TestCase):
         with self.assertRaises(OSError):self.discard()
         self.assertTrue(path.is_symlink());self.assertEqual(target.read_bytes(),b'fictional untouched bytes')
 
-    def test_actual_process_death_does_not_delete_a_leftover_journal(self):
-        home, lock = self.fixture()
-        private.close_lock(lock); self._cleanups.pop()
+    def test_actual_process_death_inside_each_schema_write_retries(self):
         script = """
 import os,sys
 sys.path.insert(0,sys.argv[2])
@@ -303,27 +360,42 @@ from duplum import storage,private_storage as p
 home=sys.argv[1]
 fd=p.open_private_rw(os.path.join(home,storage.HOST_LOCK))
 assert p.try_lock(fd,record_ownership=True)
-original=storage.StorageOperations.insert_meta
-def die(operations,origin):
-    original(operations,origin)
-    os._exit(73)
-storage.StorageOperations.insert_meta=die
+remaining=int(sys.argv[3])
+def wrapped(operation):
+    def write(*args,**kwargs):
+        global remaining
+        result=operation(*args,**kwargs)
+        remaining-=1
+        if remaining==0:os._exit(73)
+        return result
+    return write
+for name in ('create_born_table','install_binding_triggers','insert_meta'):
+    setattr(storage.StorageOperations,name,wrapped(getattr(storage.StorageOperations,name)))
 storage.prepare_production(home,host_lock_fd=fd)
 """
-        result = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(home), str(Path(storage.__file__).resolve().parents[1])],
-                                capture_output=True, timeout=30)
-        self.assertEqual(result.returncode,73,result.stderr)
-        partner=home/'duplum'
-        self.assertTrue((partner/(storage.PREPARING_DATABASE+'-journal')).exists())
-        before={p.name:p.read_bytes() for p in partner.iterdir()}
-        fd=private.open_private_rw(str(home/storage.HOST_LOCK))
-        try:
-            self.assertTrue(private.try_lock(fd,record_ownership=True))
-            for operation in (storage.discard_stale_preparation,storage.prepare_production):
-                with self.assertRaises(storage.StorageError): operation(str(home),host_lock_fd=fd)
-                self.assertEqual({p.name:p.read_bytes() for p in partner.iterdir()},before)
-        finally: private.close_lock(fd)
-        self.assert_host_unchanged(home)
+        self.assertEqual(len(storage.BORN_TABLE_SQL) + 2, 8)
+        for point in range(1,9):
+            with self.subTest(schema_write=point):
+                home, lock = self.fixture()
+                private.close_lock(lock); self._cleanups.pop()
+                result = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(home),
+                    str(Path(storage.__file__).resolve().parents[1]), str(point)], capture_output=True, timeout=30)
+                self.assertEqual(result.returncode,73,result.stderr)
+                partner=home/'duplum'
+                self.assertTrue((partner/storage.PREPARING_JOURNAL).exists())
+                with private.open_folder(str(partner), private=True, listing=True) as folder:
+                    for name in folder.names():
+                        fd=folder.open(name,private=True,single_link=True);os.close(fd)
+                fd=private.open_private_rw(str(home/storage.HOST_LOCK))
+                try:
+                    self.assertTrue(private.try_lock(fd,record_ownership=True))
+                    if point%2:
+                        self.assertTrue(storage.discard_stale_preparation(str(home),host_lock_fd=fd))
+                    prepared=storage.prepare_production(str(home),host_lock_fd=fd)
+                    self.assertFalse((partner/storage.PREPARING_JOURNAL).exists())
+                    self.assertTrue((partner/prepared['database']).exists())
+                finally: private.close_lock(fd)
+                self.assert_host_unchanged(home)
 
     def test_actual_death_at_every_durable_boundary(self):
         home,lock=self.fixture()
@@ -351,16 +423,9 @@ with space['boundaries'](int(sys.argv[4]),die=True):
                     self.assertTrue(private.try_lock(fd,record_ownership=True))
                     partner=home/'duplum'
                     before={p.name:p.read_bytes() for p in partner.iterdir()} if partner.exists() else {}
-                    journals=[name for name in before if name.startswith(storage.PREPARING_DATABASE+'-')]
-                    if journals:
-                        for operation in (storage.discard_stale_preparation,storage.prepare_production):
-                            with self.assertRaises(storage.StorageError) as error:
-                                operation(str(home),host_lock_fd=fd)
-                            self.assertEqual(error.exception.kind,'preparation_entries')
-                            self.assertEqual({p.name:p.read_bytes() for p in partner.iterdir()},before)
-                    else:
-                        result=storage.prepare_production(str(home),host_lock_fd=fd)
-                        self.assertTrue((partner/result['database']).exists())
+                    result=storage.prepare_production(str(home),host_lock_fd=fd)
+                    self.assertTrue((partner/result['database']).exists())
+                    self.assertFalse((partner/storage.PREPARING_JOURNAL).exists())
                 finally:private.close_lock(fd)
                 self.assert_host_unchanged(home)
 

@@ -16,6 +16,8 @@ import stat
 from types import MappingProxyType
 
 from duplum import private_storage
+from duplum.namespace import HISTORICAL_SQL
+from duplum.owner_records import OwnerOperations
 
 
 DATABASE = 'duplum.sqlite3'
@@ -147,17 +149,15 @@ CHANGE_COUNTER = MappingProxyType({
 
 
 # These tables are born here; every other moved declaration comes from the host.
-from duplum.owner_records import OwnerOperations
-from duplum.namespace import HISTORICAL_SQL
 BORN_TABLE_SQL = MappingProxyType({
     META_TABLE: META_SQL,
     'owner_historical_bindings': HISTORICAL_SQL,
-    **{name: sql.replace('CREATE TABLE IF NOT EXISTS ', 'CREATE TABLE ', 1)
-       for name, sql in zip(('owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes'),
-                            OwnerOperations._SCHEMA_SQL[1:])},
+    **{sql.split('(')[0].split()[-1]: sql.replace('CREATE TABLE IF NOT EXISTS ', 'CREATE TABLE ', 1)
+       for sql in OwnerOperations._SCHEMA_SQL if sql.split('(')[0].split()[-1] != 'requests'},
 })
 PREPARING_DATABASE = DATABASE + '.preparing'
 PREPARING_ORIGIN = ORIGIN_FILE + '.preparing'
+PREPARING_JOURNAL = PREPARING_DATABASE + '-journal'
 
 
 class StorageError(OSError):
@@ -726,7 +726,7 @@ def recover(host_state_dir, reader=CURRENT_READER):
 
 
 def check_split_schema(db, schema='main', *, host_schema=None, expected_rebound=None):
-    """The dormant validator is imported only when explicitly requested."""
+    """Validate before host tombstones; build 8 separately requires split state."""
     from duplum.production_schema import check_split_schema as check
     return check(db, schema, host_schema=host_schema, expected_rebound=expected_rebound)
 
@@ -758,7 +758,7 @@ def _host_lock_proof(folder, directory, host_lock_fd):
 
 
 def _preparation_entries(folder):
-    allowed = {LOCK_FILE, PREPARING_DATABASE, PREPARING_ORIGIN}
+    allowed = {LOCK_FILE, PREPARING_DATABASE, PREPARING_ORIGIN, PREPARING_JOURNAL}
     names = set(folder.names())
     if names - allowed:
         raise StorageError('preparation_entries', 'Duplum preparation has unrelated files.')
@@ -775,7 +775,10 @@ def _preparation_entries(folder):
 def _discard_preparation(folder):
     identities = _preparation_entries(folder)
     removed = False
-    for name in (PREPARING_DATABASE, PREPARING_ORIGIN):
+    # A crash after the database unlink can leave only its journal. Remove that
+    # exact checked name last; none of these untrusted temporary files is opened
+    # through SQLite or recovered.
+    for name in (PREPARING_DATABASE, PREPARING_ORIGIN, PREPARING_JOURNAL):
         if name not in identities:
             continue
         outcome = folder.remove(name, lambda fd: private_storage.file_identity(fd)[:2] == identities[name])
@@ -819,7 +822,7 @@ def _preparation_scope(host_state_dir, host_lock_fd, create):
 
 
 def discard_stale_preparation(host_state_dir, *, host_lock_fd):
-    """Discard only checked exact temporary names; never recover or delete journals."""
+    """Discard checked exact temporary names, deleting their journal last."""
     with _preparation_scope(host_state_dir, host_lock_fd, False) as folder:
         return _discard_preparation(folder) if folder is not None else False
 

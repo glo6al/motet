@@ -5,12 +5,14 @@ import sqlite3
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from duplum import storage
 from duplum.production_schema import check_split_schema
 
 # Like the journal fixture, this helper is test data, not an installed module.
-build_split_pair = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))['build_split_pair']
+fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
+build_split_pair = fixture['build_split_pair']
 
 
 class SplitSchemaTests(unittest.TestCase):
@@ -20,7 +22,7 @@ class SplitSchemaTests(unittest.TestCase):
         self.pair = build_split_pair(str(Path(self.temp.name).resolve() / 'fictional-host'))
         self.db = sqlite3.connect(self.pair['database'])
         self.addCleanup(self.db.close)
-        self.db.execute('ATTACH DATABASE ? AS host', (str(self.pair['host']),))
+        self.db.execute('ATTACH DATABASE ? AS host', (str(self.pair['host_text']),))
 
     def check(self, host=True):
         return check_split_schema(self.db, host_schema='host' if host else None,
@@ -30,10 +32,47 @@ class SplitSchemaTests(unittest.TestCase):
         self.assertIsNone(self.check())
         self.assertIsNone(self.check(False))
         self.db.close()
-        with closing(sqlite3.connect(self.pair['host'])) as db:
+        with closing(sqlite3.connect(self.pair['host_text'])) as db:
             db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
             self.assertIsNone(check_split_schema(db, 'duplum', host_schema='main',
                                                 expected_rebound=self.pair['expected_rebound']))
+
+    def test_fixture_has_real_tombstones_host_tables_and_empty_log_frontier(self):
+        with closing(sqlite3.connect(self.pair['host'])) as host:
+            tables = dict(host.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
+            for name, sql in storage.TOMBSTONES.items():
+                self.assertEqual(tables[name], sql)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    host.execute('INSERT INTO ' + name + ' VALUES (1)')
+            expected_host = {name for name, rule in storage.TABLE_MAP.items() if rule.owner == 'host'}
+            self.assertEqual(set(fixture['HOST_TABLE_SQL']), expected_host)
+            self.assertTrue(expected_host <= set(tables))
+            self.assertIn('requests', tables)
+            self.assertFalse(storage._OWNER_PROTOCOL_TABLES & set(tables))
+            self.assertIsNone(host.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone())
+            self.assertEqual(host.execute('SELECT * FROM controls').fetchall(),
+                             [('fictional-host-control', 'fictional host data')])
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM owner_changes').fetchone(), (0,))
+        self.assertEqual(self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone(),
+                         (fixture['OWNER_CHANGE_FRONTIER'],))
+
+    def test_fixture_validates_against_host_before_tombstones(self):
+        observed = []
+        original = storage.check_split_schema
+        def check(db, *args, **kwargs):
+            host_tables = dict(db.execute("SELECT name,sql FROM host.sqlite_schema WHERE type='table'"))
+            self.assertTrue(all(host_tables[name] != sql for name, sql in storage.TOMBSTONES.items()))
+            self.assertEqual(db.execute('SELECT state FROM duplum_meta').fetchone(), ('prepared',))
+            observed.append(True)
+            return original(db, *args, **kwargs)
+        with patch.object(storage, 'check_split_schema', check):
+            build_split_pair(str(Path(self.temp.name) / 'fictional-second-host'))
+        self.assertEqual(observed, [True])
+
+    def test_prepared_state_validates_but_does_not_claim_split(self):
+        self.db.execute("UPDATE duplum_meta SET state='prepared'")
+        self.assertIsNone(self.check())
+        self.assertEqual(self.db.execute('SELECT state FROM duplum_meta').fetchone(), ('prepared',))
 
     def test_opener_agrees_on_table_layout_and_markers(self):
         self.db.close()
@@ -59,6 +98,16 @@ class SplitSchemaTests(unittest.TestCase):
         self.db.execute('ALTER TABLE owner_refusals ADD COLUMN fictional_extra TEXT')
         self.assertEqual(self.check(), 'schema_tables')
 
+    def test_exact_born_text_refuses_glued_column_and_changed_case(self):
+        sql = storage.BORN_TABLE_SQL['owner_refusals']
+        for changed in (sql.replace('status INTEGER', 'statusINTEGER'),
+                        sql.replace('status INTEGER', 'STATUS INTEGER')):
+            with self.subTest(sql=changed):
+                self.assertNotEqual(changed, sql)
+                self.db.execute('DROP TABLE owner_refusals')
+                self.db.execute(changed)
+                self.assertEqual(self.check(), 'schema_tables')
+
     def test_missing_explicit_index(self):
         self.db.execute('DROP INDEX peer_requests_target')
         self.assertEqual(self.check(), 'schema_indexes')
@@ -81,6 +130,16 @@ class SplitSchemaTests(unittest.TestCase):
         self.db.execute('DROP INDEX peer_requests_target')
         self.db.execute('CREATE INDEX peer_requests_target ON peer_requests(sender)')
         self.assertEqual(self.check(), 'schema_host_text')
+
+    def test_explicit_index_text_compares_exact_case_and_spacing(self):
+        sql = self.db.execute("SELECT sql FROM sqlite_schema WHERE name='peer_requests_target'").fetchone()[0]
+        for changed in (sql.replace('(target,created)', '(TARGET,created)'),
+                        sql.replace(' ON peer_requests', ' ON  peer_requests')):
+            with self.subTest(sql=changed):
+                self.db.execute('DROP INDEX peer_requests_target')
+                self.assertNotEqual(changed, sql)
+                self.db.execute(changed)
+                self.assertEqual(self.check(), 'schema_host_text')
 
     def test_missing_trigger(self):
         self.db.execute('DROP TRIGGER duplum_foreign_ids_peer_requests_transport_id_insert')
@@ -129,6 +188,16 @@ class SplitSchemaTests(unittest.TestCase):
     def test_whole_table_text_differs_from_host(self):
         self.db.execute('ALTER TABLE peer_nonces ADD COLUMN fictional_extra TEXT')
         self.assertEqual(self.check(), 'schema_host_text')
+
+    def test_exact_whole_table_text_refuses_glued_column_and_changed_case(self):
+        sql = self.db.execute("SELECT sql FROM sqlite_schema WHERE name='peer_nonces'").fetchone()[0]
+        for changed in (sql.replace('created REAL', 'createdREAL'),
+                        sql.replace('nonce TEXT', 'NONCE TEXT')):
+            with self.subTest(sql=changed):
+                self.assertNotEqual(changed, sql)
+                self.db.execute('DROP TABLE peer_nonces')
+                self.db.execute(changed)
+                self.assertEqual(self.check(), 'schema_host_text')
 
     def test_altered_host_schema_is_preserved_not_recreated_from_creator(self):
         self.db.execute('ALTER TABLE peer_nonces ADD COLUMN fictional_extra TEXT')
