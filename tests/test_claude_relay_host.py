@@ -17,6 +17,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import copy
 import re
 import sqlite3
 from pathlib import Path
@@ -105,6 +106,10 @@ def concrete(value):
             return VALUES[name] / 1000
         if kind == 'bytes-longer-than':
             return 'x' * (int(name) + 1)
+        if kind == 'receipt-key':
+            return 'e' * 63 + name                      # the N-th stored completion's key, read back
+        if kind == 'refused-at':
+            return 1767225601.0 + int(name)
     return value
 
 
@@ -170,6 +175,28 @@ class MalformedAnswerTests(unittest.TestCase):
                                   hold, handed_out_at=1e300)).holds_lookup(rid))):
             with self.subTest(name), self.assertRaises(relay.BridgeUnavailable):
                 attempt()
+
+    def test_malformed_receipt_pages_and_verdicts_are_unavailable(self):
+        good = concrete(case('pending_one')['expect'])
+        r = good['receipt']
+        self.assertEqual(self.client(good).receipts_pending(0), (r, good['next']))
+        for broken in (dict(good, receipt=dict(r, chat='c:' + VALUES['request_other'])),
+                       dict(good, receipt=dict(r, enrollment=VALUES['grant'])),
+                       dict(good, receipt=dict(r, key='K' * 64)), dict(good, receipt=dict(r, body=[])),
+                       dict(good, receipt=dict(r, ordinal=-1)), dict(good, receipt=dict(r, committed_at=10 ** 400)),
+                       dict(good, receipt=dict(r, extra=1)), dict(good, next=0), dict(good, next=None),
+                       dict(receipt=None, next=3)):
+            with self.subTest(broken=str(broken)[:60]), self.assertRaises(relay.BridgeUnavailable):
+                self.client(broken).receipts_pending(0)
+        verdict = dict(request_id=VALUES['request'], attempt_id=VALUES['attempt'], key='e' * 64, outcome='first',
+                       witness=VALUES['witness_first'])
+        for answer in ({'state': 'collision'}, {'state': 'first', 'extra': 1}, {}):
+            with self.subTest(answer=answer), self.assertRaises(relay.BridgeUnavailable):
+                self.client(answer).receipts_verdict(**verdict)
+        for wrong in (dict(verdict, outcome='refused'), dict(verdict, witness='claude_attachment_conflict'),
+                      dict(verdict, outcome='later')):
+            with self.subTest(wrong=wrong['outcome']), self.assertRaises(ValueError):
+                self.client({'state': wrong['outcome']}).receipts_verdict(**wrong)
 
     def test_errors_timeouts_and_deadlines(self):
         seen = []
@@ -940,6 +967,143 @@ class RelayHostTests(unittest.TestCase):
         self.assertNotIn(owner_id, self.adapter._asks)
         self.assertTrue(self.lease_free(request))
 
+    # Verdicts (C2b.2) ------------------------------------------------------------------------------------------
+    def completed(self, owner_id, claim, **overrides):
+        """The plugin's completed report for this claim, stored by the bridge."""
+        body = dict({'request_id': owner_id, 'attempt_id': claim['attempt_id'], 'native_id': self.entry['agent'][2:],
+                     'generation': self.entry['generation'], 'client_id': self.entry['client_id'],
+                     'kind': 'completed', 'turn_id': 'fictional-turn', 'event_id': str(uuid.uuid4()),
+                     'occurred_at': 17, 'outcome': 'answered',
+                     'answer': 'WATCH_REPLY ' + owner_id + '\nFictional answer.'}, **overrides)
+        return self.bridge.complete(owner_id, body)
+
+    def handed(self):
+        owner_id, request = self.offered()
+        claim = self.poll()
+        self.assertIsNotNone(claim)
+        self.recorded(owner_id)
+        return owner_id, request, claim
+
+    def verdict(self, key):
+        return next((r['verdict'], r['witness']) for r in self.bridge.receipts if r['key'] == key)
+
+    def test_a_stored_completion_gets_first_with_the_bridges_receipt_time(self):
+        owner_id, request, claim = self.handed()
+        key = self.completed(owner_id, claim)
+        stored = next(r for r in self.bridge.receipts if r['key'] == key)
+        stored['committed_at'] = round(time.time() - 600, 3)      # the bridge's commit, well before this pass
+        self.assertEqual(self.adapter.verdicts(), 1)
+        with self.f.owner.lock:
+            _, outcome, _, record, _ = self.adapter._linked(owner_id)
+        self.assertEqual(self.verdict(key), ('first', record['first']['fingerprint']))
+        self.assertEqual((outcome['accepted_at'], outcome['ended_at']), (int(stored['committed_at'] * 1000),) * 2,
+                         "the terminal takes the bridge's receipt time")
+        self.assertEqual(self.adapter.observe(request['id'])['reply'], 'Fictional answer.')
+        self.assertEqual(self.adapter.verdicts(), 0, 'nothing left without a verdict')
+        self.assertEqual(self.bridge.violations, [], 'no bridge call under a host lock, writer or claim scope')
+
+    def test_a_second_completion_is_a_collision_and_a_third_is_refused(self):
+        owner_id, _, claim = self.handed()
+        first = self.completed(owner_id, claim)
+        second = self.completed(owner_id, claim, turn_id='fictional-other-turn', occurred_at=18)
+        self.assertEqual(self.adapter.verdicts(), 2)
+        self.assertEqual(self.verdict(first)[0], 'first')
+        self.assertEqual(self.verdict(second)[0], 'collision')
+        third = self.completed(owner_id, claim, turn_id='fictional-third-turn', occurred_at=19)
+        self.assertEqual(self.adapter.verdicts(), 1)
+        self.assertEqual(self.verdict(third), ('refused', 'claude_attachment_conflict'), 'never a third witness')
+
+    def test_a_refusal_needs_two_agreeing_reads_and_unavailable_posts_nothing(self):
+        owner_id, _, claim = self.handed()
+        key = self.completed(owner_id, claim)
+        event, calls = self.adapter.event, []
+
+        def once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise relay.LedgerError('claude_attachment_conflict')   # a read that does not repeat
+            return event(*args, **kwargs)
+        with mock.patch.object(self.adapter, 'event', side_effect=once):
+            self.assertEqual(self.adapter.verdicts(), 1)
+        self.assertEqual(self.verdict(key)[0], 'first', 'one conflicting read is not a refusal')
+        other = self.completed(owner_id, claim, turn_id='fictional-other-turn')
+        with mock.patch.object(self.adapter, 'event', side_effect=relay.LedgerError('claude_attachment_unavailable')):
+            self.assertEqual(self.adapter.verdicts(), 0)
+        self.assertEqual(self.verdict(other), (None, None), 'not known: nothing posted, tried at the next pass')
+        bad = self.completed(owner_id, claim, turn_id='fictional-bad-turn', answer='no marker here')
+        self.bridge.receipts = [r for r in self.bridge.receipts if r['key'] != other]
+        self.assertEqual(self.adapter.verdicts(), 1)
+        self.assertEqual(self.verdict(bad), ('refused', 'claude_attachment_conflict'))
+
+    def test_a_conflicting_verdict_is_not_sent_again(self):
+        owner_id, _, claim = self.handed()
+        self.completed(owner_id, claim)
+        sent = []
+
+        def conflicting(**arguments):
+            sent.append(arguments)
+            return {'error': 'conflict'}
+        self.bridge.receipts_verdict = conflicting
+        for _ in range(3):
+            self.assertEqual(self.adapter.verdicts(), 0)
+        self.assertEqual(len(sent), 1)
+
+    def test_the_check_before_copying_runs_one_verdict_pass_for_an_unchecked_completion(self):
+        owner_id, _, claim = self.handed()
+        key = self.completed(owner_id, claim)
+        self.assertEqual(self.bridge.offers_check(self.entry['agent'], None, None, None),
+                         {'state': 'busy', 'reason': 'unchecked'})
+        self.assertEqual(self.adapter.check_before_copy(dict(self.entry)), 'ready')
+        self.assertEqual(self.verdict(key)[0], 'first')
+
+    def test_the_wake_path_gives_a_stored_completion_its_verdict_with_no_send(self):
+        owner_id, _, claim = self.handed()
+        restarted = self.mount(start=str(uuid.uuid4()))
+        self.adapter.stop()
+        with mock.patch.object(relay, 'CADENCE', .05):
+            restarted.recover([self.start_id])
+            key = self.completed(owner_id, claim)
+            wait_for(lambda: self.verdict(key)[0] == 'first', 5, 'the wake pass posted it')
+        restarted.stop()
+
+    def test_start_up_gives_verdicts_before_it_admits_an_ask(self):
+        owner_id, _, claim = self.handed()
+        key = self.completed(owner_id, claim)
+        restarted = self.mount(start=str(uuid.uuid4()))
+        self.adapter.stop()
+        seen, passes = [], restarted.verdicts
+
+        def watched(*args, **kwargs):
+            seen.append(restarted._admission)
+            return passes(*args, **kwargs)
+        with mock.patch.object(restarted, 'verdicts', side_effect=watched), mock.patch.object(relay, 'CADENCE', 60):
+            restarted.recover([self.start_id])
+        self.assertEqual(seen[0], False, 'the first pass runs before admission opens')
+        self.assertEqual(self.verdict(key)[0], 'first')
+        restarted.stop()
+
+    def test_a_recording_refused_for_good_is_retried_once_in_the_next_start(self):
+        prepare = self.adapter._prepare
+        with mock.patch.object(self.adapter, '_prepare', side_effect=relay.LedgerError('protected_claude_conflict')):
+            owner_id, _ = self.offered()
+            self.assertIsNotNone(self.poll())
+            wait_for(lambda: self.bridge.holds[owner_id]['hold']['host_recording'] == 'refused', message='refused')
+        self.adapter.stop()
+        restarted = self.mount(start=str(uuid.uuid4()))
+        tries = []
+
+        def counted(*args):
+            tries.append(1)
+            return prepare(*args)
+        refused = copy.deepcopy(self.bridge.holds[owner_id]['hold'])
+        with mock.patch.object(restarted, '_prepare', side_effect=counted), mock.patch.object(relay, 'CADENCE', 60):
+            self.assertEqual(restarted.recover([self.start_id]), set())
+            self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded', 'retried and recorded')
+            first = len(tries)
+            self.assertEqual(restarted._commit(owner_id, refused), 'refused')
+            self.assertEqual(len(tries), first, 'not tried again in the same start')
+        restarted.stop()
+
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
         self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)
@@ -1010,10 +1174,10 @@ class CallbackAuthenticationTests(unittest.TestCase):
 
 
 CLIENT_OPS = {'starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
-              'holds.recorded'}
+              'holds.recorded', 'receipts.pending', 'receipts.refused', 'receipts.verdict'}
 CONTRACT_OPS = ['starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
                 'holds.recorded', 'receipts.pending', 'receipts.refused', 'receipts.verdict', 'callback.claim']
-NEVER_SENT = {'clear_empty_conflict', 'recorded_bad_code_conflict'}   # calls the host's client refuses to make
+NEVER_SENT = {'clear_empty_conflict', 'recorded_bad_code_conflict', 'pending_bad_cursor_conflict'}   # calls the host's client refuses to make
 
 
 class SharedFixtureTests(unittest.TestCase):
@@ -1085,6 +1249,12 @@ class SharedFixtureTests(unittest.TestCase):
             return client.holds_lookup(args['request_id'], args['call_id'])
         if op == 'holds.unrecorded':
             return client.holds_unrecorded(args['after'], limit=args['limit'])
+        if op == 'receipts.pending':
+            return client.receipts_pending(args['after'])
+        if op == 'receipts.refused':
+            return client.receipts_refused(args['after'], args['enrollment'])
+        if op == 'receipts.verdict':
+            return client.receipts_verdict(**args)
         return client.holds_recorded(**args)
 
     @staticmethod
@@ -1103,6 +1273,8 @@ class SharedFixtureTests(unittest.TestCase):
             return (e['state'], None) if set(e) == {'state'} else (e['state'], e)
         if op == 'holds.unrecorded':
             return e['holds'], e['next']
+        if op in ('receipts.pending', 'receipts.refused'):
+            return e['receipt'], e['next']
         return e['state']
 
     def test_a_lookup_through_a_busy_writer_waits_and_answers_none(self):

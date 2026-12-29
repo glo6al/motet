@@ -33,6 +33,7 @@ class StandInBridge:
         self.lock = threading.Lock()
         self.starts, self.retired = {}, set()
         self.offers, self.asks, self.holds = {}, {}, {}
+        self.receipts = []         # stored completions, in commit order (C2a.2's receipts)
         self.order = 0
         self.calls, self.violations = [], []
         self.before = {}           # operation -> callable(arguments, timeout), run before it, outside the lock
@@ -70,6 +71,8 @@ class StandInBridge:
     def _check(self, chat):
         if any(h['hold']['chat'] == chat and h['hold']['state'] == 'handed_out' for h in self.holds.values()):
             return dict(state='busy', reason='hold')
+        if any(r['chat'] == chat and r['verdict'] is None for r in self.receipts):
+            return dict(state='busy', reason='unchecked')
         if any(o['chat'] == chat and o['expires_ms'] > self.clock() * 1000 for o in self.offers.values()):
             return dict(state='busy', reason='offer')
         return dict(state='ready', reason=None)
@@ -149,6 +152,66 @@ class StandInBridge:
             hold.update(host_recording=outcome, recording_code=code,
                         recorded_at=_ms(self.clock()) if outcome == 'recorded' else hold['recorded_at'])
             return dict(state='recorded') if outcome == 'recorded' else dict(state='refused', code=code)
+
+    # Receipts (C2a.2, to the contract) -------------------------------------------------------------------------
+    def complete(self, request_id, event):
+        """The plugin's authenticated completed report, stored: the hold is released, ordinary work freed."""
+        with self.writer, self.lock:
+            hold = self.holds[request_id]['hold']
+            hold.update(state='released', released_at=_ms(self.clock()))
+            key = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+            self.receipts.append(dict(ordinal=len(self.receipts) + 1, request_id=request_id, key=key,
+                chat=hold['chat'], enrollment=hold['enrollment'], entry=copy.deepcopy(hold['entry']),
+                committed_at=_ms(self.clock()), body=copy.deepcopy(event), verdict=None, witness=None,
+                refusal=None, refused_at=None, body_kept=True))
+            return key
+
+    def _page(self, after, refused, enrollment):
+        if type(after) is not int or after < 0:
+            return dict(error='conflict')
+        with self.writer, self.lock:
+            for r in self.receipts:
+                hold = self.holds[r['request_id']]['hold']
+                if (r['ordinal'] > after and hold['host_recording'] == 'recorded' and r['body_kept']
+                        and r['verdict'] == ('refused' if refused else None)
+                        and (enrollment is None or hold['enrollment'] == enrollment)):
+                    found = {k: copy.deepcopy(r[k]) for k in ('request_id', 'key', 'ordinal', 'chat', 'enrollment',
+                                                              'entry', 'committed_at', 'body')}
+                    return dict(receipt=dict(found, attempt_id=hold['attempt_id']), next=r['ordinal'])
+            return dict(receipt=None, next=None)
+
+    def receipts_pending(self, after=0):
+        return self._page(after, False, None)
+
+    def receipts_refused(self, after=0, enrollment=None):
+        return self._page(after, True, enrollment)
+
+    def receipts_verdict(self, request_id, attempt_id, key, outcome, witness, repairs=None):
+        with self.writer, self.lock:
+            held = self.holds.get(request_id)
+            r = next((r for r in self.receipts if r['request_id'] == request_id and r['key'] == key), None)
+            if (held is None or (held['hold']['attempt_id'], held['hold']['host_recording']) != (attempt_id, 'recorded')
+                    or r is None):
+                return dict(error='conflict')
+            repair = (dict(refusal=r['refusal'], refused_at=r['refused_at'])
+                      if outcome in ('first', 'collision') and r['refused_at'] is not None else None)
+            if repairs != repair:
+                return dict(error='conflict')
+            if r['verdict'] == outcome and r['witness'] == witness:
+                return dict(state=outcome)                     # the frozen answer
+            mine = [x for x in self.receipts if x['request_id'] == request_id]
+            accepted = sum(x['verdict'] in ('first', 'collision') for x in mine)
+            first = any(x['verdict'] == 'first' for x in mine)
+            if (r['verdict'] in ('first', 'collision') or (outcome == 'refused' and r['verdict'] is not None)
+                    or any(x['ordinal'] < r['ordinal'] and x['verdict'] is None for x in mine)
+                    or outcome == 'first' and accepted or outcome == 'collision' and (not first or accepted >= 2)):
+                return dict(error='conflict')
+            r.update(verdict=outcome, witness=witness)
+            if outcome == 'refused':
+                r.update(refusal=witness, refused_at=_ms(self.clock()))
+            else:
+                r['body_kept'] = False                         # deleted on acceptance
+            return dict(state=outcome)
 
     @staticmethod
     def claim_ok(answer, offer, entry):
