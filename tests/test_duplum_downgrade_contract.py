@@ -7,6 +7,7 @@ and tests/fixtures/duplum_downgrade_contract.json; each of its rules names one
 direct test below.
 """
 from contextlib import closing
+import ast
 import copy
 import hashlib
 import json
@@ -21,6 +22,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 import uuid
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'src')]
@@ -472,8 +474,12 @@ class GeneratorTests(unittest.TestCase):
         for site in sorted(self.READ_SITES - mentions):
             with self.subTest(stale_read_site=site):
                 self.fail('A listed read site no longer names a binding table.')
+        self.assertEqual(trace.refusal_validation_source_failures(), [])
         builders = {tuple(item[3:5]) for item in self.walk['refusals']}
-        for site in sorted(trace.refusal_call_sites()):
+        # Only the unique top-level received-profile validator is not an issuing site.
+        sites = trace.refusal_call_sites()
+        self.assertTrue(trace.REFUSAL_VALIDATION_SITES <= sites, 'A validation exemption outlived its constructor.')
+        for site in sorted(sites - trace.REFUSAL_VALIDATION_SITES):
             with self.subTest(refusal_site=site):
                 self.assertIn(site, builders)
         refusals = {(walk['result']['refusal']['kind'], walk['result']['refusal']['status'],
@@ -481,6 +487,90 @@ class GeneratorTests(unittest.TestCase):
                     for built in self.built.values() for walk in built['walk'] if 'refusal' in walk['result']}
         self.assertIn(('generic', 409, 'The fictional send was refused.'), refusals)
         self.assertIn(('not_submitted', 409, 'The fictional send was refused.'), refusals)
+
+    def test_refusal_validation_classification_has_one_exact_site(self):
+        expected = frozenset({('src/officer_owner_admission.py', 'validate_receipt')})
+        self.assertEqual(trace.REFUSAL_VALIDATION_SITES, expected)
+        self.assertEqual(trace.refusal_validation_source_failures(), [])
+        self.assertEqual({tuple(item[3:5]) for item in self.walk['validations']}, expected)
+        self.assertFalse(expected & {tuple(item[3:5]) for item in self.walk['refusals']})
+
+    def test_recorder_keeps_other_refusal_constructions_authoritative(self):
+        import officer_owner_admission as admission
+        ident, digest = str(uuid.UUID(int=1)), 'ab' * 32
+        value = dict(request_id=ident, hash=digest, outcome='refused', at=100., rev=0,
+                     refusal=dict(kind='generic', status=409, message='Fictional validation control.'))
+        other_sites = {('src/officer_owner_admission.py', 'fictional_validator'),
+                       ('src/fictional_validation.py', 'validate_receipt')}
+        recorder = trace.Recorder().install()
+        try:
+            self.assertEqual(admission.validate_receipt(value, ident, digest), value)
+            for relative, function in sorted(other_sites):
+                scope = {'Refusal': owner_protocol.Refusal}
+                source = ('def ' + function + '():\n'
+                          '    Refusal("generic", 409, "Fictional recorder control.")\n')
+                exec(compile(source, str(ROOT / relative), 'exec'), scope)
+                scope[function]()
+            # Same file AND same bare function name, but a class method in the
+            # real module globals, must not inherit the top-level exemption.
+            source = ('class FictionalReceiptValidator:\n'
+                      '    def validate_receipt(self):\n'
+                      '        Refusal("generic", 409, "Fictional class control.")\n')
+            saved = vars(admission).get('FictionalReceiptValidator')
+            try:
+                exec(compile(source, str(ROOT / 'src' / 'officer_owner_admission.py'), 'exec'), vars(admission))
+                admission.FictionalReceiptValidator().validate_receipt()
+            finally:
+                if saved is None:
+                    vars(admission).pop('FictionalReceiptValidator', None)
+                else:
+                    admission.FictionalReceiptValidator = saved
+        finally:
+            recorder.remove()
+        found = recorder.dump()
+        self.assertEqual(found['writes'], [])
+        self.assertEqual({tuple(item[3:5]) for item in found['validations']}, trace.REFUSAL_VALIDATION_SITES)
+        self.assertEqual({tuple(item[3:5]) for item in found['refusals']}, other_sites | trace.REFUSAL_VALIDATION_SITES)
+
+    def test_second_refusal_construction_site_fails_the_generator(self):
+        target = (ROOT / 'src' / 'officer_owner_admission.py').resolve()
+        original = Path.read_text
+        base = original(target, encoding='utf-8')
+        tree = ast.parse(base)
+        validator = next(node for node in tree.body
+                         if isinstance(node, ast.FunctionDef) and node.name == 'validate_receipt')
+        constructor = next(node for node in ast.walk(validator) if isinstance(node, ast.Call)
+                           and getattr(node.func, 'id', None) == 'Refusal')
+        lines = base.splitlines(keepends=True)
+        second = ' ' * constructor.col_offset + 'Refusal("generic", 409, "Fictional duplicate validation.")\n'
+        duplicate_constructor = ''.join(lines[:constructor.end_lineno] + [second] + lines[constructor.end_lineno:])
+        cases = (
+            ('new-builder', base + '\ndef fictional_refusal_builder():\n'
+             '    return Refusal("generic", 409, "Fictional unwalked refusal.")\n',
+             'fictional_refusal_builder'),
+            ('same-name-class', base + '\nclass FictionalReceiptValidator:\n'
+             '    def validate_receipt(self):\n'
+             '        return Refusal("generic", 409, "Fictional unwalked class refusal.")\n',
+             'ambiguous validation function'),
+            ('same-name-nested', base + '\ndef fictional_outer():\n'
+             '    def validate_receipt():\n'
+             '        return Refusal("generic", 409, "Fictional unwalked nested refusal.")\n',
+             'ambiguous validation function'),
+            ('duplicate-constructor', duplicate_constructor, 'ambiguous validation constructor'),
+        )
+        for label, source, expected in cases:
+            with self.subTest(plant=label):
+                def planted(path, *args, **kwargs):
+                    return source if path.resolve() == target else original(path, *args, **kwargs)
+                probe = type(self)('test_every_product_site_naming_a_binding_table_is_walked_or_reads')
+                result = unittest.TestResult()
+                with patch.object(Path, 'read_text', planted):
+                    probe.run(result)
+                self.assertEqual(len(result.errors), 0)
+                self.assertEqual(len(result.failures), 1)
+                failed, detail = result.failures[0]
+                self.assertIn('test_every_product_site_naming_a_binding_table_is_walked_or_reads', str(failed))
+                self.assertIn(expected, str(failed) + detail)
 
     def test_generator_reaches_every_kind_of_bound_id(self):
         shapes = set()

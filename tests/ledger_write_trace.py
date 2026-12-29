@@ -19,12 +19,18 @@ from pathlib import Path
 import sqlite3
 import sys
 import unittest
+from types import FunctionType
 
 ROOT = Path(__file__).resolve().parents[1]
 # The three binding tables, and the identity companions archived beside them.
 LEDGER = ('owner_admissions', 'owner_refusals', 'owner_historical_bindings', 'owner_record_identity')
 WRITES = {sqlite3.SQLITE_INSERT: 'insert', sqlite3.SQLITE_UPDATE: 'update', sqlite3.SQLITE_DELETE: 'delete'}
 _RELATIVE = {}
+
+# This received profile is checked, never issued as a new authoritative refusal.
+REFUSAL_VALIDATION_SITES = frozenset({
+    ('src/officer_owner_admission.py', 'validate_receipt'),
+})
 
 
 def product_file(filename):
@@ -40,6 +46,18 @@ def product_file(filename):
         else:
             _RELATIVE[filename] = None
     return _RELATIVE[filename]
+
+
+def refusal_validation_frame(site, frame):
+    """Only the loaded module's actual top-level validator code is validation."""
+    if site[:2] not in REFUSAL_VALIDATION_SITES:
+        return False
+    function = site[1]
+    module = sys.modules.get(Path(site[0]).stem)
+    candidate = frame.f_globals.get(function)
+    return (module is not None and vars(module) is frame.f_globals
+            and type(candidate) is FunctionType and candidate.__globals__ is frame.f_globals
+            and candidate.__qualname__ == function and candidate.__code__ is frame.f_code)
 
 
 def operation_module(relative):
@@ -71,7 +89,7 @@ def product_site(frame):
 
 class Recorder:
     def __init__(self):
-        self.writes, self.refusals, self._undo = set(), set(), []
+        self.writes, self.refusals, self.validations, self._undo = set(), set(), set(), []
 
     def _authorizer(self, action, table, column, database, source):
         if action in WRITES and table and table.lower() in LEDGER:
@@ -97,9 +115,12 @@ class Recorder:
 
         def built(self, kind, status, message):
             init(self, kind, status, message)
-            site = product_site(sys._getframe().f_back)
+            frame = sys._getframe().f_back
+            site = product_site(frame)
             if site is not None:
-                recorder.refusals.add((kind, status, message) + site[:2])
+                profile = (kind, status, message) + site[:2]
+                target = recorder.validations if refusal_validation_frame(site, frame) else recorder.refusals
+                target.add(profile)
         refusal.__init__ = built
         self._undo.append(lambda: setattr(refusal, '__init__', init))
         return self
@@ -109,7 +130,8 @@ class Recorder:
             self._undo.pop()()
 
     def dump(self):
-        return dict(writes=sorted(self.writes), refusals=sorted(self.refusals))
+        return dict(writes=sorted(self.writes), refusals=sorted(self.refusals),
+                    validations=sorted(self.validations))
 
 
 class _Sites(ast.NodeVisitor):
@@ -157,6 +179,25 @@ def refusal_call_sites():
     """Every product function that calls something named Refusal, in any form."""
     return _scan(lambda text: 'Refusal' in text, call=lambda node: (
         getattr(node.func, 'id', None) == 'Refusal' or getattr(node.func, 'attr', None) == 'Refusal'))
+
+
+def refusal_validation_source_failures():
+    """Reject bare-name collisions and more than one exempt constructor site."""
+    failures = []
+    for relative, function in sorted(REFUSAL_VALIDATION_SITES):
+        tree = ast.parse((ROOT / relative).read_text(encoding='utf-8'))
+        definitions = [node for node in ast.walk(tree)
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function]
+        top_level = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function]
+        if len(definitions) != 1 or len(top_level) != 1 or definitions[0] is not top_level[0]:
+            failures.append(((relative, function), 'ambiguous validation function'))
+            continue
+        calls = [node for node in ast.walk(top_level[0]) if isinstance(node, ast.Call)
+                 and (getattr(node.func, 'id', None) == 'Refusal'
+                      or getattr(node.func, 'attr', None) == 'Refusal')]
+        if len(calls) != 1:
+            failures.append(((relative, function), 'ambiguous validation constructor'))
+    return failures
 
 
 EXCLUDED = frozenset(('tests/test_duplum_downgrade_contract.py', 'tests/test_claude_global_integration.py',
