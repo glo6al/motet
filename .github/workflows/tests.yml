@@ -4,8 +4,8 @@ permissions:
   contents: read
 jobs:
   tests:
-    # The Windows suites grew with the parity work: a Windows job now takes 29 to 40 minutes.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 60 }}
+    # A passing Windows job took 72 minutes on 29 Dec (273 steps); one reached the old 90-minute cap.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || 60 }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
