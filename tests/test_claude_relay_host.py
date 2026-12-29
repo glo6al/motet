@@ -1172,6 +1172,32 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual(self.verdict(key)[0], 'first')
         restarted.stop()
 
+    def test_a_restart_runs_the_stores_sweep_then_records_the_handout_with_its_copy_kept(self):
+        """The real start-up order: the request store's own sweep marks an in-flight handoff unknown (as 0.6.8),
+        then the relay's recovery records the bridge's handout and the maintenance checkpoint moves it on."""
+        gate = self.block('holds.lookup')
+        owner_id, request = self.offered()
+        self.assertIsNotNone(self.poll())
+        copies = self.stored(request)[2]
+        for ask in list(self.adapter._asks.values()):      # the process ends: its lease goes with it
+            self.adapter._close(ask)
+        self.adapter._enabled = False
+        stage = lambda: self.f.store.db.execute('SELECT stage FROM attachment_requests WHERE id=?',
+                                                (request['id'],)).fetchone()[0]
+        self.f.store._recover()                            # the store's start-up sweep comes first
+        with self.f.store._gate():
+            self.assertEqual(stage(), 'unknown')
+        restarted = self.mount(start=str(uuid.uuid4()))
+        with mock.patch.object(relay, 'CADENCE', 60):
+            self.assertEqual(restarted.recover([self.start_id]), set())
+        gate.set()                                         # the ended process's recorder never runs again
+        self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
+        self.assertEqual(restarted.reconcile_pending(), 1)    # the composition's checkpoint
+        with self.f.store._gate():
+            self.assertEqual(stage(), 'delivery_pending')
+        self.assertEqual(self.stored(request)[2], copies, 'the workspace copy is kept throughout')
+        restarted.stop()
+
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
         self.bridge.before['offers.put'] = lambda arguments, timeout: seen.append(arguments)
@@ -1186,9 +1212,13 @@ class RelayHostTests(unittest.TestCase):
 
     def test_the_real_clean_up_and_prune_entry_points_refuse_a_relay_request_in_every_fenced_state(self):
         gate = self.block('holds.lookup')
-        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0):
+        drafts, create = [], self.f.store.create_draft
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0), \
+                mock.patch.object(self.f.store, 'create_draft', side_effect=lambda *a, **k: drafts.append(
+                    create(*a, **k)) or drafts[-1]):
             owner_id, request = self.offered()
             self.assertIsNotNone(self.poll())
+            draft = drafts[0]
             states = []
             for state in ('answered', 'unknown'):
                 if state == 'unknown':
@@ -1204,6 +1234,14 @@ class RelayHostTests(unittest.TestCase):
                     with self.assertRaises(relay.LedgerError) as pinned:
                         self.f.owner.prune_payload(owner_id, expected.digest, now_ms=int(time.time() * 1000) + 10**9)
                 states.append((state, 'payload prune', pinned.exception.code))
+                try:                                       # the owner's discard of the request's draft
+                    self.f.store.discard_draft(draft['id'], draft['capability'], base.fence(draft), self.f.key())
+                    states.append((state, 'discard', 'done'))
+                except AttachmentError as error:
+                    states.append((state, 'discard', error.code))
+                later = time.time() + 10 ** 8               # every retention window long past
+                with mock.patch('officer_messaging.time.time', return_value=later):
+                    self.f.messaging.tick()                # the messaging worker's retention pass
                 if state == 'answered':
                     with self.assertRaises(AttachmentError) as busy:
                         self.f.resources.close()
@@ -1212,9 +1250,11 @@ class RelayHostTests(unittest.TestCase):
         gate.set()
         self.assertEqual(states, [('answered', 'saved clean-up', 'handoff_uncertain'),
                                   ('answered', 'payload prune', 'payload_pinned'),
+                                  ('answered', 'discard', DISCARD),
                                   ('answered', 'resource close', 'resource_busy'),
                                   ('unknown', 'saved clean-up', 'handoff_uncertain'),
-                                  ('unknown', 'payload prune', 'payload_pinned')])
+                                  ('unknown', 'payload prune', 'payload_pinned'),
+                                  ('unknown', 'discard', DISCARD)])
 
     def stored(self, request):
         """Every stored byte a clean-up path could change for this request, and the workspace copy itself."""
@@ -1226,7 +1266,11 @@ class RelayHostTests(unittest.TestCase):
                                           ('workspace_copies', 'request_id'))]
         copies = sorted(p.read_bytes() for p in Path(f.context.root).rglob('*') if p.is_file()
                         and '.watch-attachments' in p.parts)
-        return rows, self.owner_rows(), copies
+        owner_id = f.mirror._expected(request['id']).admission.owner_request_id
+        with f.owner.lock:                                 # the messaging store's own record, which retention prunes
+            messages = tuple(tuple(row) for row in f.owner.db.execute('SELECT * FROM requests WHERE id=?', (owner_id,)))
+        self.assertTrue(messages, 'the request is in the messaging store')
+        return rows, self.owner_rows(), copies, messages
 
 
 class CallbackAuthenticationTests(unittest.TestCase):
@@ -1245,6 +1289,7 @@ CLIENT_OPS = {'starts.register', 'offers.check', 'offers.put', 'offers.clear', '
               'holds.recorded', 'receipts.pending', 'receipts.refused', 'receipts.verdict'}
 CONTRACT_OPS = ['starts.register', 'offers.check', 'offers.put', 'offers.clear', 'holds.lookup', 'holds.unrecorded',
                 'holds.recorded', 'receipts.pending', 'receipts.refused', 'receipts.verdict', 'callback.claim']
+DISCARD = 'draft_admitted'                         # an admitted draft cannot be discarded
 NEVER_SENT = {'clear_empty_conflict', 'recorded_bad_code_conflict', 'pending_bad_cursor_conflict'}   # calls the host's client refuses to make
 
 
