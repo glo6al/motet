@@ -16,6 +16,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+from loopback_http_fixture import read_request_body
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import antigravity_open as gateway
 import antigravity_navigation as navigation
@@ -35,10 +37,12 @@ class FixtureBroker(BaseHTTPRequestHandler):
     def respond(self, method):
         fixture = self.server.fixture
         fixture.calls.append((method, self.path, dict(self.headers)))
+        # Read the whole request first: a refusal sent with request bytes unread can reach a Windows client as a reset.
+        raw = read_request_body(self)
         if self.headers.get('Authorization') != 'Bearer ' + fixture.connection['owner_token']:
             self.send_response(403); self.end_headers(); return
         if method == 'POST':
-            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            body = json.loads(raw)
             fixture.posts.append(body)
             fixture.row = dict(protocol=1, generation=fixture.connection['generation'],
                                request_id=body['request_id'], conversation_id=body['conversation_id'],

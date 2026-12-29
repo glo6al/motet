@@ -9,7 +9,7 @@ import socket
 import threading
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
-from loopback_http_fixture import LoopbackHTTPServer
+from loopback_http_fixture import LoopbackHTTPServer, read_request_body
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -262,6 +262,8 @@ def build_page(key, stopped, fault_mode):
 
     def page(request):
         request.close_connection = True
+        # Read the whole request first: a refusal sent with request bytes unread can reach a Windows client as a reset.
+        raw = read_request_body(request)
         if request.headers.get('Host') != '127.0.0.1:%d' % request.server.server_port:
             return request.send(403, b'forbidden', 'text/plain')
         parsed = urlsplit(request.path)
@@ -313,10 +315,9 @@ def build_page(key, stopped, fault_mode):
                     return reply(dict(offline=True, faultFired=fired, ordinaryMessages=list(records),
                                       outboundBlocked=request.server.outbound_blocked))
         if request.command == 'POST' and route == '/agent-message':
-            count = int(request.headers.get('Content-Length', '0'))
-            if not 0 < count <= 4096:
+            if raw is None or not 0 < len(raw) <= 4096:
                 return reply({'error': 'Invalid fictional text message'}, 400)
-            value = json.loads(request.rfile.read(count))
+            value = json.loads(raw)
             if set(value) != {'agent', 'question', 'request_id'} or value['agent'] not in agents:
                 return reply({'error': 'Invalid fictional text message'}, 400)
             with lock:
