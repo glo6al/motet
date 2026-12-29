@@ -49,11 +49,23 @@ def name(node):
     return ''
 
 
+@lru_cache(maxsize=1024)
+def _syntax_walk(tree):
+    """Private read-only tree indexes; every edited source is parsed afresh."""
+    return tuple(ast.walk(tree))
+
+
+@lru_cache(maxsize=512)
+def _syntax_children(tree):
+    return {node: tuple(ast.iter_child_nodes(node)) for node in _syntax_walk(tree)}
+
+
 @lru_cache(maxsize=512)
 def tree_index(tree):
     """Only immutable parsed trees are shared; each regression parses afresh."""
-    nodes = tuple(ast.walk(tree))
-    parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
+    nodes = _syntax_walk(tree)
+    children = _syntax_children(tree)
+    parents = {id(child): node for node in nodes for child in children[node]}
     statements = {node.lineno: node for node in nodes if isinstance(node, (ast.With, ast.AsyncWith))}
     return nodes, parents, statements
 
@@ -62,13 +74,14 @@ def tree_index(tree):
 def holder_sites(tree, path):
     """Return stable owner/kind/expression entries; line numbers are diagnostic."""
     sites = []
+    children = _syntax_children(tree)
 
     def visit(scope, owner, inherited):
         aliases = dict(inherited)
         nodes, nested = [], []
 
         def collect(node):
-            for child in ast.iter_child_nodes(node):
+            for child in children[node]:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     nested.append(child)
                     continue
@@ -113,7 +126,7 @@ def holder_sites(tree, path):
             # Preserve the census's standard names rather than renaming self.lock.
             for method in scope.body:
                 if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name == '__init__':
-                    for node in ast.walk(method):
+                    for node in _syntax_walk(method):
                         if isinstance(node, (ast.Assign, ast.AnnAssign)):
                             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                             for target in targets:
@@ -131,7 +144,7 @@ def holder_sites(tree, path):
                 for method in scope.body:
                     if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         continue
-                    returns = [node for node in ast.walk(method) if isinstance(node, ast.Return)]
+                    returns = [node for node in _syntax_walk(method) if isinstance(node, ast.Return)]
                     values = {resolved(node.value) for node in returns if node.value is not None}
                     if len(values) == 1:
                         value = values.pop()
@@ -148,7 +161,7 @@ def holder_sites(tree, path):
             # rule as methods. Calls with computed/dynamic bodies are not run.
             for function in scope.body:
                 if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+                    returns = [node for node in _syntax_walk(function) if isinstance(node, ast.Return)]
                     values = {resolved(node.value) for node in returns if node.value is not None}
                     if len(values) == 1:
                         value = values.pop()
@@ -172,7 +185,7 @@ def holder_sites(tree, path):
         def selected_bridge(value):
             return any(resolved(node).endswith(('.bridge.lock', '.bridge_host.lock',
                                                 '.bridge.db', '.bridge_host.db'))
-                       for node in ast.walk(value) if isinstance(node, (ast.Name, ast.Attribute)))
+                       for node in _syntax_walk(value) if isinstance(node, (ast.Name, ast.Attribute)))
 
         for node in nodes:
             if (path == 'duplum/src/duplum/claude_delivery.py' and owner == 'ClaudeMod.__init__'
@@ -980,6 +993,7 @@ def antigravity_writer_failures(trees):
 def maintenance_reference_index(tree):
     """Immutable AST index only; every supplied product tree is still checked."""
     scopes, references = {}, []
+    children = _syntax_children(tree)
     def visit(node, owner=''):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owner = owner + '.' + node.name if owner else node.name
@@ -990,7 +1004,7 @@ def maintenance_reference_index(tree):
                           and node.args[1].value == '_worker_maintenance_scope')
         if direct or literal_getter:
             references.append((owner, node))
-        for child in ast.iter_child_nodes(node): visit(child, owner)
+        for child in children[node]: visit(child, owner)
     visit(tree)
     return scopes, tuple(references)
 
@@ -1302,7 +1316,7 @@ def split_constructors(tree, path=''):
 
 
 @lru_cache(maxsize=512)
-def _view_constructors(tree, class_name, shared_factory):
+def _view_constructors(tree, class_name, shared_factory, *, indexed=True):
     """Allow only the literal public shared factory, not alternative spellings.
 
     Direct imports/module aliases, assignment aliases, views-valued attributes,
@@ -1317,6 +1331,12 @@ def _view_constructors(tree, class_name, shared_factory):
     replacements = {'dataclasses.replace', 'copy.replace'}
     values = {'views', 'self.views'}
     nodes, parents, _ = tree_index(tree)
+    # Index syntax kinds once. Each original loop ignored all other kinds;
+    # retaining the original order preserves the bounded alias fixed point.
+    imports = tuple(node for node in nodes if isinstance(node, (ast.ImportFrom, ast.Import))) if indexed else nodes
+    flow = tuple(node for node in nodes if isinstance(node, (
+        ast.Assign, ast.AnnAssign, ast.Call, ast.Return))) if indexed else nodes
+    checks = tuple(node for node in nodes if isinstance(node, (ast.Call, ast.Attribute))) if indexed else nodes
     # No named helper can acquire this provenance without a seed in this module.
     # Avoid building call summaries for unrelated source modules.
     helper_seed = any(
@@ -1325,6 +1345,11 @@ def _view_constructors(tree, class_name, shared_factory):
             or node.attr == 'views' and isinstance(node.value, ast.Name) and node.value.id == 'self')
         or isinstance(node, ast.ImportFrom) and any(alias.name == class_name for alias in node.names)
         for node in nodes)
+    # Classes and values can originate only at these literal syntax seeds.
+    # Alias/helper propagation starts empty and cannot create provenance on its
+    # own. Keep the full-walk path available for independent equivalence tests.
+    if indexed and not helper_seed:
+        return ()
     functions = [node for node in nodes if helper_seed and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
     helpers, local_values, local_classes = {}, {}, {}
     returned_views, returned_classes = set(), set()
@@ -1360,7 +1385,7 @@ def _view_constructors(tree, class_name, shared_factory):
                 current = scope_of(current)
             return helpers.get((id(current), call.func.attr), [])
         return []
-    for node in nodes:
+    for node in imports:
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 local = alias.asname or alias.name
@@ -1399,7 +1424,7 @@ def _view_constructors(tree, class_name, shared_factory):
     for _ in range(8):
         before = (len(classes), len(values), len(replacements), len(returned_views), len(returned_classes),
                   sum(map(len, local_values.values())), sum(map(len, local_classes.values())))
-        for node in nodes:
+        for node in flow:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
@@ -1442,7 +1467,7 @@ def _view_constructors(tree, class_name, shared_factory):
             break
 
     failures = set()
-    for node in nodes:
+    for node in checks:
         if (isinstance(node, ast.Call) and len(callees(node)) > 1
                 and (any(id(function) in returned_views or id(function) in returned_classes for function in callees(node))
                      or any(is_value(argument) or is_class(argument) for argument in node.args)
@@ -1470,10 +1495,12 @@ def _view_constructors(tree, class_name, shared_factory):
 
 def mod_claim_callers(trees):
     result = []
-    def visit(node, path, owner=''):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            owner = owner + '.' + node.name if owner else node.name
-        if ((isinstance(node, ast.Attribute) and node.attr == 'authorize_mod_claim_in_transaction')
+    for path, tree in trees.items():
+        nodes, parents, _ = tree_index(tree)
+        children = _syntax_children(tree)
+        entries = []
+        for node in nodes:
+            if not ((isinstance(node, ast.Attribute) and node.attr == 'authorize_mod_claim_in_transaction')
                 or (isinstance(node, ast.ImportFrom) and any(
                     alias.name == 'authorize_mod_claim_in_transaction' for alias in node.names))
                 or (isinstance(node, ast.Call) and name(node.func) in ('getattr', 'hasattr')
@@ -1481,11 +1508,17 @@ def mod_claim_callers(trees):
                     and node.args[1].value == 'authorize_mod_claim_in_transaction')
                 or (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
                     and node.slice.value == 'authorize_mod_claim_in_transaction')):
-            result.append((path, owner))
-        for child in ast.iter_child_nodes(node):
-            visit(child, path, owner)
-    for path, tree in trees.items():
-        visit(tree, path)
+                continue
+            scopes, position = [], []
+            current = node
+            while id(current) in parents:
+                parent = parents[id(current)]
+                position.append(children[parent].index(current))
+                if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    scopes.append(parent.name)
+                current = parent
+            entries.append((tuple(reversed(position)), '.'.join(reversed(scopes))))
+        result.extend((path, owner) for _, owner in sorted(entries))
     return result
 
 
@@ -1494,6 +1527,49 @@ class BridgeLockHolderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.host_source_present = (ROOT / 'src').is_dir()
         cls.trees = {path: ast.parse(source) for path, source in product_sources()}
+
+    def test_constructor_syntax_indexes_match_original_full_walk(self):
+        sources = (
+            'StorageViews(mode, host, bridge)',
+            'StorageView(db, lock)',
+            'from duplum.storage_views import StorageViews as SV\nSV.split(host, bridge)',
+            'import duplum.storage_views as sv\nfactory = sv.StorageViews.split\nfactory(a, b)',
+            'def helper(value):\n    return value\nhelper(views).split(a, b)',
+            'def helper():\n    return StorageViews\nhelper()(a, b, c)',
+            'class Owner:\n    def get(self):\n        return self._storage_views\n    def use(self):\n        self.get().split(a, b)',
+            'import copy\ncopy.replace(owner._storage_views, mode="split")',
+            'getattr(owner._storage_views, "split")(a, b)',
+            'views = StorageViews.shared(db, lock)',
+            'unrelated = [value * 2 for value in range(200)]',
+        )
+        for source in sources:
+            tree = ast.parse('unrelated = {"ordinary": [1, 2, 3]}\n' + source)
+            for class_name, shared in (('StorageViews', True), ('StorageView', False)):
+                with self.subTest(source=source, class_name=class_name):
+                    self.assertEqual(_view_constructors(tree, class_name, shared),
+                        _view_constructors(tree, class_name, shared, indexed=False))
+        caller_tree = ast.parse('StorageViews.shared(db, lock)')
+        changed = copy.deepcopy(caller_tree)
+        changed.body[0].value.func.attr = 'split'
+        self.assertEqual(split_constructors(caller_tree), [])
+        self.assertTrue(split_constructors(changed))
+
+    def test_syntax_indexes_keep_path_policy_and_original_caller_order(self):
+        tree = ast.parse('def extra(store):\n    with store.lock:\n        pass\n')
+        self.assertTrue(holder_sites(tree, 'duplum/src/duplum/fictional.py'))
+        self.assertEqual(holder_sites(tree, 'src/fictional.py'), ())
+        source = ('class Outer:\n'
+                  '    @bridge.authorize_mod_claim_in_transaction\n'
+                  '    def first(self):\n'
+                  '        def inner():\n'
+                  '            return getattr(bridge, "authorize_mod_claim_in_transaction")\n'
+                  '        return bridge.authorize_mod_claim_in_transaction\n'
+                  '    def second(self):\n'
+                  '        return bridge.authorize_mod_claim_in_transaction\n')
+        tree = ast.parse(source)
+        self.assertEqual(mod_claim_callers({'fictional.py': tree}), [
+            ('fictional.py', 'Outer.first.inner'), ('fictional.py', 'Outer.first'),
+            ('fictional.py', 'Outer.first'), ('fictional.py', 'Outer.second')])
 
     def test_every_bridge_lock_and_context_holder_is_classified(self):
         self.assertEqual(census_failures(self.trees, expected_holders(self.host_source_present)), [])

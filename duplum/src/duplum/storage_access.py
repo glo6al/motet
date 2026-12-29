@@ -3563,6 +3563,9 @@ STORAGE_IMPLEMENTATION_READERS = frozenset({
     # Offline preparation and validator: fixed statements only.
     ('duplum/src/duplum/storage.py', 'StorageOperations.schema_rows'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.application_id_schema'),
+    # R1: copied-database verification uses bounded read operations.
+    ('duplum/src/duplum/storage.py', 'StorageOperations.integrity_check'),
+    ('duplum/src/duplum/storage.py', 'StorageOperations.user_version_schema'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.application_id'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.host_application_id'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.host_schema_count'),

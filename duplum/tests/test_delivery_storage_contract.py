@@ -1,7 +1,11 @@
 """Bounded storage regression fence, not runtime isolation or Python flow analysis."""
 import ast
 import hashlib
-from collections import Counter
+import sys
+import types
+from contextvars import ContextVar
+from threading import Event, RLock, Thread
+from collections import Counter, OrderedDict, deque
 from copy import copy, deepcopy
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import unittest
@@ -35,6 +39,9 @@ def _call_name(node):
 
 def source_facts(source, module_path=None):
     """A captured execute/cursor attribute is raw even when not immediately called."""
+    syntax = _SYNTAX_CONTEXT.get()
+    if syntax is not None and isinstance(source, (str, bytes)):
+        return syntax.source_facts(source, module_path)
     tree = ast.parse(source)
     scopes, raw, calls = {}, {}, {}
 
@@ -139,37 +146,192 @@ def failure_owners(failures, reason):
             if kind == reason and isinstance(details, tuple) and len(details) >= 2}
 
 
-class _ParsedSyntax:
-    """Per-check syntax reuse; never cache permissions, facts or check results."""
-    def __init__(self, original):
-        self.__dict__.update({name: value for name, value in vars(original).items()
-                              if name != 'parse'})
-        self.original, self.trees = original, {}
+# The checker is loaded under several test-only module names. Share syntax, not
+# policy decisions, between those loaders; source content is part of every key.
+_SYNTAX_MODULE = '_duplum_storage_contract_syntax_cache'
+if _SYNTAX_MODULE not in sys.modules:
+    _syntax_module = types.ModuleType(_SYNTAX_MODULE)
+    _syntax_module.entries = OrderedDict()
+    _syntax_module.lock = RLock()
+    sys.modules[_SYNTAX_MODULE] = _syntax_module
+_SYNTAX_ENTRIES = sys.modules[_SYNTAX_MODULE].entries
+_SYNTAX_LOCK = sys.modules[_SYNTAX_MODULE].lock
+_SYNTAX_LIMIT = 256
 
-    def __getattr__(self, name):
-        return getattr(self.original, name)
+
+class _ParsedSyntax:
+    """Private read-only syntax indexes; permissions and verdicts are never cached."""
+    def __init__(self, original, persistent=False):
+        original = getattr(original, '_storage_raw_ast', original)
+        self.__dict__.update({name: value for name, value in vars(original).items()
+                              if name not in ('parse', 'walk', 'iter_child_nodes')})
+        self.original, self.trees = original, {}
+        self.persistent = persistent
+        self.indexes = {}
 
     def parse(self, source, filename='<unknown>', mode='exec', **kwargs):
+        # Caller-owned AST inputs must never be cached by identity or pathname.
+        if not isinstance(source, (str, bytes)):
+            return self.original.parse(source, filename, mode, **kwargs)
         key = (source, filename, mode, tuple(sorted(kwargs.items())))
         if key not in self.trees:
-            self.trees[key] = self.original.parse(source, filename, mode, **kwargs)
+            entry = None
+            if self.persistent:
+                with _SYNTAX_LOCK:
+                    entry = _SYNTAX_ENTRIES.get(key)
+                    if entry is not None:
+                        _SYNTAX_ENTRIES.move_to_end(key)
+            if entry is None:
+                tree = self.original.parse(source, filename, mode, **kwargs)
+                children = {}
+                queue = [tree]
+                while queue:
+                    node = queue.pop()
+                    if node in children:
+                        continue
+                    children[node] = tuple(self.original.iter_child_nodes(node))
+                    queue.extend(children[node])
+                entry = tree, children, {}, {}, {}
+                if self.persistent:
+                    with _SYNTAX_LOCK:
+                        _SYNTAX_ENTRIES[key] = entry
+                        if len(_SYNTAX_ENTRIES) > _SYNTAX_LIMIT:
+                            _SYNTAX_ENTRIES.popitem(last=False)
+            self.trees[key] = entry[0]
+            for node in entry[1]:
+                self.indexes[node] = entry
         return self.trees[key]
+
+    def source_facts(self, source, module_path):
+        tree = self.parse(source)
+        entry = self.indexes[tree]
+        if 'events' not in entry[4]:
+            scopes, raw_tokens, call_tokens, symbols = [], [], [], set()
+
+            def collect(node, prefix=(), owner='<module>'):
+                if isinstance(node, self.Name):
+                    symbols.add(node.id)
+                elif isinstance(node, self.Attribute):
+                    symbols.add(node.attr)
+                elif isinstance(node, self.Constant) and isinstance(node.value, str):
+                    symbols.add(node.value)
+                elif isinstance(node, self.alias):
+                    symbols.update(node.name.split('.'))
+                    if node.asname is not None:
+                        symbols.add(node.asname)
+                if isinstance(node, (self.ClassDef, self.FunctionDef, self.AsyncFunctionDef)):
+                    prefix += (node.name,)
+                    owner = '.'.join(prefix)
+                    scopes.append((owner, node))
+                if isinstance(node, self.Attribute):
+                    raw_tokens.append((owner, node.lineno, node.attr))
+                if isinstance(node, self.Call):
+                    if (isinstance(node.func, self.Name) and node.func.id in ('getattr', 'hasattr')
+                            and len(node.args) >= 2 and isinstance(node.args[1], self.Constant)):
+                        raw_tokens.append((owner, node.lineno, node.args[1].value))
+                    name = _call_name(node.func)
+                    structural = self.original.unparse(node.func) if name is None else None
+                    call_tokens.append((owner, node.lineno, name, structural))
+                for child in entry[1][node]:
+                    collect(child, prefix, owner)
+            collect(tree)
+            entry[4]['events'] = (tuple(scopes), tuple(raw_tokens), tuple(call_tokens),
+                                  frozenset(symbols))
+        scope_tokens, raw_tokens, call_tokens, _ = entry[4]['events']
+        # These classifications remain policy decisions on every invocation.
+        scopes, raw, calls = dict(scope_tokens), {}, {}
+        for owner, line, operation in raw_tokens:
+            if operation in access.RAW_OPERATIONS:
+                raw.setdefault(owner, []).append(line)
+        for owner, line, name, structural in call_tokens:
+            if name is None and module_path is not None:
+                if structural in access.STRUCTURAL_CLOSED_CALLS.get((module_path, owner), ()):
+                    name = structural
+            calls.setdefault(owner, []).append((line, name))
+        return scopes, raw, calls
+
+    def has_tokens(self, source, tokens):
+        tree = self.parse(source)
+        entry = self.indexes[tree]
+        if 'events' not in entry[4]:
+            self.source_facts(source, None)
+        return not entry[4]['events'][3].isdisjoint(tokens)
+
+    def iter_child_nodes(self, node):
+        entry = self.indexes.get(node)
+        return iter(entry[1][node]) if entry is not None else self.original.iter_child_nodes(node)
+
+    def parents(self, node):
+        entry = self.indexes.get(node)
+        if entry is None:
+            return {child: parent for parent in self.original.walk(node)
+                    for child in self.original.iter_child_nodes(parent)}
+        if node not in entry[3]:
+            entry[3][node] = {child: parent for parent in self.walk(node)
+                              for child in entry[1][parent]}
+        return entry[3][node]
+
+    def walk(self, node):
+        entry = self.indexes.get(node)
+        if entry is None:
+            return self.original.walk(node)
+        if node not in entry[2]:
+            result, pending = [], deque([node])
+            while pending:
+                item = pending.popleft()
+                result.append(item)
+                pending.extend(entry[1][item])
+            entry[2][node] = tuple(result)
+        return iter(entry[2][node])
+
+
+_RAW_AST = ast
+_SYNTAX_CONTEXT = ContextVar('storage_contract_syntax', default=None)
+
+
+class _SyntaxDispatch:
+    """Other threads and public fact callers retain fresh caller-owned ASTs."""
+    _storage_raw_ast = _RAW_AST
+
+    def __init__(self):
+        self.__dict__.update({name: value for name, value in vars(_RAW_AST).items()
+                              if name not in ('parse', 'walk', 'iter_child_nodes')})
+
+    def __getattr__(self, name):
+        syntax = _SYNTAX_CONTEXT.get()
+        if syntax is not None and name in ('parse', 'walk', 'iter_child_nodes'):
+            return getattr(syntax, name)
+        return getattr(_RAW_AST, name)
+
+
+ast = _SyntaxDispatch()
+
+
+def _syntax_parents(tree):
+    syntax = _SYNTAX_CONTEXT.get()
+    if syntax is not None:
+        return syntax.parents(tree)
+    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def _has_syntax_tokens(source, tokens):
+    # The uncached checker remains the complete reference traversal. A private
+    # scan may avoid a helper walk only when its syntax has no candidate token.
+    syntax = _SYNTAX_CONTEXT.get()
+    return syntax is None or not isinstance(source, (str, bytes)) or syntax.has_tokens(source, tokens)
 
 
 def check_storage_access_cached(sources, **options):
-    """Run the unchanged check with one parse per source/expression in this call.
+    """Cache private syntax by source content, never permissions or verdicts.
 
-    The proxy is local to this loaded checker module, not the shared ast module.
-    Check helpers only read their trees. Fresh scope facts remain independently
-    mutable, and permission patches are evaluated again on every invocation.
+    Context-local dispatch keeps public fact trees fresh in other threads. This
+    checker returns primitive failures only; no cached AST escapes to its caller.
     """
-    global ast
-    original = ast
-    ast = _ParsedSyntax(original)
+    token = _SYNTAX_CONTEXT.set(_ParsedSyntax(_RAW_AST, persistent=True))
     try:
-        return check_storage_access(sources, **options)
+        return _check_storage_access(sources, **options)
     finally:
-        ast = original
+        _SYNTAX_CONTEXT.reset(token)
 
 
 _OPAQUE_OPERATIONS = frozenset({'blobopen', 'iterdump', 'backup'})
@@ -181,6 +343,8 @@ _BACKUP_OWNERS = frozenset({
 
 def _opaque_operations(source):
     """Find direct or literal dynamic raw methods without relying on SQL authorizers."""
+    if not _has_syntax_tokens(source, _OPAQUE_OPERATIONS):
+        return []
     found = []
     def walk(node, prefix=(), owner='<module>'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -400,8 +564,10 @@ def _bare_transaction_state(node):
 
 def _escaped_connection_context(source):
     names = {name.rsplit('.', 1)[-1] for _, name in access.CONNECTION_CONTEXT_IMPLEMENTATIONS}
+    if not _has_syntax_tokens(source, names):
+        return []
     tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = _syntax_parents(tree)
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in names:
@@ -420,8 +586,10 @@ def _escaped_connection_context(source):
 
 def _namespace_install_references(source):
     """The prepared-trigger boundary is confined to the existing schema caller."""
+    if not _has_syntax_tokens(source, {'install_trigger_change'}):
+        return []
     tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = _syntax_parents(tree)
     found = []
     def walk(node, prefix=(), owner='<module>'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -444,10 +612,13 @@ def _namespace_install_references(source):
 
 def _backup_authority_failures(source, path):
     """Keep both snapshot operations at their exact original offline call sites."""
-    tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     expected = {key: ast.parse(value, mode='eval').body for key, value in access.OFFLINE_BACKUP_CALLS.items()}
     methods = {node.func.attr for node in expected.values()}
+    if (not any(key[0] == path for key in expected)
+            and not _has_syntax_tokens(source, methods)):
+        return []
+    tree = ast.parse(source)
+    parents = _syntax_parents(tree)
     scopes, counts, failures = set(), Counter(), []
     def walk(node, prefix=(), owner='<module>'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -483,10 +654,13 @@ def _backup_authority_failures(source, path):
 
 def _inspection_joint_authority_failures(source, path):
     """Keep the host safeguard projection at its sole original joint caller."""
-    tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     expected = {key: ast.parse(value, mode='eval').body for key, value in access.INSPECTION_JOINT_CALLS.items()}
     methods = {name.rsplit('.', 1)[-1] for _, name in access.INSPECTION_JOINT_READERS}
+    if (not any(key[0] == path for key in expected)
+            and not _has_syntax_tokens(source, methods)):
+        return []
+    tree = ast.parse(source)
+    parents = _syntax_parents(tree)
     scopes, counts, failures = set(), Counter(), []
     def walk(node, prefix=(), owner='<module>'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -531,7 +705,7 @@ def _payload_read_authority_failures(source, path):
             and not any(key[0] == path for key in access.PAYLOAD_READ_CALLS)):
         return []
     tree = ast.parse(source)
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = _syntax_parents(tree)
     expected = {key: tuple(ast.dump(ast.parse(value, mode='eval').body, include_attributes=False)
                            for value in values) for key, values in access.PAYLOAD_READ_CALLS.items()}
     scopes, counts, failures = set(), Counter(), []
@@ -590,6 +764,12 @@ def _payload_read_authority_failures(source, path):
 
 
 def check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
+                         allowed_calls=None, include_host=True):
+    return check_storage_access_cached(sources, remaining=remaining, implementation=implementation,
+                                       closed=closed, allowed_calls=allowed_calls, include_host=include_host)
+
+
+def _check_storage_access(sources, *, remaining=None, implementation=None, closed=None,
                          allowed_calls=None, include_host=True):
     remaining = access.REMAINING_FAMILIES if remaining is None else remaining
     implementation = (access.IMPLEMENTATION_READERS | access.IMPLEMENTATION_WRITERS | access.IMPLEMENTATION_BOUNDARIES
@@ -790,12 +970,12 @@ class StorageAccessContractTests(unittest.TestCase):
         source = 'def reader(db):\n    return helper()\n'
         options = dict(remaining={}, implementation=set(), closed={key}, allowed_calls={key: {'helper'}})
         original = ast
-        fresh = check_storage_access({self.PATH: source}, **options)
+        fresh = _check_storage_access({self.PATH: source}, **options)
         self.assertEqual(check_storage_access_cached({self.PATH: source}, **options), fresh)
         self.assertIs(ast, original)
         options['allowed_calls'] = {key: set()}
         denied = check_storage_access_cached({self.PATH: source}, **options)
-        self.assertEqual(denied, check_storage_access({self.PATH: source}, **options))
+        self.assertEqual(denied, _check_storage_access({self.PATH: source}, **options))
         self.assertIn(key, failure_owners(denied, 'unlisted_closed_call'))
         self.assertIs(ast, original)
         syntax = _ParsedSyntax(ast)
@@ -804,6 +984,222 @@ class StorageAccessContractTests(unittest.TestCase):
         with self.assertRaises(SyntaxError):
             check_storage_access_cached({self.PATH: 'def reader(:\n'}, **options)
         self.assertIs(ast, original)
+
+    def test_cached_scan_rechecks_changed_text_same_path_and_named_permissions(self):
+        key = (self.PATH, 'routed')
+        options = dict(remaining={}, implementation=set(), closed={key},
+                       allowed_calls={key: {'records.read'}})
+        variants = (self.CLOSED,
+                    self.CLOSED + '    db.execute("SELECT 1")\n',
+                    'def routed(db):\n    return unlisted(db)\n')
+        for source in variants:
+            with self.subTest(source=source):
+                expected = _check_storage_access({self.PATH: source}, **options)
+                for _ in range(2):
+                    self.assertEqual(check_storage_access({self.PATH: source}, **options), expected)
+        self.assertIn('closed_reader_raw_access',
+                      {item[0] for item in check_storage_access({self.PATH: variants[1]}, **options)})
+        self.assertIn('unlisted_closed_call',
+                      {item[0] for item in check_storage_access({self.PATH: variants[2]}, **options)})
+        raw_options = dict(remaining={}, implementation={(self.PATH, 'old')},
+                           closed=set(), allowed_calls={})
+        self.assertEqual(check_storage_access({self.PATH: self.RAW}, **raw_options), [])
+        raw_options['implementation'] = set()
+        self.assertIn('unclassified_raw_access',
+                      {item[0] for item in check_storage_access({self.PATH: self.RAW}, **raw_options)})
+        other_path = 'duplum/src/duplum/another_fictional.py'
+        raw_options['implementation'] = {(self.PATH, 'old')}
+        self.assertIn('unclassified_raw_access',
+                      {item[0] for item in check_storage_access({other_path: self.RAW}, **raw_options)})
+
+    def test_cached_events_replay_raw_and_structural_policy_for_each_path(self):
+        source = 'def routed(db):\n    db.future()\n    return (lambda: None)()\n'
+        key = (self.PATH, 'routed')
+        structural_call = _RAW_AST.unparse(_RAW_AST.parse('(lambda: None)()').body[0].value.func)
+        other_path = 'duplum/src/duplum/another_fictional.py'
+        original_raw = access.RAW_OPERATIONS
+        original_structural = access.STRUCTURAL_CLOSED_CALLS
+        options = dict(remaining={}, implementation=set(), closed={key},
+                       allowed_calls={key: {'db.future', structural_call}})
+        try:
+            for raw, structural in ((original_raw, {}),
+                                    (original_raw | {'future'}, {key: {structural_call}}),
+                                    (original_raw, {key: {structural_call}}),
+                                    (original_raw, {})):
+                access.RAW_OPERATIONS = raw
+                access.STRUCTURAL_CLOSED_CALLS = structural
+                expected = _check_storage_access({self.PATH: source}, **options)
+                for _ in range(2):
+                    self.assertEqual(check_storage_access({self.PATH: source}, **options), expected)
+                syntax = _ParsedSyntax(_RAW_AST, persistent=True)
+                token = _SYNTAX_CONTEXT.set(syntax)
+                try:
+                    scopes, raw_facts, calls = source_facts(source, self.PATH)
+                    self.assertEqual(bool(raw_facts), 'future' in raw)
+                    self.assertEqual(calls['routed'][-1][1],
+                                     structural_call if structural else None)
+                    self.assertIsNone(source_facts(source, other_path)[2]['routed'][-1][1])
+                    scopes.clear()
+                    raw_facts.clear()
+                    calls.clear()
+                    self.assertIn('routed', source_facts(source, self.PATH)[0])
+                finally:
+                    _SYNTAX_CONTEXT.reset(token)
+        finally:
+            access.RAW_OPERATIONS = original_raw
+            access.STRUCTURAL_CLOSED_CALLS = original_structural
+
+    def test_candidate_filters_match_unfiltered_attribute_reflection_and_name_walks(self):
+        cases = (
+            (_opaque_operations, 'def owner(db):\n    return db.backup(other)\n', ()),
+            (_opaque_operations, 'def owner(db):\n    return getattr(db, "backup")(other)\n', ()),
+            (_opaque_operations, 'def owner(db):\n    return db.𝑏𝑎𝑐𝑘𝑢𝑝(other)\n', ()),
+            (_namespace_install_references,
+             'def owner(ops):\n    return ops.install_trigger_change()\n', ()),
+            (_namespace_install_references,
+             'def owner(ops):\n    return getattr(ops, "install_trigger_change")\n', ()),
+            (_backup_authority_failures,
+             'def owner(ops):\n    return ops.preflight_snapshot(destination)\n', (self.PATH,)),
+            (_backup_authority_failures,
+             'def owner(ops):\n    return getattr(ops, "preflight_snapshot")\n', (self.PATH,)),
+            (_escaped_connection_context,
+             'def owner(ops):\n    return ops.reply_tick_context\n', ()),
+            (_escaped_connection_context,
+             'def owner(ops):\n    return getattr(ops, "reply_tick_context")\n', ()),
+            (_inspection_joint_authority_failures,
+             'def owner(ops):\n    return ops.classified_payloads(payload_sql)\n', (self.PATH,)),
+            (_inspection_joint_authority_failures,
+             'def owner(ops):\n    return classified_payloads(payload_sql)\n', (self.PATH,)),
+            (_inspection_joint_authority_failures,
+             'def owner(ops):\n    return getattr(ops, "classified_payloads")\n', (self.PATH,)),
+        )
+        for helper, source, args in cases:
+            for candidate in (source, 'def unrelated():\n    return None\n'):
+                with self.subTest(helper=helper.__name__, source=candidate):
+                    expected = helper(candidate, *args)
+                    if candidate == source:
+                        self.assertTrue(expected)
+                    token = _SYNTAX_CONTEXT.set(_ParsedSyntax(_RAW_AST, persistent=True))
+                    try:
+                        self.assertEqual(helper(candidate, *args), expected)
+                        self.assertEqual(helper(candidate, *args), expected)
+                    finally:
+                        _SYNTAX_CONTEXT.reset(token)
+        syntax = _ParsedSyntax(_RAW_AST, persistent=True)
+        source = ('from fictional import Item as Alias\n'
+                  'def owner(value):\n    return Alias(value.𝑏𝑎𝑐𝑘𝑢𝑝, "literal_token")\n')
+        for symbol in ('Item', 'Alias', 'value', 'backup', 'literal_token'):
+            self.assertTrue(syntax.has_tokens(source, {symbol}))
+        self.assertFalse(syntax.has_tokens(source, {'missing_token'}))
+
+    def test_candidate_filters_never_skip_new_policy_cardinality_requirements(self):
+        source = 'def owner(db):\n    return None\n'
+        key = (self.PATH, 'owner')
+        previous_backup = access.OFFLINE_BACKUP_CALLS
+        previous_calls = access.INSPECTION_JOINT_CALLS
+        previous_readers = access.INSPECTION_JOINT_READERS
+        try:
+            for policy_path in ('duplum/src/duplum/another_fictional.py', self.PATH,
+                                'duplum/src/duplum/another_fictional.py', self.PATH):
+                access.OFFLINE_BACKUP_CALLS = {(policy_path, 'owner'): 'ops.future_snapshot(db)'}
+                access.INSPECTION_JOINT_CALLS = {(policy_path, 'owner'): 'ops.future_inspection(db)'}
+                access.INSPECTION_JOINT_READERS = {(policy_path, 'Records.future_inspection')}
+                for helper, refusal in ((_backup_authority_failures, 'backup_call_cardinality'),
+                                        (_inspection_joint_authority_failures, 'inspection_joint_cardinality')):
+                    expected = helper(source, self.PATH)
+                    token = _SYNTAX_CONTEXT.set(_ParsedSyntax(_RAW_AST, persistent=True))
+                    try:
+                        actual = helper(source, self.PATH)
+                        self.assertEqual(actual, expected)
+                        self.assertEqual((refusal, key) in actual, policy_path == self.PATH)
+                    finally:
+                        _SYNTAX_CONTEXT.reset(token)
+        finally:
+            access.OFFLINE_BACKUP_CALLS = previous_backup
+            access.INSPECTION_JOINT_CALLS = previous_calls
+            access.INSPECTION_JOINT_READERS = previous_readers
+
+    def test_public_fact_mutations_do_not_change_cached_syntax(self):
+        options = dict(remaining={}, implementation=set(), closed=set(), allowed_calls={})
+        expected = check_storage_access({self.PATH: self.RAW}, **options)
+        scopes, _, _ = source_facts(self.RAW)
+        scopes['old'].body.clear()
+        self.assertEqual(check_storage_access({self.PATH: self.RAW}, **options), expected)
+        self.assertEqual(len(source_facts(self.RAW)[0]['old'].body), 1)
+
+    def test_event_cache_publishes_symbols_with_events_before_another_thread_reads(self):
+        source = 'def cache_publication_probe(db):\n    return db.backup(other)\n'
+        syntax = _ParsedSyntax(_RAW_AST)
+        tree = syntax.parse(source)
+        entry = syntax.indexes[tree]
+        published, observed = Event(), Event()
+        errors, results = [], []
+
+        class PausedPublication(dict):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if key == 'events':
+                    published.set()
+                    if not observed.wait(5):
+                        errors.append('The concurrent reader did not finish.')
+
+        replacement = entry[:4] + (PausedPublication(),)
+        for node in entry[1]:
+            syntax.indexes[node] = replacement
+
+        def build_events():
+            try:
+                syntax.source_facts(source, None)
+            except BaseException as error:
+                errors.append(error)
+
+        def read_symbols():
+            try:
+                results.append(syntax.has_tokens(source, {'backup'}))
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                observed.set()
+
+        builder = Thread(target=build_events)
+        reader = Thread(target=read_symbols)
+        builder.start()
+        try:
+            self.assertTrue(published.wait(5))
+            reader.start()
+            reader.join(5)
+            builder.join(5)
+            self.assertFalse(reader.is_alive())
+            self.assertFalse(builder.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(results, [True])
+        finally:
+            observed.set()
+            builder.join(5)
+            if reader.ident is not None:
+                reader.join(5)
+
+    def test_other_thread_fact_trees_remain_fresh_during_cached_scan(self):
+        syntax = _ParsedSyntax(_RAW_AST, persistent=True)
+        token = _SYNTAX_CONTEXT.set(syntax)
+        errors = []
+        try:
+            private_tree = ast.parse(self.RAW)
+            def public_caller():
+                try:
+                    scopes, _, _ = source_facts(self.RAW)
+                    scopes['old'].body.clear()
+                    self.assertEqual(len(source_facts(self.RAW)[0]['old'].body), 1)
+                except BaseException as error:
+                    errors.append(error)
+            thread = Thread(target=public_caller)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(private_tree.body[0].body), 1)
+        finally:
+            _SYNTAX_CONTEXT.reset(token)
 
     def test_current_source_has_only_the_explicit_remaining_families_and_named_read_object(self):
         sources, host = current_sources()

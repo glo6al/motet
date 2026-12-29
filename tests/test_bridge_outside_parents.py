@@ -4818,6 +4818,9 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 if any(isinstance(name, str) and name.rsplit('.', 1)[-1] in
                        ('prepare_production', 'discard_stale_preparation') for name in names):
                     imports.append(path)
+                if any(isinstance(name, str) and name.rsplit('.', 1)[-1] in ('backup', 'storage_backup')
+                       for name in names):
+                    imports.append(path)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and dotted(node.func).rsplit('.', 1)[-1] in (
                         'prepare_production', 'discard_stale_preparation'):
