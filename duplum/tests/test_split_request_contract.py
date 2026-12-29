@@ -65,17 +65,98 @@ def capture_sites(sources):
             for owner in _captured_owners(source)}
 
 
+# Error-only imports do not select or construct the dormant ownership unit.
+SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+SPLIT_ERROR_CONSTRUCTORS = {
+    ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+    ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+    ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
+    ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+}
+
+
+def split_error_permissions(tree, path):
+    """Exact import/type/value sites; no module, alias or store permission."""
+    # Unrelated trees carry no permission or requirement. Scan for the exact
+    # relevant syntax before allocating parent links or visiting every scope.
+    if path not in SPLIT_ERROR_IMPORT_PATHS and not any(
+            isinstance(node, ast.Name) and node.id == 'SplitNotReady'
+            or isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests'
+            for node in ast.walk(tree)):
+        return set(), []
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    imports = []; constructors = {}; bad = []
+    def split_guard(node, receiver):
+        child = node; parent = parents.get(id(child))
+        while parent is not None:
+            if isinstance(parent, ast.If) and child in parent.body:
+                for piece in ast.walk(parent.test):
+                    if (isinstance(piece, ast.Compare) and len(piece.ops) == len(piece.comparators) == 1
+                            and isinstance(piece.ops[0], ast.Eq)
+                            and ast.unparse(piece.left) == receiver + '._storage_views.mode'
+                            and isinstance(piece.comparators[0], ast.Constant)
+                            and piece.comparators[0].value == 'split'):
+                        return True
+            child = parent; parent = parents.get(id(child))
+        return False
+    def visit(node, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = owner + '.' + node.name if owner else node.name
+        if isinstance(node, ast.ImportFrom) and node.module == 'duplum.split_requests':
+            imports.append((owner, node))
+        if isinstance(node, ast.Name) and node.id == 'SplitNotReady' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(id(node)); key = (path, owner or '<module>')
+            if path != 'duplum/src/duplum/split_requests.py':
+                if (isinstance(parent, ast.Call) and parent.func is node
+                        and not parent.args and not parent.keywords):
+                    constructors.setdefault(key, []).append(parent)
+                else:
+                    bad.append((key, 'error type capture or changed constructor arity'))
+        for child in ast.iter_child_nodes(node): visit(child, owner)
+    visit(tree)
+    allowed = set()
+    if path in SPLIT_ERROR_IMPORT_PATHS:
+        if (len(imports) == 1 and imports[0][0] == '' and imports[0][1].level == 0
+                and [(item.name, item.asname) for item in imports[0][1].names] == [('SplitNotReady', None)]):
+            allowed.add(id(imports[0][1]))
+        else:
+            bad.append(((path, '<module>'), 'error-only import changed'))
+    elif imports:
+        bad.append(((path, '<module>'), 'unlisted error import'))
+    required = {key: value for key, value in SPLIT_ERROR_CONSTRUCTORS.items() if key[0] == path}
+    if set(constructors) != set(required):
+        bad.append(((path, '<constructors>'), 'error constructor owner set changed'))
+    for key, (count, receiver) in required.items():
+        nodes = constructors.get(key, [])
+        if len(nodes) != count or not all(split_guard(node, receiver) for node in nodes):
+            bad.append((key, 'error constructor count or split guard changed'))
+    return allowed, bad
+
+
 @lru_cache(maxsize=None)
-def _activation_reasons(source):
+def _activation_reasons(source, path=''):
+    # Every literal syntax form this check models contains one of these seeds.
+    # Runtime-built names remain outside its explicitly bounded claim.
+    if path not in SPLIT_ERROR_IMPORT_PATHS and not any(
+            token in source for token in ('SplitNotReady', 'SplitRequestStore',
+                                          'split_requests', 'split_fixture_support')):
+        return frozenset()
     failures = set()
     dormant = {'split_requests', 'split_fixture_support'}
+    allowed, errors = split_error_permissions(_tree(source), path)
+    if errors: failures.add('error_value')
     for node in ast.walk(_tree(source)):
         imports = []
         if isinstance(node, ast.Import):
             imports = [item.name for item in node.names]
         elif isinstance(node, ast.ImportFrom):
             imports = [node.module or ''] + [item.name for item in node.names]
-        if any(name.rsplit('.', 1)[-1] in dormant for name in imports):
+        if any(name.rsplit('.', 1)[-1] in dormant for name in imports) and id(node) not in allowed:
             failures.add('import')
         if isinstance(node, ast.Call):
             callee = checker._call_name(node.func) or ''
@@ -87,7 +168,7 @@ def _activation_reasons(source):
 def activation_sites(sources):
     """Direct literal imports/constructors, not runtime-created module names."""
     return {(path, reason) for path, source in sources.items()
-            for reason in _activation_reasons(source)}
+            for reason in _activation_reasons(source, path)}
 
 
 class SplitRequestContractTests(unittest.TestCase):
@@ -177,6 +258,31 @@ class SplitRequestContractTests(unittest.TestCase):
                          ['return nullcontext()'])
         self.assertEqual([ast.unparse(statement) for statement in scopes['_ProgressReservation.reserved'].body],
                          ['return self.requests._reserved(ident)'])
+
+    def test_error_only_imports_and_values_have_exact_callers_counts_and_arity(self):
+        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+         ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore._save'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+         ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+         ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+         ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+         ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
+        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 10)
+        self.assertEqual(activation_sites(self.product_sources), set())
+        path = 'src/officer_messaging.py'
+        original = self.product_sources[path]
+        for replacement in ("raise SplitNotReady('extra')", 'return SplitNotReady'):
+            with self.subTest(replacement=replacement):
+                changed = dict(self.product_sources)
+                changed[path] = original.replace('raise SplitNotReady()', replacement, 1)
+                self.assertIn((path, 'error_value'), activation_sites(changed))
+        for body in ('from duplum.split_requests import SplitNotReady',
+                     'SplitNotReady()', 'from duplum.split_requests import SplitNotReady as Error'):
+            changed = dict(self.product_sources); changed['src/fictional.py'] = body+'\n'
+            self.assertTrue(activation_sites(changed), body)
 
     def test_unit_imports_no_host_and_no_product_path_selects_it(self):
         imports = []

@@ -155,8 +155,8 @@ HOST_WORKER_PARENTS = {
     ('officer_messaging.py', 'MessagingStore.submit'): '4d3: only the prune expression is crossed; owner client routing remains 5a and native preparation stays outside D.',
     ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: its original H scope reaches the single crossed setup read; full snapshot client routing remains 5a.',
     ('officer_messaging.py', 'MessagingStore._unavailable_reason'): '4d3: exact setup read only, inherited H from snapshot; client routing remains 5a.',
-    ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: original H transaction reaches two narrow fulfilment observations; host/control writer stays physical 5b.',
-    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: two short reads only; transcript parsing stays outside D and physical writer remains 5b.',
+    ('officer_messaging.py', 'MessagingStore.submit_control'): '4d3: original H transaction and two narrow observations stay unchanged in shared mode; split control admission refuses until 5c.',
+    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): '4d3: two short reads and detached transcript parsing remain unchanged; split fulfilment writes refuse until 5c.',
     ('officer_wake.py', '_candidate'): '4d3: exact three tick callers inherit their entered scope; owner client routing stays 5a.',
     ('officer_wake.py', '_ready'): '4d3: exact two tick callers retain the existing bounded readiness interval; client routing stays 5a.',
     ('officer_wake.py', 'tick'): '4d3: exact three snapshot/reservation/proof regions; journal remains host-owned.',
@@ -437,6 +437,14 @@ class CrossingAncestryTests(unittest.TestCase):
             self.assertNotIn('self._delivery_scope', calls(self.scopes[ANTIGRAVITY][owner]))
         self.assertIn(('officer_messaging.py', 'MessagingStore.tick'), HOST_WORKER_PARENTS)
         self.assertNotIn((OWNER, 'enable_antigravity'), OPEN_PARENTS)
+
+    def test_control_and_fulfilment_crossings_retain_their_5c_writer_owner(self):
+        for key in (('officer_messaging.py', 'MessagingStore.submit_control'),
+                    ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments')):
+            self.assertIn(key, HOST_WORKER_PARENTS)
+            self.assertIn('4d3', HOST_WORKER_PARENTS[key])
+            self.assertIn('5c', HOST_WORKER_PARENTS[key])
+            self.assertIn('refuse', HOST_WORKER_PARENTS[key])
 
     def _assert_worker_entrances(self, scopes):
         self.assertEqual(len(WORKER_ENTRANCES), 15)

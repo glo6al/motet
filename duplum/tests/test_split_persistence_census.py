@@ -135,6 +135,14 @@ FAMILIES = {'1': ('5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
  '9': ('5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain')),
  '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import',))}
 
+# Exact writer entries refused in split until 5c; shared H statements remain.
+REFUSAL_FAMILIES = {
+ '25': ('refuses_until_5c', 'src/officer_messaging.py',
+        ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
+ '26': ('refuses_until_5c', 'src/server.py',
+        ('officer_record_unsent', 'officer_retry_admission')),
+}
+
 WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'): '6b dormant offline',
@@ -655,6 +663,17 @@ class SplitPersistenceCensusTests(unittest.TestCase):
     self.assertIn(category,{'5b2','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
     self.assertTrue(owners)
     for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
+
+ def test_control_and_retry_families_are_split_refusals_until_5c(self):
+  self.assertEqual(REFUSAL_FAMILIES, {
+   '25': ('refuses_until_5c', 'src/officer_messaging.py',
+          ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
+   '26': ('refuses_until_5c', 'src/server.py',
+          ('officer_record_unsent', 'officer_retry_admission')),
+  })
+  for key, (status, path, owners) in REFUSAL_FAMILIES.items():
+   self.assertEqual(status, 'refuses_until_5c')
+   self.assertEqual(FAMILIES[key], ('5c', path, owners))
 
  def test_every_request_bridge_and_protocol_writer_has_one_exact_class(self):
   found,_,_=current_facts()

@@ -150,7 +150,14 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
         else:
             f.action = store.tick
         if region.startswith('U6'):
-            seed_fulfillment(f, now)
+            if split:
+                # Build the kept control with today's shared writer before the
+                # explicit split binding exercises its until-5c refusal.
+                with patch.object(type(store), '_storage_views',
+                        property(lambda owner: StorageViews.shared(raw, f.h))):
+                    seed_fulfillment(f, now)
+            else:
+                seed_fulfillment(f, now)
         try:
             yield f
         finally:
@@ -384,10 +391,23 @@ class WorkerOrderTests(unittest.TestCase):
                                      if split else 'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
                     self.clean(f)
 
+    def assert_split_refused_until_5c(self, f):
+        connections = (f.store.db, f.db)
+        before = [(tuple(db.iterdump()), db.total_changes, db.in_transaction) for db in connections]
+        with self.assertRaises((messaging.MessagingError, messaging.SplitNotReady)) as refusal:
+            f.action()
+        self.assertEqual(refusal.exception.status, 503)
+        self.assertEqual(str(refusal.exception), str(messaging.SplitNotReady()))
+        self.assertEqual([(tuple(db.iterdump()), db.total_changes, db.in_transaction) for db in connections], before)
+
     def test_each_real_worker_region_keeps_the_declared_order(self):
         for split in (False, True):
             for region in WORKER_REGIONS:
                 with self.subTest(split=split, region=region), worker_fixture(split, region) as f:
+                    if split and region in ('U2', 'U6-rows', 'U6-launches'):
+                        self.assert_split_refused_until_5c(f)
+                        self.clean(f)
+                        continue
                     seen = []
                     with worker_probe(f, lambda: (self.locked(f), seen.append(True))):
                         f.action()
@@ -400,8 +420,11 @@ class WorkerOrderTests(unittest.TestCase):
             with self.subTest(region=region), worker_fixture(True, region) as f:
                 for iteration in range(20):
                     with self.subTest(iteration=iteration):
-                        f.restore(); self.host_first(f)
-                        f.restore(); self.actor_first(f)
+                        if region in ('U2', 'U6-rows', 'U6-launches'):
+                            f.restore(); self.assert_split_refused_until_5c(f)
+                        else:
+                            f.restore(); self.host_first(f)
+                            f.restore(); self.actor_first(f)
                 self.clean(f)
 
     def test_actual_worker_calls_antigravity_without_an_outer_scope(self):
@@ -596,24 +619,32 @@ class WorkerOrderTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'The retained Codex transcript reader is POSIX-only.')
     def test_fulfillment_legacy_transcript_completion_is_outside_delivery_scope(self):
         from datetime import datetime, timezone
-        with worker_fixture(True, 'U6-launches') as f:
-            row = json.loads(f.store.db.execute('SELECT data FROM controls WHERE id=?', (f.control_id,)).fetchone()[0])
-            row.pop('completed_at')
-            with f.store.db:
-                f.store.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(row), f.control_id))
-            with Path(f.row['path']).open('a', encoding='utf-8') as output:
-                output.write(json.dumps(dict(type='event_msg', timestamp=datetime.fromtimestamp(2_000_000_000.25, timezone.utc).isoformat(),
-                    payload=dict(type='turn_aborted', turn_id=f.control_turn))) + '\n')
-            original, seen = f.store._legacy_control_completion, []
-            def completion(*args, **kwargs):
-                seen.append((f.h.depth > 0, f.d.depth))
-                return original(*args, **kwargs)
-            with patch.object(f.store, '_legacy_control_completion', completion), worker_probe(f, lambda: self.locked(f)):
-                f.action()
-            self.assertEqual(seen, [(True, 0)])
-            self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
-                                               (f.ident,)).fetchall(), [(f.control_id,)])
-            self.clean(f)
+        for split in (False, True):
+            with self.subTest(split=split), worker_fixture(split, 'U6-launches') as f:
+                row = json.loads(f.store.db.execute('SELECT data FROM controls WHERE id=?', (f.control_id,)).fetchone()[0])
+                row.pop('completed_at')
+                with f.store.db:
+                    f.store.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(row), f.control_id))
+                with Path(f.row['path']).open('a', encoding='utf-8') as output:
+                    output.write(json.dumps(dict(type='event_msg', timestamp=datetime.fromtimestamp(2_000_000_000.25, timezone.utc).isoformat(),
+                        payload=dict(type='turn_aborted', turn_id=f.control_turn))) + '\n')
+                original, seen = f.store._legacy_control_completion, []
+                def completion(*args, **kwargs):
+                    seen.append((f.h.depth > 0, f.d.depth))
+                    return original(*args, **kwargs)
+                with patch.object(f.store, '_legacy_control_completion', completion), worker_probe(f, lambda: self.locked(f)):
+                    if split:
+                        self.assert_split_refused_until_5c(f)
+                    else:
+                        f.action()
+                self.assertEqual(seen, [(True, 0)] if split else [(True, 1)])
+                if split:
+                    self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
+                                                       (f.ident,)).fetchall(), [])
+                else:
+                    self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
+                                                       (f.ident,)).fetchall(), [(f.control_id,)])
+                self.clean(f)
 
 
     def test_actual_worker_history_write_holds_both_locks_after_host_commit(self):
