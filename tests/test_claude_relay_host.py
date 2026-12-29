@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""The host's side of the Claude file relay (C2b.1), against the stand-in bridge, over real temporary owner and
+attachment stores, the real file proof and Git. Dormant: no product module imports the relay.
+
+Checked: a handout is recorded from the bridge's facts with the bridge's handout time, after the handout, and only then
+are the files let go; the callback writes nothing and keeps the lease; no bridge call is made under the host's lock,
+writer or claim scope; the 2-second proof window on driven clocks, just inside and just over, and the immediate next
+poll; the lease bound when the bridge stops answering; a refusal for good only on two agreeing reads; the drain closes
+admission before it waits; start-up after a stop mid-ask records the handout and the fence holds until then; an exact
+claim already written is confirmed, not written twice; the check before copying; the client's closed shapes.
+
+Run: python3 tests/test_claude_relay_host.py
+"""
+import ast
+import contextlib
+import dataclasses
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+import uuid
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / 'src'))
+sys.path.insert(0, str(HERE))
+import attachments_bridge_namespace
+from attachments_claude_service import EARLIER_DELIVERY_UNRESOLVED
+from attachments_types import AttachmentError
+import claude_relay_bridge_standin as standin
+from claude_relay_bridge_client import BridgeClient, BridgeFailure
+import claude_relay_host as relay
+import test_claude_attachment_adapter as base
+
+CREDENTIAL = 'fictional-callback-credential'
+ROOT = HERE.parent
+RELAY_MODULES = ('claude_relay_host', 'claude_relay_bridge_client', 'claude_relay_callback')
+
+
+def wait_for(condition, seconds=10, message='condition'):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError(message + ' not reached within %s s' % seconds)
+        time.sleep(.02)
+
+
+class Clock:
+    """One driven wall clock for the host, the proof and the bridge (time.time patched)."""
+    def __init__(self):
+        self.t = time.time()
+
+    def __call__(self):
+        return self.t
+
+
+class DormancyTests(unittest.TestCase):
+    def test_no_product_module_imports_the_relay(self):
+        for folder in (ROOT / 'src', ROOT / 'duplum' / 'src'):
+            for path in folder.rglob('*.py'):
+                if path.stem in RELAY_MODULES:
+                    continue
+                tree = ast.parse(path.read_text(encoding='utf-8'))
+                names = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                         for alias in node.names} | {node.module for node in ast.walk(tree)
+                                                     if isinstance(node, ast.ImportFrom) and node.module}
+                self.assertFalse(names & set(RELAY_MODULES), path)
+        composition = (ROOT / 'src' / 'attachments_native_composition.py').read_text(encoding='utf-8')
+        self.assertIn('ClaudeAttachmentAdapter(', composition)
+        self.assertNotIn('Relay', composition)
+
+
+class ClientShapeTests(unittest.TestCase):
+    def client(self, answer):
+        return BridgeClient(lambda operation, payload, timeout: answer, str(uuid.uuid4()), str(uuid.uuid4()))
+
+    def test_answers_outside_the_agreed_shape_are_not_known(self):
+        for answer in ({'state': 'busy'}, {'state': 'ready', 'reason': 'hold'}, {'state': 'later'}, [], None,
+                       {'state': 'ready', 'extra': 1}):
+            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
+                self.client(answer).offers_check('c:x', 'e', 'g', '/p')
+        for answer in ({'state': 'none', 'facts': {}}, {'state': 'handed_out', 'recording': 'awaiting'},
+                       {'state': 'compact', 'recording': 'recorded', 'facts': {}}):
+            with self.subTest(answer=answer), self.assertRaises(BridgeFailure):
+                self.client(answer).holds_lookup(str(uuid.uuid4()))
+        self.assertEqual(self.client({'state': 'busy', 'reason': 'unchecked'}).offers_check('c:x', 'e', 'g', '/p'),
+                         ('busy', 'unchecked'))
+
+    def test_a_transport_failure_or_timeout_is_not_known_and_every_call_has_a_deadline(self):
+        seen = []
+
+        def transport(operation, payload, timeout):
+            seen.append(timeout)
+            raise TimeoutError('fictional')
+        client = BridgeClient(transport, str(uuid.uuid4()), str(uuid.uuid4()))
+        with self.assertRaises(BridgeFailure):
+            client.holds_lookup(str(uuid.uuid4()), timeout=60)
+        with self.assertRaises(BridgeFailure):
+            client.offers_clear([])
+        self.assertEqual(seen, [5.0, 5.0])
+
+
+@unittest.skipUnless(os.name == 'posix' and base.GIT, 'Requires private POSIX SQLite fixtures and Git.')
+class RelayHostTests(unittest.TestCase):
+    setUp_base = base.ClaudeAttachmentAdapterTests.setUp
+    staged = base.ClaudeAttachmentAdapterTests.staged
+    reconcile = base.ClaudeAttachmentAdapterTests.reconcile
+
+    def setUp(self):
+        self.bridge = standin.StandInBridge(clock=lambda: time.time())
+        self.start_id = str(uuid.uuid4())
+        self.host_owner = str(uuid.uuid4())
+        self.setUp_base()
+        f, permission = self.f, self.permission
+        self.bridge.probe = lambda: ('owner lock' if f.messaging.lock._is_owned() else
+                                     'writer' if f.owner._writer_active and f.owner._writer_thread == threading.get_ident()
+                                     else 'claim scope' if getattr(permission.thread, 'scope', None) else None)
+        self.adapters = [self.adapter]
+        self.addCleanup(self.let_go)
+        self.adapter.recover([])
+
+    def let_go(self):
+        """The test process's leases end with it; here each adapter's open asks let go before the locks close."""
+        for adapter in self.adapters:
+            adapter._enabled = False
+            for ask in list(adapter._asks.values()):
+                adapter._release(ask)
+
+    def mount(self, *, install=False, reconcile=True, start=None):
+        f = self.f
+        client = BridgeClient(self.bridge.transport, self.host_owner, start or self.start_id)
+        adapter = relay.RelayClaudeAdapter(f.requests, f.owner, f.mirror, f.resources, f.materializer,
+            owner_scope=self.permission.operation, reconcile=self.reconcile if reconcile else None,
+            allow_install=install, enabled=True, clock=lambda: time.time(), bridge=client)
+        getattr(self, 'adapters', []).append(adapter)
+        return adapter
+
+    def intent(self):
+        """A prepared request, still before any copy (the stage the check before copying sees)."""
+        f = self.f
+        draft = f.store.create_draft(f.binding, f.key())
+        draft['revision'] = f.store.edit_text(draft['id'], draft['capability'], base.fence(draft), 'Check it.')['revision']
+        upload = f.store.reserve_upload(draft['id'], draft['capability'], base.fence(draft),
+            base.metadata(base.PDF, 'application/pdf', 'orchard.pdf'), f.key(), preparation_kind='original_relay')
+        draft['revision'] = upload['draftRevision']
+        draft['revision'] = f.store.receive_upload(draft['id'], draft['capability'], base.fence(draft), upload['id'],
+                                                    upload['fingerprint'], base.io.BytesIO(base.PDF))['draftRevision']
+        return f.prepare(draft=draft)
+
+    # Helpers -------------------------------------------------------------------------------------------------
+    def offered(self):
+        request, saved, _ = self.staged()
+        self.entry['last_seen'] = time.time()
+        self.assertTrue(self.adapter.offer(request['id'], saved, self.binding, enrollment=self.entry))
+        return self.f.mirror._expected(request['id']).admission.owner_request_id, request
+
+    def poll(self, adapter=None, **kwargs):
+        self.entry['last_seen'] = time.time()
+        return self.bridge.poll(adapter or self.adapter, CREDENTIAL, dict(self.entry), **kwargs)
+
+    def keys(self, request):
+        return self.f.requests.resource_keys(request['id'])
+
+    def lease_free(self, request):
+        try:
+            with self.f.resources.hold(self.keys(request), timeout=0):
+                return True
+        except AttachmentError as error:
+            if error.code == 'resource_busy':
+                return False
+            raise
+
+    def owner_rows(self):
+        db = self.f.owner.db
+        with self.f.owner.lock:
+            return [tuple(db.execute('SELECT * FROM ' + table + ' ORDER BY 1').fetchall()) for table in
+                    ('owner_attachment_links', 'owner_attachment_outcomes', base.CLAUDE_CLAIMS)]
+
+    def recorded(self, owner_id):
+        wait_for(lambda: self.bridge.holds.get(owner_id, {}).get('recording') == 'recorded', message='recorded')
+
+    def block(self, operation, *, only='relay-record'):
+        """Hold every matching call from the recording thread until released (each bounded by its own deadline)."""
+        gate = threading.Event()
+
+        def hook(payload, timeout):
+            if threading.current_thread().name == only and not gate.wait(timeout):
+                raise TimeoutError('fictional bridge stall')
+        self.bridge.before[operation] = hook
+        self.addCleanup(gate.set)
+        return gate
+
+    # The handout ---------------------------------------------------------------------------------------------
+    def test_a_handout_is_recorded_from_the_bridges_facts_then_the_files_are_let_go(self):
+        owner_id, request = self.offered()
+        claim = self.poll()
+        self.assertIsNotNone(claim)
+        self.assertEqual((claim['request_id'], claim['lifecycle_protocol']), (owner_id, 2))
+        self.recorded(owner_id)
+        facts = self.bridge.holds[owner_id]['facts']
+        with self.f.owner.lock:
+            link, outcome, _, record, _ = self.adapter._linked(owner_id)
+        self.assertEqual((link['claim'], record['attempt_id']), ('claimed', claim['attempt_id']))
+        self.assertEqual(outcome['updated_ms'], facts['handed_out_ms'], "the claim takes the bridge's handout time")
+        wait_for(lambda: self.lease_free(request), message='lease released')
+        self.assertEqual(self.bridge.violations, [], 'no bridge call under a host lock, writer or claim scope')
+        self.assertNotIn(self.entry['agent'], self.adapter._offers, 'the handed-out offer is gone')
+        self.assertTrue(self.adapter.busy(self.entry['agent']))
+
+    def test_the_callback_writes_nothing_and_keeps_the_lease_until_recorded(self):
+        _, request = self.offered()
+        before = self.owner_rows()
+        seen = {}
+        self.block('holds.lookup')
+
+        def after_answer(answer):
+            seen.update(rows=self.owner_rows(), free=self.lease_free(request), answer=answer)
+        self.assertIsNotNone(self.poll(after_answer=after_answer))
+        self.assertEqual(seen['rows'], before, 'the callback commits no host record')
+        self.assertFalse(seen['free'], 'the lease is held after the answer')
+        self.assertIn('proof_expires_at', seen['answer'])
+        self.assertFalse(self.lease_free(request), 'and still held while the handout is unrecorded')
+
+    def test_the_callback_refuses_what_it_cannot_serve_and_leaves_freshness_to_the_bridge(self):
+        owner_id, request = self.offered()
+        entry = dict(self.entry)
+        cutoff = time.time() + 28
+        self.assertIsNone(self.adapter.claim(str(uuid.uuid4()), str(uuid.uuid4()), entry, cutoff), 'another request')
+        self.assertIsNone(self.adapter.claim(str(uuid.uuid4()), owner_id, dict(entry, id=str(uuid.uuid4())), cutoff),
+                          'another enrollment')
+        stale = dict(entry, last_seen=time.time() - 60)
+        answer = self.adapter.claim(str(uuid.uuid4()), owner_id, stale, cutoff)
+        self.assertIsNotNone(answer, "a 60 s old heartbeat is the bridge's to refuse, not the host's")
+        wait_for(lambda: self.lease_free(request), message='the bridge never asked: let go after its lookup')
+        self.assertEqual(self.owner_rows()[2], (), 'and no claim was written')
+
+    # The proof window ------------------------------------------------------------------------------------------
+    def driven(self, clock):
+        """Every clock the window depends on: the host's, the proof's, the request store's and the bridge's."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch('time.time', clock))
+        stack.enter_context(mock.patch.object(self.f.requests.store, 'clock', clock))
+        return stack
+
+    def window(self, offset):
+        clock = Clock()
+        with self.driven(clock):
+            owner_id, request = self.offered()
+            return owner_id, request, self.poll(after_answer=lambda a: setattr(clock, 't', a['proof_expires_at']
+                                                                               + offset)), clock
+
+    def test_a_handout_just_inside_the_proof_window_is_given_in_the_same_poll(self):
+        owner_id, _, claim, _ = self.window(-.001)
+        self.assertIsNotNone(claim)
+        self.recorded(owner_id)
+
+    def test_a_handout_just_over_the_window_fails_and_the_very_next_poll_is_served(self):
+        gate = self.block('holds.lookup')               # the first ask's recording has not run yet
+        clock = Clock()
+        with self.driven(clock):
+            owner_id, request = self.offered()
+            self.assertIsNone(self.poll(after_answer=lambda a: setattr(clock, 't', a['proof_expires_at'] + .001)))
+            self.assertNotIn(owner_id, self.bridge.holds)
+            clock.t += 1
+            claim = self.poll()                           # at once: the earlier ask is settled by one lookup
+        self.assertIsNotNone(claim, 'claimable at the next poll, as in 0.6.8')
+        gate.set()
+        self.recorded(owner_id)
+        wait_for(lambda: self.lease_free(request), message='lease released')
+
+    def test_a_handout_transaction_that_fails_keeps_the_offer_for_the_next_poll(self):
+        owner_id, _ = self.offered()
+        original = self.bridge.poll
+
+        def failing_commit(answer):
+            raise RuntimeError('the handout transaction rolls back')
+        with self.assertRaises(RuntimeError):
+            original(self.adapter, CREDENTIAL, dict(self.entry, last_seen=time.time()), after_answer=failing_commit)
+        self.assertIn(owner_id, self.bridge.offers, "the bridge's offer row survives (0.6.8 lost it)")
+        self.bridge.asks.clear()                          # the failed ask is refused at its cutoff
+        wait_for(lambda: owner_id not in self.adapter._asks, message='the host learned "none" and let go')
+        self.assertIn(self.entry['agent'], self.adapter._offers, "and keeps its own offer")
+        self.assertIsNotNone(self.poll())
+        self.recorded(owner_id)
+
+    # Bounds and refusals ---------------------------------------------------------------------------------------
+    def test_the_lease_is_released_at_its_bound_with_the_request_fenced_first(self):
+        gate = self.block('holds.lookup')
+        with mock.patch.object(relay, 'LEASE_GRACE', .3), mock.patch.object(standin, 'CUTOFF', 1.0):
+            owner_id, request = self.offered()
+            self.assertIsNotNone(self.poll())
+            wait_for(lambda: self.lease_free(request), 5, 'lease released at the bound')
+            self.assertTrue(self.adapter.fenced(owner_id), 'fenced before the lease went')
+        gate.set()
+        self.recorded(owner_id)
+        wait_for(lambda: not self.adapter.fenced(owner_id), message='fence lifted at a definite lookup')
+
+    def test_a_refusal_counts_for_good_only_on_two_agreeing_reads(self):
+        owner_id, request = self.offered()
+        failures = iter([relay.LedgerError('claude_attachment_unavailable')])
+        write = self.adapter._write_claim
+
+        def once(*args):
+            error = next(failures, None)
+            if error is not None:
+                raise error                               # unavailable: not for good, nothing sent
+            return write(*args)
+        with mock.patch.object(self.adapter, '_write_claim', side_effect=once):
+            self.assertIsNotNone(self.poll())
+            self.recorded(owner_id)
+        self.assertEqual(self.bridge.calls.count('holds.recorded'), 1)
+        # A handout whose facts can never match H: refused for good, sent once as such.
+        other_id, _ = self.second_chat_offer()
+        self.bridge.before['holds.lookup'] = lambda payload, timeout: self.bridge.holds.get(
+            payload['owner_request_id'], {}).get('facts', {}).update(admission_digest='0' * 64)
+        self.assertIsNotNone(self.poll_second())
+        wait_for(lambda: self.bridge.holds.get(other_id, {}).get('recording') == 'refused', message='refused')
+
+    def second_chat_offer(self):
+        f = self.f
+        f.binding = dict(f.binding, id='c:' + str(uuid.uuid4()))
+        self.binding = base.ClaudeAttachmentBinding(base.canonical(f.binding), f.profile, f.context)
+        self.entry = dict(self.entry, id=str(uuid.uuid4()), agent=f.binding['id'])
+        return self.offered()
+
+    def poll_second(self):
+        return self.poll()
+
+    def test_an_outstanding_ask_keeps_its_offer_even_once_expired(self):
+        self.block('holds.lookup')
+        later = self.staged()                             # staged first: the ask's lease covers the workspace
+        owner_id, _ = self.offered()
+        self.assertIsNotNone(self.poll())
+        agent = self.entry['agent']
+        self.bridge.holds.pop(owner_id)                   # as if never handed out: only the ask holds the offer
+        with self.adapter._lock:
+            if agent in self.adapter._offers:
+                self.adapter._offers[agent] = dataclasses.replace(self.adapter._offers[agent], expires_ms=1)
+        request, saved, _ = later
+        self.entry['last_seen'] = time.time()
+        self.assertFalse(self.adapter.offer(request['id'], saved, self.binding, enrollment=self.entry),
+                         'an expired offer with its ask outstanding is not replaced')
+
+    def test_a_refused_put_drops_the_offer_and_leaves_the_request_unknown(self):
+        self.bridge.retired.add(self.start_id)
+        request, saved, _ = self.staged()
+        self.entry['last_seen'] = time.time()
+        self.assertFalse(self.adapter.offer(request['id'], saved, self.binding, enrollment=self.entry))
+        self.assertNotIn(self.entry['agent'], self.adapter._offers)
+        owner_id = self.f.mirror._expected(request['id']).admission.owner_request_id
+        with self.f.owner.lock:
+            self.assertEqual(self.adapter._linked(owner_id)[0]['claim'], 'unclaimed')
+
+    def test_the_reservation_is_rechecked_under_the_hosts_lock_on_the_relay_path(self):
+        seen = []
+        reserve = attachments_bridge_namespace.reserve
+
+        def watched(ledger, owner_id):
+            seen.append(ledger.lock._is_owned())
+            return reserve(ledger, owner_id)
+        with mock.patch.object(attachments_bridge_namespace, 'reserve', watched):
+            self.offered()
+        self.assertEqual(seen, [True])
+
+    # Shutdown and start-up -------------------------------------------------------------------------------------
+    def test_the_drain_closes_admission_before_it_waits(self):
+        owner_id, request = self.offered()
+        entered, go = threading.Event(), threading.Event()
+        claim = self.adapter._claim
+
+        def paused(*args):
+            entered.set()
+            go.wait(10)
+            return claim(*args)
+        results = {}
+        with mock.patch.object(self.adapter, '_claim', side_effect=paused):
+            poller = threading.Thread(target=lambda: results.update(claim=self.poll()))
+            poller.start()
+            self.assertTrue(entered.wait(10))
+            drainer = threading.Thread(target=lambda: results.update(drained=self.adapter.drain(30)))
+            drainer.start()
+            time.sleep(.3)
+            self.assertTrue(drainer.is_alive(), 'the drain waits for the admitted callback')
+            self.assertNotIn('offers.clear', self.bridge.calls[-1:])
+            go.set()
+            poller.join(30)
+            drainer.join(60)
+        self.assertTrue(results['drained'])
+        self.assertEqual(self.bridge.calls[-1], 'offers.clear', 'cleared last')
+        self.assertIsNone(self.adapter.claim(str(uuid.uuid4()), owner_id, dict(self.entry), time.time() + 28))
+        wait_for(lambda: self.lease_free(request), message='lease released')
+
+    def test_a_stop_mid_ask_is_recovered_at_start_up_and_fenced_until_then(self):
+        gate = self.block('holds.lookup')
+        owner_id, request = self.offered()
+        self.assertIsNotNone(self.poll())
+        old = self.adapter
+        for ask in list(old._asks.values()):              # the process ends: its lease goes with it
+            old._release(ask)
+        old._enabled = False
+        restarted = self.mount(start=str(uuid.uuid4()))
+        self.assertTrue(restarted.fenced(owner_id), 'fenced before recovery has run')
+        self.assertTrue(restarted.fenced(str(uuid.uuid4())), 'and so is everything else')
+        fence = restarted.recover([self.start_id])
+        gate.set()
+        self.assertEqual(fence, set())
+        self.assertFalse(restarted.fenced(owner_id))
+        self.assertEqual(self.bridge.holds[owner_id]['recording'], 'recorded', 'nothing lost')
+        with self.f.owner.lock:
+            self.assertEqual(restarted._linked(owner_id)[0]['claim'], 'claimed')
+        self.assertTrue(self.lease_free(request))
+        restarted.stop()
+
+    def test_an_exact_claim_already_written_is_confirmed_not_written_again(self):
+        self.bridge.lose.add('holds.recorded')
+        owner_id, _ = self.offered()
+        self.assertIsNotNone(self.poll())
+        wait_for(lambda: self.bridge.holds[owner_id]['recording'] == 'recorded' or
+                 self.bridge.calls.count('holds.recorded') >= 1, message='first recorded attempt')
+        self.adapter.stop()
+        self.bridge.lose.clear()
+        self.bridge.holds[owner_id]['recording'] = 'awaiting'   # its answer was lost before the bridge kept it
+        restarted = self.mount(start=str(uuid.uuid4()))
+        with mock.patch.object(restarted, '_write_claim', side_effect=AssertionError('written twice')):
+            self.assertEqual(restarted.recover([self.start_id]), set())
+        self.assertEqual(self.bridge.holds[owner_id]['recording'], 'recorded')
+        restarted.stop()
+
+    # Before copying --------------------------------------------------------------------------------------------
+    def test_the_check_before_copying_refuses_with_todays_words(self):
+        f = self.f
+        service = relay.RelayClaudeService.__new__(relay.RelayClaudeService)
+        service.store, service.requests, service.messaging, service.adapter = f.store, f.requests, f.messaging, \
+            self.adapter
+        service._current = lambda destination: ('scope', None, dict(self.entry))
+        for answer, refused in (({'state': 'ready'}, False), ({'state': 'busy', 'reason': 'offer'}, True),
+                                (None, True)):
+            with self.subTest(answer=answer):
+                self.bridge.before['offers.check'] = (lambda payload, timeout: (_ for _ in ()).throw(
+                    ConnectionError('fictional'))) if answer is None else None
+                if answer is not None:
+                    self.bridge.offers_check = lambda payload, answer=answer: answer
+                r = self.intent()
+                self.assertEqual(service._refuse_blocked_send(r['id'], r['capability'], dict(
+                    revision=r['revision'], fingerprint=r['fingerprint']), self.entry['agent']), refused)
+                with f.store._gate():
+                    row = f.store.db.execute('SELECT error,stage FROM attachment_requests WHERE id=?',
+                                             (r['id'],)).fetchone()
+                self.assertEqual(row['error'].strip() == EARLIER_DELIVERY_UNRESOLVED, refused)
+                self.assertEqual(row['stage'], 'intent', 'nothing was copied')
+
+
+if __name__ == '__main__':
+    unittest.main()

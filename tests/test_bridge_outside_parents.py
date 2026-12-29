@@ -2927,6 +2927,15 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Published directory/readiness cache or composition-presence value only; its cache lock does not protect delivery records.'),
     ('src/server.py', 'shared_directory_snapshot', 'appearance', 'antigravity.<object>', 1):
         ('one-side', 'Antigravity adapter presence/cache guard before its separately listed status read; no SQL or crossing is entered by this value.'),
+    # C2b.1, the dormant Claude file relay (host side): one block.
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'appearance', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter.__init__', 'reference', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'appearance', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'reference', 'namespace.db', 1):
+        ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
 }
 
 
