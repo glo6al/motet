@@ -1,5 +1,5 @@
 """Real child deaths at restore mutations, on disposable fictional records."""
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import json
 import _thread
 import os
@@ -56,7 +56,7 @@ def fictional_records():
         fixture.write(fixture.root / 'attachments/objects/extra', b'current-only fictional object')
         fixture.write(fixture.root / 'unrelated-note', b'keep this fictional note')
         for name in DATA[:2]:
-            with sqlite3.connect(fixture.root / name) as db:
+            with closing(sqlite3.connect(fixture.root / name)) as db, db:
                 db.execute('UPDATE fictional SET value=?', ('newer fictional message',))
         yield fixture, image
     finally:
@@ -161,9 +161,9 @@ class Case:
         global _HALTED
         if _HALTED:
             raise AssertionError('A previous child terminated unexpectedly; no further children may run')
-        if self.count == 3:
+        if self.count == 2:
             _HALTED = True
-            raise AssertionError('A filesystem case permits at most three serial children')
+            raise AssertionError('A filesystem case permits at most two serial children')
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             _HALTED = True
@@ -242,7 +242,7 @@ def prepare(case, operation):
     fixture.write(fixture.root / 'attachments/objects/extra', b'current-only fictional object')
     fixture.write(fixture.root / 'unrelated-note', b'keep this fictional note')
     for name in DATA[:2]:
-        with sqlite3.connect(fixture.root / name) as db:
+        with closing(sqlite3.connect(fixture.root / name)) as db, db:
             db.execute('UPDATE fictional SET value=?', ('newer fictional message',))
     _save(case, snapshot(fixture.root), snapshot(image),
         {name: private.path_identity(str(fixture.root / name)) for name in LOCKS})
@@ -280,13 +280,13 @@ def case_child(specification):
         if threading.active_count() != 1:
             raise AssertionError('Expected exactly one child thread')
         action = request['action']
-        if action == 'prepare':
-            prepare(case, request['operation'])
-        elif action == 'retry':
+        if action == 'retry':
             tests = CrashTests()
             if request['kind'] == 'ancestor': tests._retry_ancestor_case()
             else: tests._retry_both_case(request['kind'])
         else:
+            if action == 'operation':
+                prepare(case, request['operation'])
             root, image = _paths(case)
             if action == 'operation':
                 with instrument(root, request['cut']):
@@ -303,7 +303,6 @@ def case_child(specification):
 
 def census(operation):
     with Case() as case:
-        case.run('prepare', operation=operation)
         _, entries = case.run('operation', operation=operation, cut=-1)
         return entries
 
@@ -362,7 +361,6 @@ class CrashTests(unittest.TestCase):
 
     def exercise_cut(self, operation, entry, continuation):
         with Case() as case:
-            case.run('prepare', operation=operation)
             proof, trace = case.run('operation', expected=DEATH, operation=operation, cut=entry['index'], entry=entry)
             self.assertTrue(trace)
             self.assertEqual(trace[-1], entry)
