@@ -39,6 +39,8 @@ def antigravity_fixture(split=False, region='AG01'):
             f.views = StorageViews.split(case.store.db, f.h, f.db, f.d) if split else StorageViews.shared(case.store.db, f.h)
             stack.enter_context(patch.object(case.store, 'lock', f.h))
             stack.enter_context(patch.object(type(case.store), '_storage_views', property(lambda store: f.views)))
+            if split:
+                stack.enter_context(peers.bind_bridge_fixture_connections(case.store, f.db))
             # Legacy test setup uses a standalone adapter. Bind the real host
             # factory here; the separately tested composition supplies it itself.
             stack.enter_context(patch.object(f.service, '_delivery_scope', case.store._antigravity_delivery_scope))
@@ -63,9 +65,8 @@ def antigravity_fixture(split=False, region='AG01'):
                         case.age_log()
                     return result
                 stack.enter_context(patch.object(f.service, '_quiet', side_effect=changed))
-            yield f
-            if f.db.in_transaction:
-                f.db.rollback()
+            with peers.require_idle_fixture_connections(('H', case.store.db), ('D', f.db)):
+                yield f
     finally:
         case.doCleanups()
 
@@ -503,6 +504,8 @@ def attachment_fixture(test, split=False):
             f.views = StorageViews.split(case.messaging.db, f.h, db, f.d) if split else StorageViews.shared(db, f.h)
             stack.enter_context(patch.object(case.messaging, 'lock', f.h))
             stack.enter_context(patch.object(type(case.messaging), '_storage_views', property(lambda store: f.views)))
+            if split:
+                stack.enter_context(peers.bind_bridge_fixture_connections(case.messaging, db))
             stack.enter_context(patch.object(service_module, '_workspace', return_value=workspace))
             row = intent['observation']['request']
             f.request_id, f.capability = row['id'], intent['requestCapability']
@@ -524,9 +527,9 @@ def attachment_fixture(test, split=False):
                     f.action = lambda: service._refuse_blocked_send(f.request_id, f.capability, f.body, case.destination)
                     f.probe_target = (service_module.peer_lifecycle, 'blockers', 1)
             f.select = select
-            yield f
-            if db.in_transaction:
-                db.rollback()
+            with peers.require_idle_fixture_connections(('H', case.messaging.db), ('D', db),
+                                                        ('A', service.store.db)):
+                yield f
     finally:
         case.doCleanups()
 

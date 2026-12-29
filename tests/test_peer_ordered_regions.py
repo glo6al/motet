@@ -1,5 +1,5 @@
 """Real bridge callers over fixture records; no provider program is launched."""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import copy
 import json
 import os
@@ -25,6 +25,42 @@ REGIONS = (
     ('R07', 'legacy_duplicate', 'legacy'), ('R08', 'legacy_final_duplicate', None),
     ('R09', 'legacy_admit', None),
 )
+
+
+@contextmanager
+def bind_bridge_fixture_connections(store, db):
+    """Rebind all three construction-time DB caches in split fixtures only."""
+    cached = (store.mods, store.reply_delivery, store.shared.inbox)
+    with ExitStack() as stack:
+        for service in cached:
+            stack.enter_context(patch.object(service, 'db', db))
+            assert service.db is db, 'A cached bridge connection was not rebound.'
+            assert service.store is store.bridge_host, 'A bridge fixture changed its host.'
+        yield
+
+
+@contextmanager
+def require_idle_fixture_connections(*connections):
+    """Fail before cleanup can conceal a pending H, D or attachment write."""
+    failure = None
+    try:
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        pending = [(name, db) for name, db in connections if db.in_transaction]
+        try:
+            if pending:
+                raise AssertionError('Fixture left a transaction open: ' +
+                                     ', '.join(name for name, _ in pending)) from failure
+        finally:
+            # Release handles even on failure; the assertion above stays visible.
+            seen = set()
+            for _, db in pending:
+                if id(db) not in seen:
+                    seen.add(id(db))
+                    db.rollback()
 
 
 class RankedLock:
@@ -150,12 +186,12 @@ def peer_fixture(split=False, seed=None):
                 f.views = (StorageViews.split(store.db, f.h, f.db, f.d) if split else
                            StorageViews.shared(store.db, f.h))
                 with patch.object(store, 'lock', f.h), \
-                        patch.object(type(store), '_storage_views', property(lambda instance: f.views)):
-                    yield f
-                    if f.db.in_transaction:
-                        f.db.rollback()
-                    if store.db.in_transaction:
-                        store.db.rollback()
+                        patch.object(type(store), '_storage_views', property(lambda instance: f.views)), \
+                        ExitStack() as bindings:
+                    if split:
+                        bindings.enter_context(bind_bridge_fixture_connections(store, f.db))
+                    with require_idle_fixture_connections(('H', store.db), ('D', f.db)):
+                        yield f
         finally:
             if separate is not None:
                 separate.close()

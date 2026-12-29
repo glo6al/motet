@@ -33,7 +33,7 @@ WORKER_REGIONS = ('W02', 'W03', 'W04', 'W05', 'W07', 'W08', 'W11', 'W12', 'W13',
 
 
 @contextmanager
-def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=False):
+def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=False, known_unsafe=False):
     """The shared oracle may set instrument=False for the actual RLock.
 
     Detached send/poll are declared transport seams; the row is built and saved
@@ -59,7 +59,7 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
         if region == 'W03':
             row['directory_revision'] = 'fictional-pin'
         store._save(row)
-        enrolled_agents = {}
+        enrolled_agents, registration = {}, None
         if enrollment:
             # These are the real current plugin writers, before the fixture
             # copies H into D. No HTTP helper or hand-written enrollment row.
@@ -67,15 +67,18 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
             enrolled_agents[claude_agent] = dict(runtime='Claude', name='Fictional local chat', cwd=str(root))
             setup = store.mods.setup_code(19001, True)
             grant = store.mods.call('setup', dict(code=setup['pair_code']), port=19001)
-            store.mods.call('register', dict(native_id=claude_id, project=str(root),
-                client_id=str(uuid.uuid4()), connection_seq=1, peer_protocol=1,
+            client_id = str(uuid.uuid4())
+            registration = store.mods.call('register', dict(native_id=claude_id, project=str(root),
+                client_id=client_id, connection_seq=1, peer_protocol=1,
                 lifecycle_protocol=2), grant['grant'], enrolled_agents)
         raw = store.db; d = raw
         if split:
             d = stack.enter_context(closing(sqlite3.connect(str(root / 'delivery.sqlite3'), timeout=.05, check_same_thread=False)))
             raw.backup(d)
         f = SimpleNamespace(root=root, store=store, db=d, row=copy.deepcopy(row), agents=agents,
-            ident=ident, region=region, events=[], held={}, detached=[], restore_lock=store.lock)
+            ident=ident, region=region, events=[], held={}, detached=[], restore_lock=store.lock,
+            now=now, enrolled_agents=enrolled_agents, registration=registration,
+            claude_client=client_id if enrollment else None)
         if instrument:
             f.h = peers.RankedLock('H' if split else 'L', 1, f.held, f.events, store.lock)
             f.d = peers.RankedLock('D', 2, f.held, f.events) if split else f.h
@@ -87,10 +90,24 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
                 raise ValueError('Split order fixtures require ranked locks.')
             f.views = StorageViews.split(raw, f.h, d, f.d)
             stack.enter_context(patch.object(type(store), '_storage_views', property(lambda owner: f.views)))
-            # The adapter caches this connection at construction. This explicit
-            # split-only fixture binding qualifies D statements; it activates
-            # no product routing and leaves the real H request writer intact.
-            stack.enter_context(patch.object(store.mods, 'db', d))
+            # These three objects cache the connection at construction. Every
+            # other listed bridge object resolves it through BridgeHost. These
+            # are fixture bindings, never activated product request routing.
+            for component in (store.mods, store.reply_delivery, store.shared.inbox):
+                stack.enter_context(patch.object(component, 'db', d))
+        components = dict(mods=store.mods, reply_delivery=store.reply_delivery,
+            inbox=store.shared.inbox, codex=store.codex, peers=store.peers,
+            shared=store.shared, antigravity=store.antigravity)
+        cached = {name for name, component in components.items()
+                  if any(key in vars(component) for key in ('db', 'conn', 'connection'))}
+        assert cached == {'mods', 'reply_delivery', 'inbox'}, 'Bridge connection-cache census changed.'
+        for name, component in components.items():
+            assert component.store is store.bridge_host, name
+            assert component.store.db is d, name
+            assert component.store.lock is f.d, name
+            if name in cached:
+                assert component.db is d, name
+        f.bridge_components = components
         f.service = SimpleNamespace()
         if instrument:
             f.service._delivery_scope = store._worker_delivery_scope
@@ -134,9 +151,43 @@ def worker_fixture(split=False, region='W02', *, instrument=True, enrollment=Fal
             f.action = store.tick
         if region.startswith('U6'):
             seed_fulfillment(f, now)
-        yield f
-        if d.in_transaction: d.rollback()
-        if raw.in_transaction: raw.rollback()
+        try:
+            yield f
+        finally:
+            try:
+                # A normal qualification may not hide an unsettled connection.
+                # Only the explicit 5b known-unsafe regression permits H here.
+                assert known_unsafe or not raw.in_transaction, 'The worker fixture left H in a transaction.'
+                assert d is raw or not d.in_transaction, 'The worker fixture left D in a transaction.'
+            finally:
+                if d.in_transaction: d.rollback()
+                if raw.in_transaction: raw.rollback()
+
+
+def plugin_request(f, *, state='sending', launched=False):
+    """Real row builder/writer, deliberately retaining today's H request owner."""
+    if not f.registration or len(f.enrolled_agents) != 1:
+        raise AssertionError('The real plugin fixture has no unique enrollment.')
+    agent, item = next(iter(f.enrolled_agents.items()))
+    with f.h, f.d:
+        entry = f.store.mods.active_entry(agent)
+        ident = str(uuid.uuid4())
+        row = f.store._queue_row(agent, f.enrolled_agents, ident, 'Describe the fictional plugin result.',
+            item['name'], f.now - 5, [], 'owner', transport=dict(runtime='claude',
+            transport=messaging.claude_mod.TRANSPORT, mod_enrollment=entry['id'], mod_project=str(f.root)))
+        row.update(state=state, launched=launched)
+        f.store._save(row)
+    def claim():
+        return f.store.mods.poll_call(dict(generation=f.registration['generation'], native_id=agent[2:],
+            project=str(f.root), accept=True, client_id=f.claude_client),
+            f.registration['token'], f.enrolled_agents)['claim']
+    return SimpleNamespace(ident=ident, row=row, entry=entry, claim=claim)
+
+
+def committed_plugin_row(f, ident):
+    path = Path(f.store.state_dir) / 'officer-messages.sqlite3'
+    with closing(sqlite3.connect(str(path), timeout=.05)) as other:
+        return json.loads(other.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
 
 
 def seed_fulfillment(f, now):
@@ -225,6 +276,113 @@ class WorkerOrderTests(unittest.TestCase):
         return ag.AntigravityOrderTests.host_first(self, f, worker_probe)
     def actor_first(self, f, probe=worker_probe):
         return ag.AntigravityOrderTests.actor_first(self, f, probe)
+
+    def test_all_split_fixture_delivery_objects_use_the_delivery_connection(self):
+        for name, make in (('worker', lambda: worker_fixture(True)),
+                           ('peer', lambda: peers.peer_fixture(True)),
+                           ('antigravity', lambda: ag.antigravity_fixture(True))):
+            with self.subTest(fixture=name), make() as f:
+                for component in (f.store.mods, f.store.reply_delivery, f.store.shared.inbox):
+                    self.assertIs(component.db, f.db)
+                    self.assertIs(component.store, f.store.bridge_host)
+                    self.assertIs(component.store.db, f.db)
+                    self.assertIs(component.store.lock, f.d)
+                self.clean(f)
+
+    def test_worker_fixture_rejects_unfinished_transactions_before_cleanup(self):
+        for side in ('H', 'D'):
+            with self.subTest(side=side), self.assertRaisesRegex(
+                    AssertionError, 'The worker fixture left ' + side + ' in a transaction'):
+                with worker_fixture(True) as f:
+                    db = f.store.db if side == 'H' else f.db
+                    db.execute('CREATE TABLE fictional_unfinished_probe (value INTEGER)')
+                    db.execute('INSERT INTO fictional_unfinished_probe VALUES (1)')
+                    self.assertTrue(db.in_transaction)
+
+    def test_shared_fixture_exit_check_reports_and_then_undoes_unfinished_writes(self):
+        for side in ('H', 'D', 'A'):
+            with self.subTest(side=side), closing(sqlite3.connect(':memory:')) as db:
+                db.execute('CREATE TABLE fictional_unfinished_probe (value INTEGER)')
+                with self.assertRaisesRegex(AssertionError, 'Fixture left a transaction open: ' + side):
+                    with peers.require_idle_fixture_connections((side, db)):
+                        db.execute('INSERT INTO fictional_unfinished_probe VALUES (1)')
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(db.execute('SELECT value FROM fictional_unfinished_probe').fetchall(), [])
+
+    def test_known_split_claim_leaves_host_pending_and_can_be_handed_out_twice_until_5b(self):
+        # Deliberately pins an unsafe state, not an expectedFailure that could
+        # silently pass. Slice 5b must replace these assertions with its repair.
+        for split in (False, True):
+            with self.subTest(split=split), worker_fixture(split, enrollment=True,
+                                                          known_unsafe=split) as f:
+                request = plugin_request(f)
+                first = request.claim()
+                self.assertEqual(first['request_id'], request.ident)
+                self.assertEqual(f.store.db.in_transaction, split,
+                                 'The known pending-H claim state changed; qualify the 5b repair deliberately.')
+                self.assertFalse(f.db.in_transaction)
+                disk = committed_plugin_row(f, request.ident)
+                self.assertEqual(disk['launched'], not split)
+                if split:
+                    with patch.object(wake.sys, 'platform', 'darwin'), \
+                            self.assertRaisesRegex(RuntimeError, 'Unexpected existing peer transaction'):
+                        wake.tick(f.store)
+                with f.h:
+                    f.store.db.rollback()
+                second = request.claim()
+                if split:
+                    self.assertEqual(second['request_id'], request.ident,
+                                     'The known second handout changed; qualify the 5b repair deliberately.')
+                    self.assertTrue(f.store.db.in_transaction)
+                else:
+                    self.assertIsNone(second)
+                    self.clean(f)
+
+    def test_known_split_maintenance_loses_host_update_after_delivery_commit_until_5b(self):
+        # Both real fault sites leave D's generation retired but undo H's row.
+        # This is an activation blocker, not a qualified two-file maintenance.
+        for split in (False, True):
+            for site in ('cleanup', 'readiness'):
+                with self.subTest(split=split, site=site), worker_fixture(split, enrollment=True) as f:
+                    request = plugin_request(f, state='queued', launched=True)
+                    with f.h, f.d, f.db:
+                        f.db.execute('UPDATE claude_mod_enrollments SET last_seen=? WHERE id=?',
+                                     (f.now - messaging.claude_mod.LEASE - 60, request.entry['id']))
+                    fault = sqlite3.OperationalError('Fictional transient maintenance interruption.')
+                    if site == 'cleanup':
+                        action = f.store.tick
+                        with patch.object(messaging.peer_inbox, 'cleanup', side_effect=fault):
+                            action()
+                    else:
+                        action = lambda: server.shared_directory_snapshot(f.store)
+                        with patch.object(server, 'AGENTS', f.enrolled_agents), \
+                                patch.object(server, 'codex_desktop_running', return_value=False), \
+                                patch.object(f.store.mods, 'get', side_effect=fault), \
+                                self.assertRaises(sqlite3.OperationalError) as caught:
+                            action()
+                        self.assertIs(caught.exception, fault)
+                    self.assertEqual(committed_plugin_row(f, request.ident)['state'], 'queued')
+                    generation = f.db.execute('SELECT generation FROM claude_mod_enrollments WHERE id=?',
+                                              (request.entry['id'],)).fetchone()[0]
+                    self.assertEqual(generation is None, split)
+                    self.clean(f)
+                    with patch.object(server, 'AGENTS', f.enrolled_agents), \
+                            patch.object(server, 'codex_desktop_running', return_value=False):
+                        action()
+                        action()
+                    saved = committed_plugin_row(f, request.ident)
+                    self.assertEqual(saved['state'], 'queued' if split else 'unknown',
+                                     'The known half-applied maintenance changed; qualify the 5b repair deliberately.')
+                    self.assertEqual(saved['error'], '' if split else
+                                     'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
+                    with patch('time.time', return_value=f.now + messaging.claude_mod.TTL + 10):
+                        f.store.tick()
+                    saved = committed_plugin_row(f, request.ident)
+                    self.assertEqual(saved['state'], 'expired' if split else 'unknown')
+                    self.assertEqual(saved['error'],
+                                     'No matching reply yet. Native input may still run; Motet will not resubmit.'
+                                     if split else 'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
+                    self.clean(f)
 
     def test_each_real_worker_region_keeps_the_declared_order(self):
         for split in (False, True):
@@ -344,20 +502,26 @@ class WorkerOrderTests(unittest.TestCase):
                 original_wait = f.store.stop.wait
                 def wait(timeout):
                     waits.append((timeout, f.h.depth, f.d.depth))
+                    f.store.stop.set()
+                    self.assertEqual(len(observed), 1, 'W09 did not call the H rollback before its bounded wait.')
                     return original_wait(0)
-                with patch.object(f.store, 'db', HostConnection()):
-                    if region == 'W06':
-                        with patch.object(f.store, '_poll', fail), self.assertRaises(EndRollback):
-                            f.store.tick()
-                    else:
-                        with patch.object(f.store, 'tick', fail), patch.object(f.store.stop, 'wait', wait):
-                            f.store._run()
-                self.assertEqual(observed, [(True, 0, False, True, [('delivery pending',)])])
-                self.assertEqual(raw.execute('SELECT value FROM fictional_rollback_probe').fetchall(), [])
-                self.assertEqual(waits, [(1, 0, 0)] if region == 'W09' else [])
-                self.assertFalse(f.store.worker_failed)
-                f.db.rollback()
-                self.clean(f)
+                try:
+                    with patch.object(f.store, 'db', HostConnection()):
+                        if region == 'W06':
+                            with patch.object(f.store, '_poll', fail), self.assertRaises(EndRollback, msg='W06 did not call the H rollback.'):
+                                f.store.tick()
+                        else:
+                            with patch.object(f.store, 'tick', fail), patch.object(f.store.stop, 'wait', wait):
+                                f.store._run()
+                    self.assertEqual(observed, [(True, 0, False, True, [('delivery pending',)])])
+                    self.assertEqual(raw.execute('SELECT value FROM fictional_rollback_probe').fetchall(), [])
+                    self.assertEqual(waits, [(1, 0, 0)] if region == 'W09' else [])
+                    self.assertFalse(f.store.worker_failed)
+                    f.db.rollback()
+                    self.clean(f)
+                finally:
+                    raw.rollback()
+                    f.db.rollback()
 
 
     def test_concrete_delivery_operations_execute_on_delivery_under_both_locks(self):
