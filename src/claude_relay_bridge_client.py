@@ -162,7 +162,8 @@ def receipt(value, *, refused=False):
     entry_facts(r['entry'])
     _time(r['committed_at'])
     if (type(r['ordinal']) is not int or not 0 <= r['ordinal'] <= MAX_MS or type(r['body']) is not dict
-            or (r['entry']['agent'], r['entry']['id']) != (r['chat'], r['enrollment'])):
+            or (r['entry']['agent'], r['entry']['id']) != (r['chat'], r['enrollment'])
+            or (r['body'].get('request_id'), r['body'].get('attempt_id')) != (r['request_id'], r['attempt_id'])):
         _bad('receipt')
     return r
 

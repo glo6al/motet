@@ -166,6 +166,11 @@ class StandInBridge:
                 refusal=None, refused_at=None, body_kept=True))
             return key
 
+    def move_allowed(self, request_id):
+        """The bridge's move check, for one request: refused until a first witness is accepted."""
+        with self.lock:
+            return any(r['request_id'] == request_id and r['verdict'] == 'first' for r in self.receipts)
+
     def _page(self, after, refused, enrollment):
         if type(after) is not int or after < 0:
             return dict(error='conflict')
@@ -200,6 +205,8 @@ class StandInBridge:
                 return dict(error='conflict')
             if r['verdict'] == outcome and r['witness'] == witness:
                 return dict(state=outcome)                     # the frozen answer
+            if outcome == 'refused' and r['refusal'] == witness:
+                return dict(state=outcome)                     # the original refusal replayed, repaired or not
             mine = [x for x in self.receipts if x['request_id'] == request_id]
             accepted = sum(x['verdict'] in ('first', 'collision') for x in mine)
             first = any(x['verdict'] == 'first' for x in mine)
@@ -207,11 +214,10 @@ class StandInBridge:
                     or any(x['ordinal'] < r['ordinal'] and x['verdict'] is None for x in mine)
                     or outcome == 'first' and accepted or outcome == 'collision' and (not first or accepted >= 2)):
                 return dict(error='conflict')
-            r.update(verdict=outcome, witness=witness)
-            if outcome == 'refused':
-                r.update(refusal=witness, refused_at=_ms(self.clock()))
+            if outcome == 'refused':                           # as the bridge: the refusal is kept apart from
+                r.update(verdict=outcome, refusal=witness, refused_at=_ms(self.clock()))   # the witness
             else:
-                r['body_kept'] = False                         # deleted on acceptance
+                r.update(verdict=outcome, witness=witness, body_kept=False)               # deleted on acceptance
             return dict(state=outcome)
 
     @staticmethod
