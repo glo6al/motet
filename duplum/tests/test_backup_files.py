@@ -76,17 +76,72 @@ class BackupFileTests(unittest.TestCase):
 
     def test_noise_filter_is_source_only_and_rejects_noise_directories(self):
         with private.open_folder(self.path,private=True,writable=True,listing=True) as root:
-            for name in ('.DS_Store','._blob','blob'):files.write(root,name,b'fictional')
+            for name in ('.DS_Store','._blob','a'*32):files.write(root,name,b'fictional')
             with ExitStack() as stack:
                 _,plain=files.inventory(root,stack,pin=True)
-                _,source=files.inventory(root,stack,pin=True,ignore_noise=True)
-            self.assertEqual(set(plain),{'.DS_Store','._blob','blob'});self.assertEqual(set(source),{'blob'})
+                _,source=files.inventory(root,stack,pin=True,ignore_noise=True,attachment_names=True)
+            self.assertEqual(set(plain),{'.DS_Store','._blob','a'*32});self.assertEqual(set(source),{'a'*32})
             with ExitStack() as stack:
-                before,_=files.inventory(root,stack,ignore_noise=True);files.write(root,'._new',b'fictional noise')
-                after,_=files.inventory(root,stack,ignore_noise=True);self.assertEqual(before,after)
+                before,_=files.inventory(root,stack,ignore_noise=True,attachment_names=True);files.write(root,'._new',b'fictional noise')
+                after,_=files.inventory(root,stack,ignore_noise=True,attachment_names=True);self.assertEqual(before,after)
             root.mkdir('._folder')
-            with ExitStack() as stack,self.assertRaises(OSError) as caught:files.inventory(root,stack,ignore_noise=True)
+            with ExitStack() as stack,self.assertRaises(OSError) as caught:files.inventory(root,stack,ignore_noise=True,attachment_names=True)
             self.assertEqual(caught.exception.kind,'stray')
             files.write(root,'.first',b'fictional stray');files.write(root,'.second',b'fictional stray')
-            with ExitStack() as stack,self.assertRaises(OSError) as caught:files.inventory(root,stack,ignore_noise=True)
+            with ExitStack() as stack,self.assertRaises(OSError) as caught:files.inventory(root,stack,ignore_noise=True,attachment_names=True)
             self.assertEqual(set(caught.exception.details['paths']),{'.first','.second','._folder'})
+
+
+    def test_source_accepts_only_regular_lowercase_32_hex_attachment_names(self):
+        invalid = ('ordinary-name', 'a' * 31, 'a' * 33, 'A' * 32, 'g' * 32)
+        with private.open_folder(self.path, private=True, writable=True, listing=True) as root:
+            files.write(root, '0' * 32, b'fictional attachment')
+            for name in invalid:
+                files.write(root, name, b'owner stray')
+            root.mkdir('b' * 32)
+            with ExitStack() as stack, patch.object(private.NoLinkFolder, 'open',
+                    side_effect=AssertionError('stray opened before reporting')), self.assertRaises(OSError) as caught:
+                files.inventory(root, stack, ignore_noise=True, attachment_names=True)
+            self.assertEqual(caught.exception.kind, 'stray')
+            self.assertEqual(set(caught.exception.details['paths']), set(invalid) | {'b' * 32})
+
+    def test_verification_ignores_regular_clutter_and_removal_captures_it(self):
+        with private.open_folder(self.path, private=True, writable=True, listing=True) as parent:
+            parent.mkdir('backup')
+            with parent.folder('backup', private=True, writable=True, listing=True) as root:
+                for name in ('manifest.json', 'record', '.DS_Store', '._record'):
+                    files.write(root, name, b'fictional')
+                if os.name != 'nt':
+                    for name in ('.DS_Store', '._record'):
+                        (self.path / 'backup' / name).chmod(0o644)
+                with ExitStack() as stack:
+                    filtered, _ = files.inventory(root, stack, ignore_noise=True)
+                    complete, _ = files.inventory(root, stack, allow_clutter=True)
+                self.assertEqual(set(filtered), {'', 'manifest.json', 'record'})
+                self.assertEqual(len(filtered[''][0]), 5)
+                self.assertEqual(set(complete), {'', 'manifest.json', 'record', '.DS_Store', '._record'})
+            files.remove_tree(parent, 'backup', expected_snapshot=complete, allow_clutter=True)
+            self.assertFalse((self.path / 'backup').exists())
+
+    def test_clutter_allowance_rejects_directories_links_and_public_ordinary_files(self):
+        with private.open_folder(self.path, private=True, writable=True, listing=True) as root:
+            root.mkdir('.DS_Store')
+            for options in ({'ignore_noise': True}, {'allow_clutter': True}):
+                with ExitStack() as stack, self.assertRaises(OSError) as caught:
+                    files.inventory(root, stack, **options)
+                self.assertEqual(caught.exception.kind, 'stray')
+            root.rmdir('.DS_Store')
+            files.write(root, 'ordinary', b'owner bytes')
+            if os.name != 'nt':
+                (self.path / 'ordinary').chmod(0o644)
+                with ExitStack() as stack, self.assertRaises(OSError):
+                    files.inventory(root, stack, allow_clutter=True)
+                (self.path / 'ordinary').chmod(0o600)
+            try:
+                (self.path / '._link').symlink_to(self.path / 'ordinary')
+            except OSError:
+                return
+            for options in ({'ignore_noise': True}, {'allow_clutter': True}):
+                with ExitStack() as stack, self.assertRaises(OSError) as caught:
+                    files.inventory(root, stack, **options)
+                self.assertEqual(caught.exception.kind, 'stray')
