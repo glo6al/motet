@@ -426,6 +426,9 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python tests/test_chat_directory.py
         if: ${{ !cancelled() }}
+      - name: Compare bridge discovery decisions
+        run: python tests/test_duplum_discovery_comparison.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_continued_chats.py
         if: ${{ !cancelled() }}
       - run: python tests/test_continuation_storage.py
