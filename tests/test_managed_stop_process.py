@@ -17,14 +17,23 @@ another process is never signalled; an older supervisor's shutdown leaves the st
 and for good once its group was not seen ending (the identities first seen having gone are no evidence).
 Only the group signal is ever sent. No real Claude is started; fictional names only.
 
+No fixture outlives its test. The supervisors are detached, as the real one is, so nothing about the test process's
+end reaches them: each holds the read end of a pipe whose only write end the test process holds, and when that end
+closes (the test's cleanup, or the test process ending in any way, killed or interrupted before its cleanups) the
+supervisor ends its Claude's group and then itself. The class checks, when it finishes, that no process it started
+is still running, and a run interrupted in the middle of a test is checked to leave none. (A run killed before its
+cleanups can still leave its folder, with no process in it.)
+
 Run: python3 tests/test_managed_stop_process.py
 """
+import contextlib
 from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -76,10 +85,29 @@ def fictional_claude():
         "        time.sleep(120)\n"))
 
 
-SUPERVISOR = r'''import sys
+SUPERVISOR = r'''import os, signal, subprocess, sys, threading
 sys.path.insert(0, %r)
 import claude_managed_runner as runner
 runner.PINNED_SHA256 = sys.argv[2]
+# The test's lifeline: at its end the Claude this supervisor started (its whole group) and the supervisor end.
+detached = []
+class Tracked(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if kwargs.get('start_new_session'):
+            detached.append(self)
+subprocess.Popen = Tracked
+def lifeline(fd):
+    while os.read(fd, 1):
+        pass
+    for process in detached:
+        if process.returncode is None:       # not reaped, so its ID still names its group
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    os._exit(3)
+threading.Thread(target=lifeline, args=(int(os.environ.pop('FICTIONAL_LIFELINE')),), daemon=True).start()
 if sys.argv[3:] == ['legacy']:
     # A supervisor as an older Motet started it: it knows no 'stop', only 'shutdown' (SIGTERM to Claude alone).
     command = runner.Runner.command
@@ -98,6 +126,33 @@ def alive(pid):
     return tree.alive(row)
 
 
+def running(identity, rows=None):
+    """The process with this ID and start time is still running (an ID taken by a later process is not it)."""
+    pid, start = identity
+    row = (tree.table() if rows is None else rows).get(pid)
+    return tree.alive(row) and row.start == start
+
+
+def identities(pids):
+    rows = tree.table()
+    return [(pid, rows[pid].start) for pid in pids if pid in rows]
+
+
+def end_left(started, seconds=10):
+    """Wait, bounded, for these processes to end; SIGKILL any still running (by ID and start time); return those."""
+    deadline = time.monotonic() + seconds
+    while True:
+        rows = tree.table()
+        left = [identity for identity in started if running(identity, rows)]
+        if not left or time.monotonic() > deadline:
+            break
+        time.sleep(.05)
+    for pid, _ in left:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    return left
+
+
 def gone(pid, seconds=10):
     deadline = time.monotonic() + seconds
     while alive(pid):
@@ -109,6 +164,16 @@ def gone(pid, seconds=10):
 
 @unittest.skipUnless(MAC, 'a real supervisor and the fictional Claude: macOS, where managed Claude runs on POSIX')
 class MacStopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.everything = []          # the ID and start time of every process the class's tests started
+
+    @classmethod
+    def tearDownClass(cls):
+        left = end_left(cls.everything)
+        if left:
+            raise AssertionError('processes the tests started outlived them (now ended): %r' % left)
+
     def setUp(self):
         # Short: the supervisor's socket path must stay under the Mac's 104 bytes.
         base = Path(tempfile.mkdtemp(prefix='ms', dir='/tmp')).resolve()
@@ -117,6 +182,7 @@ class MacStopTests(unittest.TestCase):
         self.started = {}
         self.supervisors = []
         self.legacy = []
+        self.lifeline = os.pipe()            # the supervisors' read end; only this process holds the write end
         self.addCleanup(self.end_everything)
         self.state = base / '.live-room'
         self.state.mkdir(mode=0o700)
@@ -136,13 +202,31 @@ class MacStopTests(unittest.TestCase):
         self.folder = FrozenFolder('orchard', 'revision', 'Orchard', str(self.project), st.st_dev, st.st_ino)
 
     def end_everything(self):
-        for pid in self.started.values():
-            if alive(pid):
-                os.kill(pid, signal.SIGKILL)          # the test's own fictional processes, which it started
-        for process in self.supervisors:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=30)
+        try:
+            started = self.started or self.recorded()     # a test that failed in its start: what Claude recorded
+            self.everything.extend(identities(started.values()))
+            for pid in started.values():
+                if alive(pid):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)      # the test's own fictional processes, which it started
+        finally:
+            for fd in self.lifeline:                       # each supervisor still running ends its Claude and itself
+                os.close(fd)
+            for process in self.supervisors:
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=30)
+
+    def recorded(self):
+        """The process IDs the fictional Claude recorded at its start, or none if it has not."""
+        try:
+            with open(str(self.project / 'fictional-claude.json')) as source:
+                record = json.load(source)
+        except FileNotFoundError:
+            return {}
+        return {name: record[name] for name in ('claude', 'grandchild', 'detached') if record[name]}
 
     def end_ourselves(self, *names):
         """The test ends its own fictional processes, as the owner would with the Terminal command."""
@@ -155,8 +239,10 @@ class MacStopTests(unittest.TestCase):
         """The supervisor's start as spawn_runner makes it (its own session, no inherited streams)."""
         process = subprocess.Popen([sys.executable, str(self.supervisor), str(run_dir), self.sha] + self.legacy,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, close_fds=True)
+                                   start_new_session=True, close_fds=True, pass_fds=(self.lifeline[0],),
+                                   env=dict(os.environ, FICTIONAL_LIFELINE=str(self.lifeline[0])))
         self.supervisors.append(process)
+        self.everything.extend(identities([process.pid]))
 
     def start(self, *markers):
         for name in markers:
@@ -171,15 +257,15 @@ class MacStopTests(unittest.TestCase):
                 real_processes=True))           # the stop's own process work is the real one here
         run_id = manager.reserve(self.folder, str(uuid.uuid4()))
         native = manager.launch_once(run_id, self.folder, lambda *args: None)
-        with open(str(self.project / 'fictional-claude.json')) as source:
-            record = json.load(source)
-        self.started = {name: record[name] for name in ('claude', 'grandchild', 'detached') if record[name]}
+        self.started = self.recorded()
+        self.assertIn('claude', self.started, 'the fictional Claude recorded its start')
+        self.everything.extend(identities(self.started.values()))
         for name, pid in self.started.items():
             self.assertTrue(alive(pid), name)
-        claude = tree.table()[record['claude']]
+        claude = tree.table()[self.started['claude']]
         self.assertEqual(claude.pgid, claude.pid, 'Claude leads its own process group')
-        if record['detached']:
-            self.assertNotEqual(tree.table()[record['detached']].pgid, claude.pgid, 'the detached one left it')
+        if 'detached' in self.started:
+            self.assertNotEqual(tree.table()[self.started['detached']].pgid, claude.pgid, 'the detached one left it')
         return manager, run_id, native
 
     def assert_all_gone(self):
@@ -329,6 +415,46 @@ class MacStopTests(unittest.TestCase):
         # of the processes first seen is no evidence. Unknown for good, and with Claude gone nothing more to try.
         stop = manager.status(run_id)['ownerStop']
         self.assertEqual((stop['outcome'], stop['claudeEnded']), ('unconfirmed', True))
+
+
+HELD = r'''import json, sys, time, unittest
+sys.path.insert(0, %r)
+import test_managed_stop_process as fixture
+class Held(fixture.MacStopTests):
+    def test_held(self):
+        self.start('fictional-linger')            # a Claude that outlives the end of its input
+        print(json.dumps(dict(self.started, base=str(self.state.parent), supervisor=self.supervisors[-1].pid)),
+              flush=True)
+        time.sleep(60)
+unittest.TextTestRunner().run(unittest.TestSuite([Held('test_held')]))
+'''
+
+
+@unittest.skipUnless(MAC, 'a real supervisor and the fictional Claude: macOS, where managed Claude runs on POSIX')
+class InterruptedRunTests(unittest.TestCase):
+    def test_a_run_interrupted_in_the_middle_of_a_test_leaves_nothing_it_started_running(self):
+        for number in (signal.SIGINT, signal.SIGKILL):      # its cleanups skipped, or nothing of it run at all
+            with self.subTest(signal=signal.Signals(number).name):
+                self.interrupt(number)
+
+    def interrupt(self, number):
+        run = subprocess.Popen([sys.executable, '-c', HELD % str(HERE)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(run.wait)
+        self.addCleanup(lambda: run.poll() is None and run.kill())
+        with run.stdout:
+            ready, _, _ = select.select([run.stdout], [], [], 60)
+            self.assertTrue(ready, 'the held run did not start its fixture within 60 seconds')
+            line = run.stdout.readline()
+        self.assertTrue(line, 'the held run ended before it started its fixture')
+        held = json.loads(line)
+        self.addCleanup(shutil.rmtree, held.pop('base'), True)     # an interrupted run cannot remove its folder
+        started = identities(held.values())
+        self.assertEqual(len(started), 3, held)                      # supervisor, Claude and Claude's child
+        self.addCleanup(end_left, started, 0)                        # never leak, even when this check fails
+        os.killpg(run.pid, number)
+        run.wait(timeout=30)
+        self.assertEqual(end_left(started), [], 'a process the interrupted run started outlived it')
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX process groups and ps')
