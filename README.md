@@ -85,7 +85,7 @@ You’re done copying from one agent and pasting into the next. Tell Motet once:
 
 Your Claude Code chats and your Codex chats live in separate apps. [Duplum](#duplum) gives them a way to talk. One agent asks another a question in plain words and the answer comes back to it, so the work carries on without you copying notes from window to window.
 
-- **Across companies.** It works between eligible Claude Code, Codex and Antigravity chats on your Mac today. On Linux a Claude Code chat can receive too (a Codex chat receives only on a Mac); on Windows a Claude Code chat can receive too, as on Linux, checked by automated tests but not yet on a real PC; the Antigravity plugin and inbox stay macOS and Linux only. An Antigravity chat can ask them too, through an optional plugin. Agents from the same company keep using that app's own tools.
+- **Across companies.** Eligible Claude Code, Codex and Antigravity chats can receive on a Mac. Codex receives only on a Mac. Claude also receives on Linux and Windows, with Windows checked by automated tests so far. Antigravity desktop chats receive through Motet Messages, which still needs a real-machine check on Windows and Linux. Antigravity’s separate sending plugin and shared inbox are available on macOS and Linux. Agents from the same company keep using that app's own tools.
 - **You stay in charge.** Agents are instructed to contact another only when you have asked for it. The bridge cannot check who is calling, so that is a rule they follow, not a lock. A message from another agent never gives it new permissions.
 - **Nothing passes as delivered.** A question that is waiting, failed or answered is shown as what it is. Request and reply content expires after 24 hours; small records that prevent duplicate sends remain. A reply is filed against the question and collected when the asking agent needs it; it does not wake a chat that has stopped.
 
@@ -94,7 +94,7 @@ The bridge is optional. Set it up once in each app; a Claude Code chat also need
 <details>
 <summary>When a chat is held</summary>
 
-**A finished turn frees the chat.** When Motet sees an agent's turn end, the chat takes new messages again, even if its reply could not be used. When Motet cannot confirm that a message arrived or that its turn ended, it frees the chat by itself 30 minutes after it last saw progress and says so in Motet's box. Accepted messages not yet seen starting can wait for 24 hours. Dismissing or expiring the hold does not cancel them. Until then the chat is listed in Settings → Connections under **Chats on hold** on the Mac running Motet, with the reason and, where it can, a **Clear** button. A turn that still looks like it is running is not listed.
+**A finished turn frees the chat.** When Motet sees an agent's turn end, the chat takes new messages again, even if its reply could not be used. When Motet cannot confirm that a message arrived or that its turn ended, it frees the chat by itself 30 minutes after it last saw progress and says so in Motet's box. An accepted Codex message not yet seen starting can wait for 24 hours. Dismissing or expiring the hold does not cancel them. Until then the chat is listed in Settings → Connections under **Chats on hold** on the computer running Motet, with the reason and, where it can, a **Clear** button. A turn that still looks like it is running is not listed.
 
 </details>
 
@@ -158,7 +158,7 @@ Motet is not another model plan, and it does not sit between you and one. Your a
 | Claude Code | Yes | With the optional plugin |
 | Codex | Yes | Yes, for eligible chats |
 | Cursor | Yes, without tool results | Not yet |
-| Antigravity | Yes, without tool outcomes | With the optional messaging helper, on a Mac |
+| Antigravity | Yes, without tool outcomes | With the optional messaging helper |
 
 Your agents keep their own sign-ins. An engine is your Claude or ChatGPT plan answering for Motet. Motet uses a separate profile you sign in to. If you pick the Anthropic API, you supply the key and Anthropic bills that account.
 
@@ -181,12 +181,12 @@ We would rather name the gaps than let you find them.
 |---|---|---|---|---|
 | See what it is doing | Yes | Yes | Yes, without tool results | Yes, without tool outcomes |
 | Open the chat in its own app | Yes, in the desktop app | Yes, in the desktop app | Not yet | With an optional connector, on a Mac |
-| Send it a message | With the optional plugin | Yes, for eligible chats, on a Mac | Not yet | With the optional messaging helper, on a Mac |
+| Send it a message | With the optional plugin | Yes, for eligible chats, on a Mac | Not yet | With the optional messaging helper |
 | Answer its permission prompts | With the optional hooks | Not yet | Not yet | Not yet |
 | Send it a PDF or a picture | With the plugin, for eligible chats | On a verified app version, for eligible chats | Not yet | Not yet |
 | Start a new chat | No self-serve setup yet | On a verified app version | Not yet | Not yet |
 | Steer or stop a running turn | Not yet | On a verified app version | Not yet | Not yet |
-| Message another company's agent | With the optional bridge | With the optional bridge | Not yet | Can send a request to a Codex or Claude chat and read the answer, with the optional bridge plugin |
+| Message another company's agent | With the optional bridge | With the optional bridge | Not yet | Sends through the optional bridge plugin and receives through Motet Messages |
 
 A chat has to qualify before Motet will send to it. When something isn't available, the button is off and says why. Steering and New chat are verified on one build of the Codex app; sending files on another. With one installed you get one group. Sending files also needs SQLite 3.45 or newer in the Python that runs Motet. The conditions are in [What works with what](docs/PROVIDER_SUPPORT.md). Use **Add project folder** on the Mac running Motet to choose a folder in the Mac's own folder window; adding one never starts a chat.
 
@@ -194,7 +194,7 @@ A chat has to qualify before Motet will send to it. When something isn't availab
 <summary>More that works today</summary>
 
 - **Motet on your plan.** Ask about your agents on your Claude or ChatGPT subscription, or use the Anthropic API. The picker on Motet’s box shows models from the providers you set up and the effort levels they offer. If a selected model can’t run, Motet tells you why and keeps your choice.
-- **Chats on hold.** A bridge chat whose turn has ended frees itself, even if its reply could not be used; the request then reads *Finished; reply withheld* or *Finished; reply unavailable*. A chat whose message or turn end Motet could not confirm is freed by itself 30 minutes after Motet last saw progress (a Claude plugin of 0.6.8 or later can ask for up to 30 minutes more while it delivers a saved reply), and Motet's box says so. An accepted message not yet seen starting can wait for 24 hours, and freeing the hold does not cancel it. Until then it is listed in Settings → Connections → Chats on hold on the Mac running Motet, with the time from which Motet can free it and why. **Clear** frees it sooner; it does not stop the agent, and a late answer to the earlier message is not shown. A hold Motet can't match to one request is never freed by itself, and the bell names it.
+- **Chats on hold.** A bridge chat whose turn has ended frees itself, even if its reply could not be used; the request then reads *Finished; reply withheld* or *Finished; reply unavailable*. A chat whose message or turn end Motet could not confirm is freed by itself 30 minutes after Motet last saw progress (a Claude plugin of 0.6.8 or later can ask for up to 30 minutes more while it delivers a saved reply), and Motet's box says so. An accepted Codex message not yet seen starting can wait for 24 hours, and freeing the hold does not cancel it. Until then it is listed in Settings → Connections → Chats on hold on the computer running Motet, with the time from which Motet can free it and why. **Clear** frees it sooner; it does not stop the agent, and a late answer to the earlier message is not shown. A hold Motet can't match to one request is never freed by itself, and the bell names it.
 - **Remove a saved project folder.** In Settings → Connections → Project folders, remove a folder you added to Motet. Motet forgets it; the folder itself and its chats are untouched. If a connected app still knows the folder, it stays available.
 - **A roomier message box.** On the desktop stage, quick questions sit above the box and one small arrow opens the conversation. At every stage width, the recipient stays at the top, your words have a full-width row of their own, and the model choice, microphone and Send sit underneath at the right. The model choice hides while you dictate.
 - **Optional local dictation.** A separate local helper and English model enable the microphone beside Send; typing works without them. See [local dictation](docs/DICTATION.md). The helper must be installed and enabled; page checks used generated audio plus an earlier real-microphone proof, and the native engine is verified only on Apple Silicon macOS.
@@ -214,12 +214,12 @@ On an Antigravity desk, open **Connection → Turn on messaging**, then enable t
 - **It does not plan your day.** There is no morning brief and no to-do list, the way a chief-of-staff agent would keep one.
 - **Cursor is watch-only.** Motet can see its chats but cannot message them.
 - **No live browser.** You see the pages an agent opened, not the page as it is right now.
-- **Mac and Windows, and only coding sessions on this computer.**
+- **Only coding sessions on this computer.**
 
 <details>
 <summary>Windows and Linux, in full</summary>
 
-On Windows, Motet watches and answers, and it can message a Claude chat through the plugin. Allow and Deny and Claude messaging are new there and checked only by automated tests so far, not yet on a real PC. Messaging Codex stays Mac-only for now. The bridge between agents now starts on Windows too, with Claude chats as recipients, as on Linux; it is checked by automated tests, not yet on a real PC. New chat can now start a Claude chat on Windows too, once the PC's owner has written its readiness record; it is checked by automated tests, not yet on a real PC, and New chat for Codex stays Mac-only. On Windows, Motet can also read a PDF or PNG you give it, once its key and reading policy are saved privately, and send files to a Claude chat through the plugin, which needs Git for Windows installed for all users; both are checked by automated tests, not yet on a real PC. Sending files to Codex stays Mac-only, and dictation's speech engine has not been run on Windows yet. Claude messaging, and the bridge with Claude chats as recipients, also work on Linux now, checked by automated tests. Web chats are not brought in.
+On Windows, Motet watches and answers, and it can message a Claude chat through the plugin. Allow and Deny and Claude messaging are new there and checked only by automated tests so far, not yet on a real PC. Messaging Codex stays Mac-only for now. The bridge between agents works with Claude recipients on Windows and Linux. See [where the bridge works](docs/PEER_BRIDGE.md#where-it-works) for Antigravity and the checks still needed. New chat can now start a Claude chat on Windows too, once the PC's owner has written its readiness record; it is checked by automated tests, not yet on a real PC, and New chat for Codex stays Mac-only. On Windows, Motet can also read a PDF or PNG you give it, once its key and reading policy are saved privately, and send files to a Claude chat through the plugin, which needs Git for Windows installed for all users; both are checked by automated tests, not yet on a real PC. Sending files to Codex stays Mac-only, and dictation's speech engine has not been run on Windows yet. Claude messaging and bridge delivery to Claude on Linux are checked by automated tests. Web chats are not brought in.
 
 </details>
 
@@ -246,7 +246,7 @@ A roadmap is a direction, not a promise or a date. The full version, with what h
 
 Motet reads the session logs your agents already write, and it never changes them. It listens only on your own computer, behind a private key kept in your user folder. No account and no sign-up. Answering Claude Code's permission prompts through the hooks is off until you switch it on, one browser window at a time.
 
-- **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where the answer runs. The selected answering model holds the conversation and can use messaging and control tools when your current message asks it to act; there is no separate API intent check. File questions send the selected files to Anthropic under your API key and file-reading spending limit, even when a plan is selected. The plan never sees the files.
+- **A question you ask Motet** can send your conversation and relevant log excerpts to Anthropic under your Claude plan or API key, or to OpenAI under your ChatGPT plan. Your pick on Motet’s box decides where the answer runs. The selected answering model holds the conversation and can use messaging and control tools when your current message asks it to act. File questions send the selected files to Anthropic under your API key and file-reading spending limit, even when a plan is selected. The plan never sees the files.
 - **A message, a cue or a new chat** goes to that agent's own app, and from there to its provider, just as if you had typed it there.
 - **A file you send to an agent** is copied into that agent's project folder. Its provider can receive it when the agent reads it.
 - **With a Code folder chosen,** **Fix it** sends the bug report to a chat under your Claude account and gives it a separate checkout of `origin/dev`, where it can read tracked files. If another fix round is available, Motet can send Codex's findings back to it. During review, Codex can see the report text, the change and the repository's tracked files. **Merge** pushes the reviewed commit to `dev` on `origin`.

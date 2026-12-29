@@ -181,7 +181,7 @@ For Claude, sign in with your Claude plan in a separate Claude Code profile. For
 
 For the API, save your Anthropic key in `~/.live-room/anthropic-key` as a private regular file with mode `0600`. On Windows, follow [Keys and settings on Windows](#keys-and-settings-on-windows). Start Motet and choose a model or **Automatic** (shown as **Auto**) under **API**. With a plan selected, file questions use this key and your file-reading spending limit to read on the API with Haiku 5.5. The plan never sees the files. Under **API**, file questions still require **Automatic** or **Haiku 5.5**. The selected answering model can use messaging and control tools; a plan does not need a separate API key for cues.
 
-One answering loop holds the conversation and can answer or use messaging, steer and stop tools. Your selected plan or API model runs that loop; there is no separate API intent check. Only your current message can start an action, and the server permits at most one messaging or control action per message. File questions go straight to the separate API file-reading path with its own key and spending limit.
+One answering loop holds the conversation and can answer or use messaging, steer and stop tools. Your selected plan or API model runs that loop. Only your current request can authorize a messaging or control tool call. The server permits one such call per question. File questions go straight to the separate API file-reading path with its own key and spending limit.
 
 Subscription engines answer owner questions only, including retries of held questions after a plan’s allowance resets. Held-question retries have no messaging or control tools.
 
