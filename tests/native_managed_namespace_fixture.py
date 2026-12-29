@@ -411,7 +411,7 @@ class ManagedFixture:
                     identityVerified=True, messages=list(self.messages.values()), permissions=[],
                     **(dict(treeSurvivors=[]) if ended else {}))     # the stop saw the whole tree end
 
-    def request(self, path, command, params):
+    def request(self, path, command, params, seconds=2):
         self.calls.append(command)
         if command == 'enqueue':
             if self.request_failure:

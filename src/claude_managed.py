@@ -943,7 +943,7 @@ class ManagedClaude:
         for name in ('manifest.json', 'token', 'run.lock'):
             _private(path / name)
         if self._test:
-            return self._test.request(path, command, params)
+            return self._test.request(path, command, params, seconds)
         return client_request(path, command, params, seconds)
 
     def launch_once(self, run_id, folder, record_native_receipt):

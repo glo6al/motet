@@ -224,6 +224,7 @@ class Fixture(unittest.TestCase):
         self.snapshots = {}
         self.spawns = []
         self.commands = []
+        self.allowances = []        # (command, seconds) as the manager asks the seam, as it asks client_request
         self.drop = False
         self.disconnected = False
         self.echo = False
@@ -248,8 +249,9 @@ class Fixture(unittest.TestCase):
             cwd=manifest['folder']['path'], state='ready', nativeExit=None,
             identityVerified=True, messages=[], permissions=[])
 
-    def request(self, path, command, params):
+    def request(self, path, command, params, seconds=2):
         self.commands.append((path.name, command, copy.deepcopy(params)))
+        self.allowances.append((command, seconds))
         if self.disconnected:
             raise OSError('private runtime error must not escape')
         snapshot = self.snapshots[path.name]
@@ -379,7 +381,7 @@ class Fixture(unittest.TestCase):
             snapshot.update(state='exited', identityVerified=False,
                             nativeExit=dict(confirmed=True, code=0, incarnation=snapshot['incarnation']))
 
-        def status_first(path, command, params):
+        def status_first(path, command, params, seconds=2):
             if command == 'status' and not first:
                 first.append(path.name)
                 self.manager.status(path.name)          # the other caller, first
@@ -417,7 +419,7 @@ class Fixture(unittest.TestCase):
                 # launch call has returned, just as a real runner does.
                 self.spawn(path)
             threading.Thread(target=later).start()
-        def request(path, command, params):
+        def request(path, command, params, seconds=2):
             if path.name not in self.snapshots:
                 raise FileNotFoundError('endpoint not bound yet')
             return self.request(path, command, params)
@@ -438,7 +440,7 @@ class Fixture(unittest.TestCase):
                 release.wait(2)
                 self.spawn(path)
             threading.Thread(target=publish).start()
-        def request(path, command, params):
+        def request(path, command, params, seconds=2):
             if path.name not in self.snapshots:
                 raise FileNotFoundError('endpoint not bound yet')
             return self.request(path, command, params)
@@ -973,7 +975,7 @@ class Fixture(unittest.TestCase):
         run_id, native = self.admit()
         permission_id, request_id = uid(), uid()
         receipts = {}
-        def lost_ack(path, command, params):
+        def lost_ack(path, command, params, seconds=2):
             if command == 'decision':
                 self.commands.append((path.name, command, copy.deepcopy(params)))
                 receipts[params['requestId']] = dict(params, state='unknown')
@@ -1000,7 +1002,7 @@ class Fixture(unittest.TestCase):
         permission_id, request_id = uid(), uid()
         receipt = dict(permissionId=permission_id, requestId=request_id, decision='deny', state='unknown',
                        decisionState='unknown', resolutionReason='owner', resolvedAt=1900000040)
-        def uncertain(path, command, params):
+        def uncertain(path, command, params, seconds=2):
             self.commands.append((path.name, command, copy.deepcopy(params)))
             raise managed.ManagedError(409, 'managed_not_ready', 'The native outcome is uncertain.')
         manager = managed.ManagedClaude(self.root, enabled=True, configuration_ready=True,
@@ -1101,6 +1103,20 @@ class Fixture(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'managed_not_ready')
         self.assertFalse(self.manager.owner_capabilities('c:' + native)['actions']['queue']['available'])
 
+    def test_the_seam_is_given_the_allowance_client_request_is_given(self):
+        """A stop waits STOP_SECONDS for the supervisor, in a test as in production; every other request 2 s."""
+        run_id, native = self.start()
+        self.manager.enqueue(run_id, uid(), 'owner', 'Before the stop.')
+        self.manager.stop(run_id, uid(), 'c:' + native)
+        self.assertIn(('stop', managed.STOP_SECONDS), self.allowances)
+        self.assertEqual({seconds for command, seconds in self.allowances if command != 'stop'}, {2})
+        self.allowances.clear()
+        self.refused_commands = {'stop'}                    # an older supervisor: its shutdown is the stop
+        run_id, native = self.start()
+        self.manager.stop(run_id, uid(), 'c:' + native)
+        self.assertEqual([item for item in self.allowances if item[0] in ('stop', 'shutdown')],
+                         [('stop', managed.STOP_SECONDS), ('shutdown', managed.STOP_SECONDS)])
+
     def test_stop_is_acted_on_once_per_request_and_once_stopped(self):
         run_id, native = self.start()
         request = uid()
@@ -1116,7 +1132,7 @@ class Fixture(unittest.TestCase):
         run_id, native = self.start()
         plain, during = self.request, []
 
-        def slow(path, command, params):
+        def slow(path, command, params, seconds=2):
             if command == 'stop' and not during:
                 # A double click with its own request ID arrives while the supervisor is ending Claude (the registry
                 # is not held then, so this nested call is what another request thread would do).
@@ -1315,7 +1331,7 @@ class Fixture(unittest.TestCase):
         run_id, native = self.start()
         plain = self.request
 
-        def raced(path, command, params):
+        def raced(path, command, params, seconds=2):
             if command == 'stop':
                 snapshot = self.snapshots[path.name]   # Claude ends by itself just before the stop reaches the supervisor
                 snapshot.update(state='exited', nativeExit=dict(confirmed=True, code=0,
@@ -1385,7 +1401,7 @@ class Fixture(unittest.TestCase):
         other_run, other = self.start()
         plain, during = self.request, []
 
-        def slow(path, command, params):
+        def slow(path, command, params, seconds=2):
             if command == 'stop' and not during:
                 during.append(uid())
                 self.manager.stop(run_id, during[0], 'c:' + native)
@@ -1445,7 +1461,7 @@ class Fixture(unittest.TestCase):
         run_id, native = self.start()
         plain = self.request
 
-        def lost(path, command, params):
+        def lost(path, command, params, seconds=2):
             if command == 'stop':
                 plain(path, command, params)
                 raise RuntimeError('fictional lost reply')
@@ -1527,7 +1543,7 @@ class Fixture(unittest.TestCase):
         if shutdown is not None:
             plain = self.request
 
-            def request(path, command, params):
+            def request(path, command, params, seconds=2):
                 if command == 'shutdown':
                     return shutdown(path, command, params)
                 return plain(path, command, params)
@@ -1724,7 +1740,7 @@ class Fixture(unittest.TestCase):
                 return getattr(real, name)
         plain = self.request
 
-        def request(path, command, params):
+        def request(path, command, params, seconds=2):
             return shutdown(path, command, params) if command == 'shutdown' else plain(path, command, params)
         run_id, native = self.start()
         self.refused_commands = ('stop',)
@@ -1794,7 +1810,7 @@ class Fixture(unittest.TestCase):
         run_id, native = self.start()
         plain, during = self.request, []
 
-        def slow(path, command, params):
+        def slow(path, command, params, seconds=2):
             if command == 'stop' and not during:
                 during.append(self.manager.status(run_id)['ownerStop'])      # read while the stop is carried out
             return plain(path, command, params)

@@ -160,7 +160,7 @@ class SimulatedManagerTests(Simulated, manager_tests.Fixture):
         run_id = self.manager.reserve(self.folder, str(manager_tests.uuid.uuid4()))
         request, first = self.request, []
 
-        def recorded_first(path, command, params):
+        def recorded_first(path, command, params, seconds=2):
             if command == 'status' and not first:
                 first.append(path.name)
                 self.manager._not_started(path.name, 'supervisor_detach_refused')   # another caller, first
@@ -342,7 +342,7 @@ class WindowsManagedStorageTests(unittest.TestCase):
     def manager(self):
         dependencies = claude_managed.TestDependencies(
             dict(path='C:\\fictional\\claude.exe', version=claude_managed.VERSION, sha256='0' * 64),
-            lambda path: None, lambda path, command, params: {}, lambda path: {}, None)
+            lambda path: None, lambda path, command, params, seconds=2: {}, lambda path: {}, None)
         return claude_managed.ManagedClaude(self.state, enabled=True, configuration_ready=True,
                                             _test_dependencies=dependencies)
 
