@@ -3,13 +3,30 @@ import ctypes
 import errno
 import hashlib
 import os
+import re
 import stat
 import sys
+from collections import namedtuple
 from contextlib import ExitStack
 from duplum import private_storage as private
 from duplum.backup_manifest import BackupError
 
 BLOCK = 1024*1024
+FileRef = namedtuple('FileRef', 'root parts identity parents')
+
+
+def open_ref(value, stack):
+    """Borrow a database descriptor, or open one metadata-attested object."""
+    if isinstance(value, int):return value
+    folder=value.root
+    if folder.identity()[:2]!=value.parents[0]:raise BackupError('changed')
+    for part,identity in zip(value.parts[:-1],value.parents[1:]):
+        folder=stack.enter_context(folder.folder(part,private=True,listing=True))
+        if folder.identity()[:2]!=identity:raise BackupError('changed')
+    fd=folder.open(value.parts[-1],private=True,single_link=True)
+    stack.callback(os.close,fd)
+    if private.file_identity(fd)!=value.identity:raise BackupError('changed')
+    return fd
 
 
 def blocks(fd):
@@ -77,35 +94,47 @@ def subfolder(root,parts,stack,create=False):
     return folder
 
 
-def inventory(root,stack,*,prefix='',pin=False):
+def inventory(root,stack,*,prefix='',pin=False,ignore_noise=False):
     """No-follow cohort walk with identities and exact child-name sets."""
     snapshot={};files={}
-    def walk(folder,path):
-        names=sorted(folder.names())
-        snapshot[path]=(folder.identity(),tuple(names))
+    def walk(folder,path,parents):
+        names=[];strays=[]
+        for name in sorted(folder.names()):
+            relative=path+'/'+name if path else name
+            if ignore_noise:
+                noise=name=='.DS_Store' or name.startswith('._')
+                if noise and stat.S_ISREG(folder.child_stat(name).st_mode):continue
+                if noise or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',name):
+                    strays.append(relative)
+                    continue
+            names.append(name)
+        if strays:raise BackupError('stray',paths=tuple(strays))
+        identity=folder.identity()
+        snapshot[path]=(identity[:2] if ignore_noise else identity,tuple(names))
         for name in names:
             info=folder.child_stat(name)
             relative=path+'/'+name if path else name
             if stat.S_ISDIR(info.st_mode):
-                child=stack.enter_context(folder.folder(name,private=True,listing=True))
-                walk(child,relative)
+                with folder.folder(name,private=True,listing=True) as child:
+                    walk(child,relative,parents+(child.identity()[:2],))
             else:
                 fd=folder.open(name,private=True,single_link=True)
-                snapshot[relative]=private.file_identity(fd)
-                if pin:
-                    files[relative]=fd;stack.callback(os.close,fd)
-                else:os.close(fd)
-    walk(root,prefix)
+                try:
+                    snapshot[relative]=private.file_identity(fd)
+                    if pin:
+                        local=relative[len(prefix)+1:] if prefix else relative
+                        files[relative]=FileRef(root,tuple(local.split('/')),snapshot[relative],parents)
+                finally:os.close(fd)
+    walk(root,prefix,(root.identity()[:2],))
     return snapshot,files
 
 
 def remove_tree(parent, name, *, expected_snapshot):
-    """Delete only the caller's validated entries, after holding their whole tree."""
+    """Validate the whole tree, then delete attested entries with bounded handles."""
     if not isinstance(expected_snapshot, dict) or '' not in expected_snapshot:
         raise BackupError('changed')
     with ExitStack() as stack:
         root = stack.enter_context(parent.folder(name, private=True, listing=True, writable=True))
-        directories = {}
         observed = set()
 
         def is_directory(value):
@@ -118,7 +147,6 @@ def remove_tree(parent, name, *, expected_snapshot):
             names = tuple(sorted(folder.names()))
             if folder.identity() != expected[0] or names != expected[1]:
                 raise BackupError('changed')
-            directories[relative] = folder
             observed.add(relative)
             for entry in names:
                 path = relative + '/' + entry if relative else entry
@@ -126,8 +154,8 @@ def remove_tree(parent, name, *, expected_snapshot):
                 if value is None:
                     raise BackupError('changed')
                 if is_directory(value):
-                    child = stack.enter_context(folder.folder(entry, private=True, listing=True, writable=True))
-                    hold(child, path)
+                    with folder.folder(entry, private=True, listing=True, writable=True) as child:
+                        hold(child, path)
                 else:
                     fd = folder.open(entry, private=True, single_link=True)
                     try:
@@ -143,16 +171,23 @@ def remove_tree(parent, name, *, expected_snapshot):
         if not os.path.samestat(parent.child_stat(name), root.stat()):
             raise BackupError('changed')
 
+        if 'manifest.json' in expected_snapshot:
+            result=root.remove('manifest.json',lambda fd:private.file_identity(fd)==expected_snapshot['manifest.json'])
+            if result!='removed':raise BackupError('changed')
+            root.sync()
+
         def delete(folder, relative):
             for entry in expected_snapshot[relative][1]:
                 path = relative + '/' + entry if relative else entry
+                if path=='manifest.json':continue
                 value = expected_snapshot[path]
                 if is_directory(value):
-                    child = directories[path]
-                    delete(child, path)
-                    if not os.path.samestat(folder.child_stat(entry), child.stat()):
-                        raise BackupError('changed')
-                    child.close()
+                    with folder.folder(entry, private=True, listing=True, writable=True) as child:
+                        if child.identity()!=value[0] or tuple(sorted(child.names()))!=value[1]:
+                            raise BackupError('changed')
+                        delete(child, path)
+                        if not os.path.samestat(folder.child_stat(entry), child.stat()):
+                            raise BackupError('changed')
                     folder.rmdir(entry)
                 else:
                     result = folder.remove(entry, lambda fd, identity=value: private.file_identity(fd) == identity)

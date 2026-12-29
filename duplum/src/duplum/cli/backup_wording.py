@@ -29,3 +29,31 @@ I16 = {
     'private': 'That folder is not private to you, so no backup was made.',
     'local_disk': "That folder is not on this computer's own disk, so no backup was made.",
 }
+
+I16D = 'That folder is inside the records being backed up, so no backup was made.'
+I16E = 'The folder above that one does not exist, so no backup was made.'
+I16F = "That path goes through a link to another folder, so no backup was made. Give the folder's own path."
+I17 = 'There is a stray file among the files you sent to agents, so no backup was made. Move it out, then run this again:'
+I17_MANY = 'There are stray files among the files you sent to agents, so no backup was made. Move them out, then run this again:'
+I18 = 'Another backup command is still running, so nothing was changed. Run this again when it has finished.'
+I19_ONE = 'You have one backup:'
+I19_MANY = 'Your backups, newest first:'
+I19_LOCATION_ONE = 'It is in:'
+I19_LOCATION_MANY = 'They are in:'
+I19_LINE = '{when}, {kind}{damaged}: {name}'
+I19_MANUAL = 'made by you'
+I19_PRE_MOVE = 'made before the move'
+I19_DAMAGED = ', damaged'
+I19B = 'There are no backups in:'
+I30 = 'A backup was made, but Duplum could not confirm it was saved. Your records were not changed. Check with:'
+I31 = 'Removing that backup did not finish. To see what is left:'
+I32 = 'That backup is damaged, so Duplum left it alone. You can delete its folder yourself:'
+I33 = 'Make a backup of your records and the files you sent to agents.'
+I33_TO = 'Put the backup in this folder instead of the usual one.'
+I33_LIST = 'Show your backups.'
+I33_REMOVE = 'Remove one backup, by the name --list shows.'
+I33_JSON = 'Print the result for a program to read.'
+I33_STATE = 'The folder where your records are kept.'
+SPACE_LINE = 'It needs about {needed}. {free} is free.'
+SPACE_LOW = 'It needs about {needed}. Less than 1 MB is free.'
+SPACE_FILLED = 'The disk filled up while it was being made. It needs about {needed}.'
