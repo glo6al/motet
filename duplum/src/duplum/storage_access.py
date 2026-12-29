@@ -2180,6 +2180,7 @@ CLOSED_CALLS = {
         'private_storage.open_folder',
         'private_storage.path_identity',
         'private_storage.sqlite_companions_private',
+        'restore_gate',
         'set',
     }),
     ('duplum/src/duplum/storage.py', 'read_host_marker'): frozenset({

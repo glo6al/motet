@@ -29,9 +29,11 @@ def _at(root, relative, stack, create=False, write=False):
             if not create:
                 raise
             folder.mkdir(part)
-            folder.sync()
             child = folder.folder(part, private=True, listing=True, writable=True)
-        folder = stack.enter_context(child)
+        child = stack.enter_context(child)
+        if create:
+            folder.sync()
+        folder = child
     return folder, parts[-1]
 
 
