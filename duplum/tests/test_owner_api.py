@@ -1,5 +1,5 @@
 """Owner record primitives work with Duplum alone and a declared storage view."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -15,7 +15,8 @@ class OwnerAPITests(unittest.TestCase):
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         peer_bridge.shared_schema(self.db)
-        self.store = SimpleNamespace(db=self.db, lock=threading.RLock())
+        self.store = SimpleNamespace(db=self.db, lock=threading.RLock(),
+                                     reservation=SimpleNamespace(host_scope=nullcontext))
 
     def test_record_preserves_the_storage_snapshot_without_parsing_or_writing(self):
         ident = str(uuid.uuid4())
@@ -26,7 +27,7 @@ class OwnerAPITests(unittest.TestCase):
             with closing(self.db.execute('SELECT data FROM requests WHERE id=?', (request_id,))) as cursor:
                 return 'clear', cursor.fetchone()
 
-        self.store.reservation = SimpleNamespace(payload=payload)
+        self.store.reservation = SimpleNamespace(payload=payload, host_scope=nullcontext)
         before = self.db.total_changes
         self.assertEqual(owner_api.record(self.store, ident), ('clear', ('fictional damaged text',)))
         self.assertEqual(owner_api.record(self.store, str(uuid.uuid4())), ('clear', None))
@@ -34,7 +35,7 @@ class OwnerAPITests(unittest.TestCase):
         self.assertFalse(self.db.in_transaction)
 
     def test_record_propagates_a_database_error_without_reinterpreting_it(self):
-        self.store.reservation = SimpleNamespace(payload=lambda request_id: None)
+        self.store.reservation = SimpleNamespace(payload=lambda request_id: None, host_scope=nullcontext)
         error = sqlite3.OperationalError('fixture refusal')
         with patch.object(self.store.reservation, 'payload', side_effect=error):
             with self.assertRaises(sqlite3.OperationalError) as refused:
@@ -43,7 +44,7 @@ class OwnerAPITests(unittest.TestCase):
 
     def read_calls(self):
         ident = str(uuid.uuid4())
-        self.store.reservation = SimpleNamespace(payload=lambda request_id: None)
+        self.store.reservation = SimpleNamespace(payload=lambda request_id: None, host_scope=nullcontext)
         mods = SimpleNamespace(setup_present=lambda: False)
         return (
             ('record', self.store.reservation, 'payload', lambda: owner_api.record(self.store, ident)),

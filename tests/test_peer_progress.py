@@ -1,5 +1,5 @@
 """Additive progress evidence using a disposable ledger and a server clock."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import sqlite3
@@ -136,7 +136,7 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(lifecycle.capacity_error(self.db, row['agent'], CREATED + offset, 900), before)
                 self.assertEqual(self.evidence(row), dict(original, evidence=dict(original['evidence'], progress=after)))
         broker = bridge.SharedBridge.__new__(bridge.SharedBridge)
-        broker.store = SimpleNamespace(db=self.db, reservation=SimpleNamespace(payload=lambda tid: ('clear', self.db.execute(
+        broker.store = SimpleNamespace(db=self.db, reservation=SimpleNamespace(host_scope=nullcontext, payload=lambda tid: ('clear', self.db.execute(
             'SELECT data FROM requests WHERE id=?', (tid,)).fetchone())))
         with patch.object(bridge.time, 'time', return_value=CREATED + 24 * 3600 + 1):
             projection = broker.result(client_id)

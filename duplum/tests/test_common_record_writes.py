@@ -1,6 +1,6 @@
 """Named common writes borrow their caller's transaction and raw values."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 import io
 import json
 from pathlib import Path
@@ -220,7 +220,7 @@ class DiagnosticCases(unittest.TestCase):
         def unavailable(ident):
             raise RuntimeError('Fictional hidden error text.')
         store = SimpleNamespace(db=SimpleNamespace(in_transaction=False), lock=threading.RLock(),
-                                reservation=SimpleNamespace(reserved=unavailable))
+                                reservation=SimpleNamespace(reserved=unavailable, host_scope=nullcontext))
         row = dict(origin='peer', bridge_version=2, request_id='fictional-hidden-id')
         return peer_progress.ensure(store, row)
 
@@ -276,7 +276,7 @@ class DiagnosticCases(unittest.TestCase):
     def test_reserved_is_not_an_unavailable_check_and_does_not_write_or_advance(self):
         output = io.StringIO()
         store = SimpleNamespace(db=SimpleNamespace(in_transaction=False), lock=threading.RLock(),
-                                reservation=SimpleNamespace(reserved=lambda ident: True))
+                                reservation=SimpleNamespace(reserved=lambda ident: True, host_scope=nullcontext))
         row = dict(origin='peer', bridge_version=2, request_id='fictional-reserved-id')
         with patch.object(peer_progress, '_unavailable_count', 0), redirect_stderr(output):
             self.assertFalse(peer_progress.ensure(store, row))

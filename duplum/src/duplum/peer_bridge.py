@@ -355,11 +355,11 @@ class PeerBridge:
         if method == 'get_reply' and set(args) == {'request_id'}:
             if not is_uuid(args['request_id']):
                 raise PeerError(400, 'Invalid peer request identifier.')
-            with self.store.lock:
+            with self.store.reservation.host_scope(), self.store.lock:
                 self._endpoint(endpoint_id)
                 return self.result(endpoint_id, args['request_id'])
         if method == 'list_sent' and not args:
-            with self.store.lock:
+            with self.store.reservation.host_scope(), self.store.lock:
                 self._endpoint(endpoint_id)
                 ids = DeliveryRecords._borrowed(self.store.db).peer_sent_ids(endpoint_id).fetchall()
                 return [self.result(endpoint_id, rid, include_reply=False) for (rid,) in ids]
@@ -426,7 +426,7 @@ class PeerBridge:
             payload_hash = mac(sender['secret'], 'watch-peer-dedupe-v1', json.dumps([target_id, text], ensure_ascii=True))
         except (ValueError, UnicodeError):
             raise PeerError(400, 'Invalid peer message.') from None
-        with self.store.lock:
+        with self.store.reservation.host_scope(), self.store.lock:
             old = DeliveryRecords._borrowed(self.store.db).peer_request_hash(sender['id'], client_id).fetchone()
             self._endpoint(sender['id'])
             if old:
@@ -449,7 +449,7 @@ class PeerBridge:
                    name=target['label'], question=text, origin='peer', state='sending', reply='', error='', created=now, launched=False,
                    envelope=envelope(transport_id, sender['label'], text, target['runtime']), **transport)
         db = self.store.db
-        with transaction(db, self.store.lock):
+        with self.store.reservation.host_scope(), transaction(db, self.store.lock):
             current_sender, current_target = self._endpoint(sender['id']), self._endpoint(target_id)
             if current_sender != sender or current_target != target or not current_target['receive']:
                 raise PeerError(403, 'Peer enrollment changed or receiving is disabled.')
@@ -485,7 +485,7 @@ class PeerBridge:
             DeliveryRecords._borrowed(db).peer_insert_admission(sender['id'], client_id, target_id, payload_hash, transport_id, now)
             DeliveryRecords._borrowed(db).insert_delivery_request(transport_id, json.dumps(row))
             peer_lifecycle.reconcile(db, row)
-        with self.store.lock:
+        with self.store.reservation.host_scope(), self.store.lock:
             return self.result(sender['id'], client_id)
 
     def authorize(self, row):
@@ -865,11 +865,11 @@ class SharedBridge:
                 'agent_id', 'identity_revision', 'text', 'request_id', 'declared_sender'}:
             return self.send(credential, **args)
         if method == 'get_reply' and set(args) == {'request_id'} and valid_request_id(args['request_id']):
-            with self.store.lock:
+            with self.store.reservation.host_scope(), self.store.lock:
                 service_credential(self.store.db, credential_id)
                 return _adapter_result(self.result(args['request_id']), adapter_revision)
         if method == 'list_requests' and set(args) <= {'cursor'}:
-            with self.store.lock:
+            with self.store.reservation.host_scope(), self.store.lock:
                 service_credential(self.store.db, credential_id)
                 return _adapter_result(self.list_requests(**args), adapter_revision)
         raise PeerError(400, 'Unknown shared Motet method or invalid parameters.')
@@ -1158,7 +1158,7 @@ class SharedBridge:
                 declared_sender.encode('utf-8')
         except UnicodeError:
             raise PeerError(400, 'Invalid shared Motet message text.') from None
-        with self.store.lock:
+        with self.store.reservation.host_scope(), self.store.lock:
             service_credential(self.store.db, credential['id'])
             excludes_native_id(self.store.db, request_id)
             payload_hash = self._hash(agent_id, identity_revision, text, declared_sender)
@@ -1219,7 +1219,7 @@ class SharedBridge:
                 status = None
             if not isinstance(status, dict) or self._quiet_evidence(again, status, admission=True) is None:
                 raise self._wake_refusal(again)
-        with transaction(self.store.db, self.store.lock):
+        with self.store.reservation.host_scope(), transaction(self.store.db, self.store.lock):
             db = self.store.db
             service_credential(db, credential['id'])
             excludes_native_id(db, request_id)

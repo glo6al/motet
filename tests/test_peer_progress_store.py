@@ -1,4 +1,5 @@
 """Guarded progress integration; only fictional in-memory ledgers."""
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 import sqlite3
@@ -27,7 +28,7 @@ class StoreProgressTests(unittest.TestCase):
         self.store = SimpleNamespace(db=self.db, lock=threading.RLock(),
             _attachment_reserved=lambda request_id: False,
             _peer_progress_clock=lambda: CREATED + 5)
-        self.store.reservation = SimpleNamespace(reserved=lambda request_id: self.store._attachment_reserved(request_id))
+        self.store.reservation = SimpleNamespace(reserved=lambda request_id: self.store._attachment_reserved(request_id), host_scope=nullcontext)
 
     def evidence(self, row):
         return lifecycle.get(self.db, row['request_id'])

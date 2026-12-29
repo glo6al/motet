@@ -1,4 +1,5 @@
 """Progress, provider metadata and shared channel checks without a host."""
+from contextlib import nullcontext
 import sqlite3
 import stat
 import threading
@@ -27,7 +28,7 @@ class WaveATests(unittest.TestCase):
             def reserved(request):
                 checks.append(request)
                 return True
-            store = SimpleNamespace(db=db, lock=threading.RLock(), reservation=SimpleNamespace(reserved=reserved))
+            store = SimpleNamespace(db=db, lock=threading.RLock(), reservation=SimpleNamespace(reserved=reserved, host_scope=nullcontext))
             row = {'request_id': 'fictional-reserved', 'origin': 'peer', 'bridge_version': 2}
             self.assertFalse(peer_progress.ensure(store, row))
             self.assertEqual(checks, ['fictional-reserved'])

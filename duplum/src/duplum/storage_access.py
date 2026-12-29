@@ -800,6 +800,7 @@ CLOSED_CALLS = {
         'type',
     }),
     ('duplum/src/duplum/peer_progress.py', '_store_observation'): frozenset({
+        'store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().progress_release',
         'DeliveryRecords._borrowed().progress_rollback',
@@ -1441,6 +1442,7 @@ CLOSED_CALLS = {
         'time.time',
     }),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.rpc'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().peer_sent_ids',
         'DeliveryRecords._borrowed().peer_sent_ids().fetchall',
@@ -1454,6 +1456,7 @@ CLOSED_CALLS = {
         'set',
     }),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().insert_delivery_request',
         'DeliveryRecords._borrowed().peer_insert_admission',
@@ -1633,6 +1636,7 @@ CLOSED_CALLS = {
         'time.time',
     }),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send'): frozenset({
+        'self.store.reservation.host_scope',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().insert_delivery_request',
         'DeliveryRecords._borrowed().shared_insert_admission',

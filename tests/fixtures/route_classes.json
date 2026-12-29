@@ -177,7 +177,7 @@
         "/peer/challenge",
         "/peer/rpc"
       ],
-      "dispatch": "67d675982b97cf38a30daca435a3367a64f218d6849c04452ac67fb4497e5a1b"
+      "dispatch": "08c6c140f1acff9fed2b5634a74fbf1d057c0a062ccbe2c51382ee33234a35df"
     },
     "peer_reply_delivery": {
       "route_strings": [

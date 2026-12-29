@@ -375,7 +375,7 @@ def _store_observation(store, row, observation=None):
             or not isinstance(row.get('request_id'), str)):
         return False
     import sqlite3
-    with store.lock:
+    with store.reservation.host_scope(), store.lock:
         db = store.db
         outer = db.in_transaction
         try:

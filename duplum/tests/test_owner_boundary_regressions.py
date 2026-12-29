@@ -1,4 +1,5 @@
 """Three owner boundaries use one disposable in-memory ledger."""
+from contextlib import nullcontext
 import json
 import sqlite3
 import threading
@@ -60,7 +61,7 @@ class OwnerBoundaryRegressionTests(unittest.TestCase):
         def payload(ident):
             return 'clear', self.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()
 
-        store = SimpleNamespace(db=self.db, lock=self.lock, reservation=SimpleNamespace(payload=payload))
+        store = SimpleNamespace(db=self.db, lock=self.lock, reservation=SimpleNamespace(payload=payload, host_scope=nullcontext))
         # A scan uses its supplied time. The later transaction can observe a
         # newer wall clock, so its separate deadline check cannot hide a bad scan.
         with patch.object(peer_lifecycle.time, 'time', return_value=deadline):

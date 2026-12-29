@@ -1,4 +1,5 @@
 """Peer admission storage preserves statements and caller-owned authority."""
+from contextlib import nullcontext
 import json
 import os
 import sqlite3
@@ -128,7 +129,7 @@ class AdmissionCases(unittest.TestCase):
         self.db.commit()
         self.lock = threading.RLock()
         self.host = SimpleNamespace(db=self.db,lock=self.lock,available=True,worker_failed=False,state_dir=None)
-        self.host.reservation = SimpleNamespace(payload=lambda ident:('clear',self.db.execute('SELECT data FROM requests WHERE id=?',(ident,)).fetchone()))
+        self.host.reservation = SimpleNamespace(payload=lambda ident:('clear',self.db.execute('SELECT data FROM requests WHERE id=?',(ident,)).fetchone()), host_scope=nullcontext)
         self.legacy = bridge.PeerBridge(self.host)
         self.project = os.path.abspath('fictional-project')
         self.sender = self.enroll('Fictional sender')

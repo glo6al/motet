@@ -620,7 +620,7 @@ def release_due(store, clock, now=None):
 def release_eligible(store, tid):
     """Read-only: would Motet's automatic release verify this open delivery? Used before promising a countdown."""
     try:
-        with store.lock:
+        with store.reservation.host_scope(), store.lock:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             if meta[2] is None or not record or record['execution'] not in lifecycle.OPEN or record['capture'] == 'captured':
                 return False
@@ -638,7 +638,7 @@ def release_eligible(store, tid):
 def held_acceptance(store, tid):
     """Read the verified acceptance time of a protected delivery, regardless of the notice grace."""
     try:
-        with store.lock:
+        with store.reservation.host_scope(), store.lock:
             tid, meta, record, raw, revision = _selection(store, 'transport_id', tid)
             row = _payload(tid, raw, meta, revision) if raw else None
             if record and lifecycle.held_for_owner(meta, row, record['execution'], record['capture'], record['evidence']):
@@ -705,7 +705,7 @@ def _require_admission_reads(store):
 def record(store, transport_id):
     """Return the protected request lookup's exact (state, raw) pair, without reinterpretation."""
     try:
-        with store.lock:
+        with store.reservation.host_scope(), store.lock:
             return store.reservation.payload(transport_id)
     except sqlite3.OperationalError as error:
         if not str(error).startswith('no such table:'):

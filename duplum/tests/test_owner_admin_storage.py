@@ -1,5 +1,5 @@
 """Owner administration borrows the exact connection and keeps both commit owners."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import sqlite3
@@ -223,7 +223,7 @@ class OwnerAdminReadRouteTests(unittest.TestCase):
             self.records.execution_replace(values + values)
         self.db.commit()
         self.store = SimpleNamespace(db=self.db, lock=threading.RLock(),
-            reservation=SimpleNamespace(payload=lambda ident: ('clear', None)))
+            reservation=SimpleNamespace(payload=lambda ident: ('clear', None), host_scope=nullcontext))
 
     def test_other_six_reader_wrappers_use_real_rows_and_keep_their_public_shapes(self):
         with self.store.lock:

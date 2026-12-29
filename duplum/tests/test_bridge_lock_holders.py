@@ -309,13 +309,13 @@ HOLDERS = {
     ('duplum/src/duplum/owner_api.py', 'enable_antigravity', 'context', 'writer', 1):
         ('open: later', 'Installer caller supplies the request writer; split start/binding is not activated.'),
     ('duplum/src/duplum/owner_api.py', 'held_acceptance', 'lock', 'store.lock', 1):
-        ('ordered in 4c2', 'R10-R12 protected payload selection; outer D parents must enter H first in 4c2.'),
+        ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'held_state', 'lock', 'store.lock', 1):
         ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
     ('duplum/src/duplum/owner_api.py', 'inspect', 'lock', 'store.lock', 1):
         ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
     ('duplum/src/duplum/owner_api.py', 'record', 'lock', 'store.lock', 1):
-        ('ordered in 4c2', 'R10-R12 protected payload selection; outer D parents must enter H first in 4c2.'),
+        ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'record_opened', 'context', 'transaction', 1):
         ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
     ('duplum/src/duplum/owner_api.py', 'release_due', 'context', 'transaction', 1):
@@ -323,7 +323,7 @@ HOLDERS = {
     ('duplum/src/duplum/owner_api.py', 'release_due', 'lock', 'store.lock', 1):
         ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
     ('duplum/src/duplum/owner_api.py', 'release_eligible', 'lock', 'store.lock', 1):
-        ('ordered in 4c2', 'R10-R12 protected payload selection; outer D parents must enter H first in 4c2.'),
+        ('ordered in 4c2', 'R10-R12: direct entrance takes H before its existing D read lock; inherited 4d parents remain open.'),
     ('duplum/src/duplum/owner_api.py', 'retire', 'context', 'transaction', 1):
         ('open: 4d', 'Owner selection, waiting/release or opener ancestor still needs its H-before-D caller closure.'),
     ('duplum/src/duplum/owner_api.py', 'waiting_items', 'lock', 'store.lock', 1):
@@ -369,15 +369,15 @@ HOLDERS = {
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.rpc', 'lock', 'self.store.lock', 1):
         ('one-side, needs no H', 'Initial credential/principal read only, before dispatch.'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.rpc', 'lock', 'self.store.lock', 2):
-        ('ordered in 4c2', 'R01/R02/R05/R06: reply/list projection reaches the live protected H payload callback.'),
+        ('ordered in 4c2', 'R01/R02/R05/R06: bound H scope precedes this same D reply/list region; live payload callback unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.rpc', 'lock', 'self.store.lock', 3):
-        ('ordered in 4c2', 'R01/R02/R05/R06: reply/list projection reaches the live protected H payload callback.'),
+        ('ordered in 4c2', 'R01/R02/R05/R06: bound H scope precedes this same D reply/list region; live payload callback unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send', 'context', 'transaction', 1):
-        ('ordered in 4c2', 'R03/R04/R07-R09: duplicate/result/capacity callback can read H inside this existing D region.'),
+        ('ordered in 4c2', 'R03/R04/R07-R09: H scope spans this existing D duplicate/result/capacity region through its original exit.'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send', 'lock', 'self.store.lock', 1):
-        ('ordered in 4c2', 'R03/R04/R07-R09: duplicate/result/capacity callback can read H inside this existing D region.'),
+        ('ordered in 4c2', 'R03/R04/R07-R09: H scope spans this existing D duplicate/result/capacity region through its original exit.'),
     ('duplum/src/duplum/peer_bridge.py', 'PeerBridge.send', 'lock', 'self.store.lock', 2):
-        ('ordered in 4c2', 'R03/R04/R07-R09: duplicate/result/capacity callback can read H inside this existing D region.'),
+        ('ordered in 4c2', 'R03/R04/R07-R09: H scope spans this existing D duplicate/result/capacity region through its original exit.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authenticate', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Bridge schema/authentication/nonce/lifecycle facts only; any native preflight stays outside this region.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.authorize', 'context', 'transaction', 1):
@@ -393,13 +393,13 @@ HOLDERS = {
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.rpc', 'lock', 'self.store.lock', 1):
         ('one-side, needs no H', 'Initial credential/principal read only, before dispatch.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.rpc', 'lock', 'self.store.lock', 2):
-        ('ordered in 4c2', 'R01/R02/R05/R06: reply/list projection reaches the live protected H payload callback.'),
+        ('ordered in 4c2', 'R01/R02/R05/R06: bound H scope precedes this same D reply/list region; live payload callback unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.rpc', 'lock', 'self.store.lock', 3):
-        ('ordered in 4c2', 'R01/R02/R05/R06: reply/list projection reaches the live protected H payload callback.'),
+        ('ordered in 4c2', 'R01/R02/R05/R06: bound H scope precedes this same D reply/list region; live payload callback unchanged.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send', 'context', 'transaction', 1):
-        ('ordered in 4c2', 'R03/R04/R07-R09: duplicate/result/capacity callback can read H inside this existing D region.'),
+        ('ordered in 4c2', 'R03/R04/R07-R09: H scope spans this existing D duplicate/result/capacity region through its original exit.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send', 'lock', 'self.store.lock', 1):
-        ('ordered in 4c2', 'R03/R04/R07-R09: duplicate/result/capacity callback can read H inside this existing D region.'),
+        ('ordered in 4c2', 'R03/R04/R07-R09: H scope spans this existing D duplicate/result/capacity region through its original exit.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send', 'lock', 'self.store.lock', 2):
         ('one-side, needs no H', 'Current entry/readiness snapshot uses D plus room/cache facts; no request maintenance or H SQL.'),
     ('duplum/src/duplum/peer_bridge.py', 'SharedBridge.send', 'lock', 'self.store.lock', 3):
@@ -423,7 +423,7 @@ HOLDERS = {
     ('duplum/src/duplum/peer_inbox.py', 'PeerInbox.rpc', 'lock', 'self.store.lock', 1):
         ('one-side, needs no H', 'Inbox credential and message records only; native namespace facts are on the current connection.'),
     ('duplum/src/duplum/peer_progress.py', '_store_observation', 'lock', 'store.lock', 1):
-        ('ordered in 4c2', 'P01 joint H reserved-ID callback before its D savepoint; producer ancestry remains explicit.'),
+        ('ordered in 4c2', 'P01: direct observation enters H before its existing D lock/savepoint; inherited 4d/5b producers remain open.'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.__init__', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Retired notice authentication/maintenance/acknowledgment records only; no host callback.'),
     ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.authenticate', 'context', 'transaction', 1):
