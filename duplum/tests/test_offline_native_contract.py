@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
-from duplum import native_records, move_records, offline_records, storage_access as access
+from duplum import attachment_marker, native_records, move_records, offline_records, storage_access as access
 
 
 def _sibling(stem):
@@ -317,19 +317,20 @@ class OfflineNativeContractTests(unittest.TestCase):
 
     def test_default_checker_names_authority_methods_without_whole_module_permissions(self):
         sources = {'duplum/src/duplum/' + Path(module.__file__).name: Path(module.__file__).read_text(encoding='utf-8')
-                   for module in (native_records, move_records, offline_records)}
+                   for module in (attachment_marker, native_records, move_records, offline_records)}
+        scope = dict(remaining={}, closed=set(), allowed_calls={}, include_host=False)
         with patch.multiple(access, IMPLEMENTATION_READERS=frozenset(), IMPLEMENTATION_WRITERS=frozenset(),
                             IMPLEMENTATION_BOUNDARIES=frozenset(), STORAGE_IMPLEMENTATION_READERS=frozenset(),
                             STORAGE_IMPLEMENTATION_WRITERS=frozenset(), PROOF_IMPLEMENTATION_READERS=frozenset(),
                             PROOF_IMPLEMENTATION_BOUNDARIES=frozenset(), NAMESPACE_IMPLEMENTATION_READERS=frozenset(),
                             NAMESPACE_IMPLEMENTATION_WRITERS=frozenset(), NAMESPACE_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_IMPLEMENTATION_READERS=frozenset(), OWNER_IMPLEMENTATION_WRITERS=frozenset(), OWNER_IMPLEMENTATION_BOUNDARIES=frozenset(), OWNER_ADMIN_IMPLEMENTATION_READERS=frozenset(), OWNER_ADMIN_IMPLEMENTATION_WRITERS=frozenset(), PROTECTION_IMPLEMENTATION_READERS=frozenset(),
                             RELAY_IMPLEMENTATION_READERS=frozenset(), RELAY_IMPLEMENTATION_WRITERS=frozenset()):
-            self.assertEqual(checker.check_storage_access_cached(sources, remaining={}, closed=set(), allowed_calls={}), [])
+            self.assertEqual(checker.check_storage_access_cached(sources, **scope), [])
             changed = dict(sources)
             path = 'duplum/src/duplum/offline_records.py'
             changed[path] += '\ndef unlisted(db):\n    return db.execute("SELECT 1")\n'
-            self.assertIn('unclassified_raw_access', {kind for kind, _ in checker.check_storage_access_cached(changed,
-                remaining={}, closed=set(), allowed_calls={})})
+            self.assertIn('unclassified_raw_access',
+                          {kind for kind, _ in checker.check_storage_access_cached(changed, **scope)})
 
     def test_only_the_two_original_backup_calls_may_use_snapshot_operations(self):
         for key, expression in BACKUP_CALLS.items():
