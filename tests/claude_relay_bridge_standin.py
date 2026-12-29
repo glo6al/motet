@@ -1,13 +1,15 @@
-"""A stand-in for the bridge's Claude file relay, exactly the C2a contract the host builds against (tests only).
+"""A stand-in for the bridge's Claude file relay, to CONTRACT-duplum-relay-bridge-host v1, for the host's tests.
 
-It keeps offers, live asks and holds under its own lock, runs a poll the way the contract says (an ask row, the host's
-claim call with no bridge lock held, then one handout transaction with the cutoff, proof-expiry, enrollment-lease and
-offer checks), and refuses before it answers "no claim". Fault points: a hook before each operation, a writer that
-can be held after the proof, lost answers. Every call through ``transport`` is checked by ``probe``: a call made while
-the host holds its owner lock, its writer or a claim scope is recorded as a violation. Replaced, for the contract
-tests, by the real C2a modules once they can be read.
+It keeps starts, offers, live asks (one per request) and holds under its own lock, and runs a poll the way the
+contract says: an ask, the host's claim call with no bridge lock held (section 2, with the entry projection of
+section 3), then one handout transaction with the cutoff, proof-expiry, enrollment-lease and offer checks, refusing
+before it answers "no claim". Answers have the contract's shapes. Fault points: a hook before each operation, a writer
+that can be held after the proof, lost answers. ``probe`` records any call made while the host holds its owner lock,
+its writer or a claim scope. To be replaced by the contract's shared fixture (relay_contract_v1.json) and the real
+bridge modules once both can be read.
 """
 import copy
+import hashlib
 import json
 import threading
 import time
@@ -17,114 +19,140 @@ from claude_relay_callback import handle_claim
 
 CUTOFF = 28.0
 LEASE = 12.0
+ANSWER_KEYS = {'request_id', 'attempt_id', 'native_id', 'generation', 'envelope', 'expires_at', 'lifecycle_protocol',
+               'proof_expires_at'}
+
+
+def _ms(t):
+    return int(t * 1000) / 1000
 
 
 class StandInBridge:
     def __init__(self, clock=time.time):
         self.clock = clock
         self.lock = threading.Lock()
+        self.starts, self.retired = {}, set()
         self.offers, self.asks, self.holds = {}, {}, {}
-        self.retired, self.calls, self.violations = set(), [], []
-        self.before = {}           # operation -> callable(payload) run before it, outside the lock
+        self.order = 0
+        self.calls, self.violations = [], []
+        self.before = {}           # operation -> callable(arguments, timeout), run before it, outside the lock
         self.lose = set()          # operations whose answer is lost after they commit
         self.writer = threading.Lock()   # held by a test to stall the handout transaction
-        self.probe = lambda: None  # returns a description when the calling thread holds a host lock
-        self.call_host = lambda host, credential, raw: handle_claim(host, credential, credential, raw)
-        self.marks = None          # a list: one dict of phase times per poll, for the window measurement
+        self.probe = lambda: None
+        self.call_host = lambda host, key, raw: handle_claim(host, key, key, raw)
+        self.marks = None          # one dict of phase times per poll, for the window measurement
 
-    # The transport the host's client uses ---------------------------------------------------------------------
-    def transport(self, operation, payload, timeout):
+    def transport(self, operation, arguments, timeout):
         held = self.probe()
         if held:
             self.violations.append((operation, held))
         self.calls.append(operation)
         hook = self.before.get(operation)
         if hook is not None:
-            hook(payload, timeout)
-        answer = getattr(self, operation.replace('.', '_'))(copy.deepcopy(payload))
+            hook(arguments, timeout)
+        answer = getattr(self, operation.replace('.', '_'))(**copy.deepcopy(arguments))
         if operation in self.lose:
             raise ConnectionError('answer lost')
         return answer
 
-    # Offers --------------------------------------------------------------------------------------------------
-    def offers_check(self, p):
+    # Section 1 -----------------------------------------------------------------------------------------------
+    def starts_register(self, start, port, key):
         with self.lock:
-            if any(h['chat'] == p['chat'] and h['state'] == 'handed_out' for h in self.holds.values()):
-                return dict(state='busy', reason='hold')
-            if any(o['chat'] == p['chat'] and o['expires_ms'] > self.clock() * 1000 for o in self.offers.values()):
-                return dict(state='busy', reason='offer')
-            return dict(state='ready')
+            if start in self.retired:
+                return dict(state='refused', reason='retired_start')
+            self.starts.setdefault(start, (port, key))
+            return dict(state='registered')
 
-    def offers_put(self, p):
+    def _check(self, chat):
+        if any(h['hold']['chat'] == chat and h['hold']['state'] == 'handed_out' for h in self.holds.values()):
+            return dict(state='busy', reason='hold')
+        if any(o['chat'] == chat and o['expires_at'] > self.clock() for o in self.offers.values()):
+            return dict(state='busy', reason='offer')
+        return dict(state='ready', reason=None)
+
+    def offers_check(self, chat, enrollment, grant, project):
         with self.lock:
-            rid = p['owner_request_id']
+            return self._check(chat)
+
+    def offers_put(self, **offer):
+        with self.lock:
+            rid = offer['request_id']
             if rid in self.holds:
-                return dict(result='hold')
-            if p['host_start'] in self.retired or p['expires_ms'] <= self.clock() * 1000:
-                return dict(result='refused', code='offer_refused')
+                return dict(state='handed_out', hold=self._hold(rid))
+            if offer['start'] in self.retired:
+                return dict(state='refused', reason='retired_start')
+            if offer['expires_at'] != _ms(offer['created_at'] + 900):
+                raise ValueError('conflict: expires_at')
+            if not offer['created_at'] <= self.clock() < offer['expires_at']:
+                return dict(state='refused', reason='expired')
             if rid in self.offers:
-                return dict(result='replayed' if self.offers[rid] == p else 'refused', **(
-                    {} if self.offers[rid] == p else dict(code='offer_changed')))
-            if any(o['chat'] == p['chat'] and o['expires_ms'] > self.clock() * 1000 for o in self.offers.values()):
-                return dict(result='refused', code='offer_present')
-            self.offers[rid] = p
-            return dict(result='accepted')
+                return dict(state='replayed') if self.offers[rid] == offer else dict(state='refused', reason='changed')
+            check = self._check(offer['chat'])
+            if check['state'] != 'ready':
+                return dict(state='refused', reason='not_ready', check=check)
+            self.offers[rid] = offer
+            return dict(state='accepted')
 
-    def offers_clear(self, p):
+    def offers_clear(self, starts):
         with self.lock:
-            starts = set(p['starts'])
-            gone = [rid for rid, o in self.offers.items() if o['host_owner'] == p['host_owner']
-                    and o['host_start'] in starts]
+            gone = [rid for rid, o in self.offers.items() if o['start'] in starts]
             for rid in gone:
                 del self.offers[rid]
-            for call, ask in list(self.asks.items()):
-                if ask['owner_request_id'] in gone or ask['host_start'] in starts:
-                    del self.asks[call]                         # refused, and its reservation returned
-            self.retired |= starts
-            return dict(cleared=len(gone))
+            asks = [call for call, ask in self.asks.items() if ask['request_id'] in gone]
+            for call in asks:
+                del self.asks[call]                          # refused, and its reservation returned
+            fresh = set(starts) - self.retired
+            self.retired |= set(starts)
+            return dict(state='cleared', offers=len(gone), asks=len(asks), retired=len(fresh))
 
-    # Holds ---------------------------------------------------------------------------------------------------
-    def holds_lookup(self, p):
+    def _hold(self, rid):
+        return copy.deepcopy(self.holds[rid]['hold'])
+
+    def holds_lookup(self, request_id, call_id=None):
         with self.lock:
-            rid = p['owner_request_id']
-            if rid in self.holds:
-                hold = self.holds[rid]
-                return dict(state=hold['state'], facts=copy.deepcopy(hold['facts']), recording=hold['recording'])
-            if any(ask['owner_request_id'] == rid for ask in self.asks.values()):
+            if request_id in self.holds and (call_id is None or self.holds[request_id]['hold']['call_id'] == call_id):
+                return self._hold(request_id)
+            live = [call for call, ask in self.asks.items() if ask['request_id'] == request_id]
+            if call_id is None and live or call_id in live:
                 return dict(state='pending')
             return dict(state='none')
 
-    def holds_unrecorded(self, p):
+    def holds_unrecorded(self, after=0, limit=50):
         with self.lock:
-            items = sorted(rid for rid, h in self.holds.items() if h['recording'] != 'recorded' and rid > p['after'])
-            page = items[:p['limit']]
-            return dict(items=page, next=page[-1] if len(items) > p['limit'] else None)
+            rows = sorted((h['order'], rid) for rid, h in self.holds.items()
+                          if h['hold']['host_recording'] in ('awaiting', 'refused') and h['order'] > after)
+            page = rows[:limit]
+            return dict(holds=[self._hold(rid) for _, rid in page],
+                        next=page[-1][0] if len(rows) > limit else None)
 
-    def holds_recorded(self, p):
+    def holds_recorded(self, request_id, call_id, attempt_id, admission_digest, outcome, code=None):
         with self.lock:
-            hold = self.holds[p['owner_request_id']]
-            facts = hold['facts']
-            if (facts['call_id'], facts['attempt_id'], facts['admission_digest']) != (
-                    p['call_id'], p['attempt_id'], p['admission_digest']):
-                raise ValueError('recorded does not match the handout')
-            hold['recording'] = p['outcome']
-            return dict(recording=p['outcome'])
+            hold = self.holds[request_id]['hold']
+            if (hold['call_id'], hold['attempt_id'], hold['admission_digest']) != (call_id, attempt_id,
+                                                                                   admission_digest):
+                raise ValueError('conflict: recorded does not match the hold')
+            if outcome == 'refused' and hold['host_recording'] == 'recorded':
+                raise ValueError('conflict: refused after recorded')
+            hold.update(host_recording=outcome, recording_code=code,
+                        recorded_at=_ms(self.clock()) if outcome == 'recorded' else hold['recorded_at'])
+            return dict(state='recorded') if outcome == 'recorded' else dict(state='refused', code=code)
 
-    # The poll ------------------------------------------------------------------------------------------------
-    def poll(self, host, credential, entry, *, received=None, after_answer=None):
-        """One accepting poll of a chat with no ordinary work: ask, call the host, then the handout transaction."""
+    # The poll (the bridge's own; section 2 is its call into the host) -------------------------------------------
+    def poll(self, host, key, entry, *, received=None, after_answer=None):
         received = self.clock() if received is None else received
+        entry = dict(entry, receipt_only=False)                # the section 3 projection
         with self.lock:
             offer = next((o for o in self.offers.values() if o['chat'] == entry['agent']
-                          and o['enrollment'] == entry['id'] and o['expires_ms'] > self.clock() * 1000), None)
-            if offer is None or offer['owner_request_id'] in self.holds:
-                return None
+                          and o['enrollment'] == entry['id'] and o['expires_at'] > self.clock()), None)
+            if (offer is None or offer['request_id'] in self.holds
+                    or any(ask['request_id'] == offer['request_id'] for ask in self.asks.values())):
+                return None                                    # one live ask per request
             call = str(uuid.uuid4())
-            self.asks[call] = dict(owner_request_id=offer['owner_request_id'], host_start=offer['host_start'],
-                                   cutoff=received + CUTOFF, entry=copy.deepcopy(entry))
-        raw = json.dumps(dict(call_id=call, owner_request_id=offer['owner_request_id'], entry=entry,
+            self.asks[call] = dict(request_id=offer['request_id'], cutoff=received + CUTOFF)
+        raw = json.dumps(dict(call=call, owner_request=offer['request_id'], entry=entry,
                               cutoff=received + CUTOFF)).encode()
-        answer = json.loads(self.call_host(host, credential, raw))   # no bridge lock while it waits
+        body = self.call_host(host, key, raw)                  # no bridge lock while it waits
+        answer = json.loads(body) if body else None
         mark = dict(received=time.time())
         if after_answer is not None:
             after_answer(answer)
@@ -132,23 +160,20 @@ class StandInBridge:
             mark['writer'] = time.time()
             ask = self.asks.pop(call, None)
             now = self.clock()
-            mark.update(check=time.time(), expires=answer.get('proof_expires_at'))
+            mark.update(check=time.time(), expires=(answer or {}).get('proof_expires_at'))
             if self.marks is not None:
                 self.marks.append(mark)
-            live = self.offers.get(offer['owner_request_id'])
-            if (ask is None or answer.get('refused') or now >= ask['cutoff'] or now > answer['proof_expires_at']
-                    or not now - LEASE < entry['last_seen'] <= now or live is None
-                    or live['envelope_digest'] != _sha256(answer['envelope'])):
+            live = self.offers.get(offer['request_id'])
+            if (ask is None or not answer or set(answer) != ANSWER_KEYS or now >= ask['cutoff']
+                    or now > answer['proof_expires_at'] or not now - LEASE < entry['last_seen'] <= now
+                    or live is None or answer['expires_at'] != live['expires_at']
+                    or hashlib.sha256(answer['envelope'].encode('utf-8')).hexdigest() != live['envelope_digest']):
                 return None                                  # refused, committed before "no claim"
-            del self.offers[offer['owner_request_id']]
-            self.holds[offer['owner_request_id']] = dict(chat=entry['agent'], state='handed_out',
-                recording='awaiting', facts=dict(owner_request_id=offer['owner_request_id'], call_id=call,
-                    attempt_id=answer['attempt_id'], admission_digest=offer['admission_digest'],
-                    envelope_digest=offer['envelope_digest'], entry=copy.deepcopy(entry),
-                    expires_ms=offer['expires_ms'], handed_out_ms=int(now * 1000)))
+            del self.offers[offer['request_id']]
+            self.order += 1
+            self.holds[offer['request_id']] = dict(order=self.order, hold=dict(
+                state='handed_out', call_id=call, attempt_id=answer['attempt_id'],
+                admission_digest=offer['admission_digest'], chat=entry['agent'], enrollment=entry['id'],
+                handed_out_at=_ms(now), released_at=None, recorded_at=None, host_recording='awaiting',
+                recording_code=None, offer=copy.deepcopy(offer), entry=copy.deepcopy(entry)))
         return {k: v for k, v in answer.items() if k != 'proof_expires_at'}
-
-
-def _sha256(text):
-    import hashlib
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
