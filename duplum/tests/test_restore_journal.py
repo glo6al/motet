@@ -22,9 +22,12 @@ class JournalTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / 'state'
+        self.fresh()
+
+    def fresh(self, name='state'):
+        self.path = Path(self.temp.name) / name
         with private.open_folder(self.path.parent, writable=True) as parent:
-            parent.mkdir('state')
+            parent.mkdir(name)
         with private.open_folder(self.path, private=True, writable=True) as root:
             os.close(root.create('officer-messages.lock'))
             root.mkdir('attachments')
@@ -54,7 +57,8 @@ class JournalTests(unittest.TestCase):
         original = pending._asdict()
         changes = [
             ('version', True),
-            ('version', 2),
+            ('version', 3),
+            ('version', 1),
             ('version', 1.0),
             ('revision', True),
             ('revision', 0),
@@ -76,6 +80,8 @@ class JournalTests(unittest.TestCase):
         invalid += [json.dumps(dict(original, extra=1)).encode(), json.dumps({}).encode()]
         invalid += [state.encode(pending) + b' ' * state.LIMIT]
         invalid += [state.encode(pending).replace(b'{', b'{"version":1,', 1)]
+        unpadded='2026-1-1T1:1:1Z'
+        invalid += [state.encode(dict(original,created=unpadded,set_aside=unpadded.replace('-','').replace(':','')+'-'+original['restore_id']))]
         for raw in invalid:
             with self.subTest(raw=raw[:80]), self.assertRaises(state.RestoreError):
                 state.decode(raw)
@@ -85,6 +91,75 @@ class JournalTests(unittest.TestCase):
                 with self.assertRaises(state.RestoreError) as caught:
                     writer.begin(held, bad)
                 self.assertEqual(caught.exception.code, 'journal')
+
+    def session(self,held):
+        return writer.begin(held,dict(INTENT,original={'officer-messages.sqlite3':None},planned={}))
+
+    def undo_receipts(self,held,session):
+        metadata=dict(source='officer-messages.sqlite3',target=session.progress+'/original/officer-messages.sqlite3',kind='absent',identity=None,size=0,sha256=None)
+        writer.append_receipt(held,session,'undo.begin','',{})
+        for operation in ('park.prepare','park.done','undo.prepare','undo.done'):
+            writer.append_receipt(held,session,operation,'officer-messages.sqlite3',metadata)
+        writer.append_receipt(held,session,'undone','',{})
+
+    def test_marker_absence_discovers_and_republishes_owned_intent(self):
+        with hold_restore_locks(self.path) as held:
+            session=self.session(held)
+            (self.path/state.JOURNAL).unlink()
+            self.assertEqual(state.read_pending(self.path).restore_id,session.intent['restore_id'])
+            self.assertEqual(writer.load(held).digest,session.digest)
+            self.assertTrue((self.path/state.JOURNAL).exists())
+
+    def test_missing_progress_folder_after_enumeration_fails_closed(self):
+        with hold_restore_locks(self.path) as held:session=self.session(held)
+        original=private.NoLinkFolder.folder
+        def removed(folder,name,*args,**kwargs):
+            if name==session.intent['set_aside']:raise FileNotFoundError('fictional removal after enumeration')
+            return original(folder,name,*args,**kwargs)
+        with mock.patch.object(private.NoLinkFolder,'folder',removed),self.assertRaises(state.RestoreError):state.read_pending(self.path)
+
+    def test_undone_stays_gated_until_verified_retirement(self):
+        with hold_restore_locks(self.path) as held:
+            session=self.session(held);self.undo_receipts(held,session)
+            self.assertEqual(state.read_pending(self.path).stage,'undone')
+            writer.retire(held,session)
+            self.assertIsNone(state.read_pending(self.path))
+            self.assertEqual((self.path/session.progress/'retired.json').read_bytes(),state.encode(session.intent))
+
+    def test_retirement_preserves_a_last_moment_foreign_edit_and_gates(self):
+        with hold_restore_locks(self.path) as held:
+            session=self.session(held);self.undo_receipts(held,session)
+            original=private.publish_no_replace
+            def edited(*args):
+                (self.path/state.JOURNAL).write_bytes(b'fictional owner edit')
+                return original(*args)
+            with mock.patch.object(private,'publish_no_replace',edited),self.assertRaises(state.RestoreError):writer.retire(held,session)
+            self.assertEqual((self.path/session.progress/'retired.json').read_bytes(),b'fictional owner edit')
+            with self.assertRaises(state.RestoreError):state.read_pending(self.path)
+
+    def test_receipts_are_immutable_and_done_requires_prepare(self):
+        with hold_restore_locks(self.path) as held:
+            session=self.session(held)
+            metadata=dict(source='officer-messages.sqlite3',target=session.progress+'/original/officer-messages.sqlite3',kind='absent',identity=None,size=0,sha256=None)
+            with self.assertRaises(state.RestoreError):writer.append_receipt(held,session,'aside.done','officer-messages.sqlite3',metadata)
+            first=writer.append_receipt(held,session,'aside.prepare','officer-messages.sqlite3',metadata)
+            self.assertEqual(writer.append_receipt(held,session,'aside.prepare','officer-messages.sqlite3',metadata),first)
+            with self.assertRaises(state.RestoreError):writer.append_receipt(held,session,'aside.prepare','officer-messages.sqlite3',dict(metadata,target='elsewhere'))
+            with self.assertRaises(state.RestoreError):writer.append_receipt(held,session,'fenced','',{})
+
+    def test_inventory_decoder_at_limit_and_limit_plus_one(self):
+        pending=self.start().pending._asdict()
+        pending['original']={str(number):None for number in range(state.MAX_INVENTORY)}
+        self.assertEqual(len(state.decode(state.encode(pending)).original),state.MAX_INVENTORY)
+        pending['original']['extra']=None
+        with self.assertRaises(state.RestoreError):state.decode(state.encode(pending))
+
+    def test_no_marker_missing_or_insecure_root_preserves_absence(self):
+        self.assertIsNone(state.read_pending(self.path/'absent'))
+        if os.name!='nt':
+            self.path.chmod(0o755)
+            try:self.assertIsNone(state.read_pending(self.path))
+            finally:self.path.chmod(0o700)
 
     def test_existing_foreign_journal_and_orphan_are_never_removed(self):
         foreign = self.path / state.JOURNAL
@@ -167,8 +242,10 @@ class JournalTests(unittest.TestCase):
         with hold_restore_locks(self.path) as held:
             with mock.patch.object(os, 'fsync', flush), mock.patch.object(private, 'publish_no_replace', renamed), mock.patch.object(private.NoLinkFolder, 'sync', parent):
                 writer.begin(held, INTENT)
-        self.assertEqual(events, ['file', 'rename', 'parent'])
-        (self.path / state.JOURNAL).unlink()
+        self.assertEqual(events.count('rename'), 2)
+        for index,event in enumerate(events):
+            if event=='rename':self.assertEqual(events[index-1:index+2], ['file','rename','parent'])
+        self.fresh('short-state')
         previous = os.umask(0o022)
         self.addCleanup(os.umask, previous)
         with hold_restore_locks(self.path) as held, mock.patch.object(os, 'write', return_value=0):
@@ -176,7 +253,7 @@ class JournalTests(unittest.TestCase):
                 writer.begin(held, INTENT)
         self.assertEqual(os.umask(0o022), 0o022)
         self.assertIsNone(state.read_pending(self.path))
-        self.assertTrue(any(self.path.glob('.restore-journal-*')))
+        self.assertTrue(any(self.path.rglob('.intent-*')))
 
     def test_concurrent_begin_and_reader_preserve_one_complete_intent(self):
         stopped, published, ready = threading.Event(), threading.Event(), threading.Barrier(3, timeout=20)
@@ -230,7 +307,8 @@ with hold_restore_locks(path) as h:
  name='fsync' if cut=='file' else 'publish_no_replace' if cut=='rename' else 'sync'
  original=getattr(target,name)
  def die(*args):
-  original(*args)
+  answer=original(*args)
+  if cut=='parent' and not os.path.exists(os.path.join(path,'restore.json')):return answer
   os._exit(61)
  setattr(target,name,die)
  w.begin(h,intent)
@@ -239,6 +317,7 @@ with hold_restore_locks(path) as h:
         env = dict(os.environ, FICTIONAL_RESTORE_INTENT=json.dumps(INTENT))
         for cut in ('file', 'rename', 'parent'):
             with self.subTest(cut=cut):
+                self.fresh('death-'+cut)
                 journal = self.path / state.JOURNAL
                 if journal.exists():
                     journal.unlink()
