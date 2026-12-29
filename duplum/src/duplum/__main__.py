@@ -7,7 +7,7 @@ import sys
 from duplum import storage
 
 
-def main(argv=None, *, service=None):
+def main(argv=None, *, service=None, repoint=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest='command', required=True)
     command = commands.add_parser('storage', allow_abbrev=False)
@@ -20,15 +20,19 @@ def main(argv=None, *, service=None):
         actions.add_parser(action, allow_abbrev=False)
     command = commands.add_parser('credentials', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)
-    repoint = actions.add_parser('repoint', allow_abbrev=False)
-    repoint.add_argument('--port', type=int)
-    repoint.add_argument('--undo', action='store_true')
+    action = actions.add_parser('repoint', allow_abbrev=False)
+    action.add_argument('--port', type=int)
+    action.add_argument('--undo', action='store_true')
     args = parser.parse_args(argv)
     if args.command != 'storage':
         from duplum.services import DORMANT
 
-        code, lines = ((1, (DORMANT,)) if service is None or args.command != 'service'
-                       else service.run(args.action))
+        if args.command == 'service' and service is not None:
+            code, lines = service.run(args.action)
+        elif args.command == 'credentials' and repoint is not None:
+            code, lines = repoint.run(args.port, undo=args.undo)
+        else:
+            code, lines = 1, (DORMANT,)
         for line in lines:
             print(line, file=sys.stderr if code else sys.stdout)
         return code
