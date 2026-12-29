@@ -3,12 +3,11 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from email.message import Message
 from io import BytesIO, StringIO
 import json
+from pathlib import Path
+import runpy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-
-import test_services
-import test_storage
 
 from duplum import storage
 from duplum.__main__ import main
@@ -22,6 +21,8 @@ from duplum.services import LiveStatus, Service
 PORT = 9417
 HELD = ('A Duplum that is not answering already holds the records, so this one did not start. '
         'Logging out and in again restarts it.')
+FIXTURES = Path(__file__).resolve().parent
+FixtureManager = runpy.run_path(str(FIXTURES / 'test_services.py'))['FixtureManager']
 
 
 def request_connection(channel, on_send=None, flush=None):
@@ -56,7 +57,8 @@ def request_connection(channel, on_send=None, flush=None):
 
 class ServiceRuntimeTests(unittest.TestCase):
     def storage_fixture(self, state='split'):
-        fixture = test_storage.StorageTests()
+        fixture_type = runpy.run_path(str(FIXTURES / 'test_storage.py'))['StorageTests']
+        fixture = fixture_type()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         fixture.pair(state)
@@ -100,7 +102,7 @@ class ServiceRuntimeTests(unittest.TestCase):
             self.assertTrue(health.startup_complete()['ready'])
             status = RunningStatus(client, lambda: True)
             release = Release(fixture.root, '1.2.3', ('fixture program',))
-            service = Service(fixture.root, test_services.FixtureManager(fixture.root), {}, lambda: release,
+            service = Service(fixture.root, FixtureManager(fixture.root), {}, lambda: release,
                               status, PORT, fixture=True)
             opened.status_at_open()['records']['state'] = 'edited copy'
             with patch.object(storage, '_connect', side_effect=AssertionError('second opener')), \

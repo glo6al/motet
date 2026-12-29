@@ -6,6 +6,7 @@ are never replaced before authentication. Route samples use full regex matches;
 Source dispatch snapshots make an unknown/new dispatch form a failing review gate.
 """
 import ast
+from email.message import Message
 import http.client
 import json
 import os
@@ -13,8 +14,9 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import server
@@ -385,6 +387,25 @@ for _kind,_operations in inventory.RPC.items():
 
 
 class MethodTests(unittest.TestCase):
+    def test_motet_admin_get_keeps_both_original_refusals(self):
+        from duplum.service_listener import ROUTES
+        from peer_admin_host import handle_http
+
+        routes = [row.path for row in ROUTES if row.method == 'GET' and row.path.startswith('/bridge-admin/v1/')]
+        self.assertEqual(len(routes), 6)
+        for path in routes:
+            for authorized, code, message in (
+                    (False, 403, 'Owner authentication is required.'),
+                    (True, 400, 'Invalid owner bridge route.')):
+                with self.subTest(path=path, authorized=authorized):
+                    headers = Message()
+                    headers['Host'] = '127.0.0.1:9417'
+                    if authorized:
+                        headers['X-Live-Room-Key'] = 'fictional pass'
+                    request = SimpleNamespace(path=path, command='GET', headers=headers, connection=Mock(), send=Mock())
+                    handle_http(request, None, 'fictional pass', 9417)
+                    self.assertEqual(request.send.call_args.args[:2], (code, json.dumps({'error': message}).encode()))
+
     def test_all_seven_methods_are_discovered_including_aliases(self):
         tree=ast.parse(inventory.source_path('server').read_text(encoding='utf-8'))
         handler=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='H')

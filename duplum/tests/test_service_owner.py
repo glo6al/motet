@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import tempfile
 import unittest
@@ -14,10 +15,9 @@ from duplum.service_owner import (
     AUTH, INVALID, NOT_READY, CREDENTIAL, HEADERS, PREFIX, Credential, OwnerChannel, OwnerClient,
     OwnerIncompatible, OwnerUnavailable, owner_credential,
 )
-from test_service_runtime import PORT, request_connection
-
-
 ORIGIN = 4711
+FIXTURES = runpy.run_path(str(Path(__file__).with_name('test_service_runtime.py')))
+PORT, request_connection = FIXTURES['PORT'], FIXTURES['request_connection']
 
 
 class OwnerServiceTests(unittest.TestCase):

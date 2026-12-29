@@ -2,12 +2,10 @@
 from email.message import Message
 from functools import partial
 from io import BytesIO
-from pathlib import Path
-import sys
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from duplum import antigravity_delivery, claude_delivery, peer_bridge, peer_reply_delivery
 from duplum.service_listener import ROUTES, _ProductionHandler
@@ -111,19 +109,6 @@ class ServiceListenerTests(unittest.TestCase):
                     reached = self.claude.call.called
                     self.assertEqual(actual, response(self.handler(path, extra=additions), run=self.handlers['claude']))
                     self.assertEqual(reached, additions[0][0] != 'Authorization')
-
-    def test_motet_admin_get_keeps_both_original_refusals(self):
-        root = Path(__file__).resolve().parents[2]
-        with patch.object(sys, 'path', [str(root / 'src'), *sys.path]):
-            from peer_admin_host import handle_http
-        for route in ROUTES:
-            if not route.path.startswith('/bridge-admin/v1/') or route.method != 'GET':
-                continue
-            for key, expected in (((), 403), ((('X-Live-Room-Key', 'fixture pass'),), 400)):
-                with self.subTest(route=route, expected=expected):
-                    handler = self.handler(route.path, 'GET', extra=key)
-                    self.assertEqual(handle_http(handler, None, 'fixture pass', PORT)[0], expected)
-                    self.assertEqual(response(handler), (404, b'{"error":"Not found."}'))
 
     def test_stop_closes_bridge_admission_while_owner_still_answers(self):
         for ready, stop_requested in ((False, False), (True, True)):
