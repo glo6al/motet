@@ -308,12 +308,17 @@ class SplitRequestTests(unittest.TestCase):
             self.delivery.execute('INSERT INTO owner_historical_bindings VALUES (?,?)', (row['request_id'], json.dumps(binding.dump())))
         before = self.delivery.total_changes
         self.assertEqual(self.entry.owner(row['request_id'], row), 'bridge-historical')
-        self.assertEqual(self.entry.save(copy.deepcopy(row)), 'not_saved')
+        self.assertEqual(self.entry.save(copy.deepcopy(row)), 'unchanged')
         self.assertEqual(self.delivery.total_changes, before)
         self.assertEqual(self.delivery.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone(), (raw,))
         self.assertEqual(self.delivery.execute('SELECT count(*) FROM owner_changes').fetchone(), (0,))
         self.assertEqual(self.entry.save(dict(row, reply='Changed fictional answer.')), 'not_saved')
+        self.assertEqual(self.entry.save(dict(row, **{'extra': 'fictional'}) | {1: 'fictional'}), 'not_saved')
         self.assertEqual(self.delivery.total_changes, before)
+        self.assertEqual(self.entry.save(copy.deepcopy(row)), 'unchanged')
+        self.assertEqual(self.delivery.total_changes, before)
+        self.assertEqual(self.delivery.execute('SELECT data FROM requests WHERE id=?', (row['request_id'],)).fetchone(), (raw,))
+        self.assertEqual(self.delivery.execute('SELECT count(*) FROM owner_changes').fetchone(), (0,))
 
     def test_pruned_owner_returns_pruned_and_cannot_recreate_content(self):
         identity, row = self.admit_owner()
@@ -347,13 +352,92 @@ class SplitRequestTests(unittest.TestCase):
         self.assertEqual(peer_progress.load(self.delivery, row['request_id'])['last_checked_at'], NOW)
         self.assertEqual(self.delivery.execute('SELECT count(*) FROM owner_changes').fetchone(), (0,))
 
-    def test_d_cursor_never_enters_an_h_counter_proof(self):
-        _, row = self.admit_owner(); proof = OrdinaryChanges()
-        before = self.store.db.total_changes
-        self.assertEqual(self.entry.save(dict(row, state='queued', launched=True)), 'saved')
-        self.assertEqual(self.store.db.total_changes, before)
-        self.assertEqual(proof.changes, 0)
-        self.assertTrue(proof.eligible)
+    def _assert_peer_save_refuses_damage(self, field, value):
+        row = self.peer_row()
+        before = tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())
+        changes = self.store.db.total_changes, self.delivery.total_changes
+        self.assertEqual(self.entry.save(dict(row, **{field: value})), 'refused')
+        self.assertEqual((tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())), before)
+        self.assertEqual((self.store.db.total_changes, self.delivery.total_changes), changes)
+        self.assertEqual(self.entry.rows(), [row])
+        # The refusal leaves the retained row usable by its next valid save.
+        updated = dict(row, state='awaiting_reply')
+        self.assertEqual(self.entry.save(updated), 'saved')
+        self.assertEqual(self.entry.rows(), [updated])
+
+    def test_peer_save_refuses_origin_that_disagrees_with_admission(self):
+        self._assert_peer_save_refuses_damage('origin', 'owner')
+
+    def test_peer_save_refuses_created_that_disagrees_with_admission(self):
+        self._assert_peer_save_refuses_damage('created', progress_fixture.CREATED + 1)
+
+    def test_peer_save_refuses_version_that_disagrees_with_admission(self):
+        self._assert_peer_save_refuses_damage('bridge_version', 1)
+
+    def test_final_peer_classifier_refusal_rolls_back_lifecycle_and_body(self):
+        row = self.peer_row()
+        before = tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())
+        changes = self.delivery.total_changes
+        real_reconcile = peer_lifecycle.reconcile
+        def reconcile_then_damage(db, value, **kwargs):
+            real_reconcile(db, value, **kwargs)
+            value['origin'] = 'owner'
+        updated = dict(row, state='answered', reply='A fictional completed answer.')
+        with patch.object(peer_lifecycle, 'reconcile', side_effect=reconcile_then_damage):
+            with self.assertRaises(SplitNotReady):
+                self.entry.save(updated)
+        self.assertGreater(self.delivery.total_changes, changes,
+                           'Final validation must be tested after actual lifecycle writes.')
+        self.assertEqual((tuple(self.store.db.iterdump()), tuple(self.delivery.iterdump())), before)
+        self.assertEqual(self.entry.rows(), [row])
+
+    @unittest.skipUnless(native_supported(), 'Native attachment markers are unavailable.')
+    def test_real_h_writer_counts_host_work_and_excludes_a_d_save(self):
+        # Real ordinary refusal shape, built outside the guarded writer. The
+        # guarded host below owns this copy; the owner delivery lives only on D.
+        host_row = self.host_row()
+        with intent_fixture(guarded=True) as f:
+            peer_bridge.shared_schema(f.bridge_db)
+            f.bridge_db.commit()
+            with f.bridge_db:
+                f.bridge_db.execute('CREATE TABLE foreign_ids (id TEXT PRIMARY KEY NOT NULL,class TEXT NOT NULL)')
+                f.bridge_db.execute(row_import.HISTORICAL_SQL)
+            f.bridge.lock = BoundedRankedLock('D-counter', 2)
+            views = StorageViews.split(f.store.db, f.store.lock, f.bridge_db, f.bridge.lock)
+            entry = SplitRequestStore(views, HostProtection(f.store, views))
+            row = f.row()
+            identity = owner_protocol.Identity(row)
+            f.bridge.admit(identity, now=f.now)
+            before_h = f.store.db.total_changes
+            before_d = f.bridge_db.total_changes
+            statements = []
+            f.bridge_db.set_trace_callback(statements.append)
+            try:
+                with f.native.ordinary_writer() as proof:
+                    self.assertIsInstance(proof, OrdinaryChanges)
+                    f.store._write_request(host_row, proof)
+                    self.assertEqual(proof.changes, 1, 'The proof was not wired to a real H write.')
+                    counted = proof.changes
+                    with self.assertRaises(SplitNotReady):
+                        entry.save(dict(row, state='queued', launched=True))
+                    self.assertEqual(proof.changes, counted)
+                    self.assertEqual(f.bridge_db.total_changes, before_d)
+                    self.assertFalse(f.bridge_db.in_transaction)
+                    self.assertFalse(any(sql.startswith('BEGIN') for sql in statements), 'D began inside the counted H writer.')
+                    self.assertTrue(proof.eligible)
+            finally:
+                f.bridge_db.set_trace_callback(None)
+            self.assertEqual(f.store.db.total_changes - before_h, proof.changes)
+            self.assertEqual(json.loads(f.store.db.execute('SELECT data FROM requests WHERE id=?', (host_row['request_id'],)).fetchone()[0]), host_row)
+            self.assertFalse(f.store.db.in_transaction)
+            # Positive save follows H's commit. A successful D save inside the
+            # writer would contradict the binding no-overlap precondition.
+            after_h = f.store.db.total_changes
+            self.assertEqual(entry.save(dict(row, state='queued', launched=True)), 'saved')
+            self.assertGreater(f.bridge_db.total_changes, before_d)
+            self.assertEqual(f.store.db.total_changes, after_h)
+            self.assertEqual(proof.changes, 1)
+            self.assertFalse(f.store.db.in_transaction or f.bridge_db.in_transaction)
 
     def test_fixture_partition_and_commit_reader_use_the_owners_file(self):
         host = self.host_row(); identity, row = self.admit_owner()

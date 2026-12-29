@@ -9,7 +9,7 @@ from contextlib import contextmanager, nullcontext
 import copy
 import json
 
-from duplum import owner_protocol, peer_lifecycle, peer_progress, row_classifier, row_import
+from duplum import historical_binding, owner_protocol, peer_lifecycle, peer_progress, row_classifier
 from duplum.delivery_records import DeliveryRecords
 from duplum.namespace import Namespace
 from duplum.owner_records import OwnerOperations
@@ -114,8 +114,7 @@ class SplitRequestStore:
         if found is None:
             return None
         value = json.loads(found[0])
-        if (type(value) is not dict or type(value.get('stored_text')) is not str
-                or value != row_import.HistoricalBinding(ident, value['stored_text']).dump()):
+        if not historical_binding.is_canonical(ident, value):
             raise SplitNotReady()
         return value
 
@@ -255,6 +254,9 @@ class SplitRequestStore:
                 return 'refused'
             db = self.views.bridge.db
             if owner == 'bridge-historical':
+                if (ident in snapshot[1] and owner_protocol._json(json.loads(payload))
+                        == owner_protocol._json(json.loads(snapshot[2][ident][0]))):
+                    return 'unchanged'
                 return 'not_saved'
             retained = OwnerOperations(db).request_exists(ident).fetchone() is not None
             value = copy.deepcopy(row)
@@ -280,6 +282,9 @@ class SplitRequestStore:
                 return 'saved'
             if not retained:
                 return 'pruned'
+            admission = peer_lifecycle.exact_admission(db, ident)
+            if row_classifier.classify_row(ident, payload, payload_state=0, admission=admission).kind != 'peer':
+                return 'refused'
             previous = peer_lifecycle.get(db, ident)
             if (value.get('runtime') == 'codex' and previous
                     and previous['evidence'].get('codex_retention_hold') == peer_lifecycle.CODEX_RETENTION_HOLD):
@@ -288,7 +293,8 @@ class SplitRequestStore:
             peer_lifecycle.reconcile(db, value, hold_observed=hold_observed)
             peer_lifecycle.project_terminal(db, ident, value)
             payload = self._payload(value)
-            if payload is None:
+            if (payload is None
+                    or row_classifier.classify_row(ident, payload, payload_state=0, admission=admission).kind != 'peer'):
                 raise SplitNotReady()
             DeliveryRecords(db, self.views.bridge.lock).replace_request(ident, payload)
             if value.get('bridge_version') == 2:

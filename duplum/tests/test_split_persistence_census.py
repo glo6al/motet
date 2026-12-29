@@ -5,7 +5,9 @@ also follows underlying named statement operations; no module-wide permission
 exists. Literal SQL, finite local aliases/concatenations, schema prefixes,
 executescript statements, request upserts and named lifecycle writes are seen. Literal lifecycle imports
 and their simple name/attribute aliases are resolved before call classification.
-Runtime-computed statement/attribute names and arbitrary helper-return aliases
+Module/class constants, direct bound-method aliases, literal getattr and named
+local SQL-helper parameters are followed. Runtime-computed statement/attribute
+names and arbitrary helper-return aliases
 remain outside this bounded source check. Source is frozen within a test run;
 parsed facts are cached once, while permissions are checked on every invocation.
 
@@ -348,9 +350,15 @@ def name(n):
 
 def strings(n,aliases):
  if isinstance(n,ast.Constant) and isinstance(n.value,str):return (n.value,)
- if isinstance(n,ast.Name):return aliases.get(n.id,())
+ if isinstance(n,(ast.Name,ast.Attribute)):return aliases.get(name(n),())
  if isinstance(n,(ast.Tuple,ast.List,ast.Set)):return tuple(v for item in n.elts for v in strings(item,aliases))
- if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Add):return tuple(a+b for a in strings(n.left,aliases) for b in strings(n.right,aliases))
+ if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Add):
+  left,right=strings(n.left,aliases),strings(n.right,aliases)
+  if len(left)*len(right)>256:
+   raise AssertionError('Census literal product exceeds its fixed bound.')
+  if sum(len(a)+len(b) for a in left for b in right)>4000000:
+   raise AssertionError('Census literal bytes exceed their fixed bound.')
+  return tuple(a+b for a in left for b in right)
  if isinstance(n,ast.JoinedStr):return (''.join(x.value if isinstance(x,ast.Constant) and isinstance(x.value,str) else '?' for x in n.values),)
  if isinstance(n,ast.BinOp) and isinstance(n.op,ast.Mod):return strings(n.left,aliases)
  if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='format':return strings(n.func.value,aliases)
@@ -364,19 +372,20 @@ def _identifier(value):
 
 
 def _resolved_call(value,symbols):
- # Longest prefix handles both import-as and import duplum.peer_lifecycle.
  seen=set()
- while value not in seen:
+ for _ in range(32):
+  if value in seen or len(value)>8192:
+   raise AssertionError('Census alias expansion exceeds its fixed bound.')
   seen.add(value)
   prefixes=[key for key in symbols if value==key or value.startswith(key+'.')]
-  if not prefixes:break
+  if not prefixes:return value
   prefix=max(prefixes,key=len);replaced=symbols[prefix]+value[len(prefix):]
-  if replaced==value:break
+  if replaced==value or symbols[prefix].startswith(prefix+'.'):return replaced
   value=replaced
- return value
+ raise AssertionError('Census alias expansion exceeds its fixed bound.')
 
 
-def facts(source):
+def _lexical_facts(source, tree=None):
  scopes={};calls={};sql={}
  def walk(n,prefix=(),owner='<module>',aliases=None,symbols=None):
   aliases={} if aliases is None else aliases
@@ -415,7 +424,163 @@ def facts(source):
    if call.rsplit('.',1)[-1] in SQLCALLS and n.args:
     sql.setdefault(owner,[]).extend((text,n.lineno) for text in strings(n.args[0],aliases))
   for child in ast.iter_child_nodes(n):walk(child,prefix,owner,aliases,symbols)
- walk(ast.parse(source));return scopes,calls,sql
+ walk(ast.parse(source) if tree is None else tree);return scopes,calls,sql
+
+
+def _local_nodes(node):
+ yield node
+ for child in ast.iter_child_nodes(node):
+  if not isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda)):
+   yield from _local_nodes(child)
+
+
+def _sql_constants(nodes, inherited):
+ env=dict(inherited)
+ for node in nodes:
+  if isinstance(node,(ast.Assign,ast.AnnAssign)) and node.value is not None:
+   targets=node.targets if isinstance(node,ast.Assign) else [node.target]
+   values=strings(node.value,env)
+   if values:
+    for target in targets:
+     if isinstance(target,(ast.Name,ast.Attribute)):env[name(target)]=values
+ return env
+
+
+def _forward_literals(body,inherited):
+ # Resolve each finite declaration once. Forward chains need at most one
+ # round per declaration; self-concatenation is never replayed repeatedly.
+ pending=[node for node in body if isinstance(node,(ast.Assign,ast.AnnAssign)) and node.value is not None]
+ env=dict(inherited)
+ for _ in range(len(pending)+1):
+  rest=[];progress=False
+  for node in pending:
+   values=strings(node.value,env)
+   if not values:rest.append(node);continue
+   for target in (node.targets if isinstance(node,ast.Assign) else [node.target]):
+    if isinstance(target,(ast.Name,ast.Attribute)):env[name(target)]=values
+   progress=True
+  if not progress or not rest:return env
+  pending=rest
+ raise AssertionError('Census forward-constant propagation exceeds its declaration bound.')
+
+
+def _call_target(node, symbols, literals):
+ if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='getattr' and len(node.args)>=2:
+  names=strings(node.args[1],literals)
+  if len(names)==1:return _call_target(node.args[0],symbols,literals)+'.'+names[0]
+ if isinstance(node,ast.Attribute):value=_call_target(node.value,symbols,literals)+'.'+node.attr
+ elif isinstance(node,ast.Call):value=_call_target(node.func,symbols,literals)+'()'
+ else:value=name(node)
+ return _resolved_call(value,symbols)
+
+
+def facts(source):
+ """Finite module/class constants, direct aliases and named local SQL helpers.
+
+ No statement is executed. SQL supplied to a named helper is attributed to its
+ executing owner. Module/class forward declarations have a declaration-count
+ bound; helper propagation has eight rounds and refuses on exhaustion. General
+ object assignments are not converted into symbolic call aliases.
+ """
+ tree=ast.parse(source);scopes,calls,sql=_lexical_facts(source,tree)
+ # Module constants are collected before function bodies, even when defined
+ # after the function. Classes contribute self.SQL and Class.SQL explicitly.
+ module_literals=_forward_literals(tree.body,{})
+ class_literals={}
+ for owner,node in scopes.items():
+  if isinstance(node,ast.ClassDef):
+   values=_forward_literals(node.body,module_literals)
+   values.update({'self.'+key:value for key,value in tuple(values.items()) if '.' not in key})
+   values.update({owner+'.'+key:value for key,value in tuple(values.items()) if '.' not in key})
+   class_literals[owner]=values
+ # Class-qualified constants are available to external functions as well.
+ for parent,values in class_literals.items():
+  module_literals.update({key:value for key,value in values.items() if key.startswith(parent+'.')})
+ incoming={};envs={};local={}
+ functions={owner:node for owner,node in scopes.items() if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))}
+ def callee_owner(call,owner):
+  if call.startswith('self.'):
+   candidate=owner.rsplit('.',1)[0]+'.'+call[5:]
+   return candidate if candidate in functions else None
+  cleaned=call.replace('().','.')
+  parts=owner.split('.')[:-1]
+  for end in range(len(parts),-1,-1):
+   candidate='.'.join(parts[:end]+[cleaned])
+   if candidate in functions:return candidate
+  return None
+ # Propagate SQL only into helpers that can reach a statement operation;
+ # user-facing formatting/JSON helpers do not need string argument inference.
+ sql_helpers={owner for owner,function in functions.items()
+              if any(isinstance(node,ast.Attribute) and node.attr in SQLCALLS
+                     for node in _local_nodes(function))}
+ graph={(owner,callee_owner(call,owner)) for owner,items in calls.items()
+        for call,_,_ in items if owner in functions}
+ while True:
+  extended=sql_helpers|{owner for owner,target in graph if target in sql_helpers}
+  if extended==sql_helpers:break
+  sql_helpers=extended
+ local={owner:tuple(_local_nodes(function)) for owner,function in functions.items()}
+ imports=tuple(node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)))
+ for iteration in range(8):
+  changed=False
+  for owner,function in functions.items():
+   nodes=local[owner]
+   inherited=dict(module_literals)
+   for parent,values in class_literals.items():
+    if owner.startswith(parent+'.'):inherited.update(values)
+   inherited.update(incoming.get(owner,{}))
+   literals=_sql_constants(nodes,inherited);envs[owner]=literals
+   symbols={}
+   for node in (*imports,*nodes):
+    if isinstance(node,ast.ImportFrom):
+     for item in node.names:
+      full=(node.module+'.' if node.module else '')+item.name
+      if full=='duplum.peer_lifecycle':full='peer_lifecycle'
+      elif full.startswith('duplum.peer_lifecycle.'):full=full.removeprefix('duplum.')
+      symbols[item.asname or item.name]=full
+    elif isinstance(node,ast.Import):
+     for item in node.names:
+      full='peer_lifecycle' if item.name=='duplum.peer_lifecycle' else item.name
+      symbols[item.asname or item.name]=full
+    elif isinstance(node,(ast.Assign,ast.AnnAssign)) and node.value is not None:
+     targets=node.targets if isinstance(node,ast.Assign) else [node.target]
+     if isinstance(node.value,(ast.Name,ast.Attribute,ast.Call)):
+      value=_call_target(node.value,symbols,literals)
+      tail=value.rsplit('.',1)[-1]
+      # Only relevant operation aliases are needed. General assignments such
+      # as node=node.parent are not symbolic call aliases and used to expand
+      # without a repeated string. Constructor results are not followed here.
+      relevant=(tail in SQLCALLS or tail in {'replace_request','replace_changed_request'}
+                or value=='peer_lifecycle' or value.startswith('peer_lifecycle.'))
+      if relevant:
+       for target in targets:
+        if isinstance(target,ast.Name) and not strings(node.value,literals):
+         symbols[target.id]=value if not value.startswith(target.id+'.') else '__census_bound__.'+tail
+   for node in nodes:
+    if not isinstance(node,ast.Call):continue
+    call=_call_target(node.func,symbols,literals)
+    item=(call,node.lineno,node)
+    if not any(old[0]==call and old[2] is node for old in calls.get(owner,())):calls.setdefault(owner,[]).append(item)
+    if call.rsplit('.',1)[-1] in SQLCALLS and node.args:
+     for text in strings(node.args[0],literals):
+      item=(text,node.lineno)
+      if item not in sql.setdefault(owner,[]):sql[owner].append(item)
+    target=callee_owner(call,owner)
+    if target is None or target not in sql_helpers:continue
+    signature=functions[target].args
+    formals=[value.arg for value in (*signature.posonlyargs,*signature.args)]
+    if call.startswith('self.') or '().' in call:formals=formals[1:]
+    bindings=list(zip(formals,node.args))+[(value.arg,value.value) for value in node.keywords if value.arg is not None]
+    for key,value in bindings:
+     values=strings(value,literals)
+     if not values:continue
+     old=incoming.setdefault(target,{}).get(key,())
+     merged=tuple(sorted(set(old)|set(values)))
+     if merged!=old:incoming[target][key]=merged;changed=True
+  if not changed:break
+ else:raise AssertionError('Named SQL-helper propagation exceeds its fixed bound.')
+ return scopes,calls,sql
+
 
 def writers(sources):
  fs={p:facts(s) for p,s in sources.items()};found={};methods={}
@@ -539,6 +704,35 @@ class SplitPersistenceCensusTests(unittest.TestCase):
     found,_,_=writers({'src/stray.py':source})
     self.assertEqual(set(found),{('src/stray.py','extra')})
     self.assertIn(table,found[('src/stray.py','extra')][1])
+
+ def test_five_literal_sql_and_named_operation_shapes_cannot_hide_a_writer(self):
+  plants={
+   'parameter_helper': ('def run(db, statement):\n    db.execute(statement)\ndef extra(db):\n    run(db, "UPDATE requests SET data=1")\n', 'run'),
+   'constant_after_function': ('def extra(db):\n    db.execute(SQL)\nSQL="DELETE FROM peer_execution"\n', 'extra'),
+   'class_constant': ('class Extra:\n    SQL="UPDATE requests SET data=1"\n    def write(self, db):\n        db.execute(self.SQL)\n', 'Extra.write'),
+   'bound_operation': ('def extra(ops):\n    write=ops.replace_request\n    write("id", "data")\n', 'extra'),
+   'literal_getattr': ('def extra(ops):\n    getattr(ops,"replace_request")("id", "data")\n', 'extra'),
+  }
+  for label,(source,owner) in plants.items():
+   with self.subTest(shape=label):
+    found,_,_=writers({'src/stray.py':source})
+    self.assertIn(('src/stray.py',owner),found)
+    self.assertIn(('src/stray.py',owner),set(found)-set(WRITERS))
+
+ def test_forward_chains_external_class_constants_and_alias_growth_are_bounded(self):
+  source='def extra(db):\n    db.execute(SQL0)\n'
+  source+=''.join('SQL%d=SQL%d\n' % (index,index+1) for index in range(10))
+  source+='SQL10="UPDATE requests SET data=1"\n'
+  self.assertIn(('src/stray.py','extra'),writers({'src/stray.py':source})[0])
+  source='class Constants:\n    SQL="UPDATE requests SET data=1"\ndef extra(db):\n    db.execute(Constants.SQL)\n'
+  self.assertIn(('src/stray.py','extra'),writers({'src/stray.py':source})[0])
+  source='def extra(node,ops):\n    node=node.parent\n    write=ops.replace_request\n    write("id","data")\n'
+  self.assertIn(('src/stray.py','extra'),writers({'src/stray.py':source})[0])
+  with self.assertRaisesRegex(AssertionError,'alias expansion'):
+   _resolved_call('x',{'x':'y','y':'x'})
+  self.assertEqual(_resolved_call('datetime',{'datetime':'datetime.datetime'}),'datetime.datetime')
+  with self.assertRaisesRegex(AssertionError,'literal product'):
+   strings(ast.parse('LEFT + RIGHT').body[0].value,{'LEFT':tuple(str(n) for n in range(17)),'RIGHT':tuple(str(n) for n in range(17))})
 
  def test_underlying_named_operations_are_tracked_without_a_module_exemption(self):
   source={'duplum/src/duplum/delivery_records.py':

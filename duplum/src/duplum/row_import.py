@@ -5,14 +5,13 @@ original admission-time identity, and grants no authority to accept or send.
 The later archive must include these bindings as well as admission records.
 """
 import copy
-import hashlib
 import json
 
-from duplum import owner_protocol, row_classifier
+from duplum import historical_binding, owner_protocol, row_classifier
 
 
 OWNER_KINDS = frozenset(('owner_codex', 'owner_claude', 'owner_antigravity'))
-HISTORICAL_PROFILE = 'historical-owner-row-v1'
+HISTORICAL_PROFILE = historical_binding.PROFILE
 HISTORICAL_TABLE = 'owner_historical_bindings'
 HISTORICAL_SQL = ('CREATE TABLE owner_historical_bindings '
                   '(id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL)')
@@ -43,9 +42,7 @@ class HistoricalBinding:
     __slots__ = ('_record',)
 
     def __init__(self, stored_id, stored_text):
-        record = dict(profile=HISTORICAL_PROFILE, request_id=stored_id,
-                      authority='past-only', stored_text=stored_text,
-                      record_hash=hashlib.sha256(('duplum-historical-owner-row-v1\0' + stored_text).encode('utf-8')).hexdigest())
+        record = historical_binding.canonical_record(stored_id, stored_text)
         object.__setattr__(self, '_record', _json(record))
 
     def __setattr__(self, name, value):

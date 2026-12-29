@@ -639,10 +639,7 @@ CLOSED_CALLS = {
         'OwnerOperations().historical_binding().fetchone',
         'SplitNotReady',
         'json.loads',
-        'row_import.HistoricalBinding',
-        'row_import.HistoricalBinding().dump',
-        'type',
-        'value.get',
+        'historical_binding.is_canonical',
     }),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._payload'): frozenset({'owner_protocol._json', 'SplitNotReady', 'OwnerOperations().encoding', 'json.dumps', 'OwnerOperations', 'payload.encode', 'self.protection._captured', 'OwnerOperations().encoding().fetchone'}),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._provenance'): frozenset({
@@ -745,6 +742,9 @@ CLOSED_CALLS = {
         'self._snapshot',
         'type',
         'value.get',
+        'peer_lifecycle.exact_admission',
+        'row_classifier.classify_row',
+        'owner_protocol._json',
     }),
     ('duplum/src/duplum/split_requests.py', '_ProgressReservation.__init__'): frozenset({
     }),
