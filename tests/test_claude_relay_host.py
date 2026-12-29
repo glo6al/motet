@@ -133,7 +133,8 @@ class MalformedAnswerTests(unittest.TestCase):
                        dict(hold, entry=dict(hold['entry'], receipt_only=True)),
                        dict(hold, offer=dict(hold['offer'], admission_digest='c' * 64)),
                        dict(hold, offer=dict(hold['offer'], expires_ms=hold['offer']['expires_ms'] + 1)),
-                       dict(hold, request_id=VALUES['request_other'])):
+                       dict(hold, request_id=VALUES['request_other'],     # a whole hold, of another request
+                            offer=dict(hold['offer'], request_id=VALUES['request_other']))):
             with self.subTest(broken=sorted(broken)), self.assertRaises(relay.BridgeUnavailable):
                 self.client(broken).holds_lookup(rid)
         for answer in ({'state': 'busy', 'reason': None}, {'state': 'ready'}, {'state': 'refused', 'reason': 'expired'}):
