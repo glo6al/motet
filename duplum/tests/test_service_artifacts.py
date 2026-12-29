@@ -246,6 +246,21 @@ class ServiceArtifacts(unittest.TestCase):
         with self.assertRaises(service_config.ReleaseError):
             self.resolve(platform='win32')
 
+    def test_release_resolves_only_the_checked_pointer_with_ambient_settings(self):
+        selected = self.release('Selected Release', '1.2.3')
+        ambient = self.release('Ambient Release', '9.9.9')
+        self.selected(selected)
+        with patch.dict(os.environ, {
+                'HOME': str(ambient), 'USERPROFILE': str(ambient), 'APPDATA': str(ambient),
+                'DUPLUM_HOME': str(ambient), 'DUPLUM_STATE_DIR': str(ambient),
+                'DUPLUM_RELEASE': str(ambient), 'PATH': str(ambient / 'Scripts')}):
+            self.assertEqual(self.resolve(platform='win32'), service_config.Release(
+                selected, '1.2.3', (str(selected / 'Scripts' / 'duplum.exe'),
+                                    'serve', '--state-dir', str(self.state))))
+            self.pointer.unlink()
+            with self.assertRaises(service_config.ReleaseError):
+                self.resolve(platform='win32')
+
     @unittest.skipIf(os.name == 'nt', 'This fixture changes POSIX permissions and links.')
     def test_release_pointer_and_selected_artifacts_refuse_unsafe_permissions_and_links(self):
         root = self.release('Checked Release', '1.2.3')
@@ -307,4 +322,5 @@ class ServiceArtifacts(unittest.TestCase):
                 redirect_stderr(stderr):
             self.assertEqual(service_launch.main(), 1)
         self.assertEqual(stderr.getvalue(),
-                         "One of Duplum's set-up files is missing or cannot be read, so nothing was changed.\n")
+                         'This command is not turned on in this version. '
+                         'Agent messaging still runs inside Motet. Nothing was changed.\n')

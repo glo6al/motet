@@ -7,7 +7,7 @@ from pathlib import Path
 
 from duplum.credential_repoint_files import FileChanged, RepointFiles
 from duplum.peer_bridge import HEX, is_uuid
-from duplum.service_config import SETUP_UNAVAILABLE
+from duplum.service_config import COMMAND_DISABLED
 
 
 APPS = ('Claude Code', 'Codex', 'Antigravity')
@@ -289,7 +289,7 @@ class Repoint:
 
     def run(self, port=None, *, undo=False):
         if not self.fixture:
-            return 1, (SETUP_UNAVAILABLE,)
+            return 1, (COMMAND_DISABLED,)
         try:
             names = self._inventory()
             if (undo and port is not None) or (not undo and (not _port(port) or not self.ready(port))):

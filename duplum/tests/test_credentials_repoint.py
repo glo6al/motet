@@ -19,7 +19,7 @@ OLD_PORT = 9401
 NEW_PORT = 9402
 NEXT_PORT = 9403
 UNDO = 'duplum credentials repoint --undo'
-DORMANT = "One of Duplum's set-up files is missing or cannot be read, so nothing was changed."
+DORMANT = 'This command is not turned on in this version. Agent messaging still runs inside Motet. Nothing was changed.'
 PARTIAL = 'The change stopped part-way. Run the same command again to finish it, or put everything back with:'
 ALREADY = 'Your apps already connect to Duplum. Nothing was changed.'
 

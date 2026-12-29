@@ -12,6 +12,7 @@ from duplum import private_storage
 
 
 SETUP_UNAVAILABLE = "One of Duplum's set-up files is missing or cannot be read, so nothing was changed."
+COMMAND_DISABLED = 'This command is not turned on in this version. Agent messaging still runs inside Motet. Nothing was changed.'
 RELEASE_VERSION = re.compile(r'[0-9][A-Za-z0-9.+_-]{0,63}\Z')
 _MAX_SETUP_BYTES = 8192
 

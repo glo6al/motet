@@ -1,12 +1,14 @@
 """Prepared service commands. A fixture supplies all manager and runtime I/O."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
+import stat
 from threading import Lock
 
 from duplum import private_storage
-from duplum.service_config import MissingProgram, RELEASE_VERSION, ReleaseError, SETUP_UNAVAILABLE as DORMANT
+from duplum.service_config import COMMAND_DISABLED, MissingProgram, RELEASE_VERSION, ReleaseError, SETUP_UNAVAILABLE
 from duplum.service_managers import ManagerUnavailable
 
 
@@ -21,11 +23,20 @@ REMOVED = 'Duplum will no longer start when you log in, and has been stopped. Yo
 ABSENT = 'Duplum was not set up to start when you log in. Nothing was changed.'
 MANUAL = 'A Duplum started by hand is still running.'
 CONFLICT = "Something else already uses Duplum's name at login, so Duplum was not set up. Nothing was changed."
-DENIED = 'This computer does not allow Duplum to start at login, so Duplum was not set up. Nothing was changed.'
+DENIED = 'This computer does not allow Duplum to start at login, so it was not set up. Nothing was changed.'
 NOT_READY = 'Duplum did not become ready, so it was not set up. Everything was put back as it was.'
-GONE = 'Duplum is set up to start when you log in, but its program is missing, so it cannot run.'
+GONE = ('Duplum is set up to start when you log in, but its program is missing, so it cannot run. '
+        'Run duplum service install to mend it.')
 STOP_FAILED = 'Duplum could not be stopped, so nothing was changed. It is still set up to start when you log in.'
-REMOVE_FAILED = 'Duplum was stopped, but is still set up to start when you log in. Run this again to finish.'
+REMOVE_FAILED = ('Duplum was stopped, but could not be fully removed, so it may still start when you log in. '
+                 'Run this again to finish.')
+MANAGER_UNAVAILABLE = 'This computer could not say whether Duplum is set up to start when you log in. Nothing was changed.'
+START_FAILED = 'Duplum is set up to start when you log in, but it could not be started now. Nothing was changed.'
+CHANGED_ENTRY = "The entry under Duplum's name at login is not as Duplum made it, so it was left alone. Nothing was changed."
+ROLLBACK_UNKNOWN = ('The set-up did not finish and could not be fully taken back. Duplum may be running, '
+                    'and may start when you log in. Check with: duplum service status')
+HALF_INSTALLED = ('Duplum is only partly set up to start when you log in. '
+                  'Run duplum service install to finish it, or duplum service remove to take it out.')
 STATUS = {
     (True, True): 'Duplum is running and starts when you log in.',
     (True, False): 'Duplum is running, but is not set up to start when you log in.',
@@ -75,10 +86,24 @@ class ServiceFiles:
                 parent = stack.enter_context(child)
             yield parent
 
-    def read(self, path):
+    def read(self, path, *, registration=False):
         try:
             with self._parent(path) as folder:
-                fd = folder.open(path.name, private=True, single_link=True)
+                try:
+                    if registration and not private_storage.WIN:
+                        info = folder.child_stat(path.name)
+                        private_storage.posix_verdict(info, single_link=True)
+                        if stat.S_IMODE(info.st_mode) != 0o600:
+                            raise FileConflict()
+                    fd = folder.open(path.name, private=True, single_link=True)
+                except private_storage.PrivateStorageError as error:
+                    if registration and error.reason in ('link', 'not_regular', 'owner', 'access', 'links', 'changed'):
+                        raise FileConflict() from error
+                    raise
+                except OSError as error:
+                    if registration and error.errno == errno.ELOOP:
+                        raise FileConflict() from error
+                    raise
                 with os.fdopen(fd, 'rb') as stream:
                     return stream.read(FILE_LIMIT + 1)
         except FileNotFoundError:
@@ -101,10 +126,13 @@ class ServiceFiles:
                 folder.remove(name, lambda candidate: True)
 
     def remove(self, path, contents):
+        def verified(fd):
+            private_storage.check_private_fd(fd, single_link=True)
+            return os.read(fd, FILE_LIMIT + 1) == contents
+
         try:
             with self._parent(path, writable=True) as folder:
-                if folder.remove(path.name, lambda fd: os.read(fd, FILE_LIMIT + 1) == contents) not in (
-                        'removed', 'absent'):
+                if folder.remove(path.name, verified) not in ('removed', 'absent'):
                     raise FileConflict()
                 folder.sync()
         except FileNotFoundError:
@@ -128,7 +156,7 @@ class Service:
 
     def run(self, action):
         if not self.fixture or action not in ('install', 'status', 'remove'):
-            return 1, (DORMANT,)
+            return 1, (COMMAND_DISABLED,)
         with _COMMAND_LOCK:
             return self._run(action)
 
@@ -138,57 +166,85 @@ class Service:
             try:
                 manager_state = self.manager.inspect()
             except ManagerUnavailable as error:
-                if self.manager.platform != 'linux':
-                    raise
                 self.log(error)
+                if self.manager.platform != 'linux':
+                    return self._refuse(action, MANAGER_UNAVAILABLE)
+                existing = files.read(self.manager.path, registration=True)
+                if existing is not None and existing != self.manager.render():
+                    raise FileConflict()
                 if action == 'install':
                     return 1, (NO_USER_MANAGER,)
-                if files.read(self.manager.path) is not None:
-                    raise
+                if existing is not None:
+                    return self._refuse(action, MANAGER_UNAVAILABLE)
                 manager_state = 'missing'
+            except OSError as error:
+                self.log(error)
+                return self._refuse(action, MANAGER_UNAVAILABLE)
             if manager_state == 'foreign':
-                return 1, (CONFLICT, 'Version: unknown') if action == 'status' else (CONFLICT,)
+                raise FileConflict()
+            contents = self.manager.render()
+            existing = files.read(self.manager.path, registration=True)
+            if existing is not None and existing != contents:
+                raise FileConflict()
+            installed = manager_state == 'owned'
             if action == 'status':
-                return self._status(files, manager_state == 'owned')
+                return self._status(files, installed, existing is not None)
             if action == 'remove':
-                return self._remove(files, manager_state == 'owned')
-            return self._install(files, manager_state == 'owned')
+                return self._remove(files, installed, existing is not None, contents)
+            return self._install(files, installed, existing, contents)
+        except FileConflict as error:
+            self.log(error)
+            return self._refuse(action, CONFLICT if action == 'install' else CHANGED_ENTRY)
         except (OSError, ReleaseError) as error:
             self.log(error)
-        return 1, (DORMANT, 'Version: unknown') if action == 'status' else (DORMANT,)
+        return self._refuse(action, SETUP_UNAVAILABLE)
 
-    def _status(self, files, installed):
+    @staticmethod
+    def _refuse(action, message):
+        return 1, (message, 'Version: unknown') if action == 'status' else (message,)
+
+    def _status(self, files, installed, has_file):
         live = self.probe.status()
+        missing_program = False
         try:
             release = self.resolve()
+        except MissingProgram as error:
+            self.log(error)
+            missing_program, release = True, None
         except ReleaseError as error:
             self.log(error)
             release = None
-        if live.running:
-            message = STATUS[True, installed] if live.ready else STARTING
-        elif installed and (release is None or any(files.read(path) is None for path in self.launchers)):
+        half_installed = has_file != installed
+        launcher_missing = not live.running and installed and any(files.read(path) is None for path in self.launchers)
+        if not live.running and installed and (missing_program or launcher_missing):
             message = GONE
+        elif half_installed:
+            message = HALF_INSTALLED
+        elif installed and not live.running and release is None:
+            return self._refuse('status', SETUP_UNAVAILABLE)
+        elif live.running and not live.ready:
+            message = STARTING
         else:
-            message = STATUS[False, installed]
+            message = STATUS[live.running, installed]
         version = live.version if live.running else release.version if release else None
         if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
             version = 'unknown'
-        half_installed = (files.read(self.manager.path) is not None) != installed
         return int(half_installed), (message, 'Version: ' + version)
 
-    def _install(self, files, installed):
+    def _install(self, files, installed, existing, registration):
         try:
             release = self.resolve()
         except MissingProgram as error:
             return 1, (MISSING, str(error.path))
-        artifacts = {**self.launchers, self.manager.path: self.manager.render()}
         missing = {}
-        for path, contents in artifacts.items():
+        for path, contents in self.launchers.items():
             current = files.read(path)
             if current is None:
                 missing[path] = contents
             elif current != contents:
                 return 1, (CONFLICT,)
+        if existing is None:
+            missing[self.manager.path] = registration
         live = self.probe.status()
         if installed and live.ready and not missing:
             return 0, (ALREADY,)
@@ -209,12 +265,14 @@ class Service:
             if not self.probe.wait_ready(release):
                 rolled_back = self._rollback(files, registration_attempted,
                                              not live.running and (registration_attempted or start_attempted))
-                return 1, (NOT_READY,) if rolled_back else ()
+                failure = START_FAILED if installed else NOT_READY
+                return 1, (failure if rolled_back else ROLLBACK_UNKNOWN,)
         except OSError as error:
             self.log(error)
             rolled_back = self._rollback(files, registration_attempted,
                                          not live.running and (registration_attempted or start_attempted))
-            return 1, (DENIED,) if rolled_back else ()
+            failure = START_FAILED if installed else DENIED
+            return 1, (failure if rolled_back else ROLLBACK_UNKNOWN,)
         if installed and not live.running and not missing:
             return 0, (RESTARTED,)
         return 0, (INSTALLED, MAC_NOTICE) if self.manager.platform == 'macos' else (INSTALLED,)
@@ -239,38 +297,30 @@ class Service:
             self.log(error)
             return False
 
-    def _remove(self, files, installed):
+    def _remove(self, files, installed, has_file, contents):
         if not installed:
-            return 0, (ABSENT, MANUAL) if self.probe.status().running else (ABSENT,)
-        contents = self.manager.render()
-        existing = files.read(self.manager.path)
-        if existing is not None and existing != contents:
-            return 1, (DORMANT,)
-        try:
-            if not self.probe.stop():
-                return 1, (STOP_FAILED,)
-        except OSError as error:
-            self.log(error)
-            return 1, (STOP_FAILED,)
-        try:
-            self.manager.unregister()
-            state = self.manager.inspect()
-            if state == 'owned':
-                return 1, (REMOVE_FAILED,)
-            if state != 'missing':
-                return 1, ()
-        except OSError as error:
-            self.log(error)
+            running = self.probe.status().running
+            if not has_file:
+                return 0, (ABSENT, MANUAL) if running else (ABSENT,)
+        else:
+            running = False
             try:
-                if self.manager.inspect() == 'owned':
+                if not self.probe.stop():
+                    return 1, (STOP_FAILED,)
+            except OSError as error:
+                self.log(error)
+                return 1, (STOP_FAILED,)
+            try:
+                self.manager.unregister()
+                if self.manager.inspect() != 'missing':
                     return 1, (REMOVE_FAILED,)
-            except OSError as inspection_error:
-                self.log(inspection_error)
-            return 1, ()
+            except OSError as error:
+                self.log(error)
+                return 1, (REMOVE_FAILED,)
         try:
             files.remove(self.manager.path, contents)
             self.manager.refresh()
         except OSError as error:
             self.log(error)
-            return 1, ()
-        return 0, (REMOVED,)
+            return 1, (MANUAL,) if running else (REMOVE_FAILED,)
+        return 0, (MANUAL,) if running else (REMOVED,)

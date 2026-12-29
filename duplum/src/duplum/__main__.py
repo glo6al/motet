@@ -9,7 +9,14 @@ from duplum import storage
 
 def main(argv=None, *, service=None, repoint=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    commands = parser.add_subparsers(dest='command', required=True)
+    active_service = getattr(service, 'fixture', False) is True
+    active_repoint = getattr(repoint, 'fixture', False) is True
+    visible = ['storage']
+    if active_service:
+        visible.append('service')
+    if active_repoint:
+        visible.append('credentials')
+    commands = parser.add_subparsers(dest='command', required=True, metavar='{' + ','.join(visible) + '}')
     command = commands.add_parser('storage', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)
     status = actions.add_parser('status', help='Inspect existing private records without changing them', allow_abbrev=False)
@@ -25,16 +32,17 @@ def main(argv=None, *, service=None, repoint=None):
     action.add_argument('--undo', action='store_true')
     args = parser.parse_args(argv)
     if args.command != 'storage':
-        from duplum.services import DORMANT
+        from duplum.service_config import COMMAND_DISABLED
 
-        if args.command == 'service' and service is not None:
+        if args.command == 'service' and active_service:
             code, lines = service.run(args.action)
-        elif args.command == 'credentials' and repoint is not None:
+        elif args.command == 'credentials' and active_repoint:
             code, lines = repoint.run(args.port, undo=args.undo)
         else:
-            code, lines = 1, (DORMANT,)
+            code, lines = 1, (COMMAND_DISABLED,)
+        status = active_service and args.command == 'service' and args.action == 'status'
         for line in lines:
-            print(line, file=sys.stderr if code else sys.stdout)
+            print(line, file=sys.stdout if status or not code else sys.stderr)
         return code
     try:
         report = storage.status(args.state_dir)

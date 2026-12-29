@@ -1,7 +1,7 @@
 """Launcher prepared for service activation in a later cut."""
 import sys
 
-from duplum.service_config import SETUP_UNAVAILABLE, resolve_release
+from duplum.service_config import COMMAND_DISABLED, resolve_release
 
 
 def launch(state, *, min_reader, protocol, runner, os_name=None):
@@ -11,7 +11,7 @@ def launch(state, *, min_reader, protocol, runner, os_name=None):
 
 
 def main():
-    print(SETUP_UNAVAILABLE, file=sys.stderr)
+    print(COMMAND_DISABLED, file=sys.stderr)
     return 1
 
 
