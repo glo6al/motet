@@ -47,7 +47,6 @@ class ImportPlan:
     _owners: tuple = field(repr=False)
     _foreign: tuple = field(repr=False)
     _host_ids: frozenset = field(repr=False)
-    _mirror: bool = field(repr=False)
     _inputs: tuple = field(repr=False, compare=False)
     _applied: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -129,7 +128,7 @@ def _plan(db, evidence, payload_sql, host_reader, now):
     return ImportPlan(ImportSummary(tuple(sorted(kinds.items())), len(reservations)), inverse,
                       digest.hexdigest(), moved, owners, tuple(sorted(foreign.items())),
                       frozenset(row.id for row in source_rows if row.kind in _KEPT),
-                      bool(mirror), (db, evidence, payload_sql, host_reader, now))
+                      (db, evidence, payload_sql, host_reader, now))
 
 
 def plan_import(db, evidence, *, payload_sql, host_reader, now):
@@ -150,7 +149,7 @@ def plan_import(db, evidence, *, payload_sql, host_reader, now):
         raise MoveImportRefused('could_not_read') from None
 
 
-def _display(owner, historical):
+def _display(owner, digest, rev):
     host = owner['host']
     existing = host['copy']
     ident = owner['request_id']
@@ -163,7 +162,6 @@ def _display(owner, historical):
         # Historical requests survive equality. The host prunes at expiry,
         # so use the next representable instant after the inclusive boundary.
         expiry = math.nextafter(created + retention['seconds'], math.inf)
-        digest, rev = historical['record_hash'], 0
     else:
         expiry = retention['expiry']
         digest, rev = existing['hash'], existing['rev']
@@ -174,17 +172,33 @@ def _display(owner, historical):
     return ident, digest, created, expiry, rev, _encoded(row), _encoded(notes), int(row['state'] == 'unknown')
 
 
+def _binding(owner):
+    bridge = owner['bridge']
+    historical, admission, identity = bridge['historical_binding'], bridge['admission'], bridge['identity']
+    if ((admission is None) != (identity is None)
+            or (historical is None) == (admission is None)):
+        raise MoveImportRefused('owner_binding_conflict')
+    return historical, admission, identity
+
+
 def _prepared_records(plan):
-    copies, historical = {}, {}
+    copies, historical, original = {}, {}, {}
     for owner in plan._owners:
-        binding = owner['bridge']['historical_binding']
-        if binding is None:
-            # The current reader treats two binding kinds as contradictory.
-            raise MoveImportRefused('owner_binding_ruling')
-        record = binding.dump()
-        historical[owner['request_id']] = _encoded(record)
-        copies[owner['request_id']] = _display(owner, record)
-    return copies, historical
+        ident = owner['request_id']
+        binding, admission, identity = _binding(owner)
+        if binding is not None:
+            record = binding.dump()
+            historical[ident] = _encoded(record)
+            digest, rev = record['record_hash'], 0
+        else:
+            original[ident] = tuple(admission[field] for field in _ADMISSION_FIELDS), identity
+            digest, rev = admission['hash'], admission['rev']
+        copies[ident] = _display(owner, digest, rev)
+    return copies, historical, original
+
+
+def _original_bindings(bridge):
+    return {row[0]: tuple(row) for row in bridge.admissions()}, dict(bridge.identities())
 
 
 def apply_import(db, plan):
@@ -196,17 +210,27 @@ def apply_import(db, plan):
     if db is not original or plan._applied:
         raise MoveImportRefused('plan_unavailable')
     try:
+        host = MoveHostOperations(db)
+        if dict(host.mirror_schema()) != host.MIRROR_SCHEMA:
+            raise MoveImportRefused('host_mirror_unprepared')
+        for owner in plan._owners:
+            _binding(owner)
         current = plan_import(db, evidence, payload_sql=projection, host_reader=reader, now=now)
         if current._digest != plan._digest:
             raise MoveImportRefused('source_changed')
-        if not current._mirror:
-            raise MoveImportRefused('host_mirror_unprepared')
         if bridge.requests().fetchone() or bridge.historical().fetchone():
             raise MoveImportRefused('target_already_populated')
         if dict(bridge.foreign_ids()) != dict(current._foreign):
             raise MoveImportRefused('target_namespace_changed')
-        copies, historical = _prepared_records(current)
-        host = MoveHostOperations(db)
+        copies, historical, originals = _prepared_records(current)
+        admissions, identities = _original_bindings(bridge)
+        missing = set()
+        for ident, _, _ in current._rows:
+            carried = admissions.get(ident), identities.get(ident)
+            if carried == (None, None) and ident in originals:
+                missing.add(ident)
+            elif carried != originals.get(ident, (None, None)):
+                raise MoveImportRefused('owner_binding_conflict')
         active_copies = {saved[0] for saved in host.copies() if saved[3] > now}
         active_copies.difference_update(copies)
         active_copies.update(ident for ident, saved in copies.items() if saved[3] > now)
@@ -215,8 +239,12 @@ def apply_import(db, plan):
         for ident, _, _ in current._rows:
             if bridge.copy_request(ident).rowcount != 1:
                 raise MoveImportRefused('source_changed')
-            if ident in copies:
+            if ident in historical:
                 bridge.write_historical(ident, historical[ident])
+            if ident in missing:
+                bridge.write_imported_admission(ident)
+                bridge.write_imported_identity(ident)
+            if ident in copies:
                 host.write_copy(copies[ident])
             if host.delete_moved(ident).rowcount != 1:
                 raise MoveImportRefused('source_changed')
@@ -239,7 +267,8 @@ def verify_import(db, plan):
         raise MoveImportRefused('plan_unavailable')
     host, bridge = MoveHostOperations(db), MoveBridgeOperations(db)
     try:
-        copies, historical = _prepared_records(plan)
+        copies, historical, originals = _prepared_records(plan)
+        admissions, identities = _original_bindings(bridge)
         expected_requests = {ident: text for ident, _, text in plan._rows}
         expected_foreign = dict(plan._foreign)
         expected_foreign.update((ident, 'host_kept') for ident in plan.inverse.reservations)
@@ -248,6 +277,8 @@ def verify_import(db, plan):
         actual_copies = {saved[0]: tuple(saved) for saved in host.copies() if saved[0] in copies}
         if (dict(bridge.requests()) != expected_requests
                 or dict(bridge.historical()) != historical
+                or any((admissions.get(ident), identities.get(ident)) != originals.get(ident, (None, None))
+                       for ident in expected_requests)
                 or {ident for ident, in host.request_ids()} != plan._host_ids
                 or actual_copies != copies
                 or dict(bridge.foreign_ids()) != expected_foreign

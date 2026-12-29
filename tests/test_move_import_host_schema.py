@@ -15,8 +15,7 @@ class HostSchemaTests(unittest.TestCase):
         owner_ddl, = (node.value for node in tree.body if isinstance(node, ast.Assign)
                       and any(isinstance(target, ast.Name) and target.id == '_DDL' for target in node.targets))
         expected = ast.literal_eval(owner_ddl)
-        self.assertEqual(MoveHostOperations.MIRROR_SCHEMA,
-                         {name: expected[name] for name in ('owner_copies', 'owner_mirror_cursor')})
+        self.assertEqual(MoveHostOperations.MIRROR_SCHEMA, expected)
         maximum, = (node.value.elts[0] for node in tree.body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Tuple) and target.elts[0].id == 'MAX_RETAINED'
                             for target in node.targets))

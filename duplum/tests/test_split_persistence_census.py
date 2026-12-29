@@ -137,6 +137,8 @@ FAMILIES = {'1': ('5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
 
 WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.copy_request'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.reserve_host_id'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_frontier'): '6b dormant offline',
@@ -342,7 +344,7 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
 FAMILY_SIGNATURE = 'bb14a1ae71c36566adc691e9156b392b534c6806654adebb5b143e923cf9f92b'
-WRITER_SIGNATURE = '05ddf69ebfd407c39c76687fbe4fae548f97ffc9d99010e2dd22b62a04837952'
+WRITER_SIGNATURE = '3f5aeee2a647d4c44119ceb416f27517d9673da586473ffce69a09b9481ad02b'
 PAIR_SIGNATURE = '3c5e8b531a1ee6375f10f8ec09531462bee41c82318df8a593b2d182d30ed9ae'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'

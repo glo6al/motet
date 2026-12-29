@@ -73,6 +73,9 @@ class MoveHostOperations:
             'annotations TEXT NOT NULL, local_unknown INTEGER NOT NULL CHECK(local_unknown IN (0,1)))',
         'owner_mirror_cursor': 'CREATE TABLE owner_mirror_cursor (singleton INTEGER PRIMARY KEY '
             'CHECK(singleton=1), cursor INTEGER NOT NULL)',
+        'owner_mirror_reports': 'CREATE TABLE owner_mirror_reports (id TEXT NOT NULL, hash TEXT NOT NULL, '
+            'rev INTEGER NOT NULL, reason TEXT NOT NULL, first_at REAL NOT NULL, expiry REAL NOT NULL, '
+            'PRIMARY KEY(id,hash,rev,reason))',
     }
     MAX_DISPLAY_COPIES = 256
 
@@ -81,7 +84,7 @@ class MoveHostOperations:
 
     def mirror_schema(self):
         return self.db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='table' "
-                               "AND name IN ('owner_copies','owner_mirror_cursor')")
+                               "AND name IN ('owner_copies','owner_mirror_cursor','owner_mirror_reports')")
 
     def copies(self):
         return self.db.execute('SELECT id,hash,created,expiry,rev,data,annotations,local_unknown '
@@ -135,6 +138,12 @@ class MoveBridgeOperations:
     def historical(self):
         return self.db.execute('SELECT id,record FROM duplum.owner_historical_bindings')
 
+    def admissions(self):
+        return self.db.execute('SELECT id,hash,outcome,at,rev FROM duplum.owner_admissions')
+
+    def identities(self):
+        return self.db.execute('SELECT id,identity FROM duplum.owner_record_identity')
+
     def foreign_ids(self):
         return self.db.execute('SELECT id,class FROM duplum.foreign_ids')
 
@@ -147,6 +156,14 @@ class MoveBridgeOperations:
 
     def write_historical(self, ident, record):
         return self.db.execute('INSERT INTO duplum.owner_historical_bindings VALUES (?,?)', (ident, record))
+
+    def write_imported_admission(self, ident):
+        return self.db.execute('INSERT INTO duplum.owner_admissions '
+                               'SELECT * FROM main.owner_admissions WHERE id=?', (ident,))
+
+    def write_imported_identity(self, ident):
+        return self.db.execute('INSERT INTO duplum.owner_record_identity '
+                               'SELECT * FROM main.owner_record_identity WHERE id=?', (ident,))
 
     def reserve_host_id(self, ident):
         return self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'host_kept')", (ident,))

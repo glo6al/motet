@@ -11,7 +11,7 @@ import time
 import unittest
 import uuid
 
-from duplum import historical_binding, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle
+from duplum import historical_binding, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle, storage
 from duplum.protection import HostProtectionOperation
 
 fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
@@ -27,6 +27,12 @@ def owner(number, **changes):
                      question='Fictional question ✓', state='answered', reply='Fictional reply',
                      error='', created=1000.0, launched=True, author='owner', runtime='codex',
                      path='/fictional/record.jsonl', inode=8, cursor=3, envelope='Fictional envelope'), **changes)
+
+
+def prepare_host_mirror_as_6c(db):
+    for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
+        db.execute(fixture['HOST_TABLE_SQL'][table])
+    db.execute('INSERT INTO main.owner_mirror_cursor VALUES (1,0)')
 
 
 class Mask(HostProtectionOperation):
@@ -318,26 +324,55 @@ class MoveFixture(unittest.TestCase):
                     move_import.verify_import(self.db, plan)
                 self.db.rollback()
 
-    def test_existing_protocol_binding_is_preserved_in_plan_and_stops_apply_before_writing(self):
-        row = owner(1)
+    def seed_admitted(self, number):
+        row = owner(number)
         self.seed(row)
         identity = owner_protocol.Identity(row)
         encoded = json.dumps(identity.dump(), indent=2)
-        self.db.execute("INSERT INTO main.owner_admissions VALUES (?,?,'accepted',?,5)",
-                        (uid(1), identity.digest, 1001))
-        self.db.execute('INSERT INTO main.owner_record_identity VALUES (?,?)', (uid(1), encoded))
+        saved = (uid(number), identity.digest, 'accepted', 1001, 5)
+        self.db.execute('INSERT INTO main.owner_admissions VALUES (?,?,?,?,?)', saved)
+        self.db.execute('INSERT INTO main.owner_record_identity VALUES (?,?)', (saved[0], encoded))
+        return saved, encoded
+
+    def test_existing_protocol_binding_is_preserved_exclusively(self):
+        for copied in (False, True):
+            with self.subTest(copied=copied), self.window() as token:
+                saved, encoded = self.seed_admitted(1)
+                self.seed(owner(2))
+                if copied:
+                    self.db.execute('INSERT INTO duplum.owner_admissions VALUES (?,?,?,?,?)', saved)
+                    self.db.execute('INSERT INTO duplum.owner_record_identity VALUES (?,?)', (saved[0], encoded))
+                self.db.commit()
+                plan = self.apply(token)
+                self.assertEqual(self.db.execute('SELECT * FROM duplum.owner_admissions').fetchall(), [saved])
+                self.assertEqual(self.db.execute('SELECT * FROM duplum.owner_record_identity').fetchall(), [(saved[0], encoded)])
+                self.assertEqual(self.db.execute('SELECT id FROM duplum.owner_historical_bindings').fetchall(), [(uid(2),)])
+                self.assertEqual(self.db.execute('SELECT hash,rev FROM main.owner_copies WHERE id=?',
+                                                (saved[0],)).fetchone(), (saved[1], saved[4]))
+                self.db.execute('UPDATE duplum.owner_admissions SET rev=6')
+                with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
+                    move_import.verify_import(self.db, plan)
+                self.db.rollback()
+                self.db.execute('DELETE FROM main.requests')
+                self.db.execute('DELETE FROM main.owner_admissions')
+                self.db.execute('DELETE FROM main.owner_record_identity')
+                self.db.commit()
+
+    def test_two_binding_kinds_refuse_before_any_write(self):
+        self.seed_admitted(1)
+        historical = move_import.row_import.HistoricalBinding(
+            uid(1), self.db.execute('SELECT data FROM main.requests WHERE id=?', (uid(1),)).fetchone()[0])
         self.db.commit()
         with self.window() as token:
             plan = self.plan(token)
-            self.assertEqual(plan._owners[0]['bridge']['identity'], encoded)
-            self.assertEqual(plan._owners[0]['bridge']['admission']['rev'], 5)
+            plan._owners[0]['bridge']['historical_binding'] = historical
             self.db.execute('BEGIN IMMEDIATE')
             before = self.db.total_changes
-            with self.assertRaisesRegex(move_import.MoveImportRefused, '^owner_binding_ruling$'):
+            with self.assertRaisesRegex(move_import.MoveImportRefused, '^owner_binding_conflict$'):
                 move_import.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
 
-    def test_absent_mirror_and_active_capacity_refuse_before_writing(self):
+    def test_active_capacity_refuses_before_writing(self):
         for number in range(1, 259):
             if number != 9:
                 self.seed(owner(number))
@@ -350,16 +385,38 @@ class MoveFixture(unittest.TestCase):
                 move_import.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
             self.db.rollback()
-        for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
-            self.db.execute('DROP TABLE main.' + table)
+    def test_missing_partial_and_changed_mirror_group_refuse_before_writing(self):
+        self.seed(owner(1))
         self.db.commit()
         with self.window() as token:
             plan = self.plan(token)
+            for missing in (('owner_mirror_reports',), ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports')):
+                with self.subTest(missing=missing):
+                    self.db.execute('BEGIN IMMEDIATE')
+                    for table in missing:
+                        self.db.execute('DROP TABLE main.' + table)
+                    before = self.db.total_changes
+                    with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_unprepared$'):
+                        move_import.apply_import(self.db, plan)
+                    self.assertEqual(self.db.total_changes, before)
+                    self.db.rollback()
             self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('ALTER TABLE main.owner_mirror_reports RENAME COLUMN first_at TO wrong_time')
             before = self.db.total_changes
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_unprepared$'):
                 move_import.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
+            self.db.rollback()
+            for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
+                self.db.execute('DROP TABLE main.' + table)
+            self.db.commit()
+            self.assertIsNone(storage.check_split_schema(self.db, schema='duplum', host_schema='main',
+                                                          expected_rebound=self.pair['expected_rebound']))
+            self.db.execute('BEGIN IMMEDIATE')
+            prepare_host_mirror_as_6c(self.db)
+            prepared = self.plan(token)
+            move_import.apply_import(self.db, prepared)
+            self.assertEqual(move_import.verify_import(self.db, prepared), prepared.summary)
 
     def test_ten_thousand_rows_on_attached_files(self):
         self.seed(owner(1))

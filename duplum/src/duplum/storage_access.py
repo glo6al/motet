@@ -3483,6 +3483,8 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.admissions'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.identities'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.foreign_ids'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.frontier'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.historical'),
@@ -3499,6 +3501,8 @@ MOVE_IMPLEMENTATION_READERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'),
+    ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.copy_request'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.reserve_host_id'),

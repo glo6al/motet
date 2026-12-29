@@ -408,6 +408,8 @@ class GeneratorTests(unittest.TestCase):
         ('duplum/src/duplum/move_records.py', 'admission'),     # read original owner admission
         ('duplum/src/duplum/move_records.py', 'identity'),      # read original owner identity
         ('duplum/src/duplum/move_records.py', 'historical'),    # verify the attached historical record
+        ('duplum/src/duplum/move_records.py', 'admissions'),    # verify attached admissions
+        ('duplum/src/duplum/move_records.py', 'identities'),    # verify attached original identities
         ('duplum/src/duplum/move_import.py', '_plan'),          # inspect presence of optional admission schema
         ('duplum/src/duplum/move_preflight.py', '<module>'),
         ('duplum/src/duplum/move_preflight.py', 'cross_column_ids'),
@@ -436,6 +438,7 @@ class GeneratorTests(unittest.TestCase):
             try:
                 move.setUp()
                 move.seed(move_cases['owner'](1))
+                move.seed_admitted(2)
                 move.db.commit()
                 with move.window() as token:
                     move.apply(token)
