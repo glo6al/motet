@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -56,9 +57,12 @@ class PinnedReviewRegressionTests(unittest.TestCase):
         # No clock patch and no elapsed-time assertion. Allow a temporarily busy
         # scheduler, but require repeated success rather than permanent deadline
         # refusal. Calls are test-only checks, not automatic transport retries.
+        # The tries are bounded by time, not by a count: on a busy machine 18 of
+        # 20 tries ran out of the 50 ms, and the scan itself was never wrong.
         detector = d.continuation_storage.supports_stamp_reuse
+        give_up = time.monotonic() + 30
         with patch.object(d.continuation_storage, 'supports_stamp_reuse', wraps=detector) as detect:
-            for _ in range(20):
+            while time.monotonic() < give_up:
                 before_calls = detect.call_count
                 try:
                     result = directory.resolve(aid, revision)

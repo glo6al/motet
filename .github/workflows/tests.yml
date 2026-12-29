@@ -847,31 +847,30 @@ jobs:
         shell: bash
         run: |
           failed=()
-          check() { python "$1" || failed+=("$1"); }
-          check tests/test_workflow_test_listing.py
-          check tests/test_antigravity_navigation.py
-          check tests/test_antigravity_open.py
-          check tests/test_claude_lineage.py
-          check tests/test_claude_readiness_refusals.py
-          check tests/test_hook_key.py
-          check tests/test_install_antigravity_open.py
-          check tests/test_officer_busy_room.py
-          check tests/test_officer_check_diagnostics.py
-          check tests/test_officer_legacy_projection.py
-          check tests/test_officer_memory_inprocess.py
-          check tests/test_officer_room_tools.py
-          check tests/test_officer_screen_actions.py
-          check tests/test_officer_supply_limits.py
-          check tests/test_peer_auto_release.py
-          check tests/test_peer_refusal_boundaries.py
-          check tests/test_pinned_target_read.py
-          check tests/test_pinned_target_read_safety.py
+          python tests/test_workflow_test_listing.py || failed+=(tests/test_workflow_test_listing.py)
+          python tests/test_antigravity_navigation.py || failed+=(tests/test_antigravity_navigation.py)
+          python tests/test_antigravity_open.py || failed+=(tests/test_antigravity_open.py)
+          python tests/test_claude_lineage.py || failed+=(tests/test_claude_lineage.py)
+          python tests/test_claude_readiness_refusals.py || failed+=(tests/test_claude_readiness_refusals.py)
+          python tests/test_hook_key.py || failed+=(tests/test_hook_key.py)
+          python tests/test_install_antigravity_open.py || failed+=(tests/test_install_antigravity_open.py)
+          python tests/test_officer_busy_room.py || failed+=(tests/test_officer_busy_room.py)
+          python tests/test_officer_check_diagnostics.py || failed+=(tests/test_officer_check_diagnostics.py)
+          python tests/test_officer_legacy_projection.py || failed+=(tests/test_officer_legacy_projection.py)
+          python tests/test_officer_memory_inprocess.py || failed+=(tests/test_officer_memory_inprocess.py)
+          python tests/test_officer_room_tools.py || failed+=(tests/test_officer_room_tools.py)
+          python tests/test_officer_screen_actions.py || failed+=(tests/test_officer_screen_actions.py)
+          python tests/test_officer_supply_limits.py || failed+=(tests/test_officer_supply_limits.py)
+          python tests/test_peer_auto_release.py || failed+=(tests/test_peer_auto_release.py)
+          python tests/test_peer_refusal_boundaries.py || failed+=(tests/test_peer_refusal_boundaries.py)
+          python tests/test_pinned_target_read.py || failed+=(tests/test_pinned_target_read.py)
+          python tests/test_pinned_target_read_safety.py || failed+=(tests/test_pinned_target_read_safety.py)
           # Off on Windows: their fake engines are scripts started through a #! line, which Windows cannot start,
           # and Motet refuses Codex engine runs on Windows (engines.run_codex).
           if [ "$RUNNER_OS" != Windows ]; then
-            check tests/test_engines.py
-            check tests/test_engines_codex.py
-            check tests/test_engine_hardening.py
-            check tests/test_engine_transport.py
+            python tests/test_engines.py || failed+=(tests/test_engines.py)
+            python tests/test_engines_codex.py || failed+=(tests/test_engines_codex.py)
+            python tests/test_engine_hardening.py || failed+=(tests/test_engine_hardening.py)
+            python tests/test_engine_transport.py || failed+=(tests/test_engine_transport.py)
           fi
           if [ ${#failed[@]} -ne 0 ]; then echo "Failed: ${failed[*]}"; exit 1; fi

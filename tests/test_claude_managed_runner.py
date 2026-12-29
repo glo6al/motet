@@ -23,6 +23,19 @@ import claude_managed_runner as managed
 POSIX_ONLY = 'POSIX fixtures; Windows: test_managed_windows_storage, _process and _end_to_end.'
 
 
+# The runner refuses a run folder whose control socket path is 104 bytes or more (macOS's limit), so under a long
+# TMPDIR every runner here failed to start. Such a run gets its folder under the short system folder instead.
+SOCKET_PATH_LIMIT = 104
+SHORT_BASE = '/tmp'
+
+
+def run_base(prefix):
+    """A temporary folder whose run/control.sock fits a Unix socket path, whatever TMPDIR is."""
+    longest = os.path.join(os.path.realpath(tempfile.gettempdir()), prefix + 'x' * 8, 'run', 'control.sock')
+    short = os.name != 'nt' and len(os.fsencode(longest)) >= SOCKET_PATH_LIMIT
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=os.path.realpath(SHORT_BASE) if short else None)
+
+
 def uid():
     return str(uuid.uuid4())
 
@@ -148,7 +161,7 @@ class FakeTransport:
 @unittest.skipIf(os.name == 'nt', POSIX_ONLY)
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='watch-managed-runner-')
+        self.temp = run_base('watch-managed-runner-')
         self.base = Path(self.temp.name).resolve()
         self.run = self.base / 'run'
         self.run.mkdir(mode=0o700)

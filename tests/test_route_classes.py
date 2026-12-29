@@ -229,9 +229,19 @@ class PageFixture:
                 raise Reached()
             return trace
         class Handler(server.H):
+            def parse_request(self):
+                parsed = super().parse_request()
+                self.fixture_body = getattr(self, '_request_body', None)
+                return parsed
             def handle_one_request(self):
+                self.fixture_body = None
                 try: return super().handle_one_request()
                 except Reached:
+                    # Stopped before the handler read the body. Closing with the body unread resets the
+                    # connection, and Windows then drops the sentinel (WinError 10053): read the rest first.
+                    body = self.fixture_body
+                    if body is not None and isinstance(body.remaining, int) and body.remaining > 0:
+                        body.read(body.remaining)
                     self.close_connection = True
                     return self.send(200, b'authenticated sentinel')
         cls.http = server.Server(('127.0.0.1', 0), Handler)

@@ -60,10 +60,9 @@ class CodexProcessTests(unittest.TestCase):
     def assert_toml_setting(self, setting, expected):
         """Parse the setting as Codex reads it; Python's TOML reader arrived in 3.11, so older Pythons skip only this."""
         with self.subTest('parsed as TOML'):
-            try:
-                import tomllib
-            except ImportError:
+            if sys.version_info < (3, 11):
                 self.skipTest('tomllib needs Python 3.11 or later')
+            import tomllib
             self.assertEqual(tomllib.loads(setting)['developer_instructions'], expected)
 
     def test_launch_arguments_schema_environment_private_config_and_cleanup(self):
@@ -325,10 +324,13 @@ class CodexProcessTests(unittest.TestCase):
             self.assertEqual(self.keys.runs, {})
 
     def test_timeout_revokes_key_and_removes_run_files(self):
+        # In this mode the fake writes its probe, then sleeps 10 s. The run's limit leaves a busy machine time to
+        # start the fake (0.3 s did not) and still ends the run long before the fake would.
         with self.assertRaises(engines.EngineFailure) as raised:
-            self.run_fake('timeout', timeout=.3)
+            self.run_fake('timeout', timeout=5)
         self.assertEqual(raised.exception.code, 'timeout')
         self.assertEqual(self.keys.runs, {})
+        self.assertTrue(Path(self.binary + '.probe.json').exists(), 'The fake engine did not start within the 5 s limit.')
         self.assertFalse(Path(self.probe()['cwd']).exists())
 
     def test_generation_change_interrupts_silent_run(self):

@@ -51,7 +51,7 @@ class RunFolder:
     folder's identity as the runner reads it (os.stat on POSIX; a handle opened by path on Windows)."""
 
     def __init__(self, case):
-        temporary = tempfile.TemporaryDirectory(prefix='managed-control-')
+        temporary = runner_tests.run_base('managed-control-')
         case.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
         self.run, self.project = base / 'run', base / 'fictional-project'
