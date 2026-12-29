@@ -2629,6 +2629,7 @@ CLOSED_CALLS = {
     ('duplum/src/duplum/move_preflight.py', '_rows'): frozenset({
         'MoveInspectionOperations',
         'MoveInspectionOperations().classified_payloads',
+        'SourceRow',
         '_json',
         'out.append',
         'peer_lifecycle.exact_admission',
@@ -2666,9 +2667,11 @@ CLOSED_CALLS = {
         'peer_lifecycle.metadata',
         'peer_reply_delivery.stamp',
         'record.get',
+        'retained.items',
         "record['evidence'].get",
         "record['evidence'].get().get",
         'row.get',
+        'snapshot.append',
         'sorted',
         'tuple',
     }),
@@ -3475,6 +3478,17 @@ PROTECTION_IMPLEMENTATION_READERS = frozenset({
 INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.rollback_snapshot'),
+})
+
+# The dormant attached coordinator has exact statement owners.
+MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.admission'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.copies'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.foreign_ids'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.frontier'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.identity'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.mirror_cursor'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.mirror_schema'),
 })
 
 OFFLINE_IMPLEMENTATION_READERS = frozenset({

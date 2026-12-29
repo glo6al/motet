@@ -608,6 +608,7 @@ jobs:
           python tests/test_move_preflight.py
           python tests/test_move_preflight_integration.py
           python tests/test_move_dormancy.py
+          python tests/test_move_import_host_schema.py
       - name: Qualify the way back to the released version
         if: ${{ !cancelled() }}
         timeout-minutes: 20

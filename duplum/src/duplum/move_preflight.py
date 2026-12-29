@@ -16,6 +16,7 @@ from duplum.move_records import MoveInspectionOperations
 
 QuietResult = namedtuple('QuietResult', 'quiet reasons')
 HostFacts = namedtuple('HostFacts', 'memberships pending_intents admitting_copies retry_reservations protected_ids')
+SourceRow = namedtuple('SourceRow', 'id kind row admission text verdict reason')
 _issued = {}
 _store_locks = {}
 _OWNER = frozenset(('owner_codex', 'owner_claude', 'owner_antigravity'))
@@ -125,7 +126,8 @@ def _rows(db, payload_sql):
             if meta is None:
                 meta = ()
         kind = row_classifier.classify_row(ident, raw, payload_state=verdict, admission=meta)
-        out.append((ident, kind.kind, _json(raw) if kind.kind in _MOVED else None, meta))
+        out.append(SourceRow(ident, kind.kind, _json(raw) if kind.kind in _MOVED else None,
+                             meta, raw if verdict == 0 else None, verdict, kind.reason))
     return out
 
 
@@ -133,7 +135,7 @@ def _host_facts(host_reader, rows):
     if not callable(host_reader):
         raise PreflightUnavailable('Host facts could not be read.')
     try:
-        facts = host_reader(tuple((ident, kind) for ident, kind, _, _ in rows))
+        facts = host_reader(tuple((source.id, source.kind) for source in rows))
     except BaseException:
         raise PreflightUnavailable('Host facts could not be read.') from None
     if (type(facts) is not HostFacts or type(facts.memberships) is not dict
@@ -159,7 +161,7 @@ The mover must carry these memberships to D and preserve that precedence.
     if not _valid(db, evidence):
         raise PreflightUnavailable('The inspection window could not be established.')
     rows = _rows(db, payload_sql)
-    if any(kind == 'refuse' for _, kind, _, _ in rows):
+    if any(source.kind == 'refuse' for source in rows):
         raise PreflightUnavailable('A retained row could not be classified.')
     _tables(db)
     return dict(_host_facts(host_reader, rows).memberships)
@@ -222,16 +224,19 @@ def _finished(db, row, meta):
             or row.get('settled') is True or row.get('execution_outcome') in ('completed', 'dropped'))
 
 
-def _scan(db, evidence, payload_sql, host_reader):
+def _scan(db, evidence, payload_sql, host_reader, snapshot=None):
     counts, names = Counter(), _tables(db)
     MoveInspectionOperations(db).require_foreign_ids()
     rows = _rows(db, payload_sql)
     facts = _host_facts(host_reader, rows)
+    if snapshot is not None:
+        snapshot.append((names, rows, facts))
     cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids,
-        moving_ids=frozenset(ident for ident, kind, _, _ in rows if kind in _MOVED))
+        moving_ids=frozenset(source.id for source in rows if source.kind in _MOVED))
     if cross:
         return QuietResult(False, (('cross_column_quarantine', len(cross)),))
-    for ident, kind, row, meta in rows:
+    for source in rows:
+        kind, row, meta = source.kind, source.row, source.admission
         if kind == 'refuse':
             counts['classification_refused'] += 1
         elif kind in _MOVED:
@@ -243,7 +248,7 @@ def _scan(db, evidence, payload_sql, host_reader):
             if row.get('transport') == 'claude_mod' and row.get('launched') and not finished:
                 counts['plugin_open'] += 1
     # Independent authorities remain significant after payload retention.
-    retained = {ident: row for ident, kind, row, _ in rows if kind in _MOVED}
+    retained = {source.id: source.row for source in rows if source.kind in _MOVED}
     for ident, in MoveInspectionOperations(db).execution_ids():
         record = _record(db, ident)
         terminal = peer_lifecycle.is_terminal(db, ident)
@@ -257,8 +262,7 @@ def _scan(db, evidence, payload_sql, host_reader):
         if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
             counts['lifecycle_open'] += 1
     counts['inbox_open'] += MoveInspectionOperations(db).inbox_open_count().fetchone()[0]
-    native_rows = {ident for ident, kind, row, _ in rows
-                   if kind in _MOVED and row.get('transport') == 'antigravity_messages'}
+    native_rows = {ident for ident, row in retained.items() if row.get('transport') == 'antigravity_messages'}
     for ident, result in MoveInspectionOperations(db).native_claim_results():
         if result is None:
             # report() requires a retained row in this adapter's own row view.
@@ -282,6 +286,15 @@ def _scan(db, evidence, payload_sql, host_reader):
     counts['owner_copy_admitting'] += facts.admitting_copies
     counts['retry_reserved'] += facts.retry_reservations
     return QuietResult(not any(counts.values()), tuple(sorted((code, n) for code, n in counts.items() if n)))
+
+
+def import_snapshot(db, evidence, *, payload_sql, host_reader):
+    """Reuse the quiet predicate on the coordinator's existing attached snapshot."""
+    if not _valid(db, evidence):
+        raise PreflightUnavailable('The inspection window could not be established.')
+    snapshot = []
+    result = _scan(db, evidence, payload_sql, host_reader, snapshot)
+    return result, snapshot[0]
 
 
 def quiet_check(db, evidence=None, *, payload_sql, host_reader=None):

@@ -484,6 +484,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
                       | access.NAMESPACE_IMPLEMENTATION_BOUNDARIES
                       | access.NATIVE_IMPLEMENTATION_READERS | access.NATIVE_IMPLEMENTATION_WRITERS
                       | access.INSPECTION_IMPLEMENTATION_READERS | access.INSPECTION_IMPLEMENTATION_BOUNDARIES
+                      | access.MOVE_IMPLEMENTATION_READERS
                       | access.OFFLINE_IMPLEMENTATION_READERS | access.OFFLINE_IMPLEMENTATION_WRITERS
                       | access.OFFLINE_IMPLEMENTATION_BOUNDARIES
                       | access.OWNER_IMPLEMENTATION_READERS | access.OWNER_IMPLEMENTATION_WRITERS

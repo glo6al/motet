@@ -61,3 +61,42 @@ class MoveInspectionOperations:
 
     def rollback_snapshot(self):
         return self.db.rollback()
+
+
+class MoveHostOperations:
+    """Named statements for the coordinator's locked, attached host database."""
+    __slots__ = ('db',)
+
+    MIRROR_SCHEMA = {
+        'owner_copies': 'CREATE TABLE owner_copies (id TEXT PRIMARY KEY, hash TEXT NOT NULL, '
+            'created REAL NOT NULL, expiry REAL NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL, '
+            'annotations TEXT NOT NULL, local_unknown INTEGER NOT NULL CHECK(local_unknown IN (0,1)))',
+        'owner_mirror_cursor': 'CREATE TABLE owner_mirror_cursor (singleton INTEGER PRIMARY KEY '
+            'CHECK(singleton=1), cursor INTEGER NOT NULL)',
+    }
+
+    def __init__(self, db):
+        self.db = db
+
+    def mirror_schema(self):
+        return self.db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='table' "
+                               "AND name IN ('owner_copies','owner_mirror_cursor')")
+
+    def copies(self):
+        return self.db.execute('SELECT id,hash,created,expiry,rev,data,annotations,local_unknown '
+                               'FROM main.owner_copies')
+
+    def mirror_cursor(self):
+        return self.db.execute('SELECT singleton,cursor FROM main.owner_mirror_cursor')
+
+    def frontier(self):
+        return self.db.execute("SELECT seq FROM main.sqlite_sequence WHERE name='owner_changes'")
+
+    def foreign_ids(self):
+        return self.db.execute('SELECT id,class FROM main.foreign_ids')
+
+    def admission(self, ident):
+        return self.db.execute('SELECT id,hash,outcome,at,rev FROM main.owner_admissions WHERE id=?', (ident,))
+
+    def identity(self, ident):
+        return self.db.execute('SELECT identity FROM main.owner_record_identity WHERE id=?', (ident,))

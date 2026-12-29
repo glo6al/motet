@@ -23,7 +23,10 @@ class Worker:
 
 def preparation_references(source, path):
     forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture',
-                 'check_split_schema', 'production_schema'}
+                 'check_split_schema', 'production_schema', 'move_import'}
+    if path != 'duplum/src/duplum/move_import.py':
+        forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot',
+                      'plan_import', 'apply_import', 'verify_import'}
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None, expected_rebound=None):\n'

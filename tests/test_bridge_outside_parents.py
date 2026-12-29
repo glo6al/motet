@@ -3418,9 +3418,14 @@ def dormant_split_imports(trees):
             elif (isinstance(node, ast.Call) and dotted(node.func).rsplit('.', 1)[-1] in ('__import__', 'import_module')
                   and node.args and isinstance(node.args[0], ast.Constant)):
                 names = [node.args[0].value]
+            elif isinstance(node, ast.Attribute) and node.attr in ('MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot'):
+                names = [node.attr]
             else:
                 continue
-            if any(type(value) is str and {'split_requests', 'split_fixture_support'} & set(value.split('.')) for value in names):
+            forbidden = {'split_requests', 'split_fixture_support', 'move_import'}
+            if path != 'duplum/src/duplum/move_import.py':
+                forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot'}
+            if any(type(value) is str and forbidden & set(value.split('.')) for value in names):
                 found.append(path)
     return found
 
@@ -3852,6 +3857,10 @@ class OutsideParentInventoryTests(unittest.TestCase):
                            'from duplum.split_requests import SplitRequestStore',
                            "__import__('duplum.split_requests')",
                            "importlib.import_module('duplum.split_requests')",
+                           'from duplum import move_import',
+                           'from duplum.move_records import MoveHostOperations',
+                           'from duplum.move_records import MoveBridgeOperations',
+                           'from duplum import move_records\nmove_records.MoveHostOperations(db)',
                            'import split_fixture_support',
                            'from split_fixture_support import split_partition'):
                 with self.subTest(path=path, source=source):
