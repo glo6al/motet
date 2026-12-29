@@ -10,6 +10,7 @@ import runpy
 import sqlite3
 import tempfile
 from threading import Event, RLock, Thread
+import time
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -29,7 +30,6 @@ OPERATIONS = {
     'receipts.verdict', CALLBACK,
 }
 HOST_WIRE_CASES = {'wire_malformed_answer', 'wire_unknown_key'}
-LOCK_WAIT_CASE = 'lookup_busy_not_in_flight_unavailable'
 TOKEN = 'fixture enrollment'
 
 
@@ -230,7 +230,7 @@ class ContractCase:
         result, = results
         return result
 
-    def contended_call(self, operation, args):
+    def contended_call(self, operation, args, *, release_after_ms):
         acquired, waiting = Event(), Event()
         lock = self.lock
 
@@ -246,7 +246,8 @@ class ContractCase:
         def hold():
             with lock:
                 acquired.set()
-                waiting.wait(2)
+                if waiting.wait(2):
+                    time.sleep(release_after_ms / 1000)
 
         worker = Thread(target=hold)
         worker.start()
@@ -295,13 +296,7 @@ class ContractCase:
         if action == 'ask_live':
             actual = self.paused_ask(value['call_id'], operation, args)
         elif action == 'bridge_lock_held':
-            actual = self.contended_call(operation, args)
-            # Section 1 says to wait for the writer when this call is not in flight.
-            # The fixture instead expects an unavailable response for this schedule.
-            self.test.assertEqual(case['name'], LOCK_WAIT_CASE)
-            self.test.assertEqual(expected, {'error': 'unavailable'})
-            self.verify(actual, {'state': 'none'})
-            return
+            actual = self.contended_call(operation, args, **value)
         elif operation == CALLBACK:
             self.check_callback(args, expected)
             return

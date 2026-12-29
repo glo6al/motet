@@ -1991,7 +1991,7 @@
    }
   },
   {
-   "name": "lookup_busy_not_in_flight_unavailable",
+   "name": "lookup_busy_not_in_flight_waits",
    "op": "holds.lookup",
    "setup": [
     {
@@ -2037,7 +2037,9 @@
      }
     },
     {
-     "bridge_lock_held": true
+     "bridge_lock_held": {
+      "release_after_ms": 200
+     }
     }
    ],
    "args": {
@@ -2045,7 +2047,7 @@
     "call_id": null
    },
    "expect": {
-    "error": "unavailable"
+    "state": "none"
    }
   },
   {
