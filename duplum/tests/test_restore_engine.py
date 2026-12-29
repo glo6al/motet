@@ -25,10 +25,10 @@ class MechanicsTests(unittest.TestCase):
 
     def setUp(self):
         Fixture['CohortTests'].setUp(self)
-        self.write(self.root / 'attachments/objects/body', b'backed-up object')
+        self.write(self.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'backed-up object')
         self.image = Path(backup.make_backup(self.root))
-        self.write(self.root / 'attachments/objects/body', b'newer local object')
-        self.write(self.root / 'attachments/objects/extra', b'current-only object')
+        self.write(self.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'newer local object')
+        self.write(self.root / 'attachments/objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', b'current-only object')
         for name in (backup.HOST, backup.LEDGER):
             with sqlite3.connect(self.root / name) as db:
                 db.execute('UPDATE fictional SET value=?', ('newer fictional message',))
@@ -122,7 +122,7 @@ class MechanicsTests(unittest.TestCase):
         native = backup.verify_backup
         for action in ('edit', 'missing', 'manifest'):
             with self.subTest(action=action):
-                name = backup.HOST if action == 'missing' else 'attachments/objects/body' if action == 'edit' else 'manifest.json'
+                name = backup.HOST if action == 'missing' else 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' if action == 'edit' else 'manifest.json'
                 path = self.image / name
                 raw = path.read_bytes()
                 def changed(*args, **kwargs):
@@ -200,7 +200,7 @@ class MechanicsTests(unittest.TestCase):
         native = engine.files.copy
         def corrupt(fd, folder, name):
             native(fd, folder, name)
-            if name == 'body':
+            if name == 'a' * 32:
                 path = Path(folder.path) / name
                 raw = path.read_bytes()
                 path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
@@ -261,7 +261,7 @@ class MechanicsTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'reader')
         self.assertIsNone(state.read_pending(self.root))
         self.assertEqual(self.snapshot(), before)
-        body = image / 'attachments/objects/body'
+        body = image / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         body.write_bytes(b'wrong size and digest')
         with self.assertRaises(state.RestoreError) as caught:
             self.mechanic.restore(image)
@@ -273,11 +273,11 @@ class MechanicsTests(unittest.TestCase):
         for path in objects.iterdir():
             path.unlink()
         for number in range(state.MAX_INVENTORY - 1):
-            self.write(objects / ('object-%04d' % number), b'x')
+            self.write(objects / ('%032x' % number), b'x')
         with private.open_folder(str(self.root), private=True, listing=True) as folder:
             measured = engine._roster(folder)[engine.OBJECTS]
         self.assertEqual(measured['size'], state.MAX_INVENTORY - 1)
-        self.write(objects / 'one-too-many', b'y')
+        self.write(objects / ('c' * 32), b'y')
         before = self.snapshot()
         with self.assertRaises(state.RestoreError) as caught:
             self.mechanic.restore(self.image)
@@ -287,7 +287,7 @@ class MechanicsTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'POSIX access-mode and link forms')
     def test_unsafe_originals_are_refused_and_owner_bytes_are_preserved(self):
-        path = self.root / engine.OBJECTS / 'body'
+        path = self.root / engine.OBJECTS / ('a' * 32)
         raw = path.read_bytes()
         for kind in ('public', 'link', 'hardlink'):
             with self.subTest(kind=kind):

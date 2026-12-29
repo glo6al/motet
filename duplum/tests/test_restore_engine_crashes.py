@@ -50,10 +50,10 @@ def fictional_records():
     try:
         fixture.setUp()
         # Larger than one copy block: a child can die with an incomplete copy.
-        fixture.write(fixture.root / 'attachments/objects/body', b'fictional archived object\n' * 45000)
+        fixture.write(fixture.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'fictional archived object\n' * 45000)
         image = Path(backup.make_backup(fixture.root))
-        fixture.write(fixture.root / 'attachments/objects/body', b'newer fictional object')
-        fixture.write(fixture.root / 'attachments/objects/extra', b'current-only fictional object')
+        fixture.write(fixture.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'newer fictional object')
+        fixture.write(fixture.root / 'attachments/objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', b'current-only fictional object')
         fixture.write(fixture.root / 'unrelated-note', b'keep this fictional note')
         for name in DATA[:2]:
             with closing(sqlite3.connect(fixture.root / name)) as db, db:
@@ -236,10 +236,10 @@ def prepare(case, operation):
     fixture = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))['CohortTests']()
     with patch.object(tempfile, 'TemporaryDirectory', return_value=SimpleNamespace(name=str(case), cleanup=lambda: None)):
         fixture.setUp()
-    fixture.write(fixture.root / 'attachments/objects/body', b'fictional archived object\n' * 45000)
+    fixture.write(fixture.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'fictional archived object\n' * 45000)
     image = Path(backup.make_backup(fixture.root))
-    fixture.write(fixture.root / 'attachments/objects/body', b'newer fictional object')
-    fixture.write(fixture.root / 'attachments/objects/extra', b'current-only fictional object')
+    fixture.write(fixture.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'newer fictional object')
+    fixture.write(fixture.root / 'attachments/objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', b'current-only fictional object')
     fixture.write(fixture.root / 'unrelated-note', b'keep this fictional note')
     for name in DATA[:2]:
         with closing(sqlite3.connect(fixture.root / name)) as db, db:

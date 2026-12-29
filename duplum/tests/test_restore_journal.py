@@ -284,7 +284,7 @@ class JournalTests(unittest.TestCase):
             ready.wait()
             for thread in writers:
                 thread.join(5)
-            self.assertTrue(published.wait(5))
+            self.assertTrue(published.wait(5), (repr(errors), len(results), [thread.is_alive() for thread in writers]))
         finally:
             stopped.set()
             reader.join(5)
