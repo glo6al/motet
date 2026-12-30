@@ -223,7 +223,8 @@ class InboxStorageCases(unittest.TestCase):
             self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[0],)).fetchone(), ('queued',))
             self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[1],)).fetchone(), ('expired',))
             self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ids[2],)).fetchone(), ('queued',))
-            self.assertEqual([sql.split()[0] for sql in trace], ['SELECT', 'DELETE', 'UPDATE'])
+            # The open-entry statement has its own bound, so it runs after a full payload batch too.
+            self.assertEqual([sql.split()[0] for sql in trace], ['SELECT', 'DELETE', 'UPDATE', 'UPDATE'])
             self.db.rollback()
             self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (3,))
             self.assertEqual(peer_inbox.cleanup(self.db, NOW - 2), 0)
@@ -337,26 +338,24 @@ class InboxStorageCases(unittest.TestCase):
         self.assertEqual(before[live]['claim']['text'], 'Fictional historical body.')
         self.assertEqual(peer_inbox.cleanup(self.db, NOW), 0)
 
-    def test_open_entry_cleanup_shares_the_bound_keeps_its_order_and_drains_like_startup(self):
-        ids = sorted(uid() for _ in range(4))
-        # Identifier order and expiry order disagree; one payload row is also due.
+    def test_open_entry_cleanup_has_its_own_bound_and_order_and_is_never_starved(self):
+        ids = sorted(uid() for _ in range(6))
+        # Rowid, identifier and expiry order disagree for the entries without a payload.
         for index, expires in ((0, NOW), (3, NOW - 3), (1, NOW - 2)):
             self.orphan(ids[index], NOW - 10, expires=expires)
+        # Two due payload rows fill the payload part's whole bound.
         self.seed(ids[2], NOW - 10, expires=NOW - 9)
-        due = [ids[3], ids[1], ids[0]]
+        self.seed(ids[4], NOW - 10, expires=NOW - 8)
+        open_gone = [ids[3], ids[1], ids[0]]
         with patch.object(peer_inbox, 'CLEANUP_ROWS', 2):
             self.db.execute('BEGIN')
             self.assertEqual(peer_inbox.cleanup(self.db, NOW), 2)
-            self.assertEqual([ident for ident, state in sorted(self.states().items()) if state == 'expired'],
-                             sorted([ids[2], due[0]]))
+            self.assertEqual({ident for ident, state in self.states().items() if state == 'expired'},
+                             {ids[2], ids[4], open_gone[0], open_gone[1]})
             self.db.rollback()
-            with patch.object(peer_inbox, 'CLEANUP_ROWS', 1):
-                self.assertEqual(peer_inbox.cleanup(self.db, NOW), 1)
-                self.assertEqual(self.states()[ids[2]], 'expired')
-                self.assertEqual(sum(state == 'expired' for state in self.states().values()), 1)
-                self.db.rollback()
             self.assertEqual(peer_inbox.cleanup(self.db, NOW - 3), 2)
-            self.assertEqual(set(ident for ident, state in self.states().items() if state == 'expired'), {ids[2], ids[3]})
+            self.assertEqual({ident for ident, state in self.states().items() if state == 'expired'},
+                             {ids[2], ids[4], ids[3]})
             self.db.rollback()
             runs = []
             while True:
@@ -364,9 +363,71 @@ class InboxStorageCases(unittest.TestCase):
                 if runs[-1] != peer_inbox.CLEANUP_ROWS:
                     break
             self.db.commit()
-        self.assertEqual(runs, [2, 2, 0])
+        self.assertEqual(runs, [2, 1])
         self.assertEqual(set(self.states().values()), {'expired'})
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (0,))
+
+    def test_a_row_with_no_request_id_takes_no_slot_it_does_not_change_and_the_drain_finishes(self):
+        ids = sorted(uid() for _ in range(3))
+        for ident in ids:
+            self.orphan(ident, NOW - 10, expires=NOW - 1)
+        # A damaged row with no identifier, due first; ordinary sends never write one.
+        self.db.execute("""INSERT INTO peer_inbox_requests VALUES (NULL,?,?,?,?,?,?,'queued',NULL,NULL,NULL)""",
+                        (self.config['inbox_id'], self.config['inbox_revision'], '4' * 64,
+                         self.credential['credential_id'], NOW - 20, NOW - 100))
+        self.db.commit()
+        with patch.object(peer_inbox, 'CLEANUP_ROWS', 2):
+            runs = []
+            with self.db:
+                while True:
+                    runs.append(peer_inbox.cleanup(self.db, NOW))
+                    if runs[-1] != peer_inbox.CLEANUP_ROWS:
+                        break
+        self.assertEqual(runs, [2, 2, 0])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM peer_inbox_requests WHERE state<>'expired'").fetchone(), (0,))
+        self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id IS NULL').fetchone(),
+                         ('expired',))
+
+    def test_an_entry_that_still_has_a_payload_row_is_never_expired_by_the_open_entry_part(self):
+        ident = uid()
+        # A damaged record: its payload row expires after the request does.
+        self.seed(ident, NOW - 10, state='claimed', expires=NOW)
+        self.db.execute('UPDATE peer_inbox_payloads SET expires_at=? WHERE request_id=?', (NOW + 1000, ident))
+        self.db.execute('UPDATE peer_inbox_requests SET claim_hash=? WHERE request_id=?',
+                        (peer_bridge.digest(bytes.fromhex('3' * 64)), ident))
+        self.db.commit()
+        before = self.shown(NOW - 1)
+        with self.db:
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 0)
+        self.assertEqual(self.states(), {ident: 'claimed'})
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (1,))
+        # With the clock set back, the answer it accepted before the clean-up is still accepted.
+        self.assertEqual(self.shown(NOW - 1), before)
+        self.assertEqual(before[ident]['answer']['state'], 'replied')
+
+    def test_clock_set_back_after_the_clean_up_reads_a_damaged_entry_as_expired(self):
+        # Named difference (ruling 1): before this clean-up these readers gave 503 for such an entry.
+        queued, claimed = sorted((uid(), uid()))
+        self.orphan(queued, NOW - 10)
+        self.orphan(claimed, NOW - 10, state='claimed')
+        self.db.execute('UPDATE peer_inbox_requests SET claim_hash=? WHERE request_id=?',
+                        (peer_bridge.digest(bytes.fromhex('3' * 64)), claimed))
+        self.db.commit()
+        unavailable = [(503, 'Inbox request payload is unavailable.')]
+        before = self.shown(NOW - 1)
+        self.assertEqual((before[queued]['reply'], before[claimed]['claim'], before[claimed]['answer'], before['check']),
+                         (unavailable, unavailable, unavailable, unavailable))
+        with self.db:
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 2)
+        after = self.shown(NOW - 1)
+        expired = [(410, 'Inbox request has expired.')]
+        for ident in (queued, claimed):
+            self.assertEqual((after[ident]['reply']['state'], after[ident]['claim'], after[ident]['answer']),
+                             ('expired', expired, expired))
+        self.assertEqual(after['check'], [{'requests': [], 'next_cursor': None}])
+        # The same clock change also takes them out of the open-capacity count; every other count is unchanged.
+        self.assertEqual((before['counts'][0], after['counts'][0]), (2, 0))
+        self.assertEqual(after['counts'][1:], before['counts'][1:])
 
     def test_open_entry_cleanup_failure_leaves_the_payload_delete_to_the_callers_rollback(self):
         due, gone = uid(), uid()
@@ -375,7 +436,7 @@ class InboxStorageCases(unittest.TestCase):
         error = sqlite3.OperationalError('Fictional open entry mark unavailable.')
         original = Connection.execute
         def execute(db, sql, *args):
-            if sql.startswith("UPDATE peer_inbox_requests SET state='expired' WHERE request_id IN"):
+            if sql.startswith("UPDATE peer_inbox_requests SET state='expired' WHERE rowid IN"):
                 raise error
             return original(db, sql, *args)
         self.db.execute('BEGIN')

@@ -241,14 +241,15 @@ class DeliveryRecords:
                         ORDER BY expires_at,request_id LIMIT ?''', (now, limit)).fetchall()
         self.db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', ids)
         self.db.executemany("UPDATE peer_inbox_requests SET state='expired' WHERE request_id=?", ids)
-        # An open entry past its expiry whose payload is already gone is expired
-        # here too, within the same bound; readers already show it as expired.
-        rest = limit - len(ids)
-        if rest <= 0:
-            return len(ids)
-        return len(ids) + self.db.execute('''UPDATE peer_inbox_requests SET state='expired' WHERE request_id IN (
-            SELECT request_id FROM peer_inbox_requests WHERE state IN ('queued','claimed') AND expires_at<=?
-            ORDER BY expires_at,request_id LIMIT ?)''', (now, rest)).rowcount
+        # An open entry past its expiry with no payload row left is expired too, by
+        # rowid, under its own bound. An entry that still has a payload row is never
+        # taken here, whatever that payload's expiry says.
+        gone = self.db.execute('''UPDATE peer_inbox_requests SET state='expired' WHERE rowid IN (
+            SELECT r.rowid FROM peer_inbox_requests r WHERE r.state IN ('queued','claimed') AND r.expires_at<=?
+            AND NOT EXISTS (SELECT 1 FROM peer_inbox_payloads p WHERE p.request_id=r.request_id)
+            ORDER BY r.expires_at,r.rowid LIMIT ?)''', (now, limit)).rowcount
+        # Either part reaching the bound means more may remain: the caller's drain goes on.
+        return max(len(ids), gone)
 
     def inbox_request_exists(self, request_id):
         return self.db.execute('SELECT 1 FROM peer_inbox_requests WHERE request_id=?', (request_id,)).fetchone()
