@@ -261,13 +261,17 @@ class JournalTests(unittest.TestCase):
     def test_private_creation_and_unsafe_links(self):
         create = private.create_temp
         def checked_create(*args):
-            self.assertEqual(os.umask(0o077), 0o077)
+            mask = os.umask(0o077)
+            os.umask(mask)
+            if os.name != 'nt':
+                self.assertEqual(mask, 0o077)
             return create(*args)
         previous = os.umask(0o022)
+        effective = os.umask(0o022)
         try:
             with mock.patch.object(private, 'create_temp', checked_create):
                 self.start()
-            self.assertEqual(os.umask(0o022), 0o022)
+            self.assertEqual(os.umask(effective), effective)
         finally:
             os.umask(previous)
         path = self.path / state.JOURNAL
@@ -312,13 +316,42 @@ class JournalTests(unittest.TestCase):
             if event=='rename':self.assertEqual(events[index-1:index+2], ['file','rename','parent'])
         self.fresh('short-state')
         previous = os.umask(0o022)
+        effective = os.umask(0o022)
         self.addCleanup(os.umask, previous)
         with hold_restore_locks(self.path) as held, mock.patch.object(os, 'write', return_value=0):
             with self.assertRaises(state.RestoreError):
                 writer.begin(held, INTENT)
-        self.assertEqual(os.umask(0o022), 0o022)
+        self.assertEqual(os.umask(effective), effective)
         self.assertIsNone(state.read_pending(self.path))
         self.assertTrue(any(self.path.rglob('.intent-*')))
+
+    def test_windows_effective_mask_keeps_both_creation_checks(self):
+        real_os = os
+        masks = [0]
+        def effective_umask(requested):
+            previous = masks[0]
+            masks[0] = requested & 0o600
+            return previous
+        class Platform:
+            name = 'nt'
+            def __getattr__(self, name):
+                return getattr(real_os, name)
+            def __setattr__(self, name, value):
+                setattr(real_os, name, value)
+            def __delattr__(self, name):
+                delattr(real_os, name)
+        for name in ('test_private_creation_and_unsafe_links',
+                     'test_flush_order_and_short_write_failure'):
+            with self.subTest(name=name):
+                case = JournalTests(name)
+                result = unittest.TestResult()
+                with mock.patch.dict(case.__class__.__dict__[name].__globals__, {'os': Platform()}), \
+                        mock.patch.object(real_os, 'umask', effective_umask):
+                    case.run(result)
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.failures, [])
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(masks, [0])
 
     def test_concurrent_begin_and_reader_preserve_one_complete_intent(self):
         stopped, published, ready = threading.Event(), threading.Event(), threading.Barrier(3, timeout=20)
