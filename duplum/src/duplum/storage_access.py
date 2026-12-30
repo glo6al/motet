@@ -3458,6 +3458,7 @@ CLOSED_CALLS = {
         'row.get',
         'self._reserved',
         'self._snapshot_one',
+        'sys.stderr.write',
         'type',
     }),
 }

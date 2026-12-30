@@ -766,7 +766,7 @@ class SplitRetentionTests(unittest.TestCase):
             self.assertEqual(snapshot(self.store.db), before_h)
 
 
-    def test_old_clear_shared_peer_with_invalid_admission_metadata_refuses_before_expired_owner_changes(self):
+    def test_old_clear_shared_peer_with_damaged_fixed_metadata_is_set_aside_while_owner_prunes(self):
         identity, owner = self.owner()
         peer = self.peer()
         ident = peer['request_id']
@@ -786,13 +786,21 @@ class SplitRetentionTests(unittest.TestCase):
                 with self.h, self.d:
                     self.delivery.execute('BEGIN IMMEDIATE')
                     try:
-                        before = snapshot(self.store.db), snapshot(self.delivery)
-                        self.assert_refusal(lambda: self.entry.prune_in([owner], NOW))
-                        self.assertEqual((snapshot(self.store.db), snapshot(self.delivery)), before)
+                        before_h = snapshot(self.store.db)
+                        before_peer = self.delivery.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?',
+                                                            (ident,)).fetchone()
+                        before_execution = self.delivery.execute('SELECT * FROM peer_execution WHERE request_id=?',
+                                                                 (ident,)).fetchone()
+                        self.assertEqual(self.entry.prune_in([owner], NOW), [])
+                        self.assertEqual(snapshot(self.store.db), before_h)
                         self.assertEqual(self.delivery.execute('SELECT rev FROM owner_admissions WHERE id=?',
-                                                              (identity.id,)).fetchone(), (1,))
+                                                              (identity.id,)).fetchone(), (2,))
                         self.assertEqual(self.delivery.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone(), ('{}',))
-                        self.assertEqual(self.delivery.execute("SELECT COUNT(*) FROM owner_changes WHERE kind='delete'").fetchone(), (0,))
+                        self.assertEqual(self.delivery.execute("SELECT COUNT(*) FROM owner_changes WHERE kind='delete'").fetchone(), (1,))
+                        self.assertEqual(self.delivery.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?',
+                                                              (ident,)).fetchone(), before_peer)
+                        self.assertEqual(self.delivery.execute('SELECT * FROM peer_execution WHERE request_id=?',
+                                                              (ident,)).fetchone(), before_execution)
                     finally:
                         self.delivery.rollback()
                 with self.h, self.d, self.delivery:

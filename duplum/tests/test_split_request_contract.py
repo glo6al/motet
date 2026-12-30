@@ -464,7 +464,7 @@ class SplitRequestContractTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imports.append(node.module or '')
         self.assertTrue(imports)
-        self.assertTrue(all(name in {'contextlib', 'copy', 'json', 'sqlite3'} or name.startswith('duplum.')
+        self.assertTrue(all(name in {'contextlib', 'copy', 'json', 'sqlite3', 'sys'} or name.startswith('duplum.')
                             or name == 'duplum' for name in imports), imports)
         self.assertEqual(activation_sites(self.product_sources), set())
         for body in ('def other(store): return store._split_requests.rows()',
