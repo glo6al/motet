@@ -82,6 +82,8 @@ class TableBackTests(unittest.TestCase):
             with self.subTest(verified=verified), self.assertRaisesRegex(FoldBackRefused, 'reservation class'):
                 self.plan(verified_reservation_classes=verified)
         reason = 'Fictional omission decision'
+        with self.assertRaisesRegex(FoldBackRefused, 'reservation class'):
+            self.plan(omitted_reservation_reasons={'control': reason})
         plan = self.plan(verified_reservation_classes=('host_kept',),
                          omitted_reservation_reasons={'control': reason})
         table = next(table for table in plan.tables if table.name == 'foreign_ids')

@@ -56,6 +56,9 @@ class MoveInspectionOperations:
     def notice_payloads(self):
         return self.db.execute('SELECT state,data FROM peer_reply_deliveries')
 
+    def put_back_notices(self):
+        return self.db.execute('SELECT state,data,request_id,created,pruned FROM peer_reply_deliveries')
+
     def begin_snapshot(self):
         return self.db.execute('BEGIN')
 

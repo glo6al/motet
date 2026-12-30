@@ -67,7 +67,8 @@ class ArchivePlanTests(unittest.TestCase):
         archive = self.seal()
         with self.assertRaises(ArchiveError):
             forward_bindings(archive.body, archive.seal, '1' * 64, 'fictional-cohort',
-                             current_bindings=self.empty, expiry_ids=set(), native_ids=set())
+                             current_bindings=self.empty, expiry_ids={uid(1), uid(2), uid(3)},
+                             native_ids={uid(4)})
         for changes in (
             dict(expiry_ids={uid(1), uid(3)}), dict(native_ids=set()), dict(current_bindings=self.data),
             dict(expiry_ids={uid(1), uid(2), uid(3), uid(4)}),

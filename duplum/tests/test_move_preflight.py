@@ -11,6 +11,7 @@ from unittest.mock import patch
 from duplum import move_preflight as move, namespace, peer_bridge, peer_inbox, peer_lifecycle, peer_reply_delivery
 from duplum import storage
 from duplum.protection import HostProtectionOperation
+from duplum.put_back_wording import VerifiedBackup, quiet_refusal_lines
 
 
 class FixtureProtection(HostProtectionOperation):
@@ -97,7 +98,11 @@ class QuietTests(unittest.TestCase):
 
             self.seed(db, prepared())
             self.assertEqual(self.check(db, lock), {'cross_column_quarantine': 1})
-            self.assertEqual(self.put_back(db, lock), (False, (('delivery_open', 1),)))
+            result = self.put_back(db, lock)
+            self.assertEqual(result, (False, (('delivery_open', 1),)))
+            self.assertEqual(quiet_refusal_lines(result), (
+                "Can't put the records back yet: something is still unfinished. "
+                "Open Motet, let it finish, then try again.",))
             self.assertFalse(db.in_transaction)
 
             db.execute('DELETE FROM requests WHERE id=?', (prepared()['request_id'],))
@@ -463,6 +468,78 @@ class QuietTests(unittest.TestCase):
             with self.subTest(attempted=attempted), records() as (db, lock):
                 self.notice(db, 'failed', attempted_at=attempted)
                 self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
+
+    def test_put_back_routes_unestablished_notice_by_what_retention_can_change(self):
+        for edit, expected, after in (
+            ({'state': 'failed'}, 'delivery_retained', {}),
+            ({'state': 'Fictional unsupported state'}, 'could_not_establish', {'could_not_establish': 1}),
+            ({'attempted_at': 'Fictional invalid time'}, 'could_not_establish', {'could_not_establish': 1}),
+            ({'pruned': True, 'state': 'failed'}, 'could_not_establish', {'could_not_establish': 1}),
+        ):
+            with self.subTest(edit=edit), records() as (db, lock):
+                row = self.notice(db, 'unknown')
+                raw = dict(row, **{key: value for key, value in edit.items() if key != 'pruned'})
+                db.execute('UPDATE peer_reply_deliveries SET data=?,pruned=?',
+                           (json.dumps(raw), int(edit.get('pruned', False))))
+                db.commit()
+                result = self.put_back(db, lock)
+                self.assertEqual(result.reasons, ((expected, 1),))
+                self.assertEqual(self.check(db, lock), {'could_not_establish': 1})
+                self.assertEqual(result.quiet, False)
+                delivery = peer_reply_delivery.ReplyDelivery(SimpleNamespace(db=db, lock=lock))
+                self.assertEqual(self.put_back(db, lock), result)
+                with patch.object(peer_reply_delivery.time, 'time', return_value=999 + peer_bridge.RETENTION):
+                    delivery.tick()
+                self.assertEqual(self.put_back(db, lock), result)
+                with patch.object(peer_reply_delivery.time, 'time', return_value=1000 + peer_bridge.RETENTION):
+                    delivery.tick()
+                self.assertEqual(dict(self.put_back(db, lock).reasons), after)
+
+    def test_quiet_reason_census(self):
+        # The source paths and exceptional cases are recorded in the 7a review.
+        census = {
+            'classification_refused': 'carried unchanged',
+            'cross_column_quarantine': 'carried unchanged',
+            'delivery_open': 'final outcome or stored release clock',
+            'delivery_retained': 'final outcome if available, otherwise payload retention',
+            'candidate_pending': 'capture, withheld capture, quarantine deadline, or payload retention',
+            'lifecycle_open': 'verified terminal outcome or release; evidence can outlive the payload',
+            'receipt_owed': 'acknowledgement, stored release clock, or notice retention',
+            'inbox_open': 'reply or payload retention; orphaned inbox entries have no payload to prune',
+            'plugin_open': 'report, usable capture, or payload retention',
+            'antigravity_open': 'report or payload retention',
+            'owner_intent_pending': 'exact receipt settlement; its durable intent outlives retention',
+            'owner_copy_admitting': 'receipt settlement or copy retention',
+            'retry_reserved': 'receipt settlement; a failed rollback can leave a reserved ask',
+            'could_not_read': 'missing or unreadable evidence needs intervention',
+            'could_not_establish': 'durable invalid facts need intervention; proved notice retention is classified separately',
+        }
+        self.assertEqual(set(census), move.REASONS | {'delivery_retained'})
+        self.assertEqual({reason for reason, ending in census.items() if ending == 'carried unchanged'},
+                         move._PUT_BACK_CARRIED)
+
+    def test_put_back_refusal_wording_follows_checked_reasons(self):
+        retained = move.QuietResult(False, (('delivery_retained', 1),))
+        self.assertEqual(quiet_refusal_lines(retained), (
+            "Can't put the records back yet: a recent message has no final result. "
+            "It is kept for up to a day. After that, open Motet for a minute, close it, then try again.",))
+        first = ("Can't put the records back: part of Duplum's records can't be read or checked. "
+                 "Nothing was changed, and trying again later will not help.")
+        backup = VerifiedBackup('fictional-backup', 'duplum storage restore fictional-backup')
+        for cause in ('could_not_read', 'could_not_establish'):
+            with self.subTest(cause=cause):
+                result = move.QuietResult(False, ((cause, 1), ('delivery_retained', 1)))
+                self.assertEqual(quiet_refusal_lines(result, verified_backup=backup), (
+                    first, "To have the records with Motet's again, restore the backup made before they moved. "
+                    "Anything since the move is not in it.", 'That backup is in:', backup.folder,
+                    'To restore it:', backup.restore_command))
+                # The move-date file does not exist in 7a, so this is the complete fallback.
+                self.assertEqual(quiet_refusal_lines(result), (
+                    first, "To have the records with Motet's again, restore a backup made before they moved. "
+                    "The one made for the move is not on this computer, so use the newest you have from before it. "
+                    "Anything since that backup is not in it.", 'To see your backups:',
+                    'duplum storage backup --list'))
+        self.assertEqual(quiet_refusal_lines(move.QuietResult(True, ())), ())
 
     def test_notice_startup_retirement_owes_receipt_until_retention_binds_it(self):
         with records() as (db, lock):
