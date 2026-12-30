@@ -1096,6 +1096,8 @@ def _check_pair_common(state_dir, reader, *, _restore=None):
             require_names()
             with closing(_connect(os.path.join(directory, 'duplum', DATABASE), readonly=True, immutable=True)) as db:
                 partner = _read_meta(db, reader)
+                if _restore is not None and check_split_schema(db, 'main') is not None:
+                    raise StorageError('changed', 'Restored split schema could not be checked.')
             if partner['origin'] != origin:
                 raise StorageError('origin', 'Duplum records do not match their origin.')
             _same_markers(host, partner)

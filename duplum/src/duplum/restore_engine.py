@@ -10,13 +10,14 @@ import shutil
 import stat
 import uuid
 from duplum import backup, backup_files as files, private_storage as private, storage
-from duplum import restore_journal as journal, restore_state as state
+from duplum import restore_journal as journal, restore_state as state, backup_layout as layout, backup_namespace as native
 from duplum.restore_locks import hold_restore_locks
 from duplum.restore_state import RestoreError
 
 OBJECTS = 'attachments/objects'
 DATABASES = (backup.HOST, backup.LEDGER, backup.PARTNER)
-FIXED = DATABASES + (backup.ORIGIN, OBJECTS)
+TEMPORARY = tuple('duplum/'+name for name in (storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL))
+FIXED = DATABASES + (backup.ORIGIN, OBJECTS) + TEMPORARY
 
 
 def _at(root, relative, stack, create=False, write=False):
@@ -126,8 +127,30 @@ def _same(actual, expected, identity=True):
         not identity or actual['identity'][1] == expected['identity'][1])
 
 
+def _authority_guard(source, manifest):
+    metadata = manifest['files'].get(layout.AUTHORITY)
+    if metadata is None:
+        return
+    measured = _measure(source, layout.AUTHORITY)
+    if measured is None or measured['kind'] != 'file' or any(measured[key] != metadata[key] for key in ('size', 'sha256')):
+        raise RestoreError('changed')
+    fd = source.open(layout.AUTHORITY, private=True, single_link=True)
+    try:
+        try:
+            mode = native.authority_state(fd)
+        except native.CaptureError:
+            raise RestoreError('changed') from None
+    finally:
+        os.close(fd)
+    registry = layout.MANAGED+'/'+layout.REGISTRY
+    if ((mode == 'initialized' and (registry+'-journal' in manifest['files'] or registry not in manifest['formats']))
+            or (mode == 'creating' and registry in manifest['formats'])):
+        raise RestoreError('changed')
+
+
 def _expected(source, manifest):
-    measured = {key: _measure(source, key) for key in (backup.HOST, backup.LEDGER, OBJECTS)}
+    files_expected = (backup.HOST, backup.LEDGER) + ((backup.PARTNER, backup.ORIGIN) if manifest['layout'] == 'split' else ())
+    measured = {key: _measure(source, key) for key in files_expected + (OBJECTS,)}
     if any(value is None or value['kind'] != ('directory' if key == OBJECTS else 'file') for key, value in measured.items()):
         raise RestoreError('changed')
     tree = {'': None}
@@ -135,13 +158,13 @@ def _expected(source, manifest):
         if not path.startswith(OBJECTS + '/'):
             continue
         relative = path[len(OBJECTS) + 1:]
-        tree[relative] = metadata
+        tree[relative] = {key: metadata[key] for key in ('size', 'sha256')}
         parts = relative.split('/')[:-1]
         tree.update(('/'.join(parts[:end]), None) for end in range(1, len(parts) + 1))
     if len(tree) > state.MAX_INVENTORY:
         raise RestoreError('limit')
     expected = {key: dict(measured[key], size=manifest['files'][key]['size'],
-                         sha256=manifest['files'][key]['sha256']) for key in (backup.HOST, backup.LEDGER)}
+                         sha256=manifest['files'][key]['sha256']) for key in files_expected}
     expected[OBJECTS] = dict(measured[OBJECTS], size=sum(value['size'] for value in tree.values() if value is not None),
         sha256=hashlib.sha256(json.dumps(tree, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
     if any(not _same(measured[key], expected[key]) for key in expected):
@@ -160,6 +183,7 @@ def _roster(root):
                 continue
             if database == backup.PARTNER:
                 paths.update((backup.PARTNER, backup.ORIGIN))
+                paths.update(path for path in TEMPORARY if path.rsplit('/', 1)[1] in names)
             prefix = os.path.dirname(database)
             paths.update((prefix + '/' if prefix else '') + name for name in names if name.startswith(leaf + '-'))
     if len(paths) > state.MAX_INVENTORY:
@@ -235,10 +259,15 @@ def _move(held, session, operation, relative, metadata):
 
 
 @contextmanager
-def _active(state_dir):
+def _active(state_dir, *, create_partner=False):
     previous = os.umask(0o077)
     try:
-        with hold_restore_locks(state_dir) as held:
+        def choose_partner():
+            try:
+                return create_partner()
+            except backup.BackupError as error:
+                raise RestoreError(error.kind if error.kind in ('changed', 'reader') else 'backup') from None
+        with hold_restore_locks(state_dir, create_partner=choose_partner if callable(create_partner) else create_partner) as held:
             yield held
     except backup.BackupError as error:
         raise RestoreError(error.kind if error.kind in ('changed', 'reader') else 'backup') from None
@@ -260,70 +289,81 @@ class Engine:
         raise RestoreError('fence_required')
 
     def restore(self, backup_path):
-        with _active(self.state_dir) as held, ExitStack() as stack:
-            path = backup._canonical(backup_path)
-            archive = stack.enter_context(backup._locked_destination(os.path.dirname(path)))
-            manifest = backup.verify_backup(archive.path, os.path.basename(path))
-            if manifest['layout'] != 'unsplit':
-                raise RestoreError('unsupported')
-            source = stack.enter_context(archive.folder(manifest['name'], private=True, listing=True))
-            raw = files.read(source, 'manifest.json')
-            if backup.decode(raw) != {key: value for key, value in manifest.items() if key != 'name'}:
-                raise RestoreError('changed')
-            digest = hashlib.sha256(raw).hexdigest()
-            planned = _expected(source, manifest)
-            session = journal.load(held)
-            if session is None:
-                _format_guard(held.root)
-                original = _roster(held.root)
-                needed = sum(item['size'] for item in planned.values())
-                needed += (needed + 9) // 10 + 65536 + len(original) * 32768
-                free = shutil.disk_usage(held.root.path).free
-                if free < needed:
-                    raise RestoreError('space', needed=needed, free=free)
-                for key in planned:
-                    original.setdefault(key, None)
-                descriptor = dict(restore_id=uuid.uuid4().hex,
-                    created=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                    backup_name=manifest['name'], backup_generation=manifest['generation'],
-                    backup_manifest_sha256=digest, original=original, planned=planned)
-                session = journal.begin(held, descriptor)
-            intent = session.intent
-            if intent['backup_generation'] != manifest['generation'] or intent['backup_manifest_sha256'] != digest:
-                raise RestoreError('pending')
-            if any(not _allowed(key) for key in intent['original']) or set(intent['planned']) != set(planned):
-                raise RestoreError('journal')
-            if any(not _same(planned[key], intent['planned'][key], False) for key in planned):
-                raise RestoreError('changed')
-            if ('undo.begin', '') in _entries(held, session):
-                raise RestoreError('pending')
-            progress, _ = _at(held.root, session.progress + '/leaf', stack, write=True)
-            if progress.identity()[:2] != session.progress_identity:
-                raise RestoreError('changed')
-            for key, expected in intent['planned'].items():
-                prepared = _entries(held, session).get(('place.prepare', key))
-                if prepared is None:
-                    temporary = 'stage-' + secrets.token_hex(12)
-                    _measure(source, key, progress, temporary)
-                    copied = _measure(progress, temporary)
-                    if not _same(copied, expected, False):
-                        raise RestoreError('changed')
-                    prepared = _record(session.progress + '/' + temporary, key, copied)
-                    journal.append_receipt(held, session, 'place.prepare', key, prepared)
-                if (prepared['target'] != key or not prepared['source'].startswith(session.progress + '/stage-')
-                        or not _same(prepared, expected, False)):
+        prepared = {}
+        with ExitStack() as stack:
+            def prepare_partner():
+                path = backup._canonical(backup_path)
+                archive = stack.enter_context(backup._locked_destination(os.path.dirname(path)))
+                source = stack.enter_context(archive.folder(os.path.basename(path), private=True, listing=True))
+                raw = files.read(source, 'manifest.json')
+                declared = backup.decode(raw)
+                _authority_guard(source, declared)
+                manifest = backup.verify_backup(archive.path, os.path.basename(path))
+                if files.read(source, 'manifest.json') != raw:
+                    raise RestoreError('changed')
+                _authority_guard(source, declared)
+                if manifest['layout'] not in ('unsplit', 'split'):
+                    raise RestoreError('unsupported')
+                if declared != {key: value for key, value in manifest.items() if key != 'name'}:
+                    raise RestoreError('changed')
+                prepared.update(manifest=manifest, source=source,
+                                digest=hashlib.sha256(raw).hexdigest(), planned=_expected(source, manifest))
+                return manifest['layout'] == 'split'
+            with _active(self.state_dir, create_partner=prepare_partner) as held:
+                manifest, source = prepared['manifest'], prepared['source']
+                digest, planned = prepared['digest'], prepared['planned']
+                session = journal.load(held)
+                if session is None:
+                    _format_guard(held.root)
+                    original = _roster(held.root)
+                    needed = sum(item['size'] for item in planned.values())
+                    needed += (needed + 9) // 10 + 65536 + len(original) * 32768
+                    free = shutil.disk_usage(held.root.path).free
+                    if free < needed:
+                        raise RestoreError('space', needed=needed, free=free)
+                    for key in planned:
+                        original.setdefault(key, None)
+                    descriptor = dict(restore_id=uuid.uuid4().hex,
+                        created=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                        backup_name=manifest['name'], backup_generation=manifest['generation'],
+                        backup_manifest_sha256=digest, original=original, planned=planned)
+                    session = journal.begin(held, descriptor)
+                intent = session.intent
+                if intent['backup_generation'] != manifest['generation'] or intent['backup_manifest_sha256'] != digest:
+                    raise RestoreError('pending')
+                if any(not _allowed(key) for key in intent['original']) or set(intent['planned']) != set(planned):
                     raise RestoreError('journal')
-            for key, expected in intent['original'].items():
-                _move(held, session, 'aside', key, _record(key, session.progress + '/old/' + key, expected))
-            for key in intent['planned']:
-                _move(held, session, 'place', key, _entries(held, session)[('place.prepare', key)])
-            actual = {key: value for key, value in _roster(held.root).items() if value is not None}
-            if set(actual) != set(planned) or any(not _same(actual[key], planned[key], False) for key in planned):
-                raise RestoreError('changed')
-            from duplum.restore_locks import validate_placed
-            validate_placed(held)
-            journal.append_receipt(held, session, 'placed', '', {})
-            return dict(stage='placed', set_aside=os.path.join(self.state_dir, session.progress, 'old'))
+                if any(not _same(planned[key], intent['planned'][key], False) for key in planned):
+                    raise RestoreError('changed')
+                if ('undo.begin', '') in _entries(held, session):
+                    raise RestoreError('pending')
+                progress, _ = _at(held.root, session.progress + '/leaf', stack, write=True)
+                if progress.identity()[:2] != session.progress_identity:
+                    raise RestoreError('changed')
+                for key, expected in intent['planned'].items():
+                    prepared = _entries(held, session).get(('place.prepare', key))
+                    if prepared is None:
+                        temporary = 'stage-' + secrets.token_hex(12)
+                        _measure(source, key, progress, temporary)
+                        copied = _measure(progress, temporary)
+                        if not _same(copied, expected, False):
+                            raise RestoreError('changed')
+                        prepared = _record(session.progress + '/' + temporary, key, copied)
+                        journal.append_receipt(held, session, 'place.prepare', key, prepared)
+                    if (prepared['target'] != key or not prepared['source'].startswith(session.progress + '/stage-')
+                            or not _same(prepared, expected, False)):
+                        raise RestoreError('journal')
+                for key, expected in intent['original'].items():
+                    _move(held, session, 'aside', key, _record(key, session.progress + '/old/' + key, expected))
+                for key in intent['planned']:
+                    _move(held, session, 'place', key, _entries(held, session)[('place.prepare', key)])
+                actual = {key: value for key, value in _roster(held.root).items() if value is not None}
+                if set(actual) != set(planned) or any(not _same(actual[key], planned[key], False) for key in planned):
+                    raise RestoreError('changed')
+                from duplum.restore_locks import validate_placed
+                validate_placed(held)
+                journal.append_receipt(held, session, 'placed', '', {})
+                return dict(stage='placed', set_aside=os.path.join(self.state_dir, session.progress, 'old'))
 
     def undo(self):
         with _active(self.state_dir) as held:

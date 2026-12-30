@@ -16,7 +16,10 @@ INTENT=dict(restore_id='a'*32,created='2026-12-30T12:00:00Z',backup_name='202612
 class PlacedTests(unittest.TestCase):
     def source(self,split=False):
         value=fixture['CohortTests']();value.setUp();self.addCleanup(value.doCleanups)
-        if split:value.split()
+        if split:
+            from test_restore_split import SplitRestoreTests
+            case=SplitRestoreTests();case.setUp();self.addCleanup(case.doCleanups)
+            return SimpleNamespace(root=case.source)
         return value
 
     def test_existing_locks_are_never_reacquired_or_closed(self):

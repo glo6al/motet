@@ -83,6 +83,7 @@ class RestoreLockTests(unittest.TestCase):
 
     def test_missing_linked_and_nonprivate_required_locks_refuse(self):
         self.split()
+        self.put(self.root / 'duplum/fictional-kept-record', b'nonempty partner')
         for path in self.paths:
             path.unlink()
             with self.assertRaises(RestoreError) as caught:

@@ -177,13 +177,15 @@ class MechanicsTests(unittest.TestCase):
         self.mechanic.undo()
         self.assertEqual(self.snapshot(), before)
 
-    def test_split_backup_is_refused_before_intent(self):
+    def test_malformed_split_schema_is_refused_and_can_be_undone(self):
         self.split()
         image = backup.make_backup(self.root)
         before = self.snapshot()
         with self.assertRaises(state.RestoreError) as caught:
             self.mechanic.restore(image)
-        self.assertEqual(caught.exception.code, 'unsupported')
+        self.assertEqual(caught.exception.code, 'changed')
+        self.assertIsNotNone(state.read_pending(self.root))
+        self.assertEqual(self.mechanic.undo()['stage'], 'undone')
         self.assertIsNone(state.read_pending(self.root))
         self.assertEqual(self.snapshot(), before)
 
@@ -330,7 +332,7 @@ class MechanicsTests(unittest.TestCase):
             db.execute('UPDATE duplum_meta SET min_reader=2')
         for name in (backup.HOST, backup.PARTNER):
             raw = (image / name).read_bytes()
-            manifest['files'][name] = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            manifest['files'][name] = dict(manifest['files'][name], size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
         self.write(image / 'manifest.json', backup.encode(manifest))
         before = self.snapshot()
         with self.assertRaises(state.RestoreError) as caught:

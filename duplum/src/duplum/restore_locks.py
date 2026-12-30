@@ -16,6 +16,7 @@ class Held:
         self._identity = root.identity()[:2]
         self._folders, self._locks = [], []
         self._partner = False
+        self._empty_partner = None
 
     def verify(self):
         if not self._active or self not in _ACTIVE_SCOPES:
@@ -34,6 +35,8 @@ class Held:
                 try: self.root.child_stat('duplum')
                 except FileNotFoundError: pass
                 else: raise RestoreError('changed')
+            if self._empty_partner is not None and self._empty_partner.names():
+                raise RestoreError('changed')
             for parent, name, fd, identity in self._locks:
                 checked = parent.open(name, private=True, single_link=True)
                 try:
@@ -46,8 +49,8 @@ class Held:
 
 
 @contextmanager
-def hold_restore_locks(state_dir):
-    """Hold existing host, optional partner, then attachment locks; create nothing."""
+def hold_restore_locks(state_dir, *, create_partner=False):
+    """Hold H, optional D, then A; decide empty-D creation only after H is held."""
     with ExitStack() as stack:
         try:
             path = os.fspath(state_dir)
@@ -55,25 +58,50 @@ def hold_restore_locks(state_dir):
                 raise RestoreError('private')
             root = stack.enter_context(private.open_folder(path, private=True, listing=True, writable=True, alone=True))
             held, running = Held(root), []
-            def lock(parent, name, program):
-                checked = parent.open(name, private=True, single_link=True)
-                try:
-                    identity = private.file_identity(checked)
-                    fd = private.open_private_rw(os.path.join(parent.path, name))
-                finally: os.close(checked)
-                stack.callback(private.close_lock, fd)
+            def lock(parent, name, program, *, create=False):
+                if create:
+                    fd = parent.open_or_create(name)
+                    stack.callback(private.close_lock, fd)
+                    identity = private.file_identity(fd)
+                else:
+                    checked = parent.open(name, private=True, single_link=True)
+                    try:
+                        identity = private.file_identity(checked)
+                        fd = private.open_private_rw(os.path.join(parent.path, name))
+                    finally: os.close(checked)
+                    stack.callback(private.close_lock, fd)
                 if private.file_identity(fd) != identity:
                     raise RestoreError('changed')
-                if not private.try_lock(fd) and program not in running:
+                acquired = private.try_lock(fd, record_ownership=True) if create else private.try_lock(fd)
+                if not acquired and program not in running:
                     running.append(program)
                 held._locks.append((parent, name, fd, identity))
             lock(root, HOST_LOCK, 'Motet')
-            try: partner = stack.enter_context(root.folder('duplum', private=True))
-            except FileNotFoundError: partner = None
+            can_create = False
+            if not running:
+                can_create = create_partner() if callable(create_partner) else create_partner
+                if type(can_create) is not bool:
+                    raise RestoreError('private')
+            try:
+                partner = root.folder('duplum', private=True, listing=True, writable=can_create)
+            except FileNotFoundError:
+                partner = None
+                if can_create:
+                    root.mkdir('duplum')
+                    partner = root.folder('duplum', private=True, listing=True, writable=True)
             if partner is not None:
+                partner = stack.enter_context(partner)
                 held._partner = True
                 held._folders.append(('duplum', partner))
-                lock(partner, LOCK_FILE, 'Duplum')
+                if not partner.names():
+                    if can_create:
+                        lock(partner, LOCK_FILE, 'Duplum', create=True)
+                        partner.sync()
+                        root.sync()
+                    else:
+                        held._empty_partner = partner
+                else:
+                    lock(partner, LOCK_FILE, 'Duplum')
             attachments = stack.enter_context(root.folder(layout.ATTACHMENT_DIRECTORY, private=True))
             held._folders.append((layout.ATTACHMENT_DIRECTORY, attachments))
             lock(attachments, layout.WRITER_LOCK, 'Motet')
