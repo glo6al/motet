@@ -252,6 +252,144 @@ class InboxStorageCases(unittest.TestCase):
             self.db.rollback()
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (1,))
 
+    def orphan(self, ident, created, *, state='queued', expires=NOW):
+        # The state a build before the fix may have left: an open entry whose payload row is gone.
+        self.seed(ident, created, state=state, expires=expires)
+        self.db.execute('DELETE FROM peer_inbox_payloads WHERE request_id=?', (ident,))
+        self.db.commit()
+
+    def states(self, db=None):
+        return dict((db or self.db).execute('SELECT request_id,state FROM peer_inbox_requests').fetchall())
+
+    def shown(self, now):
+        """Everything a reader shows, each call on its own copy so no call changes another."""
+        def copy():
+            db = sqlite3.connect(':memory:', factory=Connection)
+            self.db.backup(db)
+            service = peer_inbox.PeerInbox(SimpleNamespace(db=db, lock=threading.RLock(), state_dir=None))
+            service.config = self.config
+            return db, service
+        def outcome(method, args):
+            db, service = copy()
+            saved = self.service
+            self.service = service
+            try:
+                pages, cursor = [], None
+                while True:
+                    try:
+                        page = self.call(method, dict(args, **({'cursor': cursor} if cursor else {})), now=now)
+                    except peer_bridge.PeerError as error:
+                        return pages + [(error.status, str(error))]
+                    if method not in ('list_inbox_requests', 'check_inbox'):
+                        return page
+                    pages.append(page)
+                    cursor = page['next_cursor']
+                    if cursor is None:
+                        return pages
+            finally:
+                self.service = saved
+                db.close()
+        ids = sorted(self.states())
+        result = {'list': outcome('list_inbox_requests', {}), 'check': outcome('check_inbox', self.target())}
+        for ident in ids:
+            token = dict(self.target(), request_id=ident, claim_token='3' * 64)
+            result[ident] = dict(
+                reply=outcome('get_inbox_reply', {'request_id': ident}),
+                claim=outcome('claim_inbox_message', token),
+                answer=outcome('answer_inbox_message', dict(token, answer='Fictional inbox reply.')),
+                send=outcome('send_inbox_message', dict(self.target(), request_id=ident, text='Fictional inbox message.')))
+        view = delivery_records.DeliveryRecords._borrowed(self.db)
+        result['counts'] = (view.inbox_open_count(self.config['inbox_id'], now), view.inbox_history_count(),
+                            view.inbox_target_count(self.config['inbox_id'], 0), view.inbox_recent_count(0),
+                            peer_inbox.recent_count(self.db, now),
+                            [view.inbox_request_exists(ident) for ident in ids],
+                            [view.inbox_cursor(ident) for ident in ids])
+        return result
+
+    def test_cleanup_expires_open_entries_whose_payload_is_gone_and_readers_show_the_same(self):
+        queued, claimed, early, replied, later, live = sorted(uid() for _ in range(6))
+        self.orphan(queued, NOW - 30)
+        self.orphan(claimed, NOW - 20, state='claimed', expires=NOW - 5)
+        self.orphan(early, NOW - 40, expires=NOW - 1000)
+        self.orphan(replied, NOW - 10, state='replied')
+        self.orphan(later, NOW - 50, expires=NOW + 1)
+        self.seed(live, NOW - 60, state='claimed', expires=NOW + 1000)
+        self.db.execute('UPDATE peer_inbox_requests SET claim_hash=? WHERE request_id=?',
+                        (peer_bridge.digest(bytes.fromhex('3' * 64)), live))
+        self.db.commit()
+        before = self.shown(NOW)
+        self.db.execute('BEGIN')
+        trace = []
+        self.db.set_trace_callback(trace.append)
+        try:
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 3)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertTrue(self.db.in_transaction)
+        self.assertEqual([sql.split()[0] for sql in trace], ['SELECT', 'UPDATE'])
+        self.db.commit()
+        self.assertEqual(self.states(), {queued: 'expired', claimed: 'expired', early: 'expired',
+                                         replied: 'replied', later: 'queued', live: 'claimed'})
+        self.assertEqual(self.db.execute('SELECT request_id FROM peer_inbox_payloads').fetchall(), [(live,)])
+        self.assertEqual(self.shown(NOW), before)
+        self.assertEqual(before[queued]['reply']['state'], 'expired')
+        self.assertEqual(before[later]['reply'], [(503, 'Inbox request payload is unavailable.')])
+        self.assertEqual(before[live]['claim']['text'], 'Fictional historical body.')
+        self.assertEqual(peer_inbox.cleanup(self.db, NOW), 0)
+
+    def test_open_entry_cleanup_shares_the_bound_keeps_its_order_and_drains_like_startup(self):
+        ids = sorted(uid() for _ in range(4))
+        # Identifier order and expiry order disagree; one payload row is also due.
+        for index, expires in ((0, NOW), (3, NOW - 3), (1, NOW - 2)):
+            self.orphan(ids[index], NOW - 10, expires=expires)
+        self.seed(ids[2], NOW - 10, expires=NOW - 9)
+        due = [ids[3], ids[1], ids[0]]
+        with patch.object(peer_inbox, 'CLEANUP_ROWS', 2):
+            self.db.execute('BEGIN')
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 2)
+            self.assertEqual([ident for ident, state in sorted(self.states().items()) if state == 'expired'],
+                             sorted([ids[2], due[0]]))
+            self.db.rollback()
+            with patch.object(peer_inbox, 'CLEANUP_ROWS', 1):
+                self.assertEqual(peer_inbox.cleanup(self.db, NOW), 1)
+                self.assertEqual(self.states()[ids[2]], 'expired')
+                self.assertEqual(sum(state == 'expired' for state in self.states().values()), 1)
+                self.db.rollback()
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW - 3), 2)
+            self.assertEqual(set(ident for ident, state in self.states().items() if state == 'expired'), {ids[2], ids[3]})
+            self.db.rollback()
+            runs = []
+            while True:
+                runs.append(peer_inbox.cleanup(self.db, NOW))
+                if runs[-1] != peer_inbox.CLEANUP_ROWS:
+                    break
+            self.db.commit()
+        self.assertEqual(runs, [2, 2, 0])
+        self.assertEqual(set(self.states().values()), {'expired'})
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads').fetchone(), (0,))
+
+    def test_open_entry_cleanup_failure_leaves_the_payload_delete_to_the_callers_rollback(self):
+        due, gone = uid(), uid()
+        self.seed(due, NOW - 10, expires=NOW)
+        self.orphan(gone, NOW - 10, expires=NOW)
+        error = sqlite3.OperationalError('Fictional open entry mark unavailable.')
+        original = Connection.execute
+        def execute(db, sql, *args):
+            if sql.startswith("UPDATE peer_inbox_requests SET state='expired' WHERE request_id IN"):
+                raise error
+            return original(db, sql, *args)
+        self.db.execute('BEGIN')
+        try:
+            with patch.object(Connection, 'execute', execute), self.assertRaises(sqlite3.OperationalError) as caught:
+                peer_inbox.cleanup(self.db, NOW)
+            self.assertIs(caught.exception, error)
+            self.assertTrue(self.db.in_transaction)
+            self.assertEqual(self.states(), {due: 'expired', gone: 'queued'})
+        finally:
+            self.db.rollback()
+        self.assertEqual(self.states(), {due: 'queued', gone: 'queued'})
+        self.assertEqual(self.db.execute('SELECT request_id FROM peer_inbox_payloads').fetchall(), [(due,)])
+
     def test_capacity_and_rate_reads_keep_scope_state_and_strict_time_edges(self):
         identities = [uid() for _ in range(5)]
         self.seed(identities[0], NOW, expires=NOW + 1000)

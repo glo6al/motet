@@ -632,6 +632,54 @@ class WorkerOrderTests(unittest.TestCase):
                         f.store.db.rollback()
                     self.clean(f)
 
+    def test_tick_expires_open_inbox_entries_whose_payload_is_gone_on_delivery_only_in_both_layouts(self):
+        from duplum.delivery_records import DeliveryRecords
+        for split in (False, True):
+            with self.subTest(split=split), worker_fixture(split) as f:
+                now = int(f.now * 1000)
+                inbox = f.store.shared.inbox
+                inbox.config = dict(version=1, inbox_id=str(uuid.uuid4()), label=messaging.peer_inbox.LABEL,
+                                    receiver_key='1' * 64)
+                inbox.config['inbox_revision'] = messaging.peer_inbox.revision(inbox.config)
+                scope = (inbox.config['inbox_id'], inbox.config['inbox_revision'])
+                ids = sorted(str(uuid.uuid4()) for _ in range(3))
+                files = (f.store.db, f.db) if split else (f.db,)
+                for db in files:
+                    with f.h, f.d, db:
+                        view = DeliveryRecords._borrowed(db)
+                        for ident, state, expires in ((ids[0], 'queued', now), (ids[1], 'claimed', now - 1),
+                                                      (ids[2], 'queued', now + 1)):
+                            view.inbox_insert_request(ident, *scope, '4' * 64, 'fictional-credential', now - 10, expires)
+                            view.inbox_insert_payload(ident, expires, 'Fictional body.', 'Fictional preview.', None)
+                            db.execute('UPDATE peer_inbox_requests SET state=? WHERE request_id=?', (state, ident))
+                        # The state a build before the fix may have left: the open entries' payload rows are gone.
+                        db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', [(ids[0],), (ids[1],)])
+                def states(db):
+                    return dict(db.execute('SELECT request_id,state FROM peer_inbox_requests').fetchall())
+                def shown():
+                    with f.d:
+                        listed = [inbox.page(now), inbox.page(now, receiver=True)]
+                        rows = [inbox.load(ident, now) for ident in ids]
+                    result = [messaging.peer_inbox.summary(row, now) for row in rows]
+                    for row in rows[:2]:  # A claim of the live entry would write; its summary is above.
+                        try:
+                            result.append(inbox.receive('claim_inbox_message', dict(zip(('inbox_id', 'inbox_revision'), scope),
+                                          request_id=row['request_id'], claim_token='3' * 64), row, now))
+                        except messaging.peer_bridge.PeerError as error:
+                            result.append((error.status, str(error)))
+                    return listed, result
+                before = shown()
+                self.assertEqual([item['state'] for item in before[1][:3]], ['expired', 'expired', 'queued'])
+                self.assertEqual(before[1][3:], [(410, 'Inbox request has expired.')] * 2)
+                with patch.object(server, 'codex_desktop_running', return_value=False):
+                    f.store.tick()
+                self.assertEqual(states(f.db), {ids[0]: 'expired', ids[1]: 'expired', ids[2]: 'queued'})
+                if split:
+                    # Split clean-up settles only the delivery file.
+                    self.assertEqual(states(f.store.db), {ids[0]: 'queued', ids[1]: 'claimed', ids[2]: 'queued'})
+                self.assertEqual(shown(), before)
+                self.clean(f)
+
     def test_shared_worker_factories_add_no_acquisition_statement_or_connection_context(self):
         with worker_fixture(False) as f:
             statements = []

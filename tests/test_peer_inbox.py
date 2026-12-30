@@ -361,6 +361,44 @@ class InboxTests(unittest.TestCase):
             self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM peer_inbox_requests WHERE state=\'expired\'').fetchone()[0], 2)
             self.assertNotIn('Expiring', json.dumps(self.result('list_inbox_requests')))
 
+    def test_tick_and_startup_expire_open_entries_whose_payload_is_gone_and_readers_show_the_same(self):
+        now = inbox.now_ms()
+        with patch.object(inbox, 'now_ms', return_value=now):
+            queued = self.result('send_inbox_message', self.send_args(text='Fixture queued body'))
+            claimed = self.result('send_inbox_message', self.send_args(text='Fixture claimed body'))
+            claim = self.claim_args(claimed['request_id'])
+            self.result('claim_inbox_message', claim, recv=self.config)
+        with patch.object(inbox, 'now_ms', return_value=now + 10):
+            live = self.result('send_inbox_message', self.send_args(text='Fixture live body'))
+        ids = [queued['request_id'], claimed['request_id'], live['request_id']]
+        # The state a build before the fix may have left: both open entries lost their payload rows.
+        with self.store.lock, self.store.db:
+            self.store.db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', [(ids[0],), (ids[1],)])
+        def states():
+            return [self.store.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?',
+                                          (ident,)).fetchone()[0] for ident in ids]
+        def shown():
+            return dict(listed=self.rpc('list_inbox_requests'), checked=self.rpc('check_inbox', recv=self.config),
+                        replies=[self.rpc('get_inbox_reply', {'request_id': ident}) for ident in ids],
+                        claim=self.rpc('claim_inbox_message', self.claim_args(ids[0]), recv=self.config),
+                        answer=self.rpc('answer_inbox_message', dict(claim, answer='Fixture reply'), recv=self.config))
+        with patch.object(inbox, 'now_ms', return_value=queued['expires_at']):
+            before = shown()
+            self.assertEqual(states(), ['queued', 'claimed', 'queued'])
+            self.store.tick()
+            self.assertEqual(states(), ['expired', 'expired', 'queued'])
+            self.assertEqual(shown(), before)
+            self.assertEqual([body['result']['state'] for _, body in before['replies']], ['expired', 'expired', 'queued'])
+            self.assertEqual((before['claim'][0], before['answer'][0]), (410, 410))
+            self.assertEqual(self.store.db.execute('SELECT request_id FROM peer_inbox_payloads').fetchall(), [(ids[2],)])
+        # A restart repairs one left the same way, before any reader.
+        with self.store.lock, self.store.db:
+            self.store.db.execute("UPDATE peer_inbox_requests SET state='claimed' WHERE request_id=?", (ids[1],))
+        with patch.object(inbox, 'now_ms', return_value=queued['expires_at']):
+            self.restart()
+            self.assertEqual(states(), ['expired', 'expired', 'queued'])
+            self.assertEqual(shown(), before)
+
     def test_startup_securely_deletes_preexisting_expired_payload_bytes(self):
         # Reproduce an existing database populated by an older connection.
         self.store.db.execute('PRAGMA secure_delete = OFF')
