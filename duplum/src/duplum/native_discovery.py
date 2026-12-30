@@ -210,6 +210,8 @@ class ProviderFacts:
         self._seen = {}                                   # Claude native id -> (path, st_dev, st_ino, size read, folder)
         self._codex_after = self._claude_after = None     # where the last refresh stopped
         self._adopt = frozenset()                         # Codex native ids a live host feed follows (ruled B2)
+        self._barred = set()                              # refused by this rule: never adopted until it starts anew
+        self._mtimes = {}                                 # Codex native id -> file time at its last check
         self._claude_first = True                         # the providers take turns at going first
         self._sampled, self._desktop = None, False
         self._lock = threading.Lock()                     # guards only the published copies
@@ -229,23 +231,42 @@ class ProviderFacts:
         with self._lock:
             return frozenset(self._follow)
 
+    def followed(self):
+        """{Codex native id: ((path, device, inode, size read), file time at its last check)}: the verified
+        rollout each followed chat is followed by, never an id alone."""
+        with self._lock:
+            return {ident: (identity, self._mtimes[ident]) for ident, identity in self._follow.items()}
+
+    def kept(self, mtime):
+        """Whether a file of this time is inside this rule's own keep-following clock now, read at call time."""
+        age = self._age(mtime)
+        return age is not None and age <= self.window * RETAIN
+
     def adopt(self, idents):
-        """The Codex chats a live host feed follows, replacing the last call's (ruled B2): each refresh takes in
-        those the inventory still lists as roots whose file is inside the keep-following clock, opened with no
-        content read, so closing the host drops none of them. An empty call ends it, as when the feed is gone."""
+        """The Codex chats a live host feed follows, replacing the last call's (ruled B2). Each refresh takes in
+        only those this rule's own checks accept: a root the inventory lists, whose header proves it a root,
+        whose file is inside the 120-minute clock, read within the refresh's budget. A chat this rule refused
+        (cut short, replaced, failing its proof) is not adopted until this rule starts it anew. An empty call ends
+        it, as when the feed is gone."""
         self._adopt = frozenset(idents)
 
     # One refresh: every read, off any bridge lock --------------------------------------------------------------
-    def refresh(self, claude_ids=()):
+    def refresh(self, claude_ids=(), still=lambda: True):
         """Read the native records once, within SCAN_BUDGET bytes and SCAN_SECONDS, and publish the result. True
-        when every part was read in full; what was not reached is read first at the next refresh."""
+        when every part was read in full; what was not reached is read first at the next refresh. Chats adopted in
+        this refresh are discarded unless `still()` (the feed that asked for them is still live) at its end."""
         budget = Budget(SCAN_BUDGET, SCAN_SECONDS, self._monotonic)
         self._claude_first = first = not self._claude_first
         if first:
             agents, claude_complete = self._read_claude(claude_ids, budget)
-        codex_complete = self._refresh_codex(budget)
+        follow, mtimes, adopted, codex_complete = self._refresh_codex(budget)
         if not first:
             agents, claude_complete = self._read_claude(claude_ids, budget)
+        if adopted and not still():
+            for ident in adopted:
+                follow.pop(ident, None)                   # begun under a feed that has since lapsed
+        with self._lock:
+            self._follow, self._mtimes = follow, {ident: mtimes[ident] for ident in follow}
         view = self._view_of(self._sample())
         with self._lock:
             self._view, self._agents = view, agents
@@ -281,16 +302,6 @@ class ProviderFacts:
         return found
 
     @staticmethod
-    def _opened(root, path):
-        """The stat of a plain regular file through a fresh open, reading no content; None when it cannot be."""
-        try:
-            source, st = codex_transcript.open_regular(root, path)
-        except (OSError, codex_transcript.Unavailable):
-            return None
-        source.close()
-        return st
-
-    @staticmethod
     def _held(root, path, dev, ino, size):
         """The file's stat through a fresh open, reading no content, while `path` is still that plain regular file
         (device and inode), no shorter than at its last complete read, and can be opened for reading; None when it
@@ -315,31 +326,44 @@ class ProviderFacts:
         return 0.0 if -age <= self._tick else None
 
     def _refresh_codex(self, budget):
-        """Each file age is taken against the wall clock read after that file's stat, so an app writing during the
-        refresh never dates its file ahead by more than one tick of that clock; only a clock that stepped back does,
-        and that vetoes, as ruled."""
+        """(follow, file times, ids adopted in this refresh, complete). Each file age is taken against the wall
+        clock read after that file's stat, so an app writing during the refresh never dates its file ahead by more
+        than one tick of that clock; only a clock that stepped back does, and that vetoes, as ruled."""
         try:
             rollouts = self._rollouts()
         except (OSError, codex_transcript.Unavailable):
             rollouts = None                               # not known: only what complete evidence gave is kept
-        follow, ages = {}, {}
+        follow, ages, mtimes = {}, {}, {}
         for ident, (path, dev, ino, size) in self._follow.items():
             if rollouts is not None:
                 if ident not in rollouts:
                     continue                              # archived, a child or removed: let go at once
                 path = rollouts[ident][0]
             st = self._held(self._sessions, path, dev, ino, size)
-            age = None if st is None else self._age(st.st_mtime)
+            if st is None:
+                self._barred.add(ident)                   # refused: not adopted until this rule starts it anew
+                continue
+            age = self._age(st.st_mtime)
             if age is not None and age <= self.window * RETAIN:
-                follow[ident], ages[ident] = (path, dev, ino, size), age
+                follow[ident], ages[ident], mtimes[ident] = (path, dev, ino, size), age, st.st_mtime
         complete = rollouts is not None
+        adopted = []
         for ident in sorted(self._adopt) if rollouts is not None else ():
-            if ident in follow or ident not in rollouts:
-                continue                                  # already followed, or not a root the inventory lists
-            st = self._opened(self._sessions, rollouts[ident][0])
-            age = None if st is None else self._age(st.st_mtime)
-            if age is not None and age <= self.window * RETAIN:
-                follow[ident], ages[ident] = (rollouts[ident][0], st.st_dev, st.st_ino, st.st_size), age
+            if ident in follow or ident in self._follow or ident in self._barred or ident not in rollouts:
+                continue                                  # followed, refused this pass or before, or not a listed root
+            if budget.out():
+                complete = False
+                break
+            try:
+                found = self._starts(*rollouts[ident], ident, budget, adopt=True)
+            except _Stopped:
+                complete = False
+                break
+            if found is None:
+                self._barred.add(ident)                   # failing this rule's own proof: never adopted on its word
+            else:
+                (follow[ident], ages[ident]), mtimes[ident] = found[:2], found[2]
+                adopted.append(ident)
         starts = []
         for ident, (path, project) in (rollouts or {}).items():
             if ident in self._follow or ident in follow:
@@ -362,26 +386,27 @@ class ProviderFacts:
                 break
             self._codex_after = ident
             if started is not None:
-                follow[ident], ages[ident] = started
+                (follow[ident], ages[ident]), mtimes[ident] = started[:2], started[2]
+                self._barred.discard(ident)               # this rule accepted it anew
         if complete:
             self._codex_after = None
         if len(follow) > FOLLOW_MAX:
             follow = dict(sorted(follow.items(), key=lambda item: ages[item[0]])[:FOLLOW_MAX])
-        with self._lock:
-            self._follow = follow
-        return complete
+        return follow, mtimes, [ident for ident in adopted if ident in follow], complete
 
-    def _starts(self, path, project, ident, budget):
-        """((path, device, inode, size read), file age) when the rollout is a verified root whose file clock and last complete
-        timestamped record are both inside the window, all read through one open, up to the size seen at that open,
-        and the path still names that file afterwards; otherwise None."""
+    def _starts(self, path, project, ident, budget, adopt=False):
+        """((path, device, inode, size read), file age, file time) when the rollout is a verified root whose file
+        clock and last complete timestamped record are both inside the window, all read through one open, up to the
+        size seen at that open, and the path still names that file afterwards; otherwise None. With `adopt`, for a
+        chat a live host feed follows (ruled B2): the same open, root-header proof and identity check, with the file
+        clock inside the keep-following window, and no record clock, the host's frame being the evidence of activity."""
         try:
             source, st = codex_transcript.open_regular(self._sessions, path)
         except (OSError, codex_transcript.Unavailable):
             return None
         with source:
             age = self._age(st.st_mtime)                  # the clock of the very file this open reads
-            if age is None or not age < self.window:
+            if age is None or not age < self.window and not (adopt and age <= self.window * RETAIN):
                 return None
             raw = source.raw
             try:
@@ -389,12 +414,14 @@ class ProviderFacts:
                 codex_transcript.header(io.BytesIO(line or b''), ident, project)
             except (OSError, codex_transcript.Unavailable, RecursionError):
                 return None
+            if adopt:
+                return ((path, st.st_dev, st.st_ino, st.st_size), age, st.st_mtime) if _same(path, st) else None
             stamp, _ = tail_value(raw, st.st_size, 'timestamp', budget)
         last = record_time(stamp)
         record = None if last is None else self._age(last)
         if record is None or not record < self.window or not _same(path, st):
             return None
-        return (path, st.st_dev, st.st_ino, st.st_size), age
+        return (path, st.st_dev, st.st_ino, st.st_size), age, st.st_mtime
 
     def _sample(self):
         """The desktop process check, at most once in PROBE_INTERVAL seconds; never run by a reader."""

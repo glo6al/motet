@@ -378,7 +378,8 @@ DORMANT_ENTRIES = frozenset({'officer_owner_admission.initialize', 'officer_owne
                              'officer_owner_mirror.initialize', 'officer_owner_mirror.HostMirror',
                              'native_discovery.ProviderFacts', 'native_discovery.claude_rows',
                              'discovery_interest.Interest', 'discovery_interest.DiscoveryView',
-                             'discovery_observation.frame'})
+                             'discovery_interest.FrameDirectory',
+                             'discovery_observation.frame', 'discovery_observation.wire'})
 
 
 def dormant_name(name):
@@ -536,6 +537,7 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
         self.assertEqual(sorted(imports), [('duplum/src/duplum/discovery_interest.py', '<module>', 'native_discovery'),
                                            ('src/officer_owner_admission.py', '<module>', 'officer_owner_mirror')])
         self.assertEqual(sorted(calls), [
+            ('src/discovery_observation.py', 'wire', 'discovery_observation.frame'),
             ('src/officer_owner_admission.py', 'HostAdmissions.__init__', 'officer_owner_mirror.HostMirror'),
             ('src/officer_owner_admission.py', 'initialize', 'officer_owner_mirror.initialize'),
         ])

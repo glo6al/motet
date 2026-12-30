@@ -14,7 +14,9 @@ and is never logged or stored.
 
 There is no frame until the host's first scan is complete (ruled B1): a host warming up never takes authority, and
 the bridge's own rule stays in force. A frame that would hold more than MAX_CHATS chats or encode to more than
-MAX_BYTES is not built at all, never truncated: the bridge's lease then runs out and its own rule applies.
+MAX_BYTES, or a stage row it cannot carry as it is (not a row, an id that is not canonical, a folder too long or not
+text the wire can carry), means no frame at all, never a shorter one: leaving out one Claude row would drop the
+stage's veto for it. The bridge's lease then runs out and its own rule applies.
 """
 import json
 import uuid
@@ -47,20 +49,27 @@ def codex_state(agent, reported_link):
 
 
 def encoded(frame):
+    """The frame as it goes on the wire: canonical UTF-8 JSON. UnicodeError for text the wire cannot carry."""
     return json.dumps(frame, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def wire(stage, **facts):
+    """The bytes of one whole frame (see frame()), or None."""
+    built = frame(stage, **facts)
+    return None if built is None else encoded(built)
 
 
 def frame(stage, *, scan_ready, window_minutes, reported_link):
     """One whole frame from a copy of the stage rows ({agent id: row}), or None: before the first complete scan,
-    when a carried chat's id is not a canonical one, or when the frame would exceed its bounds."""
+    for any Codex or Claude row it cannot carry as it is, or when the frame would exceed its bounds."""
     if not scan_ready:
         return None
     codex, claude = {}, {}
     for agent_id, agent in stage.items():
-        if not isinstance(agent, dict) or not isinstance(agent_id, str) or agent_id[:2] not in ('x:', 'c:'):
+        if not isinstance(agent_id, str) or agent_id[:2] not in ('x:', 'c:'):
             continue
         native = native_id(agent_id, agent_id[:2])
-        if native is None:
+        if native is None or not isinstance(agent, dict):
             return None                               # never leave a stage row out: no frame at all
         if agent_id.startswith('x:'):
             codex[native] = codex_state(agent, reported_link)
@@ -74,4 +83,7 @@ def frame(stage, *, scan_ready, window_minutes, reported_link):
     if len(codex) + len(claude) > MAX_CHATS:
         return None
     result = {'version': VERSION, 'window_minutes': int(window_minutes), 'codex': codex, 'claude': claude}
-    return result if len(encoded(result)) <= MAX_BYTES else None
+    try:
+        return result if len(encoded(result)) <= MAX_BYTES else None
+    except UnicodeError:
+        return None                                   # a folder the wire cannot carry: no frame, never a crash
