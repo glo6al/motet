@@ -36,6 +36,31 @@ class RestoreLockTests(unittest.TestCase):
                 with locks.hold_restore_locks(str(self.root)) as held: held.verify()
                 self.assertEqual(before, {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
         self.assertEqual(calls, [p.relative_to(self.root).as_posix() for p in self.paths] * 2)
+    def test_held_root_can_enumerate_with_windows_listing_rights(self):
+        native_open, native_names = private.open_folder, private.NoLinkFolder.names
+        rights = {}
+        def opened(path, *args, **options):
+            folder = native_open(path, *args, **options)
+            if folder.path == str(self.root):
+                rights[folder] = options.get('listing', False)
+            return folder
+        def names(folder):
+            if folder.path == str(self.root) and not rights.get(folder, False):
+                raise PermissionError('The held root has no listing right')
+            return native_names(folder)
+        with patch.object(private, 'open_folder', opened), patch.object(private.NoLinkFolder, 'names', names):
+            with locks.hold_restore_locks(str(self.root)) as held:
+                try:
+                    actual = held.root.names()
+                except PermissionError:
+                    self.fail('The restore-held root cannot enumerate its own children')
+                self.assertEqual(set(actual), {'officer-messages.lock', 'attachments'})
+                # Metadata remains readable through the original held lock
+                # descriptors; no second handle reads a locked byte range.
+                before = [private.file_identity(item[2]) for item in held._locks]
+                held.verify()
+                self.assertEqual([private.file_identity(item[2]) for item in held._locks], before)
+
     def test_busy_names_are_complete_and_locks_are_released_after_refusal(self):
         self.split(); descriptors = [private.open_private_rw(str(p)) for p in self.paths]
         try:
@@ -87,10 +112,17 @@ class RestoreLockTests(unittest.TestCase):
         with self.assertRaises(RestoreError):
             with locks.hold_restore_locks(str(self.root)) as held:
                 with patch.object(private.NoLinkFolder, 'identity', return_value=(0, 0)): held.verify()
-        with self.assertRaises(RestoreError):
-            with locks.hold_restore_locks(str(self.root)) as held:
-                with self.paths[0].open('ab') as stream: stream.write(b'changed')
-                held.verify()
+        with patch.object(Path, 'open', side_effect=AssertionError('A held lock must use its original descriptor')):
+            with self.assertRaises(RestoreError):
+                with locks.hold_restore_locks(str(self.root)) as held:
+                    fd = held._locks[0][2]
+                    position = os.lseek(fd, 0, os.SEEK_CUR)
+                    try:
+                        os.lseek(fd, 0, os.SEEK_END)
+                        os.write(fd, b'changed')
+                    finally:
+                        os.lseek(fd, position, os.SEEK_SET)
+                    held.verify()
         with self.assertRaises(RestoreError):
             with locks.hold_restore_locks(str(self.root)) as held:
                 private.make_private_folder(str(self.root / 'duplum')); held.verify()

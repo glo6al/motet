@@ -511,6 +511,10 @@ class CrashTests(unittest.TestCase):
             with patch.object(private, 'publish_no_replace', renamed), patch.object(private.NoLinkFolder, 'sync', interrupted):
                 with self.assertRaises(state.RestoreError):
                     mechanic.restore(image)
+            self.assertEqual(set(parents), {'source', 'destination'},
+                             'The intended ledger rename was not reached before restore refused.')
+            self.assertEqual(len(injected), 1,
+                             'The intended post-rename parent flush failure was not injected.')
             self.assertEqual(injected, [parents[failing_parent]])
             self.assertNotEqual(parents['source'], parents['destination'])
             self.assertFalse((root / 'attachments/ledger.sqlite3').exists())

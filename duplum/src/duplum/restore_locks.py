@@ -53,7 +53,7 @@ def hold_restore_locks(state_dir):
             path = os.fspath(state_dir)
             if not isinstance(path, str) or not os.path.isabs(path) or os.path.abspath(path) != path or os.path.realpath(path) != path:
                 raise RestoreError('private')
-            root = stack.enter_context(private.open_folder(path, private=True, writable=True, alone=True))
+            root = stack.enter_context(private.open_folder(path, private=True, listing=True, writable=True, alone=True))
             held, running = Held(root), []
             def lock(parent, name, program):
                 checked = parent.open(name, private=True, single_link=True)

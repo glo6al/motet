@@ -1,5 +1,5 @@
 """Restore mechanics on fictional records; no provider process is reachable."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hashlib
 import json
 import os
@@ -30,7 +30,7 @@ class MechanicsTests(unittest.TestCase):
         self.write(self.root / 'attachments/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', b'newer local object')
         self.write(self.root / 'attachments/objects/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', b'current-only object')
         for name in (backup.HOST, backup.LEDGER):
-            with sqlite3.connect(self.root / name) as db:
+            with closing(sqlite3.connect(self.root / name)) as db, db:
                 db.execute('UPDATE fictional SET value=?', ('newer fictional message',))
         self.mechanic = engine.Engine(self.root, fixture=True)
         self.original = self.snapshot()
@@ -326,7 +326,7 @@ class MechanicsTests(unittest.TestCase):
         self.split()
         image = Path(backup.make_backup(self.root))
         manifest = backup.read_manifest(image)
-        with sqlite3.connect(image / backup.PARTNER) as db:
+        with closing(sqlite3.connect(image / backup.PARTNER)) as db, db:
             db.execute('UPDATE duplum_meta SET min_reader=2')
         for name in (backup.HOST, backup.PARTNER):
             raw = (image / name).read_bytes()
@@ -410,6 +410,29 @@ class MechanicsTests(unittest.TestCase):
             self.assertIsNone(state.read_pending(self.root))
         finally:
             os.umask(previous)
+
+
+class FixtureConnectionTests(unittest.TestCase):
+    def test_fixture_edit_connections_close_before_restore_and_cleanup(self):
+        connect, opened = sqlite3.connect, []
+        def tracked(*args, **options):
+            database = connect(*args, **options)
+            opened.append(database)
+            return database
+        case = MechanicsTests('test_newer_backup_format_keeps_reader_refusal_and_damage_stays_damage')
+        try:
+            with patch.object(sqlite3, 'connect', tracked):
+                case.setUp()
+                case.test_newer_backup_format_keeps_reader_refusal_and_damage_stays_damage()
+            self.assertTrue(opened)
+            for database in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    database.execute('SELECT 1')
+        finally:
+            # Even a damaging edit must leave no retained SQLite handle behind.
+            for database in opened:
+                database.close()
+            case.doCleanups()
 
 
 if __name__ == '__main__':

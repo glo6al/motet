@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from duplum import private_storage as private, restore_journal as writer, restore_state as state
 from duplum.restore_locks import hold_restore_locks
@@ -25,7 +26,7 @@ class JournalTests(unittest.TestCase):
         self.fresh()
 
     def fresh(self, name='state'):
-        self.path = Path(self.temp.name) / name
+        self.path = Path(self.temp.name).resolve(strict=True) / name
         with private.open_folder(self.path.parent, writable=True) as parent:
             parent.mkdir(name)
         with private.open_folder(self.path, private=True, writable=True) as root:
@@ -37,6 +38,26 @@ class JournalTests(unittest.TestCase):
     def start(self):
         with hold_restore_locks(self.path) as held:
             return writer.begin(held, INTENT)
+
+    def test_fixture_resolves_a_linked_temp_parent_and_product_still_refuses_it(self):
+        real = Path(self.temp.name).resolve(strict=True) / 'real-temp-parent'
+        private.make_private_folder(str(real))
+        alias = real.with_name('linked-temp-parent')
+        try:
+            alias.symlink_to(real, target_is_directory=True)
+        except OSError:
+            self.skipTest('Creating a directory link is unavailable.')
+        with tempfile.TemporaryDirectory(dir=str(alias)) as temporary:
+            probe = SimpleNamespace(temp=SimpleNamespace(name=temporary))
+            JournalTests.fresh(probe, 'canonical-state')
+            unresolved = Path(temporary) / 'canonical-state'
+            self.assertEqual(probe.path, Path(temporary).resolve(strict=True) / 'canonical-state')
+            self.assertNotEqual(probe.path, unresolved)
+            with private.open_folder(probe.path, private=True):
+                pass
+            with self.assertRaises(OSError):
+                with private.open_folder(unresolved, private=True):
+                    self.fail('The product followed the fixture parent link.')
 
     def test_absence_immutable_pending_and_no_update_api(self):
         self.assertIsNone(state.read_pending(self.path))
