@@ -437,7 +437,7 @@ class BackupCliTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as stopped:
             command.main(['--help'])
         self.assertEqual(stopped.exception.code, 0)
-        self.assertIn('Read-only storage inspection for the standalone bridge package.', out.getvalue())
+        self.assertIn('Commands for the standalone bridge package.', out.getvalue())
         with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
             command.main(['storage', 'status', '--help'])
         self.assertIn('--state-dir STATE_DIR', out.getvalue())
@@ -462,7 +462,7 @@ class BackupCliTests(unittest.TestCase):
         import argparse
         def original(arguments):
             parser = argparse.ArgumentParser(description=command.__doc__, allow_abbrev=False)
-            commands = parser.add_subparsers(dest='command', required=True)
+            commands = parser.add_subparsers(dest='command', required=True, metavar='{storage}')
             storage = commands.add_parser('storage', allow_abbrev=False)
             actions = storage.add_subparsers(dest='action', required=True)
             status = actions.add_parser('status', help='Inspect existing private records without changing them', allow_abbrev=False)
