@@ -20,6 +20,7 @@ from duplum import peer_bridge as p
 from duplum import channel_checks as claude_channel
 from duplum import private_storage
 from duplum import storage
+from duplum.cli.backup_wording import I25
 from duplum.delivery_records import DeliveryRecords
 from duplum.offline_records import OfflineOperations
 
@@ -487,7 +488,8 @@ def entrypoint():
         print(str(error), file=sys.stderr)
         sys.exit(1)
     except storage.StorageError:
-        print(storage.RESTORE_STATUS, file=sys.stderr)
+        command = parser().parse_args().command
+        print(storage.RESTORE_STATUS if command == 'status' else I25, file=sys.stderr)
         sys.exit(1)
     except Exception:
         print('Motet setup failed. Check the command, selected policy, and private state files.', file=sys.stderr)

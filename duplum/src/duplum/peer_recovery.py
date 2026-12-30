@@ -21,6 +21,7 @@ from duplum import peer_bridge
 from duplum import peer_lifecycle
 from duplum import private_storage
 from duplum import storage
+from duplum.cli.backup_wording import I25
 from duplum.delivery_records import DeliveryRecords
 from duplum.offline_records import OfflineOperations
 
@@ -649,7 +650,7 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
     try:
         storage.restore_gate(state_dir)
     except storage.StorageError:
-        fail(storage.RESTORE_STATUS)
+        fail(I25)
     if not recovery_available():
         fail(UNAVAILABLE)
     if apply and not selected and not retire_selected:
@@ -735,7 +736,7 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
             OfflineOperations(connection).commit_apply()
         return {'applied': apply, 'requests': results}
     except storage.StorageError:
-        fail(storage.RESTORE_STATUS)
+        fail(I25)
     except (sqlite3.Error, OSError, codex_transcript.Unavailable):
         fail('Recovery could not safely read or lock its local evidence; nothing was applied.')
     finally:

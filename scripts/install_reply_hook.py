@@ -11,6 +11,7 @@ import sys
 import watch_reply_hook as hook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'duplum' / 'src'))
 from duplum import storage
+from duplum.cli.backup_wording import I25
 
 MARK = 'watch-peer-reply-hook-v1'
 LIMIT = 1024 * 1024
@@ -190,7 +191,7 @@ def main():
 
 def entrypoint():
     try:main()
-    except storage.StorageError:raise SystemExit(storage.RESTORE_STATUS)
+    except storage.StorageError:raise SystemExit(I25)
     except Exception:raise SystemExit('Reply notices are retired. Only --remove (optionally --revoke while Motet is stopped) is supported. If removal failed, preserve the private backup and review configuration.')
 
 
