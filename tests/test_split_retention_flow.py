@@ -4,8 +4,9 @@ Connection-reopen proofs use new SQLite handles/views/cache while the original
 idle handles keep the fixture's lifetime lock. They do not claim production
 split startup, which belongs to a later build. No threads or child processes.
 """
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr
 import json
+import io
 from pathlib import Path
 import sqlite3
 import sys
@@ -127,6 +128,43 @@ def legacy_retention_case(split, shape, *, launched=True, young_admission=False)
         return passes
 
 
+def damaged_admission_worker_case(split, damage, *, failing_sink=False):
+    """Five real worker ticks, recording sends without starting a provider."""
+    with worker.worker_fixture(split, 'W04') as f:
+        builder = progress_fixture.ProgressTests('runTest'); builder.db = f.db
+        with f.h, f.d, patch.object(progress_fixture, 'CREATED', f.now - messaging.RETENTION - 10), \
+                patch('time.time', return_value=f.now - messaging.RETENTION - 8):
+            _, row = builder.admit(turn='fictional-turn')
+        ident = row['request_id']
+        with f.h, f.d, f.db:
+            f.db.execute('DELETE FROM requests WHERE id=?', (ident,))
+            if damage == 'target':
+                f.db.execute("UPDATE shared_bridge_requests SET target='x:nope' WHERE transport_id=?", (ident,))
+            elif damage == 'launch':
+                f.db.execute("UPDATE shared_bridge_requests SET launched='bad' WHERE transport_id=?", (ident,))
+        before = f.db.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?', (ident,)).fetchone()
+        state = peer_lifecycle.get(f.db, ident)
+        sink = io.StringIO(); calls = []
+        def refuse_log(text):
+            calls.append(text)
+            raise OSError('Fictional diagnostic sink refusal.')
+        with redirect_stderr(sink), ExitStack() as stack:
+            if failing_sink:
+                stack.enter_context(patch.object(sink, 'write', side_effect=refuse_log))
+            for index in range(5):
+                with patch('time.time', return_value=f.now + index):
+                    f.store.tick()
+        retained = f.db.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?', (ident,)).fetchone()
+        # The ruled exclusion may keep the old preview. The immutable cells,
+        # lifecycle and absence of a body must remain unchanged.
+        return dict(sent=sum(kind == 'send' for kind, _ in f.detached),
+                    fixed_unchanged=retained[:8] == before[:8],
+                    lifecycle_unchanged=peer_lifecycle.get(f.db, ident) == state,
+                    absent=f.db.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone() is None,
+                    idle=not f.store.db.in_transaction and not f.db.in_transaction,
+                    diagnostic=sink.getvalue(), diagnostic_calls=calls, ident=ident)
+
+
 class HostCommitConnection(sqlite3.Connection):
     lose_next_commit = False
     def commit(self):
@@ -152,6 +190,24 @@ class SplitRetentionFlowTests(unittest.TestCase):
                                  [shape in ('invalid-json', 'empty-object', 'protected')] * 3)
                 self.assertTrue(all(item['exact_body'] and item['admission_unchanged']
                                     and item['host_idle'] and item['delivery_idle'] for item in split))
+
+    def test_damaged_peer_metadata_never_stops_an_unrelated_real_worker_send(self):
+        line = 'Peer retention metadata damaged; skipped.\n'
+        for damage in (None, 'target', 'launch'):
+            with self.subTest(damage=damage):
+                shared = damaged_admission_worker_case(False, damage)
+                split = damaged_admission_worker_case(True, damage)
+                self.assertEqual((shared['sent'], split['sent']), (1, 1))
+                self.assertTrue(split['fixed_unchanged'] and split['absent'] and split['idle'])
+                self.assertEqual(split['lifecycle_unchanged'], shared['lifecycle_unchanged'])
+                if damage is not None:
+                    self.assertTrue(split['lifecycle_unchanged'])
+                self.assertEqual(split['diagnostic'], line if damage is not None else '')
+                self.assertNotIn(split['ident'], split['diagnostic'])
+        broken_sink = damaged_admission_worker_case(True, 'target', failing_sink=True)
+        self.assertEqual(broken_sink['sent'], 1)
+        self.assertTrue(broken_sink['idle'])
+        self.assertEqual(broken_sink['diagnostic_calls'], [line])
 
     # Reuse the real two-file preparation without inheriting its test methods.
     setUpClass = classmethod(unit.SplitRetentionTests.setUpClass.__func__)

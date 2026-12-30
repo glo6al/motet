@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 import copy
 import json
 import sqlite3
+import sys
 
 from duplum import historical_binding, owner_protocol, peer_lifecycle, peer_progress, row_classifier
 from duplum.delivery_records import DeliveryRecords
@@ -71,6 +72,7 @@ class SplitRequestStore:
         self.namespace = Namespace(views.bridge.db, views.bridge.lock)
         self.progress = _ProgressStore(self)
         self._unreadable_peer_rows = 0
+        self._retention_damage_reported = False
 
     @contextmanager
     def _held(self, nonblocking=False):
@@ -442,12 +444,21 @@ class SplitRequestStore:
         if admission is None:
             raise SplitNotReady()
         target, created, launched, version = admission
-        if (not owner_protocol._uuid(ident) or type(target) is not str
-                or target[:2] not in ('x:', 'c:', 'a:') or not owner_protocol._uuid(target[2:])
-                or not owner_protocol._timestamp(created)
-                or launched is not None and not owner_protocol._timestamp(launched)
-                or type(version) is not int or version != (1 if legacy else 2)
-                or not legacy and now - created <= owner_protocol.RETENTION):
+        valid_key = owner_protocol._uuid(ident) and type(version) is int and version == (1 if legacy else 2)
+        damaged = (type(target) is not str or target[:2] not in ('x:', 'c:', 'a:')
+                   or not owner_protocol._uuid(target[2:]) or not owner_protocol._timestamp(created)
+                   or launched is not None and not owner_protocol._timestamp(launched))
+        if valid_key and damaged:
+            # A successfully read peer's damaged cells are not an unavailable
+            # database or ambiguous ownership. Leave only this record alone.
+            if not self._retention_damage_reported:
+                self._retention_damage_reported = True
+                try:
+                    sys.stderr.write('Peer retention metadata damaged; skipped.\n')
+                except Exception:
+                    pass  # Diagnostics cannot prevent unrelated delivery.
+            return None
+        if not valid_key or not legacy and now - created <= owner_protocol.RETENTION:
             raise SplitNotReady()
         if not bridge:
             return None if legacy else ('bridge-peer', None)
