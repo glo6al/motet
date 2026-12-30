@@ -115,26 +115,23 @@ class SplitRequestRoutingTests(unittest.TestCase):
             self.no_unavailable(f)
             self.idle(f)
 
-    def test_split_prune_counts_each_skip_and_never_deletes_or_opens_a_writer(self):
+    def test_split_prune_commits_delivery_before_host_and_leaves_no_skip(self):
         with worker.worker_fixture(True) as f:
             rows = f.store._rows()
-            before = state(f)
             counts = dict(f.store._split_request_counts)
             observed = []
             f.store.db.set_trace_callback(lambda sql: observed.append(('H', sql)))
             f.db.set_trace_callback(lambda sql: observed.append(('D', sql)))
             try:
-                for ordinary in (False, True):
-                    result = f.store._prune(rows, f.now + messaging.RETENTION + 1,
-                                            ordinary_only=ordinary)
-                    self.assertIs(result, rows, 'Dormant split pruning changed the retained row set.')
+                result = f.store._prune(rows, f.now + messaging.RETENTION + 1)
+                self.assertEqual(result, [])
             finally:
                 f.store.db.set_trace_callback(None)
                 f.db.set_trace_callback(None)
-            self.assertEqual(f.store._split_request_counts.get('prune_skipped', 0),
-                             counts.get('prune_skipped', 0) + 2)
-            self.assertEqual(observed, [], 'Dormant split pruning reached a real statement.')
-            self.assertEqual(state(f), before)
+            self.assertEqual(f.store._split_request_counts.get('prune_skipped', 0), counts.get('prune_skipped', 0))
+            commits = [side for side, sql in observed if sql.strip().upper() == 'COMMIT']
+            self.assertEqual(commits, ['D', 'H'])
+            self.assertEqual(f.db.execute('SELECT COUNT(*) FROM requests').fetchone(), (0,))
             self.no_unavailable(f)
             self.idle(f)
 

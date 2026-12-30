@@ -102,7 +102,8 @@ EXPECTED_ROLES = {'OWNER_ADMIN_IMPLEMENTATION_READERS': {('duplum/src/duplum/own
                                   ('duplum/src/duplum/owner_records.py', 'OwnerOperations.historical_binding'),
                                   ('duplum/src/duplum/owner_records.py', 'OwnerOperations.request_ids'),
                                   ('duplum/src/duplum/owner_records.py', 'OwnerOperations.request_text')},
- 'OWNER_IMPLEMENTATION_WRITERS': {('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_identity'),
+ 'OWNER_IMPLEMENTATION_WRITERS': {('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_historical_binding'),
+                                  ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_identity'),
                                   ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_request'),
                                   ('duplum/src/duplum/owner_records.py',
                                    'OwnerOperations.insert_accepted_admission'),
@@ -129,7 +130,7 @@ class OwnerStorageContractTests(unittest.TestCase):
         self.assertNotIn('dormant_owner_admission_and_revisions', access.REMAINING_FAMILIES)
         self.assertNotIn('owner_admin_mixed_reads_and_actions', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
         self.assertTrue(all(name.startswith('host_remaining_') for name in access.REMAINING_FAMILIES))
         self.assertEqual([len(EXPECTED_CLOSED[k]) for k in ('CLOSED_READERS','CLOSED_WRITERS','CLOSED_BOUNDARIES')], [20,6,10])
         for role, keys in EXPECTED_CLOSED.items():

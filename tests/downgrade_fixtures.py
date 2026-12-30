@@ -4,8 +4,9 @@ Every binding is written by the current code's own writers: owner admissions
 and refusals by BridgeAdmissions, foreign IDs by the real peer, shared bridge,
 lifecycle, namespace and attachment writers, and historical import bindings by
 row_import.plan_owner_import over a row the real host send path stored. No
-product code writes historical bindings yet; the fixture inserts the planned
+product code creates historical bindings yet; the fixture inserts the planned
 record into the table row_import declares, exactly as the import tests do.
+The split-retention case exercises the product's real binding deletion.
 """
 from contextlib import closing, contextmanager, ExitStack
 import hashlib
@@ -32,7 +33,7 @@ CASES = ('accepted_retained', 'accepted_pruned', 'accepted_aged_out', 'unknown',
          'foreign_peer_requests', 'foreign_shared_bridge_requests', 'foreign_peer_execution',
          'foreign_peer_execution_events', 'foreign_peer_reply_admissions', 'foreign_refuse_missing',
          'attachment', 'burned_prefix', 'held_peer_uncertain',
-         'historical_retained', 'historical_pruned', 'historical_then_admitted', 'mixed',
+         'historical_retained', 'historical_pruned', 'historical_then_admitted', 'historical_split_pruned', 'mixed',
          'mixed_late_guard', 'inflight_unlaunched', 'inflight_launched', 'bound_live_control',
          'legacy_aged_out')
 # Built on request only: one store holding every coverage route, for the stop-everywhere proofs.
@@ -43,8 +44,8 @@ CONTROL_AGENT = 'x:' + str(uuid.UUID(int=0xA11CE))
 # These install the attachment guard themselves, after their other writes.
 NATIVE_CASES = ('attachment', 'burned_prefix', 'mixed_late_guard')
 LEDGER_TABLES = ('owner_admissions', 'owner_refusals', row_import.HISTORICAL_TABLE)
-# The only writer of historical bindings is this fixture's import step (as in
-# tests/test_row_import.py). Product writers are found by running the product:
+# Historical bindings are created by this fixture's import step (as in
+# tests/test_row_import.py). Product deletion writers are found by running it:
 # see tests/ledger_write_trace.py.
 HISTORICAL_INSERT = 'INSERT INTO owner_historical_bindings VALUES (?,?)'
 
@@ -418,6 +419,44 @@ def _historical(f, case, walk, rid=intents.REQUEST):
     return ids
 
 
+def _historical_split_pruned(f, walk):
+    """The real split retention writer removes past-only text before export."""
+    from host_protection import HostProtection
+    from duplum.split_requests import SplitRequestStore
+    from duplum.storage_views import StorageViews
+
+    rid = intents.ident(870)
+    _historical(f, 'historical_retained', walk, rid)
+    with f.store.lock:
+        row = next(value for value in f.store._rows() if value['request_id'] == rid)
+        unchanged = {table: f.store.db.execute('SELECT * FROM ' + table).fetchall()
+                     for table in ('owner_admissions', 'owner_refusals', 'owner_record_identity', 'owner_changes')}
+    # The output records file is D for this operation. A second real, empty
+    # MessagingStore supplies H and its canonical host protection operation.
+    # No copied body or mock SQL result stands in for the product deletion.
+    host = intents.messaging.MessagingStore(str(f.root / 'historical-split-host'), str(f.sessions))
+    try:
+        views = StorageViews.split(host.db, host.lock, f.store.db, f.store.lock)
+        entry = SplitRequestStore(views, HostProtection(host, views))
+        f.now += protocol.RETENTION + 1
+        retained, expired = entry.prune([row], f.now)
+        if retained or expired != frozenset((rid,)):
+            raise AssertionError('Split historical retention must report exactly its removed body.')
+        if (f.store.db.execute('SELECT 1 FROM requests WHERE id=?', (rid,)).fetchone()
+                or f.store.db.execute('SELECT 1 FROM owner_historical_bindings WHERE id=?', (rid,)).fetchone()):
+            raise AssertionError('Historical body and full-text binding must both be absent after the D commit.')
+        for table, before in unchanged.items():
+            if f.store.db.execute('SELECT * FROM ' + table).fetchall() != before:
+                raise AssertionError('Past-only retention must mint no admission, identity, revision or change.')
+        if host.db.in_transaction or f.store.db.in_transaction:
+            raise AssertionError('The owned split retention boundary must leave both connections idle.')
+    finally:
+        host.close()
+    # Give the prepared file a healthy retained binding to qualify through the
+    # old reader. The deleted historical ID itself has nothing to fold back.
+    return _owner(f, 'accepted_retained', walk, intents.ident(871))
+
+
 def _mixed(f, walk, late_guard):
     """Many ways at once, each under its own ID, in one store."""
     ids = []
@@ -464,6 +503,8 @@ def build(root, case, *, guarded=False):
             _native(f, case, guarded, walk)
         elif case.startswith('capacity_') or case == 'duplicate':
             _capacity(f, case, walk)
+        elif case == 'historical_split_pruned':
+            _historical_split_pruned(f, walk)
         elif case.startswith('historical_'):
             _historical(f, case, walk)
         elif case == 'mixed':

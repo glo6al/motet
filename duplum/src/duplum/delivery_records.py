@@ -122,6 +122,42 @@ class DeliveryRecords:
         return self.db.execute('''INSERT OR REPLACE INTO requests SELECT ?,?
                     WHERE NOT EXISTS (SELECT 1 FROM requests WHERE id=? AND data=?)''', (ident, payload, ident, payload))
 
+    def retention_delete_request(self, ident):
+        return self.db.execute('DELETE FROM requests WHERE id=?', (ident,))
+
+    def retention_shared_before(self, before):
+        return self.db.execute('''SELECT transport_id FROM shared_bridge_requests
+            WHERE created < ? AND (preview<>'' OR EXISTS (
+                SELECT 1 FROM requests WHERE requests.id=shared_bridge_requests.transport_id)
+                OR EXISTS (SELECT 1 FROM peer_execution AS e
+                    WHERE e.request_id=shared_bridge_requests.transport_id AND e.execution='running'
+                        AND e.capture<>'captured' AND e.agent GLOB 'x:*'))''', (before,))
+
+    def retention_request_ids(self, ids):
+        """Read physical D presence; an unavailable read never means absent."""
+        ids = tuple(ids)
+        present = set()
+        for start in range(0, len(ids), 64):
+            batch = ids[start:start + 64]
+            query = 'SELECT id FROM requests WHERE id IN (' + ','.join('?' for _ in batch) + ')'
+            present.update(row[0] for row in self.db.execute(query, batch))
+        return frozenset(present)
+
+    def retention_clear_shared_preview(self, ident, before):
+        return self.db.execute("UPDATE shared_bridge_requests SET preview='' WHERE transport_id=? AND created < ? AND preview<>''",
+                               (ident, before))
+
+    def retention_codex_missing(self, before):
+        return self.db.execute('''SELECT e.request_id,e.agent,e.created,e.evidence
+            FROM peer_execution AS e INDEXED BY peer_execution_active_created
+            WHERE e.execution='running' AND e.capture<>'captured' AND e.agent GLOB 'x:*' AND e.created < ?
+                AND e.execution NOT IN ('completed','dropped','retired')
+                AND NOT EXISTS (SELECT 1 FROM requests WHERE id=e.request_id)''', (before,))
+
+    def retention_hold_codex(self, evidence, ident):
+        return self.db.execute("UPDATE peer_execution SET execution='uncertain',capture='withheld',evidence=? WHERE request_id=?",
+                               (evidence, ident))
+
     def replace_progress_evidence(self, updated, transport_id, agent, created, execution, capture, previous):
         """Run the exact optimistic update; the caller checks its cursor."""
         return self.db.execute('''UPDATE peer_execution SET evidence=? WHERE request_id=? AND agent=?

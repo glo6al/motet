@@ -138,6 +138,9 @@ PRIVILEGED = frozenset({
     'shared_request_result',
     'shared_service_policy',
     'shared_service_present',
+    'retention_shared_before',
+    'retention_request_ids',
+    'retention_codex_missing',
 })
 WRITES = frozenset('create_antigravity_claims antigravity_launch antigravity_insert_claim antigravity_record_result inbox_schema cleanup_inbox inbox_insert_request inbox_insert_payload inbox_claim_update inbox_answer_payload inbox_reply_update'.split())
 BOUNDARY_METHODS = frozenset({
@@ -164,7 +167,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)
@@ -219,6 +222,7 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/owner_protocol.py', 'initialize'),
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._held'),
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
+            ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.prune'),
             ('src/officer_messaging.py', 'MessagingStore._split_requests'),
         })
         self.assertFalse(owners & remaining)
@@ -230,7 +234,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (101, 110, 11))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (104, 113, 11))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)

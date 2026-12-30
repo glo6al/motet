@@ -137,5 +137,8 @@ class OwnerOperations:
     def historical_binding(self, ident):
         return self.db.execute('SELECT record FROM owner_historical_bindings WHERE id=?', (ident,))
 
+    def delete_historical_binding(self, ident):
+        return self.db.execute('DELETE FROM owner_historical_bindings WHERE id=?', (ident,))
+
     def encoding(self):
         return self.db.execute('PRAGMA encoding')

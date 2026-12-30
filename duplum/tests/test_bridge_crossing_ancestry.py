@@ -18,6 +18,7 @@ PROGRESS = 'peer_progress.py'
 CLAUDE = 'claude_delivery.py'
 ALONE = 'alone.py'
 ANTIGRAVITY = 'antigravity_delivery.py'
+SPLIT_REQUESTS = 'split_requests.py'
 
 # The index counts existing D regions in source order, not H context items.
 ENTRANCES = {
@@ -166,6 +167,32 @@ HOST_WORKER_PARENTS = {
 
 
 
+
+# 5b3 retains the shared-only legacy helpers and qualifies this exact split
+# parent chain. The H cleanup consumes captured facts, never a D callback.
+RETENTION_HOST_PARENTS = {
+    'MessagingStore._prune': '5b3: explicit split route precedes the byte-identical shared-only remainder.',
+    'MessagingStore._prune_split': '5b3: H then D; owned D prune commits before namespace/presence facts and the separate H-only sweep.',
+    'MessagingStore._prune_split_host': '5b3: sole ordered parent supplies absence, expiry and protected-ID facts before this H writer.',
+    'MessagingStore._prune_split_host.cleanup': '5b3: H-only legacy/unsent bytes and fulfilments under both canonical protected-column checks.',
+    'MessagingStore._prune_rows': '5b3: exact shared-only helper; no split request storage or independent commit is routed here.',
+    'MessagingStore._hold_pruned_codex': '5b3: exact shared-only lifecycle helper; split holds run inside the D retention participant.',
+}
+RETENTION_HOST_CALLERS = {
+    '_prune_split': Counter({'MessagingStore._prune': 1}),
+    '_prune_split_host': Counter({'MessagingStore._prune_split': 1}),
+    '_prune_rows': Counter({'MessagingStore._prune': 2}),
+    '_hold_pruned_codex': Counter({'MessagingStore._prune_rows': 1}),
+}
+RETENTION_D_CALLERS = {
+    'prune_in': Counter({'SplitRequestStore.prune': 1}),
+    '_retention_expired': Counter({'SplitRequestStore.prune': 1}),
+    '_retention_one': Counter({'SplitRequestStore.prune_in': 1, 'SplitRequestStore._retention_expired': 1}),
+    '_retention_shared_one': Counter({'SplitRequestStore.prune_in': 2, 'SplitRequestStore._retention_expired': 1}),
+    '_retention_after_delete': Counter({'SplitRequestStore.prune_in': 1}),
+    '_retention_holds': Counter({'SplitRequestStore.prune_in': 1}),
+}
+
 def functions(tree):
     result = {}
     def visit(node, owner=''):
@@ -216,11 +243,38 @@ class CrossingAncestryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.scopes = {name: functions(ast.parse((PACKAGE / 'src' / 'duplum' / name).read_text(encoding='utf-8')))
-                      for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE, ANTIGRAVITY)}
+                      for name in (PEER, OWNER, PROGRESS, CLAUDE, ALONE, ANTIGRAVITY, SPLIT_REQUESTS)}
         host = PACKAGE.parent / 'src'
         cls.host_scopes = ({path: functions(ast.parse((host / path).read_text(encoding='utf-8')))
                             for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _ in HOST_4D2_PARENTS} | {path for path, _ in HOST_WORKER_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
                            if host.is_dir() else None)
+
+    def test_retention_helpers_inherit_only_their_exact_owned_parents(self):
+        self.assertEqual(set(RETENTION_HOST_PARENTS), {
+            'MessagingStore._prune', 'MessagingStore._prune_split', 'MessagingStore._prune_split_host',
+            'MessagingStore._prune_split_host.cleanup', 'MessagingStore._prune_rows',
+            'MessagingStore._hold_pruned_codex'})
+        def assert_callers(scopes, expected, *, local=False):
+            counted = {owner: Counter(calls(function) if local else
+                                     (name.rsplit('.', 1)[-1] for name in calls(function)))
+                       for owner, function in scopes.items()}
+            for callee, wanted in expected.items():
+                key = 'self.' + callee if local else callee
+                found = Counter({owner: counts[key] for owner, counts in counted.items()})
+                self.assertEqual(+found, wanted, callee)
+        if self.host_scopes is not None:
+            scopes = self.host_scopes['officer_messaging.py']
+            for owner, reason in RETENTION_HOST_PARENTS.items():
+                self.assertIn(owner, scopes)
+                self.assertIn('5b3', reason)
+            assert_callers(scopes, RETENTION_HOST_CALLERS)
+            changed = dict(scopes, fictional=ast.parse('def fictional(store, rows, now): return store._prune_split(rows, now)').body[0])
+            with self.assertRaises(AssertionError):
+                assert_callers(changed, RETENTION_HOST_CALLERS)
+        assert_callers(self.scopes[SPLIT_REQUESTS], RETENTION_D_CALLERS, local=True)
+        changed = dict(self.scopes[SPLIT_REQUESTS], fictional=ast.parse('def fictional(self, rows, now): return self.prune_in(rows, now)').body[0])
+        with self.assertRaises(AssertionError):
+            assert_callers(changed, RETENTION_D_CALLERS, local=True)
 
     def test_all_twenty_three_entrances_precede_the_same_delivery_region(self):
         self.assertEqual(len(ENTRANCES), 23)

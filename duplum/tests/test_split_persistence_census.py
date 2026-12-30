@@ -15,6 +15,8 @@ Classes name the slice that qualifies a boundary, not the database containing a
 writer. Row27 remains H-only and unchanged; 5c qualifies its namespace admission.
 Row34 is the existing H-history write after the delivery commit: 5b2 qualifies
 the existing H/D lock wait; no history database or commit is moved.
+The 5b3 host cleanup owns only H requests/fulfilments; its class qualifies
+the ordered D-then-H retention boundary, not the database containing its SQL.
 The final four-cut ruling supersedes the plan table's older 5b3/5b4 labels.
 """
 import ast
@@ -102,7 +104,7 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
  '29': ('unchanged D',
         'duplum/src/duplum/peer_bridge.py',
         ('PeerBridge.authenticate', 'SharedBridge.authenticate')),
- '3': ('5b3',
+ '3': ('done: 5b3',
        'src/officer_messaging.py',
        ('MessagingStore._prune', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex')),
  '30a': ('unchanged D', 'duplum/src/duplum/alone.py', ('AloneStore._write_request',)),
@@ -135,7 +137,11 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
         'ClaudeMod.poll_call',
         'ClaudeMod.call')),
  '9': ('done: 5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain')),
- '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import',))}
+ '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import',)),
+ '3o': ('done: 5b3', 'duplum/src/duplum/delivery_records.py', ('DeliveryRecords.retention_delete_request', 'DeliveryRecords.retention_shared_before', 'DeliveryRecords.retention_request_ids', 'DeliveryRecords.retention_clear_shared_preview', 'DeliveryRecords.retention_codex_missing', 'DeliveryRecords.retention_hold_codex')),
+ '3p': ('done: 5b3', 'duplum/src/duplum/split_requests.py', ('SplitRequestStore._retention_after_delete', 'SplitRequestStore._retention_holds', 'SplitRequestStore._retention_one', 'SplitRequestStore.prune_in', 'SplitRequestStore._retention_expired', 'SplitRequestStore.prune', 'SplitRequestStore._retention_shared_one')),
+ '3q': ('done: 5b3', 'duplum/src/duplum/owner_records.py', ('OwnerOperations.delete_historical_binding',)),
+ '3s': ('done: 5b3', 'src/officer_messaging.py', ('MessagingStore._prune_split', 'MessagingStore._prune_split_host', 'MessagingStore._prune_split_host.cleanup'))}
 
 # Exact writer entries refused in split until 5c; shared H statements remain.
 REFUSAL_FAMILIES = {
@@ -311,12 +317,20 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._admit_reserved'): '5c',
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger._write'): '5c',
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger.prune_payload'): '5c',
- ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'): '5b3',
- ('src/officer_messaging.py', 'MessagingStore._prune_rows'): '5b3',
+ ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'): 'done: 5b3',
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows'): 'done: 5b3',
  ('src/officer_messaging.py', 'MessagingStore._write_request'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.put'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.write_in'): 'done: 5b2',
- ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'): 'done: 5b2'}
+ ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'): 'done: 5b2',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_delete_request'): 'done: 5b3',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_clear_shared_preview'): 'done: 5b3',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_hold_codex'): 'done: 5b3',
+ ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._retention_after_delete'): 'done: 5b3',
+ ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._retention_holds'): 'done: 5b3',
+ ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.prune_in'): 'done: 5b3',
+ ('duplum/src/duplum/owner_records.py', 'OwnerOperations.delete_historical_binding'): 'done: 5b3',
+ ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): 'done: 5b3'}
 
 PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'DELETE FROM request_fulfillments'),
         ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'DELETE FROM requests'),
@@ -364,8 +378,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = 'e644e28f03f25e83be035e2f125c23b39a3b01931f3826e75ed0cd19fb2fee97'
-WRITER_SIGNATURE = '6a62b68246123ec379a9c7454547a3615f5141096e3e35cf5aa379c36c892562'
+FAMILY_SIGNATURE = 'd670d2d33c068d1d402df961d382f91739eb141a2c64c452737029a65ad0af3c'
+WRITER_SIGNATURE = '31343470b71d8c4590c2b699fd652203995831940dce894d713d98ef6e3fd033'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
@@ -667,13 +681,13 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(signature(FAMILIES),FAMILY_SIGNATURE)
   self.assertEqual(signature(WRITERS),WRITER_SIGNATURE)
   self.assertEqual(signature(PAIRS),PAIR_SIGNATURE)
-  self.assertEqual(set(FAMILIES),{'1','2','3','4','5','5w','6','7','8','9','10a','10b','11','12',
+  self.assertEqual(set(FAMILIES),{'1','2','3','3o','3p','3q','3s','4','5','5w','6','7','8','9','10a','10b','11','12',
       '13','14','15','16','17','18','19','20','21','22','23','24','25','26','27a','27b','28','29',
       '30a','30b','31a','31b','31c','31d','31e','32','33','34','35','6b'})
   _,parsed,_=current_facts()
   for key,(category,path,owners) in FAMILIES.items():
    with self.subTest(family=key):
-    self.assertIn(category,{'5b2','done: 5b2','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
+    self.assertIn(category,{'5b2','done: 5b2','done: 5b3','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
     self.assertTrue(owners)
     for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
 
@@ -693,7 +707,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(set(found),set(WRITERS),
       'Unlisted or missing persistence owner(s): '+repr(sorted(set(found)^set(WRITERS))))
   for key,category in WRITERS.items():
-   with self.subTest(owner=key):self.assertIn(category,{'5b2','done: 5b2','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
+   with self.subTest(owner=key):self.assertIn(category,{'5b2','done: 5b2','done: 5b3','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
 
  def test_each_cross_side_pair_keeps_its_real_structural_anchors(self):
   _,parsed,_=current_facts()

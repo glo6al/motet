@@ -48,7 +48,7 @@ OBJECTS={'mods':'claude','peers':'peer','shared':'shared','antigravity':'antigra
  'reply_delivery':'reply','codex':'codex','bridge':'owner_client','bridge_host':'bridge_host','namespace':'namespace',
  '_split_requests':'package.split_requests'}
 # Named host relays that can carry bridge work despite having no D-looking name.
-RELAYS=frozenset({'_prune','_prune_rows','_unavailable_reason','snapshot','submit','owner_action',
+RELAYS=frozenset({'_prune','_prune_split','_prune_split_host','_prune_rows','_unavailable_reason','snapshot','submit','owner_action',
  '_rows','_save','_write_request','_send','_poll','_hold_pruned_codex','_ordinary_row',
  '_is_peer_row','_peer_ids','_archive_officer_outcome','_unsubmitted','_queue_row','_reconcile_fulfillments','_row_block_reason','_peer_payload','_attachment_reserved','_reject_attachment_reservation'})
 HOSTS={'store','self.store','self.messaging','MESSAGING','self.MESSAGING','runtime.MESSAGING','self.runtime.MESSAGING','messaging','self.__store','self._store','owner_store'}
@@ -452,7 +452,7 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'closed: 5b2',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'closed: 5b2', 'closed: 5b3',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b', 'open: 5c', 'open: 5d',
                       'open: later'})
 
@@ -464,7 +464,7 @@ def inventory_failures(rows, expected):
 
 def persistence_phase_keys(classes):
  """Finite5b obligations cannot silently become valid one-side entries."""
- return frozenset(key for key,(status,_) in classes.items() if status=='open: 5b')
+ return frozenset(key for key,(status,_) in classes.items() if status in ('open: 5b', 'closed: 5b3'))
 
 
 @lru_cache(maxsize=512)
@@ -697,6 +697,75 @@ def ordered_site_failures(trees,rows,classes,evidence=None):
               for inner in nested for statement in inner.body for node in local_nodes(statement)):
     failures.append((key,'D argument is outside its actual nested H/D observation'))
  return failures
+
+
+
+
+# Five exact retention scopes pin the H/D boundary and its captured-fact flow.
+# These are finite regression contracts, not general Python dataflow analysis.
+SPLIT_RETENTION_BODY_PINS = {'MessagingStore._prune_split': '0a1573a800b70a0f04ad2c264615eb812d11db8d7a5958a1bc614176a65c7c7f', 'MessagingStore._prune_split_host': 'c0b490a2e2f8bb37e334b5e8eadf963233a39524cb1b1cd3e8091f2edf0a59cc', 'MessagingStore._prune_split_host.cleanup': '323d69347cd824feba643dbe4cb4ee63d5a88edad9629816c56e2139841d9404', 'MessagingStore._prune_rows': 'e0cf579b6fbee8152bdb5e962d2e6382026148f6c42b87313a29c1cb7568ba90', 'MessagingStore._hold_pruned_codex': 'db9d6a374ba623002339897130fb0f6ca29ee457de474b7e72ff5bc322cd7155'}
+SPLIT_RETENTION_SHARED_PRUNE_PIN = '9e11ed4c699ac3bf7340ce6b0dc34ef6bf4ef7ce90f198f7300bd82ab0dd80e2'
+SPLIT_RETENTION_ROUTE = "if self._storage_views.mode == 'split':\n            try:\n                return self._prune_split(rows, now, ordinary_only=ordinary_only)\n            except SplitNotReady:\n                raise self._split_unavailable() from None"
+SPLIT_RETENTION_SITE_CLASSES = {('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_split', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune', 'appearance', 'package.split_requests.SplitNotReady', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.SplitNotReady', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.SplitNotReady', 2): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'call', 'package.split_requests.SplitNotReady', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'call', 'package.split_requests.SplitNotReady', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'binding.bridge.lock._is_owned', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db.in_transaction', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.prune', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.DeliveryRecords', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.retention_request_ids', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.Namespace', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.foreign_class', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 2): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 2): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split', 'relay', 'MessagingStore._prune_split_host', 1): 'closed: 5b3', ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'sql', 'requests', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 1): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 2): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 3): 'one-side', ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'call', 'package.row_classifier.classify_row', 1): 'one-side',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.db.in_transaction', 1): 'closed: 5b3'
+,
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.lock', 1): 'closed: 5b3',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'package.split_requests.SplitNotReady()', 1): 'one-side',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'package.split_requests.SplitNotReady()', 2): 'one-side',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 1): 'closed: 5b3',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 2): 'closed: 5b3',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 2): 'closed: 5b3',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 3): 'closed: 5b3',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'appearance', 'package.split_requests.SplitNotReady()', 1): 'one-side',
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'appearance', 'package.split_requests.SplitNotReady()', 1): 'one-side'
+}
+
+def split_retention_failures(trees):
+    import hashlib
+    path = 'src/officer_messaging.py'
+    tree = trees.get(path)
+    if tree is None: return []
+    functions = source_functions(tree)
+    failures = []
+    def pin(nodes):
+        def freeze(node):
+            if isinstance(node, ast.AST):
+                # Preserve common fields, including empty lists. Normalize
+                # only absent-on-3.9 empty type parameters and the eager
+                # import is_lazy=0 metadata added in Python3.15. Active lazy
+                # imports and unknown fields remain part of the source pin.
+                return type(node).__name__, tuple(
+                    (field, freeze(item)) for field, item in ast.iter_fields(node)
+                    if not (field == 'type_params' and item == [])
+                    and not (isinstance(node, (ast.Import, ast.ImportFrom))
+                             and field == 'is_lazy' and item == 0))
+            if isinstance(node, list): return tuple(freeze(item) for item in node)
+            return node
+        return hashlib.sha256(repr(tuple(freeze(node) for node in nodes)).encode()).hexdigest()
+    routed = functions.get('MessagingStore._prune')
+    wanted = ast.parse(SPLIT_RETENTION_ROUTE).body[0]
+    if (routed is None or not routed.body or ast.dump(routed.body[0]) != ast.dump(wanted)
+            or pin(routed.body[1:]) != SPLIT_RETENTION_SHARED_PRUNE_PIN):
+        failures.append(('MessagingStore._prune', 'split entrance or exact shared-only remainder changed'))
+    for owner, expected in SPLIT_RETENTION_BODY_PINS.items():
+        node = functions.get(owner)
+        if node is None or pin(node.body) != expected:
+            failures.append((owner, 'retention authority, safeguard or captured-fact flow changed'))
+    for callee, expected in {
+        '_prune_split': Counter({'MessagingStore._prune': 1}),
+        '_prune_split_host': Counter({'MessagingStore._prune_split': 1}),
+        '_prune_rows': Counter({'MessagingStore._prune': 2}),
+        '_hold_pruned_codex': Counter({'MessagingStore._prune_rows': 1}),
+    }.items():
+        found = Counter()
+        for owner, node in functions.items():
+            for part in ast.walk(node):
+                # Nested cleanup belongs only to its exact own scope.
+                if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == callee:
+                    found[owner] += 1
+        if found != expected:
+            failures.append((callee, 'retention helper parent set changed'))
+    return failures
 
 
 class OutsideScannerTests(unittest.TestCase):
@@ -1432,15 +1501,15 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'codex.valid_uuid', 2):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.begin_hold_episode', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'call', 'lifecycle.exact_admission', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'reference', 'lifecycle.CODEX_RETENTION_HOLD', 1):
         ('one-side', 'Scalar constant or error-type reference; no service entrance, SQL or store lock.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex', 'sql', 'peer_execution,requests', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._metadata', 'call', 'codex.MessagingError', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._ordinary_row', 'call', 'owner.peer_ids', 1):
@@ -1460,35 +1529,35 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._previous_codex_terminal', 'call', 'codex._previous_codex_terminal', 1):
         ('one-side', 'Pure validation/errors, host cache/control annotations or detached provider transport/discovery; no D-held host callback.'),
     ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_rows', 2):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.exact_admission', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.get', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.reconcile', 2):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'call', 'lifecycle.valid_payload', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._attachment_reserved', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._hold_pruned_codex', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'relay', 'MessagingStore._ordinary_row', 2):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1):
-        ('open: 5b', 'Mixed retained-row lifecycle/save/delete persistence remains 5b; exact submit/tick crossing windows qualify its current H-then-D caller order only.'),
+        ('closed: 5b3', 'Shared-only retention is exact behind the explicit split route; split D retention and H-only sweep have separate owned commits and finite checked parents.'),
     ('src/officer_messaging.py', 'MessagingStore._public_request', 'relay', 'MessagingStore._attachment_reserved', 1):
         ('open: 5d', 'Host fulfilment projection remains H-owned and is qualified in 5d; no completed delivery-persistence claim is made.'),
     ('src/officer_messaging.py', 'MessagingStore._queue_codex', 'call', 'codex._queue_codex', 1):
@@ -3107,6 +3176,40 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'Explicit split row read through the typed lifetime unit; its factory and the unit acquire H then D, with no shared fallback.'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.save', 1): ('ordered: 5b2', 'Explicit split save owns one D transaction with H idle; the result is counted and history follows saved only.'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'Exact nonblocking split read after acquiring H and D; the cold factory cannot wait behind a delivery lock holder.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_split', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune', 'appearance', 'package.split_requests.SplitNotReady', 1): ('one-side', 'Exact exception type only; no bridge storage access.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.SplitNotReady', 1): ('one-side', 'Fixed content-free unavailable error value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.SplitNotReady', 2): ('one-side', 'Fixed content-free unavailable error value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'call', 'package.split_requests.SplitNotReady', 1): ('one-side', 'Fixed content-free unavailable error value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'call', 'package.split_requests.SplitNotReady', 1): ('one-side', 'Fixed content-free unavailable error value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'binding.bridge.lock._is_owned', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db.in_transaction', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.prune', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.DeliveryRecords', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.retention_request_ids', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.Namespace', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.foreign_class', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 2): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 2): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'relay', 'MessagingStore._prune_split_host', 1): ('closed: 5b3', 'Exact split retention route: H-before-D D commit and captured absence facts precede the separate H-only cleanup; checked by the finite retention source contract.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'sql', 'requests', 1): ('one-side', 'H-owned request ID inventory; the sole ordered parent captured all D observations before this host writer.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 1): ('one-side', 'H-owned legacy/unsent row or fulfilment cleanup; no D query in the host writer, with the exact sole parent and safeguard data flow pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 2): ('one-side', 'H-owned legacy/unsent row or fulfilment cleanup; no D query in the host writer, with the exact sole parent and safeguard data flow pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'sql', 'requests', 3): ('one-side', 'H-owned legacy/unsent row or fulfilment cleanup; no D query in the host writer, with the exact sole parent and safeguard data flow pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'call', 'package.row_classifier.classify_row', 1): ('one-side', 'Pure classification of the current H bytes read through the host safeguard; no bridge database access.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.db.in_transaction', 1): ('closed: 5b3', 'Exact pre-writer D transaction-state observation inside the checked H-before-D split retention parent.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.lock', 1): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'package.split_requests.SplitNotReady()', 2): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 1): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 2): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 2): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 3): ('closed: 5b3', 'Exact D connection/lock identity captured only inside the checked H-before-D split retention parent before H cleanup; no unlisted caller authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'appearance', 'package.split_requests.SplitNotReady()', 1): ('one-side', 'Fixed content-free unavailable error instance only; no D read, write or authority.'),
 }
 
 
@@ -3258,7 +3361,27 @@ EXPECTED_PERSISTENCE_PHASE_KEYS = frozenset({('src/officer_messaging.py', 'Messa
  ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 1),
  ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests', 2),
  ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'requests,shared_bridge_requests', 1),
- ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1)})
+ ('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql', 'shared_bridge_requests', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune', 'relay', 'MessagingStore._prune_split', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.db', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'argument', 'binding.bridge.lock', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'binding.bridge.lock._is_owned', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.Namespace', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'namespace.foreign_class', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'package.split_requests.prune', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.DeliveryRecords', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'call', 'records.retention_request_ids', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db.in_transaction', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'relay', 'MessagingStore._prune_split_host', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.db.in_transaction', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'appearance', 'binding.bridge.lock', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 1),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.db', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 2),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split', 'reference', 'binding.bridge.lock', 3)})
 
 
 QUALIFIED_5B2_PERSISTENCE_KEYS = frozenset({('src/officer_messaging.py', 'MessagingStore._existing_submission', 'relay', 'MessagingStore._rows', 1),
@@ -3790,6 +3913,9 @@ SPLIT_ERROR_CONSTRUCTORS = {
     ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
     ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None),
 }
 
 SPLIT_PRIVATE_ERROR_SHAPES = {
@@ -3834,6 +3960,9 @@ def _split_requests(self):
     'MessagingStore._split_unavailable': '''def _split_unavailable(self):
         self._count_split_result('unavailable')
         return peer_admin.ReadUnavailable(str(SplitNotReady()))''',
+    'MessagingStore._prune_split': "def _prune_split(self, rows, now, *, ordinary_only=False):\n        views = self._storage_views\n        if views.bridge.lock._is_owned() and not views.host.lock._is_owned():\n            raise SplitNotReady()\n        with views.host.lock, views.bridge.lock:\n            if self.db.in_transaction or views.bridge.db.in_transaction:\n                raise SplitNotReady()\n            guard = self._attachment_guard\n            if guard is not None:\n                guard.require_unshadowed()\n                guard.require_schema()\n                guard.require_neutral()\n            retained, expired = self._split_requests.prune(rows, now, ordinary_only=ordinary_only)\n            # This receipt is deliberately not durable. After a lost D answer,\n            # the confirmation-age sweep below is the conservative repair.\n            fulfillments = self.db.execute(\n                'SELECT request_id,control_request_id,confirmed_at FROM request_fulfillments').fetchall()\n            ids = tuple(dict.fromkeys(ident for ident, _, _ in fulfillments))\n            present = DeliveryRecords(views.bridge.db, views.bridge.lock).retention_request_ids(ids)\n            from duplum.namespace import Namespace\n            namespace = Namespace(views.bridge.db, views.bridge.lock)\n            candidates = {row['request_id'] for row in retained}\n            candidates.update(ident for item in fulfillments for ident in item[:2])\n            protected = {ident for ident in candidates if namespace.foreign_class(ident) is not None}\n            return self._prune_split_host(retained, now, expired, fulfillments, present, protected)",
+    'MessagingStore._prune_split_host': 'def _prune_split_host(self, rows, now, expired, fulfillments, present, protected):\n        """Own only H\'s writer, consuming D observations captured before it.\n\n        Both locks stay held by the sole caller. No D query or callback runs\n        inside this writer, and no D cursor enters its ordinary-change proof.\n        """\n        if self.db.in_transaction:\n            raise SplitNotReady()\n        host_ids = {ident for ident, in self.db.execute(\'SELECT id FROM requests\')}\n\n        def cleanup(proof):\n            from duplum import row_classifier\n            removed, hidden = set(), set()\n            for value in rows:\n                ident = value[\'request_id\']\n                if ident not in host_ids:\n                    continue\n                if ident in protected:\n                    hidden.add(ident)\n                    continue\n                clear = self._unreserved(\'requests.id\')\n                kept = self.db.execute(f\'SELECT data FROM requests WHERE id=? AND {clear}\', (ident,)).fetchone()\n                if kept is None:\n                    hidden.add(ident)\n                    continue\n                classification = row_classifier.classify_row(ident, kept[0], payload_state=CLEAR)\n                if classification.kind not in (\'legacy\', \'unsent\'):\n                    raise SplitNotReady()\n                current = json.loads(kept[0])\n                if now - current[\'created\'] <= RETENTION:\n                    continue\n                deleted = self.db.execute(f\'DELETE FROM requests WHERE id=? AND data=? AND {clear}\', (ident, kept[0]))\n                if proof is not None:\n                    proof.record(deleted)\n                if deleted.rowcount:\n                    removed.add(ident)\n            request = self._unreserved(\'request_fulfillments.request_id\')\n            control = self._unreserved(\'request_fulfillments.control_request_id\')\n            for ident, control_id, confirmed in fulfillments:\n                if ident in present or ident in protected or control_id in protected:\n                    continue\n                if (ident not in expired and ident not in removed\n                        and (not self._timestamp(confirmed) or confirmed >= now - RETENTION)):\n                    continue\n                deleted = self.db.execute(f\'\'\'DELETE FROM request_fulfillments\n                    WHERE request_id=? AND control_request_id=? AND confirmed_at=? AND {request} AND {control}\n                    AND NOT EXISTS (SELECT 1 FROM requests WHERE id=request_fulfillments.request_id)\'\'\',\n                    (ident, control_id, confirmed))\n                if proof is not None:\n                    proof.record(deleted)\n            return [row for row in rows if row[\'request_id\'] not in removed | hidden]\n\n        runtime = self._native_owner_runtime\n        if runtime is not None:\n            with runtime.ledger.ordinary_writer() as proof:\n                return cleanup(proof)\n        try:\n            self.db.execute(\'BEGIN IMMEDIATE\')\n            retained = cleanup(None)\n            self.db.commit()\n            return retained\n        except BaseException:\n            self.db.rollback()\n            raise',
+    'MessagingStore._prune_split_host.cleanup': "def cleanup(proof):\n            from duplum import row_classifier\n            removed, hidden = set(), set()\n            for value in rows:\n                ident = value['request_id']\n                if ident not in host_ids:\n                    continue\n                if ident in protected:\n                    hidden.add(ident)\n                    continue\n                clear = self._unreserved('requests.id')\n                kept = self.db.execute(f'SELECT data FROM requests WHERE id=? AND {clear}', (ident,)).fetchone()\n                if kept is None:\n                    hidden.add(ident)\n                    continue\n                classification = row_classifier.classify_row(ident, kept[0], payload_state=CLEAR)\n                if classification.kind not in ('legacy', 'unsent'):\n                    raise SplitNotReady()\n                current = json.loads(kept[0])\n                if now - current['created'] <= RETENTION:\n                    continue\n                deleted = self.db.execute(f'DELETE FROM requests WHERE id=? AND data=? AND {clear}', (ident, kept[0]))\n                if proof is not None:\n                    proof.record(deleted)\n                if deleted.rowcount:\n                    removed.add(ident)\n            request = self._unreserved('request_fulfillments.request_id')\n            control = self._unreserved('request_fulfillments.control_request_id')\n            for ident, control_id, confirmed in fulfillments:\n                if ident in present or ident in protected or control_id in protected:\n                    continue\n                if (ident not in expired and ident not in removed\n                        and (not self._timestamp(confirmed) or confirmed >= now - RETENTION)):\n                    continue\n                deleted = self.db.execute(f'''DELETE FROM request_fulfillments\n                    WHERE request_id=? AND control_request_id=? AND confirmed_at=? AND {request} AND {control}\n                    AND NOT EXISTS (SELECT 1 FROM requests WHERE id=request_fulfillments.request_id)''',\n                    (ident, control_id, confirmed))\n                if proof is not None:\n                    proof.record(deleted)\n            return [row for row in rows if row['request_id'] not in removed | hidden]",
 }
 
 SPLIT_ERROR_CATCHES = {
@@ -3843,6 +3972,7 @@ SPLIT_ERROR_CATCHES = {
     ('src/officer_messaging.py', 'MessagingStore._save'): 1,
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._prune'): 1,
 }
 
 @lru_cache(maxsize=None)
@@ -3931,7 +4061,11 @@ SPLIT_FACTORY_READS = {
     ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
     ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split'): ('self', 'prune'),
 }
+
+SPLIT_FACTORY_PRUNE_ROUTE = "if self._storage_views.mode == 'split':\n            try:\n                return self._prune_split(rows, now, ordinary_only=ordinary_only)\n            except SplitNotReady:\n                raise self._split_unavailable() from None"
+
 
 def split_factory_reader_failures(tree, path):
     parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -3947,6 +4081,16 @@ def split_factory_reader_failures(tree, path):
                     or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
                     or not isinstance(call, ast.Call) or call.func is not member):
                 bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner == 'MessagingStore._prune_split':
+                methods = _scope_nodes(tree)
+                actual = methods.get(owner)
+                route = methods.get('MessagingStore._prune')
+                expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES[owner]).body[0]
+                entrance = _tree(SPLIT_FACTORY_PRUNE_ROUTE).body[0]
+                valid = (actual is not None and ast.dump(actual) == ast.dump(expected)
+                         and route is not None and route.body
+                         and ast.dump(route.body[0]) == ast.dump(entrance))
+                if not valid: bad.append((owner, 'split retention factory lost its exact caller entrance or body'))
             elif owner != '_Requests.write_in':
                 condition = "views.mode == 'split'" if owner == 'MessagingStore.delivery_record' else "self._storage_views.mode == 'split'"
                 child = node; parent = parents.get(id(child)); guarded = False
@@ -4142,15 +4286,52 @@ class OutsideParentInventoryTests(unittest.TestCase):
         changed = dict(self.trees, **{'src/officer_messaging.py': ast.fix_missing_locations(tree)})
         self.assertTrue(worker_component_failures(changed))
 
+    def test_split_retention_keeps_exact_shared_path_fact_flow_and_parents(self):
+        self.assertEqual(split_retention_failures(self.trees), [])
+        self.assertEqual({key: OUTSIDE_PARENTS[key][0] for key in SPLIT_RETENTION_SITE_CLASSES},
+                         SPLIT_RETENTION_SITE_CLASSES)
+        self.assertEqual({OUTSIDE_PARENTS[key][0] for key in EXPECTED_PERSISTENCE_PHASE_KEYS}, {'closed: 5b3'})
+        path = 'src/officer_messaging.py'
+        for owner in ('MessagingStore._prune', 'MessagingStore._prune_split',
+                      'MessagingStore._prune_split_host', 'MessagingStore._prune_rows',
+                      'MessagingStore._hold_pruned_codex'):
+            changed = copy.deepcopy(self.trees[path])
+            function = source_functions(changed)[owner]
+            function.body = [ast.Pass()]
+            with self.subTest(owner=owner):
+                self.assertTrue(split_retention_failures(dict(self.trees, **{path: changed})))
+        changed = ast.parse(ast.unparse(self.trees[path]) + '\ndef extra(store, rows, now):\n    return store._prune_split_host(rows, now, (), (), (), ())\n')
+        self.assertTrue(split_retention_failures(dict(self.trees, **{path: changed})))
+
+    def test_retention_pins_normalize_only_eager_import_metadata(self):
+        path = 'src/officer_messaging.py'
+        changed = copy.deepcopy(self.trees[path])
+        for node in ast.walk(changed):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if 'is_lazy' not in node._fields:
+                    node._fields = (*node._fields, 'is_lazy')
+                node.is_lazy = 0
+        trees = dict(self.trees, **{path: changed})
+        self.assertEqual(split_retention_failures(trees), [])
+        parent = source_functions(changed)['MessagingStore._prune_split']
+        imported = next(node for node in ast.walk(parent) if isinstance(node, ast.ImportFrom))
+        imported.is_lazy = 1
+        self.assertTrue(split_retention_failures(trees), 'Active lazy imports must not disappear from the pin.')
+        imported.is_lazy = 0
+        imported._fields = (*imported._fields, 'fictional_import_mode')
+        imported.fictional_import_mode = 0
+        self.assertTrue(split_retention_failures(trees), 'Unknown AST fields must remain pinned.')
+
     def test_every_outside_parent_and_sql_root_has_an_explicit_class(self):
         self.assertEqual(len(self.rows), len({key for key, _ in self.rows}))
-        self.assertEqual(inventory_failures(self.rows, OUTSIDE_PARENTS), [])
+        self.assertEqual(inventory_failures(self.rows, OUTSIDE_PARENTS), [],
+                         'Outside-parent differences: ' + repr(inventory_failures(self.rows, OUTSIDE_PARENTS)))
         for status, reason in OUTSIDE_PARENTS.values():
             self.assertIn(status, STATUSES)
             self.assertTrue(reason.strip())
 
     def test_persistence_obligations_keep_the_exact_finite_key_set(self):
-        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 19)
+        self.assertEqual(len(EXPECTED_PERSISTENCE_PHASE_KEYS), 39)
         self.assertEqual(persistence_phase_keys(OUTSIDE_PARENTS), EXPECTED_PERSISTENCE_PHASE_KEYS)
 
     def test_forty_seven_persistence_sites_close_exactly_in_5b2(self):
@@ -4159,7 +4340,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
                          QUALIFIED_5B2_PERSISTENCE_KEYS)
         self.assertFalse(QUALIFIED_5B2_PERSISTENCE_KEYS & EXPECTED_PERSISTENCE_PHASE_KEYS)
         self.assertEqual({key[1] for key in EXPECTED_PERSISTENCE_PHASE_KEYS},
-                         {'MessagingStore._prune', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex'})
+                         {'MessagingStore._prune', 'MessagingStore._prune_split', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex'})
 
     def test_exact_ingress_and_projection_deferrals_keep_their_later_owners(self):
         self.assertEqual(len(DEFERRED_5C_REFUSAL_KEYS), 14)
@@ -4468,7 +4649,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
  ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
  ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
  ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
- ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')})
+ ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None)})
         self.assertEqual(len(SPLIT_REFUSAL_VALUE_SITES), 20)
         for path in SPLIT_ERROR_IMPORT_PATHS:
             self.assertEqual(split_error_permissions(self.trees[path], path)[1], [])

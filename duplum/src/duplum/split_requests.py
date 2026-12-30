@@ -4,6 +4,7 @@ Host protection remains a typed host operation. Bodies come only from its
 masked observations. The host lock precedes the bridge lock; a participant
 never owns its caller's transaction. No in-process lock excludes another
 process, and these observations are not a two-file SQLite snapshot.
+The host selects retention only in explicit split mode.
 """
 from contextlib import contextmanager, nullcontext
 import copy
@@ -385,6 +386,273 @@ class SplitRequestStore:
                 result = self.write_in(row, observations=observations, hold_observed=hold_observed)
                 operations.commit_transaction()
                 return result
+            except BaseException:
+                operations.rollback_transaction()
+                raise
+
+    def _retention_one(self, ident):
+        """Read current masked bytes; input copies never authorize a deletion."""
+        snapshot = self._snapshot_one(ident)
+        host, bridge, bodies = snapshot
+        if not host and not bridge:
+            return None
+        body, verdict = bodies[ident]
+        if ident in host and verdict != 0:
+            return 'host', None
+        if verdict != 0 or type(body) is not str:
+            raise SplitNotReady()
+        row = json.loads(body)
+        owner = self._provenance(ident, row, snapshot)
+        if (owner == 'refuse' or ident in host and owner != 'host'
+                or ident in bridge and owner == 'host'):
+            raise SplitNotReady()
+        if owner == 'bridge-owner':
+            binding = OwnerOperations(self.views.bridge.db).binding(ident).fetchone()
+            owner_protocol._validate_row_in(self.views.bridge.db, ident, binding[0], row)
+        elif owner == 'bridge-peer':
+            admission = peer_lifecycle.exact_admission(self.views.bridge.db, ident)
+            if row_classifier.classify_row(ident, body, payload_state=0, admission=admission).kind != 'peer':
+                raise SplitNotReady()
+        if owner != 'host' and not owner_protocol._timestamp(row.get('created')):
+            raise SplitNotReady()
+        return owner, row
+
+    def _retention_shared_one(self, ident, now):
+        """An old immutable shared admission can outlive its readable body.
+
+        None as its payload is internal missing/skipped-body evidence, never
+        a new row class or permission to recreate content. Protected bodies
+        are excluded; ambiguous retained authority still refuses the batch.
+        """
+        db = self.views.bridge.db
+        if (OwnerOperations(db).binding(ident).fetchone() is not None
+                or OwnerOperations(db).historical_binding(ident).fetchone() is not None):
+            raise SplitNotReady()
+        admission = peer_lifecycle.exact_admission(db, ident)
+        if admission is None:
+            raise SplitNotReady()
+        target, created, launched, version = admission
+        if (not owner_protocol._uuid(ident) or type(target) is not str
+                or target[:2] not in ('x:', 'c:', 'a:') or not owner_protocol._uuid(target[2:])
+                or not owner_protocol._timestamp(created)
+                or launched is not None and not owner_protocol._timestamp(launched)
+                or type(version) is not int or version != 2
+                or now - created <= owner_protocol.RETENTION):
+            raise SplitNotReady()
+        host, bridge, bodies = self._snapshot_one(ident)
+        if self._reserved(ident):
+            return None
+        if host:
+            raise SplitNotReady()
+        if not bridge:
+            return 'bridge-peer', None
+        body, verdict = bodies[ident]
+        if verdict != 0:
+            return None
+        try:
+            if type(body) is not str:
+                raise ValueError()
+            row = json.loads(body)
+            # These are the shared store's enumeration checks. A readable
+            # row it enumerates still reconciles before its ledger-age delete,
+            # even when mutable fields disagree with the admission.
+            if (not isinstance(row, dict) or row.get('request_id') != ident
+                    or row.get('origin') != 'peer' or row.get('bridge_version') != 2
+                    or not owner_protocol._timestamp(row.get('created'))
+                    or row.get('state') not in row_classifier.STATES
+                    or not isinstance(row.get('agent'), str) or row['agent'][:2] not in ('x:', 'c:', 'a:')
+                    or not owner_protocol._uuid(row['agent'][2:]) or type(row.get('launched')) is not bool):
+                raise ValueError()
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return 'bridge-peer', None
+        return 'bridge-peer', row
+
+    def _retention_after_delete(self, ident, row, newly_pruned):
+        db = self.views.bridge.db
+        meta = peer_lifecycle.exact_admission(db, ident)
+        retained = peer_lifecycle.get(db, ident)
+        if (meta and retained and row.get('runtime') == 'codex' and retained['execution'] == 'running'
+                and peer_lifecycle.valid_payload(ident, row, meta)):
+            newly_pruned.add(ident)
+        if (meta and meta[2] is None and retained and retained['execution'] == 'reserved'
+                and not any(retained['evidence'].get(key) for key in ('launched', 'bound_turn', 'mod_turn'))
+                and OwnerOperations(db).request_exists(ident).fetchone() is None):
+            peer_lifecycle.reconcile(db, dict(request_id=ident, agent=meta[0]), meta, missing_payload=True)
+
+    def _retention_holds(self, now, newly_pruned):
+        db = self.views.bridge.db
+        operations = DeliveryRecords(db, self.views.bridge.lock)
+        records = operations.retention_codex_missing(now - owner_protocol.RETENTION).fetchall()
+        for ident, agent, created, raw in records:
+            if self._reserved(ident):
+                continue
+            meta = peer_lifecycle.exact_admission(db, ident)
+            if (not meta or meta[:2] != (agent, created) or not owner_protocol._timestamp(meta[2])
+                    or meta[2] < created or not owner_protocol._uuid(ident) or not owner_protocol._uuid(agent[2:])):
+                continue
+            try:
+                evidence = json.loads(raw)
+                turn = evidence.get('bound_turn') if isinstance(evidence, dict) else None
+                if (not isinstance(turn, str) or not 0 < len(turn) <= 128 or any(ord(ch) < 32 for ch in turn)
+                        or evidence.get('launched') is not True):
+                    continue
+                turn.encode('utf-8')
+            except (ValueError, TypeError, RecursionError):
+                continue
+            evidence['codex_retention_hold'] = peer_lifecycle.CODEX_RETENTION_HOLD
+            if ident in newly_pruned:
+                peer_lifecycle.begin_hold_episode(evidence, created=created, launched=meta[2], now=now)
+            operations.retention_hold_codex(json.dumps(evidence, sort_keys=True), ident)
+
+    def prune_in(self, rows, now, *, ordinary_only=False):
+        """Join an already ordered D writer; never settle either connection.
+
+        Host rows are returned untouched. Historical bodies and past-only
+        bindings expire together, without admission, revision or change rows.
+        A complete read-only preflight precedes lifecycle or retention writes.
+        This participant neither sweeps host fulfilments nor proves their age.
+        """
+        if not self.views.host.lock._is_owned() or not self.views.bridge.lock._is_owned():
+            raise SplitNotReady()
+        with self.views.host.lock, self.views.bridge.lock:
+            if (OwnerOperations(self.views.host.db).transaction_active()
+                    or not OwnerOperations(self.views.bridge.db).transaction_active()
+                    or not owner_protocol._timestamp(now) or type(ordinary_only) is not bool
+                    or type(rows) not in (list, tuple)):
+                raise SplitNotReady()
+            originals, prepared = {}, {}
+            operations = DeliveryRecords(self.views.bridge.db, self.views.bridge.lock)
+            try:
+                shared = [] if ordinary_only else [item[0] for item in operations.retention_shared_before(
+                    now - owner_protocol.RETENTION).fetchall()]
+                shared_ids = set(shared)
+                for row in rows:
+                    ident = row.get('request_id') if type(row) is dict else None
+                    if type(ident) is not str or not ident or ident in originals:
+                        raise SplitNotReady()
+                    originals[ident] = row
+                    prepared[ident] = (self._retention_shared_one(ident, now) if ident in shared_ids
+                                       else self._retention_one(ident))
+                for ident in shared:
+                    if type(ident) is not str or not ident:
+                        raise SplitNotReady()
+                    if ident not in prepared:
+                        prepared[ident] = self._retention_shared_one(ident, now)
+            except Exception as error:
+                _unavailable(error)
+            # No lifecycle call or SQL write is made until current ownership
+            # and every body selected for this pass have passed the preflight.
+            db = self.views.bridge.db
+            for value in prepared.values():
+                if (value is not None and value[0] == 'bridge-peer' and value[1] is not None
+                        and not ordinary_only):
+                    peer_lifecycle.reconcile(db, value[1])
+            removed, newly_pruned = set(), set()
+            for ident, value in prepared.items():
+                if value is None or value[0] == 'host':
+                    continue
+                owner, row = value
+                if ordinary_only and owner == 'bridge-peer':
+                    continue
+                if ident not in shared_ids and now - row['created'] <= owner_protocol.RETENTION:
+                    continue
+                if owner == 'bridge-owner':
+                    binding = OwnerOperations(db).binding(ident).fetchone()
+                    owner_protocol.prune_in(db, ident, binding[0])
+                    removed.add(ident)
+                elif owner == 'bridge-historical':
+                    deleted = operations.retention_delete_request(ident)
+                    if not deleted.rowcount:
+                        raise SplitNotReady()
+                    OwnerOperations(db).delete_historical_binding(ident)
+                    removed.add(ident)
+                elif owner == 'bridge-peer':
+                    deleted = operations.retention_delete_request(ident)
+                    if deleted.rowcount:
+                        removed.add(ident)
+                        if row is not None:
+                            self._retention_after_delete(ident, row, newly_pruned)
+            if not ordinary_only:
+                for ident in shared:
+                    # Every ID was checked under these same H/D locks and D
+                    # writer before any lifecycle or retention change.
+                    if prepared[ident] is not None:
+                        operations.retention_clear_shared_preview(ident, now - owner_protocol.RETENTION)
+                self._retention_holds(now, newly_pruned)
+            retained = []
+            for ident, original in originals.items():
+                value = prepared[ident]
+                if value is None:
+                    continue
+                owner, row = value
+                if owner == 'host':
+                    retained.append(original if row is None else row)
+                elif row is not None and ident not in removed and not (ordinary_only and owner == 'bridge-peer'):
+                    retained.append(row)
+            return retained
+
+    def _retention_expired(self, rows, now, ordinary_only):
+        """Capture present expired D bodies, never ages from detached copies."""
+        if (not owner_protocol._timestamp(now) or type(ordinary_only) is not bool
+                or type(rows) not in (list, tuple)):
+            raise SplitNotReady()
+        try:
+            ids, seen = [], set()
+            shared = []
+            if not ordinary_only:
+                operations = DeliveryRecords(self.views.bridge.db, self.views.bridge.lock)
+                shared = [item[0] for item in operations.retention_shared_before(
+                    now - owner_protocol.RETENTION).fetchall()]
+            shared_ids = set(shared)
+            for row in rows:
+                ident = row.get('request_id') if type(row) is dict else None
+                if type(ident) is not str or not ident or ident in seen:
+                    raise SplitNotReady()
+                ids.append(ident)
+                seen.add(ident)
+            for ident in shared:
+                if type(ident) is not str or not ident:
+                    raise SplitNotReady()
+                if ident not in seen:
+                    ids.append(ident)
+                    seen.add(ident)
+            expired = set()
+            for ident in ids:
+                value = (self._retention_shared_one(ident, now) if ident in shared_ids
+                         else self._retention_one(ident))
+                if ident in shared_ids:
+                    if (value is not None and OwnerOperations(self.views.bridge.db).request_exists(ident).fetchone()
+                            is not None):
+                        expired.add(ident)
+                elif (value is not None and value[0] != 'host'
+                        and not (ordinary_only and value[0] == 'bridge-peer')
+                        and now - value[1]['created'] > owner_protocol.RETENTION):
+                    expired.add(ident)
+            return frozenset(expired)
+        except Exception as error:
+            _unavailable(error)
+
+    def prune(self, rows, now, *, ordinary_only=False):
+        """Own D retention and return its non-durable exact expired-ID receipt.
+
+        The host may use that receipt only after this commit succeeds. A lost
+        answer is repaired from durable host confirmation time and D absence,
+        not by treating every missing body as newly expired.
+        """
+        with self.views.host.lock, self.views.bridge.lock:
+            if (OwnerOperations(self.views.host.db).transaction_active()
+                    or OwnerOperations(self.views.bridge.db).transaction_active()):
+                raise SplitNotReady()
+            operations = OwnerOperations(self.views.bridge.db)
+            try:
+                operations.begin_transaction(True)
+                expired = self._retention_expired(rows, now, ordinary_only)
+                retained = self.prune_in(rows, now, ordinary_only=ordinary_only)
+                for ident in expired:
+                    if operations.request_exists(ident).fetchone() is not None:
+                        raise SplitNotReady()
+                operations.commit_transaction()
+                return retained, expired
             except BaseException:
                 operations.rollback_transaction()
                 raise

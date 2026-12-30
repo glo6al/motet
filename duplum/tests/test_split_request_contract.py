@@ -29,9 +29,11 @@ EXPECTED = {
         '_ProgressReservation.__init__', '_ProgressReservation.host_scope',
         '_ProgressReservation.reserved', '_ProgressStore.__init__',
         '_unavailable', 'SplitRequestStore._skippable_peer',
+        'SplitRequestStore._retention_expired', 'SplitRequestStore._retention_one',
+        'SplitRequestStore._retention_shared_one',
     }),
-    'CLOSED_WRITERS': frozenset({'SplitRequestStore.write_in'}),
-    'CLOSED_BOUNDARIES': frozenset({'SplitRequestStore._held', 'SplitRequestStore.save'}),
+    'CLOSED_WRITERS': frozenset({'SplitRequestStore.write_in', 'SplitRequestStore._retention_after_delete', 'SplitRequestStore._retention_holds', 'SplitRequestStore.prune_in'}),
+    'CLOSED_BOUNDARIES': frozenset({'SplitRequestStore._held', 'SplitRequestStore.save', 'SplitRequestStore.prune'}),
 }
 EXPECTED_HOST = {
     (UNIT, 'SplitRequestStore._facts'): frozenset({'self.protection.classify_request_ids'}),
@@ -85,6 +87,9 @@ SPLIT_ERROR_CONSTRUCTORS = {
     ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
     ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None),
 }
 
 
@@ -130,6 +135,9 @@ def _split_requests(self):
     'MessagingStore._split_unavailable': '''def _split_unavailable(self):
         self._count_split_result('unavailable')
         return peer_admin.ReadUnavailable(str(SplitNotReady()))''',
+    'MessagingStore._prune_split': "def _prune_split(self, rows, now, *, ordinary_only=False):\n        views = self._storage_views\n        if views.bridge.lock._is_owned() and not views.host.lock._is_owned():\n            raise SplitNotReady()\n        with views.host.lock, views.bridge.lock:\n            if self.db.in_transaction or views.bridge.db.in_transaction:\n                raise SplitNotReady()\n            guard = self._attachment_guard\n            if guard is not None:\n                guard.require_unshadowed()\n                guard.require_schema()\n                guard.require_neutral()\n            retained, expired = self._split_requests.prune(rows, now, ordinary_only=ordinary_only)\n            # This receipt is deliberately not durable. After a lost D answer,\n            # the confirmation-age sweep below is the conservative repair.\n            fulfillments = self.db.execute(\n                'SELECT request_id,control_request_id,confirmed_at FROM request_fulfillments').fetchall()\n            ids = tuple(dict.fromkeys(ident for ident, _, _ in fulfillments))\n            present = DeliveryRecords(views.bridge.db, views.bridge.lock).retention_request_ids(ids)\n            from duplum.namespace import Namespace\n            namespace = Namespace(views.bridge.db, views.bridge.lock)\n            candidates = {row['request_id'] for row in retained}\n            candidates.update(ident for item in fulfillments for ident in item[:2])\n            protected = {ident for ident in candidates if namespace.foreign_class(ident) is not None}\n            return self._prune_split_host(retained, now, expired, fulfillments, present, protected)",
+    'MessagingStore._prune_split_host': 'def _prune_split_host(self, rows, now, expired, fulfillments, present, protected):\n        """Own only H\'s writer, consuming D observations captured before it.\n\n        Both locks stay held by the sole caller. No D query or callback runs\n        inside this writer, and no D cursor enters its ordinary-change proof.\n        """\n        if self.db.in_transaction:\n            raise SplitNotReady()\n        host_ids = {ident for ident, in self.db.execute(\'SELECT id FROM requests\')}\n\n        def cleanup(proof):\n            from duplum import row_classifier\n            removed, hidden = set(), set()\n            for value in rows:\n                ident = value[\'request_id\']\n                if ident not in host_ids:\n                    continue\n                if ident in protected:\n                    hidden.add(ident)\n                    continue\n                clear = self._unreserved(\'requests.id\')\n                kept = self.db.execute(f\'SELECT data FROM requests WHERE id=? AND {clear}\', (ident,)).fetchone()\n                if kept is None:\n                    hidden.add(ident)\n                    continue\n                classification = row_classifier.classify_row(ident, kept[0], payload_state=CLEAR)\n                if classification.kind not in (\'legacy\', \'unsent\'):\n                    raise SplitNotReady()\n                current = json.loads(kept[0])\n                if now - current[\'created\'] <= RETENTION:\n                    continue\n                deleted = self.db.execute(f\'DELETE FROM requests WHERE id=? AND data=? AND {clear}\', (ident, kept[0]))\n                if proof is not None:\n                    proof.record(deleted)\n                if deleted.rowcount:\n                    removed.add(ident)\n            request = self._unreserved(\'request_fulfillments.request_id\')\n            control = self._unreserved(\'request_fulfillments.control_request_id\')\n            for ident, control_id, confirmed in fulfillments:\n                if ident in present or ident in protected or control_id in protected:\n                    continue\n                if (ident not in expired and ident not in removed\n                        and (not self._timestamp(confirmed) or confirmed >= now - RETENTION)):\n                    continue\n                deleted = self.db.execute(f\'\'\'DELETE FROM request_fulfillments\n                    WHERE request_id=? AND control_request_id=? AND confirmed_at=? AND {request} AND {control}\n                    AND NOT EXISTS (SELECT 1 FROM requests WHERE id=request_fulfillments.request_id)\'\'\',\n                    (ident, control_id, confirmed))\n                if proof is not None:\n                    proof.record(deleted)\n            return [row for row in rows if row[\'request_id\'] not in removed | hidden]\n\n        runtime = self._native_owner_runtime\n        if runtime is not None:\n            with runtime.ledger.ordinary_writer() as proof:\n                return cleanup(proof)\n        try:\n            self.db.execute(\'BEGIN IMMEDIATE\')\n            retained = cleanup(None)\n            self.db.commit()\n            return retained\n        except BaseException:\n            self.db.rollback()\n            raise',
+    'MessagingStore._prune_split_host.cleanup': "def cleanup(proof):\n            from duplum import row_classifier\n            removed, hidden = set(), set()\n            for value in rows:\n                ident = value['request_id']\n                if ident not in host_ids:\n                    continue\n                if ident in protected:\n                    hidden.add(ident)\n                    continue\n                clear = self._unreserved('requests.id')\n                kept = self.db.execute(f'SELECT data FROM requests WHERE id=? AND {clear}', (ident,)).fetchone()\n                if kept is None:\n                    hidden.add(ident)\n                    continue\n                classification = row_classifier.classify_row(ident, kept[0], payload_state=CLEAR)\n                if classification.kind not in ('legacy', 'unsent'):\n                    raise SplitNotReady()\n                current = json.loads(kept[0])\n                if now - current['created'] <= RETENTION:\n                    continue\n                deleted = self.db.execute(f'DELETE FROM requests WHERE id=? AND data=? AND {clear}', (ident, kept[0]))\n                if proof is not None:\n                    proof.record(deleted)\n                if deleted.rowcount:\n                    removed.add(ident)\n            request = self._unreserved('request_fulfillments.request_id')\n            control = self._unreserved('request_fulfillments.control_request_id')\n            for ident, control_id, confirmed in fulfillments:\n                if ident in present or ident in protected or control_id in protected:\n                    continue\n                if (ident not in expired and ident not in removed\n                        and (not self._timestamp(confirmed) or confirmed >= now - RETENTION)):\n                    continue\n                deleted = self.db.execute(f'''DELETE FROM request_fulfillments\n                    WHERE request_id=? AND control_request_id=? AND confirmed_at=? AND {request} AND {control}\n                    AND NOT EXISTS (SELECT 1 FROM requests WHERE id=request_fulfillments.request_id)''',\n                    (ident, control_id, confirmed))\n                if proof is not None:\n                    proof.record(deleted)\n            return [row for row in rows if row['request_id'] not in removed | hidden]",
 }
 
 SPLIT_ERROR_CATCHES = {
@@ -139,6 +147,7 @@ SPLIT_ERROR_CATCHES = {
     ('src/officer_messaging.py', 'MessagingStore._save'): 1,
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._prune'): 1,
 }
 
 
@@ -232,7 +241,11 @@ SPLIT_FACTORY_READS = {
     ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
     ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
+    ('src/officer_messaging.py', 'MessagingStore._prune_split'): ('self', 'prune'),
 }
+
+
+SPLIT_FACTORY_PRUNE_ROUTE = "if self._storage_views.mode == 'split':\n            try:\n                return self._prune_split(rows, now, ordinary_only=ordinary_only)\n            except SplitNotReady:\n                raise self._split_unavailable() from None"
 
 
 def split_factory_reader_failures(tree, path):
@@ -249,6 +262,16 @@ def split_factory_reader_failures(tree, path):
                     or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
                     or not isinstance(call, ast.Call) or call.func is not member):
                 bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner == 'MessagingStore._prune_split':
+                methods = _scope_nodes(tree)
+                actual = methods.get(owner)
+                route = methods.get('MessagingStore._prune')
+                expected = _tree(SPLIT_PRIVATE_ERROR_SHAPES[owner]).body[0]
+                entrance = _tree(SPLIT_FACTORY_PRUNE_ROUTE).body[0]
+                valid = (actual is not None and ast.dump(actual) == ast.dump(expected)
+                         and route is not None and route.body
+                         and ast.dump(route.body[0]) == ast.dump(entrance))
+                if not valid: bad.append((owner, 'split retention factory lost its exact caller entrance or body'))
             elif owner != '_Requests.write_in':
                 condition = "views.mode == 'split'" if owner == 'MessagingStore.delivery_record' else "self._storage_views.mode == 'split'"
                 child = node; parent = parents.get(id(child)); guarded = False
@@ -418,8 +441,8 @@ class SplitRequestContractTests(unittest.TestCase):
 
     def test_error_only_imports_and_values_have_exact_callers_counts_and_arity(self):
         self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
-        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None), ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None), ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None), ('src/officer_messaging.py', '_Requests.write_in'): (1, None), ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'), ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'), ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'), ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'), ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self')})
-        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 17)
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None), ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None), ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None), ('src/officer_messaging.py', '_Requests.write_in'): (1, None), ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'), ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'), ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'), ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'), ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None)})
+        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 21)
         self.assertEqual(activation_sites(self.product_sources), set())
         path = 'src/officer_messaging.py'
         original = self.product_sources[path]
