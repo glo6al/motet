@@ -534,6 +534,7 @@ def check_private(path, directory=False, single_link=False, subject=None):
 
 def make_private_folder(path):
     """Create one new private folder (it must not exist): mode 0700 on POSIX, a private DACL on Windows."""
+    path = os.fspath(path)
     if WIN:
         windows_security(path, True, True)
     else:
@@ -1787,6 +1788,7 @@ _DEVICE_NAMES = frozenset(['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'] + ['
 
 def _absolute(path):
     """``path`` made absolute; on Windows its raw shape is checked first (see ``_win_raw_refused``)."""
+    path = os.fspath(path)
     if WIN and _win_raw_refused(path):
         raise _refuse('unavailable', 'folder')
     return _path_module().abspath(path)

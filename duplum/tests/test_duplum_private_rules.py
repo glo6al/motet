@@ -1,6 +1,24 @@
 """Private-file permission rules, independent of the Motet host."""
 import unittest
+import os
+from pathlib import PureWindowsPath
+from unittest.mock import patch
 from duplum import private_storage as ps
+
+
+class PathLikeRule(unittest.TestCase):
+    def test_windows_folder_paths_accept_pathlike_before_the_same_raw_checks(self):
+        with patch.object(ps, 'WIN', True):
+            self.assertEqual(ps._absolute(PureWindowsPath('C:/fictional/state')), 'C:\\fictional\\state')
+            for text in ('//fictional/share', 'C:/fictional/name:stream', 'C:/fictional/NUL.txt', 'C:/fictional/name.'):
+                with self.subTest(path=text), self.assertRaises(ps.PrivateStorageError):
+                    ps._absolute(PureWindowsPath(text))
+
+    def test_private_folder_creation_passes_native_text_to_windows(self):
+        path = PureWindowsPath('C:/fictional/state')
+        with patch.object(ps, 'WIN', True), patch.object(ps, 'windows_security') as create:
+            ps.make_private_folder(path)
+        create.assert_called_once_with(os.fspath(path), True, True)
 
 def reason(test, call, expected, subject='file'):
     with test.assertRaises(ps.PrivateStorageError) as raised:

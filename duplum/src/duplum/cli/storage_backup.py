@@ -143,7 +143,7 @@ def _sentences(kind, details, args):
         return [line.replace('so no backup was made.', ending)]
     if kind == 'stray':
         paths = details.get('paths', ())
-        return [wording.I17 if len(paths) == 1 else wording.I17_MANY] + [os.path.join(args.state_dir, path) for path in paths]
+        return [wording.I17 if len(paths) == 1 else wording.I17_MANY] + [os.path.normpath(os.path.join(args.state_dir, *path.split('/'))) for path in paths]
     if kind == 'published_unconfirmed':
         return [wording.I30, _list_command(args)]
     if kind == 'remove_interrupted':
@@ -204,7 +204,7 @@ def run(args):
             events.append({'event': kind, 'name': details['name']})
 
     try:
-        folder = args.to if args.to is not None else os.path.join(args.state_dir, 'backups')
+        folder = args.to if args.to is not None else os.path.normpath(os.path.join(args.state_dir, 'backups'))
         if args.list:
             result = {'backups': backup.list_backups(folder)}
             lines = [] if args.json else _listing(backup, folder, result['backups'])

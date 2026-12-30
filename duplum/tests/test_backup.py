@@ -124,27 +124,50 @@ class BackupTests(unittest.TestCase):
         def copy(*args):
             mask=os.umask(0o022);os.umask(mask);seen.append(mask);return original(*args)
         previous=os.umask(0o022)
+        effective=os.umask(0o022)
         try:
             with patch.object(files,'copy',copy):path=self.make()
-            mask=os.umask(0o022);self.assertEqual(mask,0o022)
+            mask=os.umask(effective);self.assertEqual(mask,effective)
         finally:os.umask(previous)
-        self.assertEqual(set(seen),{0o077})
+        self.assertTrue(seen)
+        if os.name!='nt':self.assertEqual(set(seen),{0o077})
         with private.open_folder(str(path),private=True,listing=True) as folder:
             with __import__('contextlib').ExitStack() as stack:files.inventory(folder,stack,pin=True)
+    def test_effective_windows_umask_is_not_the_requested_posix_mask(self):
+        real_os=os
+        state=[0]
+        def effective_umask(requested):
+            previous=state[0];state[0]=requested & 0o600;return previous
+        class Platform:
+            name='nt'
+            def __getattr__(self,name):return getattr(real_os,name)
+        # Exercise the actual restoration/privacy test under Windows' effective
+        # mask semantics without changing the process's real platform.
+        with patch.dict(self.test_mask_at_copy_is_private_and_restored.__globals__, {'os':Platform()}), \
+                patch.object(real_os,'umask',effective_umask):
+            self.test_mask_at_copy_is_private_and_restored()
+        self.assertEqual(state,[0])
+
     def test_zero_write_and_growing_source_fail_boundedly(self):
         with private.open_folder(str(self.root),private=True,writable=True) as folder:
             with patch.object(os,'write',return_value=0):
                 with self.assertRaises(OSError):files.write(folder,'failed-write',b'fictional')
-        path=self.object();fd=private.open_private_file(str(path))[0];native=os.read;done=[]
+        path=self.object();fd=private.open_private_rw(str(path));native=os.read;done=[]
+        original_size=os.fstat(fd).st_size
         def growing(descriptor,count):
             raw=native(descriptor,count)
             if descriptor==fd and not done:
                 done.append(1)
-                with open(path,'ab') as stream:stream.write(b'growth')
+                position=os.lseek(fd,0,os.SEEK_CUR)
+                try:
+                    os.lseek(fd,0,os.SEEK_END);os.write(fd,b'growth')
+                finally:os.lseek(fd,position,os.SEEK_SET)
             return raw
         try:
-            with patch.object(os,'read',growing):
+            with patch.object(os,'read',growing), patch('builtins.open',side_effect=AssertionError('Growth must use the held descriptor')):
                 with self.assertRaises(backup.BackupError):files.digest(fd)
+            self.assertEqual(done,[1])
+            self.assertEqual(os.fstat(fd).st_size,original_size+len(b'growth'))
         finally:os.close(fd)
     def test_postpublication_maintenance_failure_keeps_success(self):
         with patch.object(backup,'_prune',side_effect=OSError('fictional maintenance failure')):path=self.make()
