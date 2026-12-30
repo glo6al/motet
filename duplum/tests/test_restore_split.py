@@ -1,10 +1,13 @@
 """Split restore mechanics with real canonical guards and a legacy host namespace."""
 from contextlib import closing
 import hashlib
+import json
 from pathlib import Path
 import runpy
+import secrets
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 from duplum import backup, private_storage as private, restore_engine as engine
 from duplum import restore_state as state, storage
@@ -35,7 +38,12 @@ class SplitRestoreTests(unittest.TestCase):
         self.fixture.write(self.root/relative, raw)
 
     def real_split(self, root):
-        pair = build_split_pair(root)
+        # Different source/live origins with fixed digit widths keep crash traces stable.
+        def origin(bound):
+            self.assertEqual(bound, 2 ** 31 - 1)
+            return 123456788 if Path(root).name == 'fictional-split-source' else 987654320
+        with patch.object(secrets, 'randbelow', side_effect=origin):
+            pair = build_split_pair(root)
         # Native attachment installation is optional. Compose the legacy host
         # without changing the copied D schema or its real split guards.
         with closing(sqlite3.connect(pair['host'])) as db, db:
@@ -97,6 +105,19 @@ class SplitRestoreTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertIsNone(state.read_pending(self.root))
         return report
+
+    def test_source_and_live_origins_keep_distinct_fixed_width_census_bytes(self):
+        raws = [(self.source/backup.ORIGIN).read_bytes()]
+        for name, random_value in (('fictional-first-live', 0),
+                                   ('fictional-second-live', 2 ** 31 - 2)):
+            root = self.root.with_name(name)
+            with patch.object(secrets, 'randbelow', return_value=random_value):
+                self.real_split(root)
+            raws.append((root/backup.ORIGIN).read_bytes())
+        self.assertEqual(len({len(raw) for raw in raws}), 1)
+        origins = [json.loads(raw)['origin'] for raw in raws]
+        self.assertEqual(origins[1], origins[2])
+        self.assertNotEqual(origins[0], origins[1])
 
     def test_split_into_unsplit_without_partner_leaves_only_created_lock_after_undo(self):
         self.assertFalse((self.root/'duplum').exists())
