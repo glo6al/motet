@@ -634,6 +634,7 @@ class WorkerOrderTests(unittest.TestCase):
 
     def test_tick_expires_open_inbox_entries_whose_payload_is_gone_on_delivery_only_in_both_layouts(self):
         from duplum.delivery_records import DeliveryRecords
+        claim_hash = messaging.peer_bridge.digest(bytes.fromhex('3' * 64))
         for split in (False, True):
             with self.subTest(split=split), worker_fixture(split) as f:
                 now = int(f.now * 1000)
@@ -642,42 +643,67 @@ class WorkerOrderTests(unittest.TestCase):
                                     receiver_key='1' * 64)
                 inbox.config['inbox_revision'] = messaging.peer_inbox.revision(inbox.config)
                 scope = (inbox.config['inbox_id'], inbox.config['inbox_revision'])
-                ids = sorted(str(uuid.uuid4()) for _ in range(3))
+                ids = sorted(str(uuid.uuid4()) for _ in range(4))
                 files = (f.store.db, f.db) if split else (f.db,)
                 for db in files:
                     with f.h, f.d, db:
                         view = DeliveryRecords._borrowed(db)
                         for ident, state, expires in ((ids[0], 'queued', now), (ids[1], 'claimed', now - 1),
-                                                      (ids[2], 'queued', now + 1)):
+                                                      (ids[2], 'queued', now + 1), (ids[3], 'claimed', now)):
                             view.inbox_insert_request(ident, *scope, '4' * 64, 'fictional-credential', now - 10, expires)
                             view.inbox_insert_payload(ident, expires, 'Fictional body.', 'Fictional preview.', None)
-                            db.execute('UPDATE peer_inbox_requests SET state=? WHERE request_id=?', (state, ident))
+                            db.execute('UPDATE peer_inbox_requests SET state=?,claim_hash=? WHERE request_id=?',
+                                       (state, claim_hash, ident))
                         # The state a build before the fix may have left: the open entries' payload rows are gone.
                         db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', [(ids[0],), (ids[1],)])
+                        # A damaged record whose payload row outlives its request.
+                        db.execute('UPDATE peer_inbox_payloads SET expires_at=? WHERE request_id=?', (now + 1000, ids[3]))
                 def states(db):
                     return dict(db.execute('SELECT request_id,state FROM peer_inbox_requests').fetchall())
-                def shown():
+                def refused(call):
+                    try:
+                        return call()
+                    except messaging.peer_bridge.PeerError as error:
+                        return (error.status, str(error))
+                def shown(at):
+                    args = dict(zip(('inbox_id', 'inbox_revision'), scope), claim_token='3' * 64)
                     with f.d:
-                        listed = [inbox.page(now), inbox.page(now, receiver=True)]
-                        rows = [inbox.load(ident, now) for ident in ids]
-                    result = [messaging.peer_inbox.summary(row, now) for row in rows]
-                    for row in rows[:2]:  # A claim of the live entry would write; its summary is above.
-                        try:
-                            result.append(inbox.receive('claim_inbox_message', dict(zip(('inbox_id', 'inbox_revision'), scope),
-                                          request_id=row['request_id'], claim_token='3' * 64), row, now))
-                        except messaging.peer_bridge.PeerError as error:
-                            result.append((error.status, str(error)))
-                    return listed, result
-                before = shown()
-                self.assertEqual([item['state'] for item in before[1][:3]], ['expired', 'expired', 'queued'])
-                self.assertEqual(before[1][3:], [(410, 'Inbox request has expired.')] * 2)
+                        result = [refused(lambda: inbox.page(at)), refused(lambda: inbox.page(at, receiver=True))]
+                        rows = [inbox.load(ident, at) for ident in ids]
+                        result += [refused(lambda row=row: messaging.peer_inbox.summary(row, at)) for row in rows]
+                        for method in ('claim_inbox_message', 'answer_inbox_message'):
+                            for row in rows:
+                                if row['request_id'] == ids[2]:
+                                    continue  # The live entry's claim and answer writes; its summary is above.
+                                try:
+                                    result.append(refused(lambda row=row: inbox.receive(method, dict(
+                                        args, request_id=row['request_id'], answer='Fictional answer.'), row, at)))
+                                finally:
+                                    f.db.rollback()  # A reader here leaves no write behind.
+                    return result
+                before, back = shown(now), shown(now - 2)
+                expired, unavailable = (410, 'Inbox request has expired.'), (503, 'Inbox request payload is unavailable.')
+                self.assertEqual([item['state'] for item in before[2:6]], ['expired', 'expired', 'queued', 'expired'])
+                self.assertEqual(before[6:], [expired] * 6)
+                self.assertEqual(back[:4] + back[6:8] + back[9:11], [unavailable] * 8)
+                self.assertEqual(back[11]['state'], 'replied')
                 with patch.object(server, 'codex_desktop_running', return_value=False):
                     f.store.tick()
-                self.assertEqual(states(f.db), {ids[0]: 'expired', ids[1]: 'expired', ids[2]: 'queued'})
+                self.assertEqual(states(f.db), {ids[0]: 'expired', ids[1]: 'expired', ids[2]: 'queued', ids[3]: 'claimed'})
                 if split:
                     # Split clean-up settles only the delivery file.
-                    self.assertEqual(states(f.store.db), {ids[0]: 'queued', ids[1]: 'claimed', ids[2]: 'queued'})
-                self.assertEqual(shown(), before)
+                    self.assertEqual(states(f.store.db), {ids[0]: 'queued', ids[1]: 'claimed', ids[2]: 'queued',
+                                                          ids[3]: 'claimed'})
+                self.assertEqual(shown(now), before)
+                # Named difference (ruling 1): with the clock set back after the clean-up, a damaged entry
+                # with no payload reads as expired where it gave 503; the entry that kept its payload row
+                # still accepts its answer.
+                after = shown(now - 2)
+                self.assertEqual([item['state'] for item in after[2:4]], ['expired', 'expired'])
+                self.assertEqual(after[6:8] + after[9:11], [expired] * 4)
+                self.assertEqual([[item['request_id'] for item in page['requests']] for page in after[:2]],
+                                 [ids[::-1], [ids[3], ids[2]]])
+                self.assertEqual([after[i] for i in (4, 5, 8, 11)], [back[i] for i in (4, 5, 8, 11)])
                 self.clean(f)
 
     def test_shared_worker_factories_add_no_acquisition_statement_or_connection_context(self):
