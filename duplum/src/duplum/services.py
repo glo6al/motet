@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import errno
+from enum import Enum, auto
 import os
 from pathlib import Path
 import stat
@@ -46,6 +47,14 @@ STATUS = {
     (False, False): 'Duplum is not running and is not set up to start when you log in.',
 }
 STARTING = 'Duplum is running but not ready yet.'
+STOPPED_SERVICE = ('Duplum has been stopped. It starts again when you next log in, or with:', 'duplum service start')
+ALREADY_STOPPED = 'Duplum is not running. Nothing was changed.'
+STOP_NOT_SET_UP = 'Duplum is not set up on this computer, and is not running. Nothing was changed.'
+STOP_PENDING = 'Duplum is stopping but has not finished. Run this again in a minute.'
+STOP_NO_ANSWER = 'Duplum did not answer, so it may still be running. Run this again in a minute.'
+STARTED_SERVICE = 'Duplum is running.'
+ALREADY_RUNNING = 'Duplum is already running.'
+START_NOT_SET_UP = ('Duplum is not set up on this computer. Set it up with:', 'duplum service install')
 FILE_LIMIT = 65536
 _COMMAND_LOCK = Lock()
 
@@ -55,6 +64,12 @@ class LiveStatus:
     running: bool
     ready: bool = False
     version: str = None
+
+
+class StopResult(Enum):
+    NO_ANSWER = auto()
+    PENDING = auto()
+    STOPPED = auto()
 
 
 class FileConflict(OSError):
@@ -157,10 +172,100 @@ class Service:
         self.log = log or (lambda error: None)
 
     def run(self, action):
-        if not self.fixture or action not in ('install', 'status', 'remove'):
+        if not self.fixture or action not in ('install', 'status', 'remove', 'stop', 'start'):
             return 1, (COMMAND_DISABLED,)
         with _COMMAND_LOCK:
+            if action in ('stop', 'start'):
+                return self._stop_or_start(action)
             return self._run(action)
+
+    def _stop_or_start(self, action):
+        try:
+            manager_state = self.manager.inspect()
+        except OSError as error:
+            self.log(error)
+            return 1, (MANAGER_UNAVAILABLE,)
+
+        if manager_state not in ('owned', 'missing'):
+            return 1, (CHANGED_ENTRY,)
+        files = ServiceFiles(self.home)
+        try:
+            existing = files.read(self.manager.path, registration=True)
+        except OSError as error:
+            self.log(error)
+            return 1, (CHANGED_ENTRY,)
+        if existing is not None and existing != self.manager.render():
+            return 1, (CHANGED_ENTRY,)
+        installed = manager_state == 'owned'
+        if installed != (existing is not None):
+            return 1, (HALF_INSTALLED + ' Nothing was changed.',)
+
+        live = self._live_for_stop_start()
+        if action == 'stop':
+            return self._stop_service(live, installed)
+        if live is not None and live.running:
+            return 0, (ALREADY_RUNNING,)
+        if not installed:
+            return 1, START_NOT_SET_UP
+        if live is None:
+            return 1, (START_FAILED,)
+        return self._start_service(files)
+
+    def _live_for_stop_start(self):
+        try:
+            return self.probe.status()
+        except OSError as error:
+            self.log(error)
+            return None
+
+    def _stop_service(self, live, installed):
+        if live is None:
+            return 1, (STOP_NO_ANSWER,)
+        if live.running:
+            result = self.probe.stop_for_owner()
+            if result is StopResult.STOPPED:
+                return 0, STOPPED_SERVICE
+            return 1, (STOP_PENDING if result is StopResult.PENDING else STOP_NO_ANSWER,)
+        if self.probe.locks_free() is not True:
+            return 1, (STOP_NO_ANSWER,)
+        return (0, (ALREADY_STOPPED,)) if installed else (1, (STOP_NOT_SET_UP,))
+
+    def _start_service(self, files):
+        try:
+            release = self.resolve()
+            for path, contents in self.launchers.items():
+                current = files.read(path)
+                if current is None:
+                    return 1, (START_FAILED,)
+                if current != contents:
+                    return 1, (CHANGED_ENTRY,)
+        except (OSError, ReleaseError) as error:
+            self.log(error)
+            return 1, (START_FAILED,)
+
+        live = self._live_for_stop_start()
+        if live is None:
+            return 1, (START_FAILED,)
+        if live.running:
+            return 0, (ALREADY_RUNNING,)
+        try:
+            self.manager.start()
+        except OSError as error:
+            self.log(error)
+            live = self._live_for_stop_start()
+            if live is not None and live.ready:
+                return 0, (ALREADY_RUNNING,)
+        else:
+            try:
+                self.probe.wait_ready(release)
+            except OSError as error:
+                self.log(error)
+            live = self._live_for_stop_start()
+            if live is not None and live.ready:
+                return 0, (STARTED_SERVICE,)
+        if live is not None and live.running:
+            return 0, (STARTING + ' Check again with:', 'duplum service status')
+        return 1, (START_FAILED,)
 
     def _run(self, action):
         files = ServiceFiles(self.home)

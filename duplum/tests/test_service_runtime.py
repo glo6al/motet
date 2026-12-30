@@ -15,7 +15,7 @@ from duplum.__main__ import main
 from duplum.service_config import COMMAND_DISABLED, Release
 from duplum.service_health import ServiceHealth, WorkerSample
 from duplum.service_owner import Credential, OwnerChannel, OwnerClient, OwnerIncompatible, OwnerUnavailable, owner_credential
-from duplum.service_runtime import PreparedServe, RunningStatus, ServiceStop, open_owner
+from duplum.service_runtime import PreparedServe, RunningStatus, ServiceStop, StopLocks, open_owner
 from duplum.services import LiveStatus, Service
 
 
@@ -250,6 +250,49 @@ class ServiceRuntimeTests(unittest.TestCase):
             self.assertTrue(lifecycle.finish(**teardown))
             self.assertTrue(lifecycle.finish(**teardown))
             self.assertEqual(seen[2:], list(steps))
+
+    def test_owner_command_stops_an_answering_signed_service_before_it_checks_the_locks(self):
+        fixture = self.storage_fixture()
+        manager = FixtureManager(fixture.partner)
+        lifecycle = ServiceStop()
+        trace = []
+        health = ServiceHealth(lambda: None, Mock())
+        with storage.open_checked(str(fixture.partner)) as opened:
+            channel = open_owner(opened, PORT, '2.3.4', health, stop=lifecycle)
+
+            def flush():
+                trace.append('acknowledged')
+
+            def exit_service():
+                return lifecycle.finish(
+                    close_admission=lambda: trace.append('closed admission'),
+                    settle=lambda: trace.append('settled'),
+                    join_handlers=lambda: trace.append('joined handlers'),
+                    join_worker=lambda: trace.append('joined worker'),
+                    close_records=lambda: trace.append('closed records'),
+                    release_lock=lambda: trace.append('released lock'),
+                )
+
+            def check():
+                trace.append('checked lock')
+                return 'released lock' in trace
+
+            def bridge_locked():
+                trace.append('checked bridge lock')
+                return 'released lock' not in trace
+
+            credential = owner_credential(opened.folder)
+            client = OwnerClient(credential, PORT, fixture.origin, request_connection(channel, flush=flush),
+                                 format_version=storage.FORMAT_VERSION, reader=storage.CURRENT_READER)
+            probe = RunningStatus(client, bridge_locked, exit_service, stop_locks=StopLocks(*([check] * 6)))
+            service = Service(fixture.partner, manager, {}, Mock(), probe, PORT, fixture=True)
+            self.assertEqual(service.run('stop'), (0, (
+                'Duplum has been stopped. It starts again when you next log in, or with:', 'duplum service start')))
+        self.assertEqual(trace, [
+            'acknowledged', 'closed admission', 'settled', 'joined handlers', 'joined worker', 'closed records',
+            'released lock', *(['checked lock'] * 6), 'checked bridge lock',
+        ])
+        self.assertEqual(manager.calls, [])
 
     def test_stop_needs_authority_identity_and_empty_arguments(self):
         fixture = self.storage_fixture()

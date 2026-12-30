@@ -27,7 +27,7 @@ def main(argv=None, *, service=None, repoint=None, production=None, online=None)
     status.add_argument('--state-dir', required=True)
     command = commands.add_parser('service', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)
-    for action in ('install', 'status', 'remove'):
+    for action in ('install', 'status', 'remove', 'stop', 'start'):
         actions.add_parser(action, allow_abbrev=False)
     command = commands.add_parser('credentials', allow_abbrev=False)
     actions = command.add_subparsers(dest='action', required=True)

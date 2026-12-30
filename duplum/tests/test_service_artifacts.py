@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from duplum import private_storage, service_config
 from duplum.cli import service_launch
 from duplum.service_managers import Linux, MacOS, ManagerError, ManagerUnavailable, Windows
+from duplum.services import LiveStatus, Service, ServiceFiles, StopResult
 
 
 class ServiceArtifacts(unittest.TestCase):
@@ -172,6 +173,45 @@ class ServiceArtifacts(unittest.TestCase):
         manager.stop()
         manager.unregister()
         manager.refresh()
+
+    def test_owner_commands_only_inspect_and_start_the_existing_job(self):
+        mac = MacOS(self.runner, self.home, self.state, (self.launcher,), account=500)
+        windows = Windows(self.runner, self.home, self.state, (self.launcher,), account='S-1-5-21-1000')
+        linux = Linux(self.runner, self.home, self.state, (self.launcher,))
+        mac_owned = (f'{mac.target} = {{\n\tpath = {mac.path}\n\tprogram = {self.launcher}'
+                     f'\n\targuments = {{\n\t\t{self.launcher}\n\t}}\n}}\n').encode()
+        linux_owned = (f'LoadState=loaded\nUnitFileState=enabled\nFragmentPath={linux.path}\n'
+                       f'ExecStart={{ path={self.launcher} ; argv[]={self.launcher} ; ignore_errors=no }}\n'
+                       'DropInPaths=\n').encode()
+        cases = (
+            (mac, ((('launchctl', 'print', mac.target), mac_owned),), ('launchctl', 'kickstart', mac.target)),
+            (windows, ((('schtasks', '/Query', '/TN', 'Duplum', '/XML', '/HRESULT'), windows.render()),),
+             ('schtasks', '/Run', '/TN', 'Duplum')),
+            (linux, ((('systemctl', '--user', 'show', '--property=Version'), b'Version=255\n'),
+                     (('systemctl', '--user', 'show', linux.label,
+                       '--property=LoadState,UnitFileState,FragmentPath,ExecStart,DropInPaths'), linux_owned)),
+             ('systemctl', '--user', 'start', linux.label)),
+        )
+        ready = LiveStatus(True, True, '1.2.3')
+        for manager, queries, command in cases:
+            with self.subTest(platform=manager.platform):
+                registration = manager.render()
+                ServiceFiles(self.home).add(manager.path, registration)
+                probe = Mock()
+                probe.status.side_effect = (LiveStatus(False), LiveStatus(False), ready, ready)
+                probe.stop_for_owner.return_value = StopResult.STOPPED
+                service = Service(self.home, manager, {}, Mock(), probe, 9417, fixture=True)
+                for query, reply in queries:
+                    self.expect(query, stdout=reply)
+                self.expect(command)
+                self.assertEqual(service.run('start'), (0, ('Duplum is running.',)))
+                for query, reply in queries:
+                    self.expect(query, stdout=reply)
+                self.assertEqual(service.run('stop'), (0, (
+                    'Duplum has been stopped. It starts again when you next log in, or with:', 'duplum service start')))
+                self.assertEqual(manager.path.read_bytes(), registration)
+                probe.stop_for_owner.assert_called_once_with()
+                probe.stop.assert_not_called()
 
     def private_bytes(self, path, payload):
         if path.exists():
