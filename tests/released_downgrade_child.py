@@ -14,6 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 import uuid
+from unittest.mock import patch
 
 RELEASED_COMMIT = '86e51dd266cd477db656cff76f1ff9d74f27d730'
 PROJECT_PREFIXES = ('officer_', 'attachments_', 'peer_', 'claude_', 'codex_', 'antigravity_', 'duplum')
@@ -196,6 +197,8 @@ def exercise(env, config):
     results = []
     with opened(env, config) as store:
         started(store)
+        if config.get('compare_put_back'):
+            refresh_capacity(store)
         runtime = env.server
         runtime.MESSAGING, runtime.HISTORY = store, None
         runtime.AGENTS.clear()
@@ -223,6 +226,9 @@ def exercise(env, config):
                     ('control', lambda: outcome(lambda: store.submit_control(
                         'steer', agent, 'A fictional control.', ident, dict(runtime.AGENTS)))),
                 )
+                if config.get('compare_put_back'):
+                    calls += (('changed_words', lambda: outcome(lambda: store.submit(
+                        agent, 'Different fictional words.', ident, dict(runtime.AGENTS), author='owner'))),)
                 for route, call in calls:
                     source = seed_unsent(env, store, agent, len(results)) if route == 'retry' else None
                     before = facts(store)
@@ -243,6 +249,10 @@ def exercise(env, config):
                                         retry_source=source, retry_offered_after=retry_offer(env) if source else None,
                                         reservation_state=reservation, native_guard_predicate=protected))
             control = retry_control(env, store, agent)
+            if config.get('compare_put_back'):
+                fresh_id = str(uuid.uuid4())
+                control['fresh'] = outcome(lambda: store.submit(agent, 'A fresh fictional request.', fresh_id,
+                                                               dict(runtime.AGENTS), author='owner'))
         finally:
             env.m.subprocess.Popen = original
         return dict(repeats=results, launches=len(launches), guard=store._attachment_guard is not None,
@@ -311,6 +321,28 @@ def inspect_store(env, config, *, prune=False):
                                                released_guard_predicate=guard_predicate(env))
             return dict(snapshot=snapshot, expiry_ids=[row[0] for row in expiry], manifest=checked,
                         guard=store._attachment_guard is not None, facts=facts(store))
+
+
+def put_back_parity(env, config):
+    """Observe the carried IDs and genuine fresh-send controls."""
+    if config['observation'] == 'routes':
+        nonce = iter(range(1, 1000))
+        with patch.object(uuid, 'uuid4', side_effect=lambda: uuid.UUID(int=(5 << 124) + next(nonce), version=4)):
+            value = exercise(env, config)
+        for row in value['repeats']:
+            # Already qualified independently; the never-moved current file has no archive.
+            row['rows_with_id'].pop('duplum_downgrade_archive', None)
+        return value
+    with opened(env, config) as store, store.lock:
+        snapshots = []
+        for now in config['retention_times']:
+            with patch('time.time', return_value=now):
+                store._prune(store._rows(), now)
+                snapshots.append(dict(snapshot=store.snapshot(),
+                    requests=dict(store.db.execute('SELECT id,data FROM requests')),
+                    conflicts=store.db.execute('SELECT * FROM peer_reply_admissions ORDER BY request_id').fetchall(),
+                    protection=store.db.execute('SELECT * FROM owner_attachment_outcomes ORDER BY owner_request_id').fetchall()))
+        return dict(retention=snapshots)
 
 
 def prepare(env, config):
@@ -761,6 +793,7 @@ def main():
                     lose_native_protection=lose_native_protection, remove_expiry=remove_expiry,
                     prepare_and_exercise=prepare_and_exercise, retry_same_boot=retry_same_boot,
                     forward_with_fault=forward_with_fault, expire_controls=expire_controls, stop_at=stop_at,
+                    put_back_parity=put_back_parity,
                     open=open_once)
     if sys.argv[1] not in commands:
         raise ValueError('Unknown released-reader fixture command.')

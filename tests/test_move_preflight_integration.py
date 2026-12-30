@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import copy
 import hashlib
+import json
 from pathlib import Path
 import sys
 import threading
@@ -41,10 +42,11 @@ def payload_sql(store):
     return store.host_protection
 
 
-def inspect(store):
+def inspect(store, *, put_back=False):
     # These fixtures have no background messaging worker or active caller.
     with officer_move_preflight.inspection_window(store, nullcontext()) as evidence:
-        return move_preflight.quiet_check(store.db, evidence, payload_sql=payload_sql(store),
+        check = move_preflight.put_back_quiet_check if put_back else move_preflight.quiet_check
+        return check(store.db, evidence, payload_sql=payload_sql(store),
             host_reader=lambda kinds: officer_move_preflight.read_host_facts(store.db, kinds))
 
 
@@ -145,6 +147,8 @@ class LateUsableReplyTests(unittest.TestCase):
                 self.assertEqual((retained['execution_outcome'], retained['capture_disposition'],
                                   retained['settled']), ('completed', 'unusable', True))
                 self.assertEqual(dict(inspect(f.store).reasons), dict(delivery_open=1, plugin_open=1))
+                self.assertEqual(dict(inspect(f.store, put_back=True).reasons),
+                                 dict(delivery_retained=1, plugin_open=1))
                 if answer_before_retention:
                     late = f.answer(claim, turn, text='Fictional late usable answer.')
                     self.assertEqual(late, (200, dict(request_id=claim['request_id'],
@@ -156,6 +160,7 @@ class LateUsableReplyTests(unittest.TestCase):
                     self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
                                                        (claim['request_id'],)).fetchone())
                 self.assertTrue(inspect(f.store).quiet)
+                self.assertTrue(inspect(f.store, put_back=True).quiet)
                 status, result = f.answer(claim, turn, text='Fictional late usable answer.')
                 self.assertEqual(status, 409)
                 self.assertEqual(result['error'], 'Claude request does not match its original claim.')
@@ -182,6 +187,8 @@ class LateUsableReplyTests(unittest.TestCase):
                 self.assertEqual((life['execution'], life['capture']), ('completed', 'unusable'))
                 self.assertEqual(dict(inspect(f.store).reasons),
                                  dict(delivery_open=1, plugin_open=1, lifecycle_open=1))
+                self.assertEqual(dict(inspect(f.store, put_back=True).reasons),
+                                 dict(delivery_retained=1, plugin_open=1, lifecycle_open=1))
                 usable_event = plugin_fixture.uid()
                 if answer_before_retention:
                     late = f.completion(claim, 'answered', event_id=usable_event)
@@ -195,6 +202,7 @@ class LateUsableReplyTests(unittest.TestCase):
                     self.assertIsNone(f.store.db.execute('SELECT data FROM requests WHERE id=?',
                                                        (claim['request_id'],)).fetchone())
                 self.assertTrue(inspect(f.store).quiet)
+                self.assertTrue(inspect(f.store, put_back=True).quiet)
                 # A peer's durable claim can acknowledge the original receipt,
                 # even after retention; it must never recreate the usable payload.
                 late = f.completion(claim, 'answered', event_id=usable_event)
@@ -220,6 +228,45 @@ class IntentPreflightTests(unittest.TestCase):
             result = inspect(f.store)
             self.assertEqual(dict(result.reasons), dict(owner_intent_pending=1,
                 owner_copy_admitting=1, retry_reserved=1))
+
+
+    def test_pruned_owner_copy_with_damaged_intent_survives_real_recovery(self):
+        with intent_fixture.fixture() as f:
+            host, identity, _ = f.prepare()
+            with f.store.lock, f.store.db:
+                f.store.db.execute("UPDATE owner_intents SET identity='{}' WHERE id=?", (identity.id,))
+            f.now += messaging.RETENTION + 1
+            self.assertEqual(host.mirror.prune(f.now), 1)
+            before = host._intent(identity.id)
+            result = host.recover(f.bridge, now=f.now)
+            self.assertEqual(result, [dict(request_id=identity.id, error=intent_fixture.host_module.UNAPPLIED)])
+            self.assertEqual(host._intent(identity.id), before)
+            self.assertIsNone(f.bridge.lookup(identity.id, identity.digest))
+            f.store.close()
+            f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
+            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'owner_intent_pending': 1})
+
+    def test_retry_reservation_with_stale_context_survives_refusal_and_recovery(self):
+        from duplum.owner_protocol import Refusal
+
+        with intent_fixture.fixture() as f:
+            f.seed_unsent()
+            host, identity, _ = f.prepare(retry=True)
+            reserved = f.source_raw()
+            self.assertEqual(json.loads(reserved)['unsent']['state'], 'retrying')
+            context = json.loads(host._intent(identity.id)['context'])
+            context['fence'] = 'fictional-previous-boot'
+            with f.store.lock, f.store.db:
+                f.store.db.execute('UPDATE owner_intents SET context=? WHERE id=?',
+                                   (json.dumps(context), identity.id))
+            f.bridge.admit(identity, now=f.now, refusal=Refusal('generic', 409, 'Fictional refusal.'))
+            host.settle(identity.id, f.bridge, now=f.now)
+            self.assertIsNone(host._intent(identity.id)['source_id'])
+            self.assertEqual(host.recover(f.bridge, now=f.now + messaging.RETENTION + 1), [])
+            self.assertEqual(f.source_raw(), reserved)
+            f.store.close()
+            f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
+            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'retry_reserved': 1})
 
 
 class ReadOnlyPreflightTests(unittest.TestCase):

@@ -266,7 +266,11 @@ class QuietTests(unittest.TestCase):
                 db.execute('INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                            (uid(), uid(), 'revision', 'hash', uid(), 1, 2, state, None, None, None))
                 db.commit()
+                with db:
+                    self.assertEqual(peer_inbox.cleanup(db, 3), 0)
                 self.assertEqual(self.check(db, lock).get('inbox_open'), 1)
+                self.assertEqual(dict(self.put_back(db, lock).reasons), {'inbox_open': 1})
+                self.assertEqual(db.execute('SELECT state FROM peer_inbox_requests').fetchone(), (state,))
 
     def test_plugin_open_claim_requires_retained_row_not_command_reservations(self):
         with records() as (db, lock):
@@ -276,6 +280,10 @@ class QuietTests(unittest.TestCase):
                 row.pop(key)
             self.seed(db, row)
             self.assertEqual(self.check(db, lock).get('plugin_open'), 1)
+            with db:
+                db.execute('UPDATE requests SET data=? WHERE id=?',
+                           (json.dumps(dict(row, state='unknown')), row['request_id']))
+            self.assertEqual(dict(self.put_back(db, lock).reasons), {'delivery_retained': 1, 'plugin_open': 1})
 
     def test_antigravity_claim_without_retained_payload_is_finished(self):
         with records() as (db, lock):
