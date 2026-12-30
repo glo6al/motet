@@ -43,7 +43,6 @@ jobs:
           python tests/test_bridge_host_contract.py
           python tests/test_bridge_outside_parents.py
           python tests/test_route_classes.py
-          python tests/test_claude_relay_host.py
       - run: python tests/test_row_classification_startup.py
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -776,6 +775,11 @@ jobs:
       # Off on Windows: the adapter's tests race managed Claude, which is Mac-only, through POSIX fixtures.
       - run: python tests/test_claude_attachment_adapter.py
         if: ${{ !cancelled() && runner.os != 'Windows' }}
+      # After the attachment runtime is chosen: the relay host's fixture is the adapter's above, whose owner guard
+      # needs SQLite's JSON semantics, which stock Python 3.9 on macOS lacks. Its tests skip on Windows themselves.
+      - run: python tests/test_claude_relay_host.py
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
       # The whole route to a Claude chat, on every system (on Windows with Git for Windows under Program Files).
       - run: python tests/test_claude_attachment_integration.py
         if: ${{ !cancelled() }}

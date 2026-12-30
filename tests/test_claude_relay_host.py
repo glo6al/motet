@@ -1767,7 +1767,7 @@ class SharedFixtureTests(unittest.TestCase):
     accepts each valid answer and maps each error. The receipt operations are C2b.2's."""
 
     def test_the_fixture_is_the_pinned_one_and_names_the_contracts_operations(self):
-        pin = re.search(r'"([0-9a-f]{64})"', (ROOT / 'duplum/tests/relay_contract_version.py').read_text()).group(1)
+        pin = re.search(r'''["']([0-9a-f]{64})["']''', (ROOT / 'duplum/tests/relay_contract_version.py').read_text()).group(1)
         self.assertEqual(hashlib.sha256(FIXTURE.read_bytes()).hexdigest(), pin)
         self.assertEqual((CONTRACT['version'], CONTRACT['ops'], CONTRACT['errors']),
                          ('1.2', CONTRACT_OPS, ['conflict', 'unavailable']))
