@@ -34,8 +34,12 @@ def private_bytes(path, raw):
         stream.write(raw)
 
 
-def snapshot(folder):
-    return {path.relative_to(folder): path.read_bytes() for path in folder.rglob('*') if path.is_file()}
+def snapshot(folder, held=()):
+    """Every file's bytes. A lock file the caller names as held is recorded by its size instead: on Windows a
+    second handle cannot read a byte range that is locked, on any system its bytes are the lock's own."""
+    held = set(held)
+    return {path.relative_to(folder): ('held lock', path.stat().st_size) if path.relative_to(folder) in held
+            else path.read_bytes() for path in folder.rglob('*') if path.is_file()}
 
 
 def backup_for(path):
@@ -69,6 +73,10 @@ class MoveStorageTests(unittest.TestCase):
 
     def scope(self, **kwargs):
         return move.hold_move_locks(str(self.host), **kwargs)
+
+    def held_locks(self):
+        # The two lock files a move scope holds: the host lifetime lock and the partner's lock.
+        return {Path(storage.HOST_LOCK), self.partner.relative_to(self.host) / storage.LOCK_FILE}
 
     def prepare(self):
         proof = backup_for(self.h)
@@ -429,7 +437,11 @@ class MoveStorageTests(unittest.TestCase):
         proof = backup_for(self.h)
         with self.scope() as held:
             move.prepare_move(held, proof)
-            before = snapshot(self.host)
+            # The names left unread are exactly the files behind the scope's two lock handles.
+            self.assertEqual({tuple(private.path_identity(str(self.host / path))) for path in self.held_locks()},
+                             {tuple(private.file_identity(fd)[:2]) for fd in (held.host_lock_fd, held.partner_lock_fd)})
+            before = snapshot(self.host, self.held_locks())
+            self.assertEqual({path for path, value in before.items() if isinstance(value, tuple)}, self.held_locks())
             with move.open_move_writer(held, proof) as db:
                 self.assertEqual(db.execute('SELECT duplum_bridge_attachment_state(?)', (b'{}',)).fetchone(),
                                  (CLEAR,))
@@ -438,7 +450,7 @@ class MoveStorageTests(unittest.TestCase):
                     with move.open_move_writer(held, proof):
                         self.fail('Writer accepted an unavailable marker.')
                 self.assertEqual(refused.exception.kind, 'schema_marker_unavailable')
-            self.assertEqual(snapshot(self.host), before)
+            self.assertEqual(snapshot(self.host, self.held_locks()), before)
 
     def test_backup_digest_is_checked_before_preparation_and_writer(self):
         proof = backup_for(self.h)

@@ -549,7 +549,7 @@ jobs:
       - name: Report attachment test runtime
         if: ${{ !cancelled() }}
         run: python -c "import sqlite3, sys; print('Attachment tests use Python', sys.version.split()[0], 'SQLite', sqlite3.sqlite_version)"
-      - name: Check bridge owner reservations and admission
+      - name: Check bridge owner reservations and admission (part 1 of 2)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         shell: bash
@@ -563,6 +563,11 @@ jobs:
           python tests/test_owner_mirror_reports.py
           python tests/test_owner_settlement_closure.py
           python tests/test_split_request_storage.py
+      - name: Check bridge owner reservations and admission (part 2 of 2)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
           python tests/test_split_refusals_until_5c.py
           python tests/test_split_claude_delivery.py
           python tests/test_split_request_routing.py
@@ -571,7 +576,7 @@ jobs:
           python tests/test_split_retention_flow.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
-      - name: Check delivery storage read boundary
+      - name: Check delivery storage read boundary (part 1 of 2)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         shell: bash
@@ -582,6 +587,11 @@ jobs:
           python tests/test_host_protection.py
           python tests/test_host_protection_contract_followups.py
           python tests/test_claude_ordered_regions.py
+      - name: Check delivery storage read boundary (part 2 of 2)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
           python tests/test_native_ordered_regions.py
           python tests/test_peer_ordered_regions.py
           python tests/test_owner_progress_ordered_regions.py
