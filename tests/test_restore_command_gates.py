@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'duplum/src'), str(ROOT / 'scripts')]
 from duplum import backup, peer_bridge, peer_recovery, private_storage as private, restore_journal, restore_state, storage
 from duplum.restore_engine import Engine
+from duplum.cli.backup_wording import I25
 import attachments_native_namespace as native_namespace
 import attachments_native_deletion as native_deletion
 from duplum.cli import watch_bridge_preflight as preflight, watch_bridge_recover as recover_cli, watch_peer
@@ -91,7 +92,7 @@ class CommandGateTests(unittest.TestCase):
                 redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
             watch_peer.entrypoint()
         self.assertEqual((stopped.exception.code, out.getvalue(), err.getvalue()),
-                         (1, '', storage.RESTORE_STATUS + '\n'))
+                         (1, '', (storage.RESTORE_STATUS if arguments[0] == 'status' else I25) + '\n'))
 
     def commands(self):
         return (['status'], ['init', '--providers', 'codex'], ['policy', '--history', '14'],
@@ -114,7 +115,7 @@ class CommandGateTests(unittest.TestCase):
                 with patch.object(sys, 'argv', arguments), redirect_stdout(out), redirect_stderr(err):
                     result = recover_cli.main()
                 self.assertEqual((result, err.getvalue()), (1, ''))
-                self.assertEqual(json.loads(out.getvalue()), {'applied': False, 'error': storage.RESTORE_STATUS})
+                self.assertEqual(json.loads(out.getvalue()), {'applied': False, 'error': I25})
                 self.assertEqual(self.snapshot(), before)
             out, err = io.StringIO(), io.StringIO()
             with patch.object(sys, 'argv', ['watch_bridge_preflight.py', '--state-dir', str(self.state)]), \
@@ -125,7 +126,7 @@ class CommandGateTests(unittest.TestCase):
             with patch.object(sys, 'argv', ['install_reply_hook.py', '--provider', 'both', '--remove', '--revoke']), \
                     self.assertRaises(SystemExit) as stopped:
                 hook_cli.entrypoint()
-            self.assertEqual(str(stopped.exception), storage.RESTORE_STATUS)
+            self.assertEqual(str(stopped.exception), I25)
             self.assertEqual(self.snapshot(), before)
         self.finish()
 
@@ -144,7 +145,7 @@ class CommandGateTests(unittest.TestCase):
             self.assertEqual(stopped.exception.kind, 'restore')
             with self.assertRaises(peer_recovery.RecoveryError) as stopped:
                 peer_recovery.recover(str(self.state))
-            self.assertEqual(str(stopped.exception), storage.RESTORE_STATUS)
+            self.assertEqual(str(stopped.exception), I25)
             with self.assertRaises(storage.StorageError) as stopped:
                 preflight.inspect(str(self.state))
             self.assertEqual(stopped.exception.kind, 'restore')
@@ -164,7 +165,7 @@ class CommandGateTests(unittest.TestCase):
             with self.assertRaises(peer_recovery.RecoveryError) as stopped:
                 peer_recovery.recover(str(self.state), selected=[IDENTIFIER], apply=True)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(str(stopped.exception), storage.RESTORE_STATUS)
+        self.assertEqual(str(stopped.exception), I25)
         self.assertEqual(self.snapshot(), before)
         self.finish()
 
@@ -225,6 +226,19 @@ class CommandGateTests(unittest.TestCase):
         for registry in registries:
             with native_namespace._qualified(), native_namespace._reader(registry) as db:
                 self.assertEqual(db.execute('SELECT value FROM fictional').fetchone(), ('unrelated registry',))
+        self.finish()
+
+    def test_changing_connector_commands_use_I25_not_the_read_only_row(self):
+        self.assertEqual(I25, 'A restore is not finished, so nothing was changed. Run that restore again to finish it, or undo it.')
+        self.assertNotEqual(I25, storage.RESTORE_STATUS)
+        self.prepare('placed')
+        before = self.snapshot()
+        with patch.object(Path, 'home', return_value=self.home), patch.object(sqlite3, 'connect',
+                side_effect=AssertionError('changing command opened records')):
+            for arguments in (['policy', '--allow-project', 'status'], ['rotate', IDENTIFIER], ['revoke', IDENTIFIER]):
+                with self.subTest(command=arguments[0]):
+                    self.assert_watch(arguments)
+                    self.assertEqual(self.snapshot(), before)
         self.finish()
 
 
