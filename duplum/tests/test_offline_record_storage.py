@@ -34,9 +34,10 @@ MOVE_CASES = (
  ('owner_admission_ids', (), ('SELECT id FROM owner_admissions',)),
  ('require_foreign_ids', (), ('SELECT id,class FROM foreign_ids LIMIT 0',)),
  ('execution_ids', (), ('SELECT request_id FROM peer_execution',)),
- ('inbox_open_count', (), ("SELECT COUNT(*) FROM peer_inbox_requests WHERE state IN ('queued','claimed')",)),
+ ('inbox_open_counts', (), ("SELECT COUNT(p.request_id), COUNT(*) - COUNT(p.request_id) FROM peer_inbox_requests r LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')",)),
  ('native_claim_results', (), ('SELECT id,result FROM antigravity_message_claims',)),
  ('notice_payloads', (), ('SELECT state,data FROM peer_reply_deliveries',)),
+ ('put_back_notices', (), ('SELECT state,data,request_id,created,pruned FROM peer_reply_deliveries',)),
  ('begin_snapshot', (), ('BEGIN',)),
 )
 OFFLINE_CASES = (
@@ -282,7 +283,8 @@ class DurableBoundaryCases(unittest.TestCase):
                 self.db.execute('DELETE FROM fixture')
                 self.db.execute('INSERT INTO fixture VALUES (?)', ('original',))
                 self.db.commit()
-                def scan(db, evidence, payload_sql, host_reader):
+                def scan(db, evidence, payload_sql, host_reader, *, collect_all=False):
+                    self.assertFalse(collect_all)
                     self.assertIs(db, self.db)
                     self.assertTrue(db.in_transaction)
                     self.assertEqual(db.execute('SELECT value FROM fixture').fetchall(), [('original',)])

@@ -28,11 +28,13 @@ EXPECTED_ROLES = {'INSPECTION_IMPLEMENTATION_BOUNDARIES': {('duplum/src/duplum/m
                                        ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.execution_ids'),
                                        ('duplum/src/duplum/move_records.py',
-                                        'MoveInspectionOperations.inbox_open_count'),
+                                        'MoveInspectionOperations.inbox_open_counts'),
                                        ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.native_claim_results'),
                                        ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.notice_payloads'),
+                                       ('duplum/src/duplum/move_records.py',
+                                        'MoveInspectionOperations.put_back_notices'),
                                        ('duplum/src/duplum/move_records.py',
                                         'MoveInspectionOperations.owner_admission_ids'),
                                        ('duplum/src/duplum/move_records.py',
@@ -107,16 +109,17 @@ EXPECTED_OPERATIONS = {'MoveInspectionOperations': {'begin_snapshot': ('self', "
                               'execution_ids': ('self',
                                                 "return self.db.execute('SELECT request_id FROM "
                                                 "peer_execution')"),
-                              'inbox_open_count': ('self',
-                                                   'return self.db.execute("SELECT COUNT(*) FROM '
-                                                   'peer_inbox_requests WHERE state IN '
-                                                   '(\'queued\',\'claimed\')")'),
+                              'inbox_open_counts': ('self',
+                                  'return self.db.execute("SELECT COUNT(p.request_id), COUNT(*) - COUNT(p.request_id) FROM peer_inbox_requests r LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN (\'queued\',\'claimed\')")'),
                               'native_claim_results': ('self',
                                                        "return self.db.execute('SELECT id,result FROM "
                                                        "antigravity_message_claims')"),
                               'notice_payloads': ('self',
                                                   "return self.db.execute('SELECT state,data FROM "
                                                   "peer_reply_deliveries')"),
+                              'put_back_notices': ('self',
+                                  "return self.db.execute('SELECT state,data,request_id,created,pruned "
+                                  "FROM peer_reply_deliveries')"),
                               'owner_admission_ids': ('self',
                                                       "return self.db.execute('SELECT id FROM "
                                                       "owner_admissions')"),

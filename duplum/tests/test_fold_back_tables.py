@@ -1,29 +1,33 @@
 """Table put-back planning from fictional SQLite snapshots."""
 from contextlib import closing
+from pathlib import Path
+import runpy
 import sqlite3
 import unittest
 
 from duplum import namespace, storage
 from duplum.fold_back import FoldBackRefused
 from duplum.fold_back_tables import RETURNED_ROW_TABLES, table_back_plan
-from split_fixture import OWNER_CHANGE_FRONTIER, _synthetic_host
+# Read the shared test fixture by path, without a package import dependency.
+fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
+OWNER_CHANGE_FRONTIER = fixture['OWNER_CHANGE_FRONTIER']
 
 
 class TableBackTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
-        _synthetic_host(self.db)
+        fixture['_synthetic_host'](self.db)
         self.db.execute(namespace.HISTORICAL_SQL)
         self.db.execute(storage.META_SQL)
         self.db.execute('CREATE TABLE duplum_move_proof (dummy TEXT)')
 
-    def plan(self, **options):
+    def plan(self):
         schema = storage.StorageOperations(self.db).schema_rows()
         rows = {name: tuple(self.db.execute('SELECT rowid,* FROM ' + name + ' ORDER BY rowid'))
                 for name in RETURNED_ROW_TABLES}
         sequence = self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'")
-        return table_back_plan(schema, rows, sequence, **options)
+        return table_back_plan(schema, rows, sequence)
 
     def test_replays_exact_stored_declarations_and_rowids(self):
         self.db.execute('ALTER TABLE peer_requests ADD COLUMN "Old Spelling" BLOB')
@@ -73,20 +77,30 @@ class TableBackTests(unittest.TestCase):
         with self.assertRaisesRegex(FoldBackRefused, 'sequence'):
             self.plan()
 
-    def test_reservation_decisions_preserve_or_omit_exact_rows(self):
+    def test_only_attachment_reservations_return(self):
         self.db.executemany('INSERT INTO foreign_ids(rowid,id,class) VALUES (?,?,?)', (
             (2, 'fictional-attachment', 'attachment'), (4, 'fictional-host', 'host_kept'),
             (7, 'fictional-control', 'control'), (8, 'fictional-next-control', 'control'),
+            (9, 'fictional-managed', 'managed'), (10, 'fictional-next-attachment', 'attachment'),
         ))
-        for verified in ((), ('host_kept',)):
-            with self.subTest(verified=verified), self.assertRaisesRegex(FoldBackRefused, 'reservation class'):
-                self.plan(verified_reservation_classes=verified)
-        reason = 'Fictional omission decision'
-        with self.assertRaisesRegex(FoldBackRefused, 'reservation class'):
-            self.plan(omitted_reservation_reasons={'control': reason})
-        plan = self.plan(verified_reservation_classes=('host_kept',),
-                         omitted_reservation_reasons={'control': reason})
+        plan = self.plan()
         table = next(table for table in plan.tables if table.name == 'foreign_ids')
         self.assertEqual(table.rows, ((2, 'fictional-attachment', 'attachment'),
-                                      (4, 'fictional-host', 'host_kept')))
-        self.assertEqual(plan.omitted_reservations, (('control', 2, reason),))
+                                      (10, 'fictional-next-attachment', 'attachment')))
+        self.assertEqual(plan.omitted_reservations, (
+            ('control', 2, 'Shared controls and expired controls protect the identifier.'),
+            ('host_kept', 1, 'The shared requests table protects the identifier.'),
+            ('managed', 1, 'Shared managed records protect the identifier.'),
+        ))
+
+    def test_unknown_and_unreadable_reservation_classes_refuse_without_leaking(self):
+        for category, message in (('fictional-other-class', 'no verified return decision'),
+                                  (b'fictional-other-class', 'unreadable')):
+            with self.subTest(category=category), self.db:
+                self.db.execute('DELETE FROM foreign_ids')
+                self.db.execute("INSERT INTO foreign_ids VALUES ('fictional-id', ?)", (category,))
+                with self.assertRaisesRegex(FoldBackRefused, message) as error:
+                    self.plan()
+                self.assertNotIn('fictional', str(error.exception))
+                self.assertEqual(self.db.execute('SELECT * FROM foreign_ids').fetchall(),
+                                 [('fictional-id', category)])

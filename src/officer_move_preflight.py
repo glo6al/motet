@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 import _duplum_path
 from duplum.move_preflight import HostFacts, PreflightUnavailable
-from duplum import move_preflight
+from duplum import move_preflight, owner_protocol
 
 
 @contextmanager
@@ -41,6 +41,14 @@ def _object(raw):
     if type(value) is not dict:
         raise PreflightUnavailable('Host records could not be read.')
     return value
+
+
+def _readable_intent(ident, digest, raw):
+    try:
+        identity = owner_protocol.Identity.load(json.loads(raw))
+        return (identity.id, identity.digest) == (ident, digest)
+    except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return False
 
 
 def read_host_facts(db, request_kinds):
@@ -75,13 +83,21 @@ Any incomplete group or unreadable fact refuses the move with no content.
             for ident, in db.execute('SELECT ' + column + ' FROM ' + table):
                 add(ident, table + '.' + column)
 
-        pending_intents = 0
+        pending_intents = unreadable_intents = 0
+        refused_intents = set()
         if 'owner_intents' in names:
-            for ident, source, phase in db.execute('SELECT id,source_id,phase FROM owner_intents'):
+            for ident, source, phase, digest, raw in db.execute(
+                    'SELECT id,source_id,phase,hash,identity FROM owner_intents'):
                 add(ident, 'owner_intents.id')
                 if source is not None:
                     add(source, 'owner_intents.source_id')
-                pending_intents += phase == 'pending'
+                if phase == 'pending':
+                    if _readable_intent(ident, digest, raw):
+                        pending_intents += 1
+                    else:
+                        unreadable_intents += 1
+                elif phase == 'refused':
+                    refused_intents.add(ident)
 
         admitting_copies = 0
         if 'owner_copies' in names:
@@ -89,10 +105,15 @@ Any incomplete group or unreadable fact refuses the move with no content.
                 add(ident, 'owner_copies.id')
                 admitting_copies += _object(raw).get('state') == 'admitting'
 
-        retry_reservations = 0
+        retry_reservations = stranded_retries = 0
         for raw, in db.execute('SELECT decision FROM asks WHERE decision IS NOT NULL'):
             unsent = _object(raw).get('unsent')
-            retry_reservations += isinstance(unsent, dict) and unsent.get('state') == 'retrying'
+            if isinstance(unsent, dict) and unsent.get('state') == 'retrying':
+                retry_id = unsent.get('retrying_by')
+                if type(retry_id) is str and retry_id in refused_intents:
+                    stranded_retries += 1
+                else:
+                    retry_reservations += 1
 
         protected = set()
         if _GUARD_TABLES <= names:
@@ -102,6 +123,7 @@ Any incomplete group or unreadable fact refuses the move with no content.
                         raise PreflightUnavailable('Host records could not be read.')
                     protected.add(ident)
         return HostFacts({ident: frozenset(sources) for ident, sources in memberships.items()},
-                         pending_intents, admitting_copies, retry_reservations, frozenset(protected))
+                         pending_intents, admitting_copies, retry_reservations, frozenset(protected),
+                         unreadable_intents, stranded_retries)
     except (sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         raise PreflightUnavailable('Host records could not be read.') from None

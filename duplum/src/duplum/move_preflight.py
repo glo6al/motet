@@ -15,7 +15,9 @@ from duplum import namespace, peer_lifecycle, peer_reply_delivery, row_classifie
 from duplum.move_records import MoveInspectionOperations
 
 QuietResult = namedtuple('QuietResult', 'quiet reasons')
-HostFacts = namedtuple('HostFacts', 'memberships pending_intents admitting_copies retry_reservations protected_ids')
+HostFacts = namedtuple('HostFacts',
+    'memberships pending_intents admitting_copies retry_reservations protected_ids unreadable_intents stranded_retries',
+    defaults=(0, 0))
 SourceRow = namedtuple('SourceRow', 'id kind row admission text verdict reason')
 _issued = {}
 _store_locks = {}
@@ -25,7 +27,7 @@ _OPTIONAL_BRIDGE = frozenset(('owner_admissions', 'owner_refusals', 'owner_recor
 REASONS = frozenset(('could_not_establish', 'could_not_read', 'classification_refused',
     'delivery_open', 'candidate_pending', 'lifecycle_open', 'receipt_owed', 'inbox_open',
     'plugin_open', 'antigravity_open', 'owner_intent_pending', 'owner_copy_admitting',
-    'retry_reserved', 'cross_column_quarantine'))
+    'retry_reserved', 'cross_column_quarantine', 'intent_unreadable', 'retry_stranded', 'inbox_orphaned'))
 _PUT_BACK_CARRIED = frozenset(('classification_refused', 'cross_column_quarantine'))
 _PUT_BACK_RETENTION_STATES = frozenset(('unknown', 'expired'))
 _NOTICE_STATES = frozenset(('waiting_reply', 'pending', 'dispatching', 'queued', 'failed', 'unknown'))
@@ -142,7 +144,7 @@ def _host_facts(host_reader, rows):
     except BaseException:
         raise PreflightUnavailable('Host facts could not be read.') from None
     if (type(facts) is not HostFacts or type(facts.memberships) is not dict
-            or any(type(number) is not int or number < 0 for number in facts[1:4])
+            or any(type(number) is not int or number < 0 for number in (*facts[1:4], *facts[5:]))
             or type(facts.protected_ids) is not frozenset
             or any(type(ident) is not str or not ident for ident in facts.protected_ids)
             or any(type(ident) is not str or not ident or type(sources) is not frozenset
@@ -243,16 +245,20 @@ def _notice_retention_can_repair(state, record, stored, attempted):
 def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=False):
     counts, names = Counter(), _tables(db)
     MoveInspectionOperations(db).require_foreign_ids()
+    inbox_open, orphaned = MoveInspectionOperations(db).inbox_open_counts().fetchone()
     rows = _rows(db, payload_sql)
     facts = _host_facts(host_reader, rows)
+    counts['intent_unreadable'] = facts.unreadable_intents
+    counts['retry_stranded'] = facts.stranded_retries
+    counts['inbox_orphaned'] = orphaned
     if snapshot is not None:
         snapshot.append((names, rows, facts))
     cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids,
         moving_ids=frozenset(source.id for source in rows if source.kind in _MOVED))
     if cross:
-        if not collect_all:
-            return QuietResult(False, (('cross_column_quarantine', len(cross)),))
         counts['cross_column_quarantine'] = len(cross)
+        if not collect_all:
+            return QuietResult(False, tuple(sorted((code, n) for code, n in counts.items() if n)))
     for source in rows:
         kind, row, meta = source.kind, source.row, source.admission
         if kind == 'refuse':
@@ -282,7 +288,7 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
     for ident in peer_lifecycle.metadata(db):
         if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
             counts['lifecycle_open'] += 1
-    counts['inbox_open'] += MoveInspectionOperations(db).inbox_open_count().fetchone()[0]
+    counts['inbox_open'] += inbox_open
     native_rows = {ident for ident, row in retained.items() if row.get('transport') == 'antigravity_messages'}
     for ident, result in MoveInspectionOperations(db).native_claim_results():
         if result is None:

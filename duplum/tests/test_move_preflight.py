@@ -11,7 +11,8 @@ from unittest.mock import patch
 from duplum import move_preflight as move, namespace, peer_bridge, peer_inbox, peer_lifecycle, peer_reply_delivery
 from duplum import storage
 from duplum.protection import HostProtectionOperation
-from duplum.put_back_wording import VerifiedBackup, quiet_refusal_lines
+from duplum.put_back_wording import VerifiedBackup, quiet_refusal_lines, quiet_wait_class
+from duplum.fold_back import FoldBackFrontierRefused, request_order
 
 
 class FixtureProtection(HostProtectionOperation):
@@ -112,6 +113,24 @@ class QuietTests(unittest.TestCase):
                              ('Fictional unreadable payload',))
             self.assertEqual(db.execute('SELECT request_id FROM peer_reply_admissions').fetchall(),
                              [(conflict,)])
+
+    def test_named_fault_counts_survive_cross_column_refusal_without_reading_contents(self):
+        with records() as (db, lock):
+            conflict = uid()
+            db.execute('INSERT INTO peer_reply_admissions VALUES (?,?)', (conflict, 'fictional'))
+            db.executemany('INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)', (
+                (uid(), uid(), 'revision', 'hash', uid(), 1, 2, state, None, None, None)
+                for state in ('queued', 'claimed')))
+            db.commit()
+            self.supplied_facts = move.HostFacts({}, 0, 0, 0, frozenset({conflict}),
+                                                 unreadable_intents=2, stranded_retries=1)
+            self.seed(db, prepared())
+            faults = dict(inbox_orphaned=2, intent_unreadable=2, retry_stranded=1)
+            self.assertEqual(self.check(db, lock), dict(faults, cross_column_quarantine=1))
+            result = self.put_back(db, lock)
+            self.assertEqual(dict(result.reasons), dict(faults, delivery_open=1))
+            self.assertEqual(quiet_wait_class(result), 'N')
+            self.assertFalse(db.in_transaction)
 
     def test_put_back_splits_retained_deliveries_without_changing_move_answer(self):
         with records() as (db, lock):
@@ -268,8 +287,8 @@ class QuietTests(unittest.TestCase):
                 db.commit()
                 with db:
                     self.assertEqual(peer_inbox.cleanup(db, 3), 0)
-                self.assertEqual(self.check(db, lock).get('inbox_open'), 1)
-                self.assertEqual(dict(self.put_back(db, lock).reasons), {'inbox_open': 1})
+                self.assertEqual(self.check(db, lock), {'inbox_orphaned': 1})
+                self.assertEqual(dict(self.put_back(db, lock).reasons), {'inbox_orphaned': 1})
                 self.assertEqual(db.execute('SELECT state FROM peer_inbox_requests').fetchone(), (state,))
 
     def test_plugin_open_claim_requires_retained_row_not_command_reservations(self):
@@ -513,7 +532,10 @@ class QuietTests(unittest.TestCase):
             'candidate_pending': 'capture, withheld capture, quarantine deadline, or payload retention',
             'lifecycle_open': 'verified terminal outcome or release; evidence can outlive the payload',
             'receipt_owed': 'acknowledgement, stored release clock, or notice retention',
-            'inbox_open': 'reply or payload retention; orphaned inbox entries have no payload to prune',
+            'inbox_open': 'reply or payload retention',
+            'inbox_orphaned': 'no payload to receive or prune',
+            'intent_unreadable': 'no identity to recover',
+            'retry_stranded': 'settled refusal left no active retry to recover',
             'plugin_open': 'report, usable capture, or payload retention',
             'antigravity_open': 'report or payload retention',
             'owner_intent_pending': 'exact receipt settlement; its durable intent outlives retention',
@@ -523,6 +545,12 @@ class QuietTests(unittest.TestCase):
             'could_not_establish': 'durable invalid facts need intervention; proved notice retention is classified separately',
         }
         self.assertEqual(set(census), move.REASONS | {'delivery_retained'})
+        time = {'delivery_retained', 'owner_copy_admitting'}
+        never = {'could_not_read', 'could_not_establish', 'intent_unreadable', 'retry_stranded', 'inbox_orphaned'}
+        for reason in set(census) - move._PUT_BACK_CARRIED:
+            with self.subTest(reason=reason):
+                expected = 'T' if reason in time else 'N' if reason in never else 'O'
+                self.assertEqual(quiet_wait_class(move.QuietResult(False, ((reason, 1),))), expected)
         self.assertEqual({reason for reason, ending in census.items() if ending == 'carried unchanged'},
                          move._PUT_BACK_CARRIED)
 
@@ -534,7 +562,8 @@ class QuietTests(unittest.TestCase):
         first = ("Can't put the records back: part of Duplum's records can't be read or checked. "
                  "Nothing was changed, and trying again later will not help.")
         backup = VerifiedBackup('fictional-backup', 'duplum storage restore fictional-backup')
-        for cause in ('could_not_read', 'could_not_establish'):
+        for cause in ('could_not_read', 'could_not_establish', 'intent_unreadable',
+                      'retry_stranded', 'inbox_orphaned'):
             with self.subTest(cause=cause):
                 result = move.QuietResult(False, ((cause, 1), ('delivery_retained', 1)))
                 self.assertEqual(quiet_refusal_lines(result, verified_backup=backup), (
@@ -548,6 +577,32 @@ class QuietTests(unittest.TestCase):
                     "Anything since that backup is not in it.", 'To see your backups:',
                     'duplum storage backup --list'))
         self.assertEqual(quiet_refusal_lines(move.QuietResult(True, ())), ())
+
+    def test_wait_priority_and_frontier_refusal(self):
+        cases = (
+            (('delivery_retained', 'plugin_open'), 'T'),
+            (('owner_copy_admitting',), 'T'),
+            (('delivery_retained', 'plugin_open', 'lifecycle_open'), 'O'),
+            (('delivery_open', 'plugin_open'), 'O'),
+            (('delivery_retained', 'plugin_open', 'lifecycle_open', 'inbox_orphaned'), 'N'),
+        )
+        for reasons, expected in cases:
+            with self.subTest(reasons=reasons):
+                result = move.QuietResult(False, tuple((reason, 1) for reason in reasons))
+                self.assertEqual(quiet_wait_class(result), expected)
+                opening = quiet_refusal_lines(result)[0]
+                self.assertEqual(opening, {
+                    'T': "Can't put the records back yet: a recent message has no final result. "
+                         "It is kept for up to a day. After that, open Motet for a minute, close it, then try again.",
+                    'O': "Can't put the records back yet: something is still unfinished. "
+                         "Open Motet, let it finish, then try again.",
+                    'N': "Can't put the records back: part of Duplum's records can't be read or checked. "
+                         "Nothing was changed, and trying again later will not help.",
+                }[expected])
+        with self.assertRaises(FoldBackFrontierRefused) as refused:
+            request_order((), (), owner_changes_frontier=2, frontier_verified=False)
+        self.assertEqual(quiet_refusal_lines(refused.exception), quiet_refusal_lines(
+                         move.QuietResult(False, (('could_not_establish', 1),))))
 
     def test_notice_startup_retirement_owes_receipt_until_retention_binds_it(self):
         with records() as (db, lock):

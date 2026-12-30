@@ -1,13 +1,21 @@
 """Dormant plans for returning split records without changing either file."""
 from collections import Counter, defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import math
 from typing import Union
 
 
+_SQLITE_MAX_SEQUENCE = (1 << 63) - 1
+
+
 class FoldBackRefused(ValueError):
     """The split records do not give a safe return plan."""
+
+
+class FoldBackFrontierRefused(FoldBackRefused):
+    """The move frontier or the change sequences could not be established."""
 
 
 @dataclass(frozen=True)
@@ -77,17 +85,31 @@ def _bridge_ties(groups, latest_owner_writes):
     return deque((created, next(by_time[created])) for created, _ in groups)
 
 
-def request_order(host_rows, bridge_rows, *, latest_owner_writes=None):
+def _post_move_writes(frontier, verified, latest_owner_writes):
+    if verified is not True or type(frontier) is not int or not 0 <= frontier <= _SQLITE_MAX_SEQUENCE:
+        raise FoldBackFrontierRefused('The move change-log frontier could not be verified.')
+    if latest_owner_writes is None:
+        return {}
+    if not isinstance(latest_owner_writes, Mapping) or any(
+            type(seq) is not int or not 0 < seq <= _SQLITE_MAX_SEQUENCE
+            for seq in latest_owner_writes.values()):
+        raise FoldBackFrontierRefused('The owner change sequences could not be read.')
+    return {ident: seq for ident, seq in latest_owner_writes.items() if seq > frontier}
+
+
+def request_order(host_rows, bridge_rows, *, owner_changes_frontier=None,
+                  frontier_verified=False, latest_owner_writes=None):
     """Assign new rowids without changing any original payload.
 
     A group starts at a timed row and keeps its following untimeable rows
     together. Leading untimeable rows have no predecessor and come first.
     Between comparable group heads, H wins a tie. Tied D owner rows
     re-saved since the move follow their latest owner_changes sequence.
-    The caller supplies those sequences from the checked move cohort.
-    Each returned row carries
-    both positions so the caller can map a stored request cursor.
+    The caller supplies the frontier from an independently checked move
+    record and the latest sequence for each owner row in the checked snapshot.
+    Each returned row carries both positions for remapping stored cursors.
     """
+    latest_owner_writes = _post_move_writes(owner_changes_frontier, frontier_verified, latest_owner_writes)
     host_first, host, host_counts = _partition(host_rows)
     bridge_first, bridge, bridge_counts = _partition(bridge_rows)
     if latest_owner_writes:
