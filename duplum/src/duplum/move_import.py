@@ -8,7 +8,9 @@ import math
 import sqlite3
 
 from duplum import move_preflight, namespace, owner_protocol, row_import
-from duplum.move_records import MoveBridgeOperations, MoveHostOperations, MoveInspectionOperations
+from duplum.move_records import (
+    MoveBridgeOperations, MoveHostOperations, MoveInspectionOperations, MoveSingleBridgeOperations,
+)
 
 
 _MOVED = row_import.OWNER_KINDS | {'peer'}
@@ -315,5 +317,146 @@ def verify_import(db, plan):
                 or list(host.mirror_cursor()) != [(1, cursor)]):
             raise MoveImportRefused('verification_failed')
     except sqlite3.Error:
+        raise MoveImportRefused('verification_failed') from None
+    return plan.summary
+
+
+def _require_source(db, plan):
+    source, evidence, _, _, _ = plan._inputs
+    if (db is not source or not MoveBridgeOperations(db).transaction_active()
+            or not move_preflight._valid(db, evidence)):
+        raise MoveImportRefused('plan_unavailable')
+
+
+def _request_row(host, ident, text, refusal):
+    row = host.request_row(ident)
+    if row is None or tuple(row[1:]) != (ident, text):
+        raise MoveImportRefused(refusal)
+    return tuple(row)
+
+
+def apply_import_d(db_d, h_read, plan):
+    """Build only D from the held read snapshot on H."""
+    bridge = MoveSingleBridgeOperations(db_d)
+    if not bridge.transaction_active():
+        raise MoveImportRefused('writer_required')
+    _require_source(h_read, plan)
+    if h_read is db_d or getattr(plan, '_applied_d', False):
+        raise MoveImportRefused('plan_unavailable')
+    _, evidence, projection, reader, now = plan._inputs
+    host = MoveHostOperations(h_read)
+    try:
+        for owner in plan._owners:
+            _binding(owner)
+        current = plan_import(h_read, evidence, payload_sql=projection, host_reader=reader, now=now)
+        if current._digest != plan._digest:
+            raise MoveImportRefused('source_changed')
+        if bridge.requests().fetchone() or bridge.historical().fetchone():
+            raise MoveImportRefused('target_already_populated')
+        if dict(bridge.foreign_ids()) != dict(plan._foreign):
+            raise MoveImportRefused('target_namespace_changed')
+        _, historical, originals = _prepared_records(plan)
+        admissions, identities = _original_bindings(bridge)
+        missing = set()
+        for ident, _, _ in plan._rows:
+            carried = admissions.get(ident), identities.get(ident)
+            if carried == (None, None) and ident in originals:
+                missing.add(ident)
+            elif carried != originals.get(ident, (None, None)):
+                raise MoveImportRefused('owner_binding_conflict')
+        with _import_writes(bridge):
+            for ident, _, text in plan._rows:
+                bridge.insert_request_row(_request_row(host, ident, text, 'source_changed'))
+                if ident in historical:
+                    bridge.write_historical(ident, historical[ident])
+                if ident in missing:
+                    admission = host.original_admission_row(ident)
+                    identity = host.original_identity_row(ident)
+                    if admission is None or identity is None:
+                        raise MoveImportRefused('source_changed')
+                    bridge.insert_admission_row(admission)
+                    bridge.insert_identity_row(identity)
+            for ident in plan.inverse.reservations:
+                bridge.reserve_host_id(ident)
+            bridge.clear_frontier()
+            if plan.inverse.frontier is not None:
+                bridge.write_frontier(plan.inverse.frontier)
+    except (sqlite3.Error, owner_protocol.ProtocolError, owner_protocol.RecordError, UnicodeError, OverflowError):
+        raise MoveImportRefused('could_not_apply') from None
+    object.__setattr__(plan, '_applied_d', True)
+
+
+def verify_import_d(d_read, plan):
+    """Check D against the H snapshot that issued the supplied plan."""
+    h_source = plan._inputs[0]
+    _require_source(h_source, plan)
+    if d_read is h_source:
+        raise MoveImportRefused('plan_unavailable')
+    host, bridge = MoveHostOperations(h_source), MoveSingleBridgeOperations(d_read)
+    try:
+        _, historical, originals = _prepared_records(plan)
+        admissions, identities = _original_bindings(bridge)
+        expected = {_request_row(host, ident, text, 'verification_failed') for ident, _, text in plan._rows}
+        foreign = dict(plan._foreign)
+        foreign.update((ident, 'host_kept') for ident in plan.inverse.reservations)
+        frontier = plan.inverse.frontier
+        if (set(map(tuple, bridge.requests())) != expected or dict(bridge.historical()) != historical
+                or any((admissions.get(ident), identities.get(ident)) != originals.get(ident, (None, None))
+                       for _, ident, _ in expected)
+                or dict(bridge.foreign_ids()) != foreign
+                or list(bridge.frontier()) != ([] if frontier is None else [(frontier,)])):
+            raise MoveImportRefused('verification_failed')
+    except (sqlite3.Error, owner_protocol.ProtocolError, owner_protocol.RecordError, UnicodeError, OverflowError):
+        raise MoveImportRefused('verification_failed') from None
+    return plan.summary
+
+
+def apply_import_h(db_h, d_read, plan, *, expected_digest):
+    """Remove only H's moved requests after checking their copy on D."""
+    boundary = MoveBridgeOperations(db_h)
+    if not boundary.transaction_active():
+        raise MoveImportRefused('writer_required')
+    _require_source(db_h, plan)
+    if db_h is d_read or getattr(plan, '_applied_h', False):
+        raise MoveImportRefused('plan_unavailable')
+    if plan._digest != expected_digest:
+        raise MoveImportRefused('source_changed')
+    host = MoveHostOperations(db_h)
+    try:
+        if dict(host.mirror_schema()) != host.MIRROR_SCHEMA:
+            raise MoveImportRefused('host_mirror_unprepared')
+        copies, _, _ = _prepared_records(plan)
+        now = plan._inputs[4]
+        active = {saved[0] for saved in host.copies() if saved[3] > now}
+        active.difference_update(copies)
+        active.update(ident for ident, saved in copies.items() if saved[3] > now)
+        if len(active) > host.MAX_DISPLAY_COPIES:
+            raise MoveImportRefused('host_mirror_capacity')
+        verify_import_d(d_read, plan)
+        with _import_writes(boundary):
+            for ident, _, _ in plan._rows:
+                if ident in copies:
+                    host.write_copy(copies[ident])
+                if host.delete_moved(ident).rowcount != 1:
+                    raise MoveImportRefused('source_changed')
+            host.write_cursor(plan.inverse.frontier or 0)
+    except (sqlite3.Error, owner_protocol.ProtocolError, owner_protocol.RecordError, UnicodeError, OverflowError):
+        raise MoveImportRefused('could_not_apply') from None
+    object.__setattr__(plan, '_applied_h', True)
+
+
+def verify_import_h(db_h, plan):
+    """Check the H-only removal and mirror writes before the caller commits."""
+    _require_source(db_h, plan)
+    if not getattr(plan, '_applied_h', False):
+        raise MoveImportRefused('plan_unavailable')
+    host = MoveHostOperations(db_h)
+    try:
+        copies, _, _ = _prepared_records(plan)
+        actual = {saved[0]: tuple(saved) for saved in host.copies() if saved[0] in copies}
+        if ({ident for ident, in host.request_ids()} != plan._host_ids or actual != copies
+                or list(host.mirror_cursor()) != [(1, plan.inverse.frontier or 0)]):
+            raise MoveImportRefused('verification_failed')
+    except (sqlite3.Error, owner_protocol.ProtocolError, owner_protocol.RecordError, UnicodeError, OverflowError):
         raise MoveImportRefused('verification_failed') from None
     return plan.summary

@@ -730,6 +730,8 @@ class GeneratorTests(unittest.TestCase):
         ('duplum/src/duplum/move_records.py', 'owner_admission_ids'),  # SELECT id FROM owner_admissions
         ('duplum/src/duplum/move_records.py', 'admission'),     # read original owner admission
         ('duplum/src/duplum/move_records.py', 'identity'),      # read original owner identity
+        ('duplum/src/duplum/move_records.py', 'original_admission_row'),  # read H's complete row with rowid
+        ('duplum/src/duplum/move_records.py', 'original_identity_row'),   # read H's complete row with rowid
         ('duplum/src/duplum/move_records.py', 'historical'),    # verify the attached historical record
         ('duplum/src/duplum/move_records.py', 'admissions'),    # verify attached admissions
         ('duplum/src/duplum/move_records.py', 'identities'),    # verify attached original identities
@@ -763,6 +765,9 @@ class GeneratorTests(unittest.TestCase):
                 move.seed(move_cases['owner'](1))
                 move.seed_admitted(2)
                 move.db.commit()
+                split_pair = move.cloned_pair()
+                split_digest = move.apply_split_bridge(split_pair)
+                move.apply_split_host(split_pair, split_digest)
                 with move.window() as token:
                     move.apply(token)
                 move.db.rollback()

@@ -151,7 +151,17 @@ REFUSAL_FAMILIES = {
         ('officer_record_unsent', 'officer_retry_admission')),
 }
 
-WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
+WRITERS = {
+ ('duplum/src/duplum/move_import.py', 'apply_import_d'): '6b dormant offline',
+ ('duplum/src/duplum/move_import.py', 'apply_import_h'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_request_row'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_admission_row'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_identity_row'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.write_historical'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.reserve_host_id'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.clear_frontier'): '6b dormant offline',
+ ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.write_frontier'): '6b dormant offline',
+ ('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'): '6b dormant offline',
@@ -380,7 +390,7 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
 FAMILY_SIGNATURE = '5a7e718a24733c1a8dcbe5ba52fa8e5d3963bb5539a3d898a375f62d2161d5bd'
-WRITER_SIGNATURE = 'f56444ac1a5792e7d3231a1e86f7fe589400acc9c6fbbee3c99ee50bfaab7e00'
+WRITER_SIGNATURE = 'ad6ae68b5d36c49c7fa8b27346e8d02a0b0696ce707b7ef6447927c8498e87c2'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
