@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -13,8 +14,12 @@ import unittest
 from unittest.mock import patch
 
 from duplum import move_storage as move, private_storage as private, storage
-from split_fixture import build_split_pair
-from storage_journal_fixture import changed_pages, write_hot_journal
+
+
+build_split_pair = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))['build_split_pair']
+JOURNAL_FIXTURE = runpy.run_path(str(Path(__file__).with_name('storage_journal_fixture.py')))
+changed_pages = JOURNAL_FIXTURE['changed_pages']
+write_hot_journal = JOURNAL_FIXTURE['write_hot_journal']
 
 
 @contextmanager
