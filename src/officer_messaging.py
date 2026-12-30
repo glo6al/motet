@@ -14,6 +14,7 @@ from duplum.delivery_records import DeliveryRecords
 from duplum.owner_records import OwnerOperations
 from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
 from duplum.split_requests import SplitNotReady
+from duplum.host_ids import HostIdReservation, HostIdState, HostIdStatus
 
 import copy
 import errno
@@ -469,6 +470,59 @@ class BridgeHost:
 
     def __setattr__(self, name, value):
         raise AttributeError(name)
+
+    @contextmanager
+    def _host_id_scope(self):
+        """Owner-facing operations borrow H then D, before either writer starts.
+
+        These are owner-client methods, not additional callbacks the bridge may
+        make on its host; the fourteen-name host dependency contract stays put.
+        """
+        from duplum.namespace import Namespace, NamespaceError
+        try:
+            views = self.__store._storage_views
+        except AttributeError:
+            raise NamespaceError('unavailable') from None
+        if type(views) is not StorageViews or views.mode != 'split':
+            raise NamespaceError('unavailable')
+        if views.bridge.lock._is_owned() and not views.host.lock._is_owned():
+            raise NamespaceError('unavailable')
+        with views.host.lock, views.bridge.lock:
+            if views.host.db.in_transaction or views.bridge.db.in_transaction:
+                raise NamespaceError('unavailable')
+            yield Namespace(views.bridge.db, views.bridge.lock)
+
+    def reserve_host_id(self, ident, category):
+        """Reserve a fresh control/managed ID before H writes; a failure stays burned."""
+        from duplum.namespace import NamespaceError
+        if category not in ('control', 'managed'):
+            return HostIdReservation.UNAVAILABLE
+        try:
+            with self._host_id_scope() as namespace:
+                namespace.reserve(ident, category)
+        except NamespaceError as error:
+            if str(error) in ('class_conflict', 'namespace_conflict'):
+                return HostIdReservation.TAKEN
+            return HostIdReservation.UNAVAILABLE
+        except sqlite3.Error:
+            return HostIdReservation.UNAVAILABLE
+        return HostIdReservation.RESERVED
+
+    def host_id_status(self, ident):
+        """Read D authority in one snapshot, without reserving an ask's future ID."""
+        from duplum.namespace import NamespaceError
+        try:
+            with self._host_id_scope() as namespace:
+                value = namespace.host_id_status(ident)
+        except (NamespaceError, sqlite3.Error):
+            return HostIdStatus(HostIdState.UNAVAILABLE)
+        if value == 'free':
+            return HostIdStatus(HostIdState.FREE)
+        if value == 'delivery':
+            return HostIdStatus(HostIdState.DELIVERY)
+        if isinstance(value, str) and value.startswith('reserved:'):
+            return HostIdStatus(HostIdState.RESERVED, value[len('reserved:'):])
+        return HostIdStatus(HostIdState.UNAVAILABLE)
 
     def steered_turns(self):
         controls = [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]

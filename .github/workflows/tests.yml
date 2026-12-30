@@ -582,6 +582,7 @@ jobs:
           python tests/test_split_retention_flow.py
           python tests/test_split_request_writer.py
           python tests/test_host_id_write_inventory.py
+          python tests/test_host_id_endpoint.py
           python tests/test_split_antigravity_activation.py
           python tests/test_antigravity_setup_split.py
           python tests/test_split_antigravity_settlement.py

@@ -452,7 +452,7 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'ordered: 5b4', 'closed: 5b2', 'closed: 5b3',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'ordered: 5b4', 'ordered: 5c1', 'closed: 5b2', 'closed: 5b3',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b', 'open: 5c', 'open: 5d',
                       'open: later'})
 
@@ -4001,6 +4001,151 @@ EVIDENCE_NESTED_ARGUMENTS = frozenset({
 })
 
 
+
+
+# Dormant owner-client namespace operations; these do not close writer gates.
+HOST_ID_ENDPOINT_SITES = {('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'binding.bridge.db.in_transaction', 1): ('ordered: 5c1',
+                                                                                                                  'Dormant owner-client ID component: exact H-before-D scope and '
+                                                                                                                  'whole caller bodies are pinned; remaining host writer gates '
+                                                                                                                  'stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'binding.bridge.lock', 1): ('ordered: 5c1',
+                                                                                                     'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                     'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'namespace.Namespace()', 1): ('ordered: 5c1',
+                                                                                                       'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                       'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'namespace.NamespaceError()', 1): ('one-side',
+                                                                                                            'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                            'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'namespace.NamespaceError()', 2): ('one-side',
+                                                                                                            'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                            'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'namespace.NamespaceError()', 3): ('one-side',
+                                                                                                            'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                            'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'namespace.NamespaceError()', 4): ('one-side',
+                                                                                                            'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                            'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'appearance', 'package.storage_views.StorageViews', 1): ('ordered: 5c1',
+                                                                                                                    'Dormant owner-client ID component: exact H-before-D scope and '
+                                                                                                                    'whole caller bodies are pinned; remaining host writer gates '
+                                                                                                                    'stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'argument', 'binding.bridge.db', 1): ('ordered: 5c1',
+                                                                                                 'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                 'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'argument', 'binding.bridge.lock', 1): ('ordered: 5c1',
+                                                                                                   'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                   'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'binding.bridge.lock._is_owned', 1): ('ordered: 5c1',
+                                                                                                         'Dormant owner-client ID component: exact H-before-D scope and whole '
+                                                                                                         'caller bodies are pinned; remaining host writer gates stay open for '
+                                                                                                         '5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'namespace.Namespace', 1): ('ordered: 5c1',
+                                                                                               'Dormant owner-client ID component: exact H-before-D scope and whole caller bodies '
+                                                                                               'are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'namespace.NamespaceError', 1): ('one-side',
+                                                                                                    'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                    'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'namespace.NamespaceError', 2): ('one-side',
+                                                                                                    'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                    'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'namespace.NamespaceError', 3): ('one-side',
+                                                                                                    'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                    'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'call', 'namespace.NamespaceError', 4): ('one-side',
+                                                                                                    'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                    'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'reference', 'binding.bridge.db', 1): ('ordered: 5c1',
+                                                                                                  'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                  'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'reference', 'binding.bridge.db.in_transaction', 1): ('ordered: 5c1',
+                                                                                                                 'Dormant owner-client ID component: exact H-before-D scope and '
+                                                                                                                 'whole caller bodies are pinned; remaining host writer gates stay '
+                                                                                                                 'open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'reference', 'binding.bridge.lock', 1): ('ordered: 5c1',
+                                                                                                    'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                    'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'reference', 'binding.bridge.lock', 2): ('ordered: 5c1',
+                                                                                                    'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                    'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'namespace.NamespaceError', 1): ('one-side',
+                                                                                                          'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                          'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'package.host_ids.HostIdStatus()', 1): ('one-side',
+                                                                                                                 'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                 'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'package.host_ids.HostIdStatus()', 2): ('one-side',
+                                                                                                                 'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                 'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'package.host_ids.HostIdStatus()', 3): ('one-side',
+                                                                                                                 'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                 'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'package.host_ids.HostIdStatus()', 4): ('one-side',
+                                                                                                                 'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                 'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'appearance', 'package.host_ids.HostIdStatus()', 5): ('one-side',
+                                                                                                                 'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                 'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'namespace.host_id_status', 1): ('ordered: 5c1',
+                                                                                                    'Dormant owner-client ID component: exact H-before-D scope and whole caller '
+                                                                                                    'bodies are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'package.host_ids.HostIdStatus', 1): ('one-side',
+                                                                                                         'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                         'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'package.host_ids.HostIdStatus', 2): ('one-side',
+                                                                                                         'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                         'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'package.host_ids.HostIdStatus', 3): ('one-side',
+                                                                                                         'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                         'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'package.host_ids.HostIdStatus', 4): ('one-side',
+                                                                                                         'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                         'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'call', 'package.host_ids.HostIdStatus', 5): ('one-side',
+                                                                                                         'Fixed typed answer or exception value only; no SQL, content or callback '
+                                                                                                         'authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'reference', 'package.host_ids.HostIdState.DELIVERY', 1): ('one-side',
+                                                                                                                      'Fixed typed answer or exception value only; no SQL, content '
+                                                                                                                      'or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'reference', 'package.host_ids.HostIdState.FREE', 1): ('one-side',
+                                                                                                                  'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                                  'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'reference', 'package.host_ids.HostIdState.RESERVED', 1): ('one-side',
+                                                                                                                      'Fixed typed answer or exception value only; no SQL, content '
+                                                                                                                      'or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'reference', 'package.host_ids.HostIdState.UNAVAILABLE', 1): ('one-side',
+                                                                                                                         'Fixed typed answer or exception value only; no SQL, '
+                                                                                                                         'content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.host_id_status', 'reference', 'package.host_ids.HostIdState.UNAVAILABLE', 2): ('one-side',
+                                                                                                                         'Fixed typed answer or exception value only; no SQL, '
+                                                                                                                         'content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'appearance', 'namespace.NamespaceError', 1): ('one-side',
+                                                                                                           'Fixed typed answer or exception value only; no SQL, content or '
+                                                                                                           'callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'call', 'namespace.reserve', 1): ('ordered: 5c1',
+                                                                                              'Dormant owner-client ID component: exact H-before-D scope and whole caller bodies '
+                                                                                              'are pinned; remaining host writer gates stay open for 5c1.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'reference', 'package.host_ids.HostIdReservation.RESERVED', 1): ('one-side',
+                                                                                                                             'Fixed typed answer or exception value only; no SQL, '
+                                                                                                                             'content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'reference', 'package.host_ids.HostIdReservation.TAKEN', 1): ('one-side',
+                                                                                                                          'Fixed typed answer or exception value only; no SQL, '
+                                                                                                                          'content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'reference', 'package.host_ids.HostIdReservation.UNAVAILABLE', 1): ('one-side',
+                                                                                                                                'Fixed typed answer or exception value only; no '
+                                                                                                                                'SQL, content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'reference', 'package.host_ids.HostIdReservation.UNAVAILABLE', 2): ('one-side',
+                                                                                                                                'Fixed typed answer or exception value only; no '
+                                                                                                                                'SQL, content or callback authority.'),
+ ('src/officer_messaging.py', 'BridgeHost.reserve_host_id', 'reference', 'package.host_ids.HostIdReservation.UNAVAILABLE', 3): ('one-side',
+                                                                                                                                'Fixed typed answer or exception value only; no '
+                                                                                                                                'SQL, content or callback authority.')}
+OUTSIDE_PARENTS.update(HOST_ID_ENDPOINT_SITES)
+ORDERED_EVIDENCE.update({key: ('ordered: 5c1', 'host.ids')
+                         for key, (status, _) in HOST_ID_ENDPOINT_SITES.items() if status == 'ordered: 5c1'})
+EVIDENCE_ROUTES['host.ids'] = ('host.ids',)
+EVIDENCE_SCOPES += (('host.ids', 'src/officer_messaging.py', 'BridgeHost._host_id_scope', ('views.host.lock', 'views.bridge.lock'), 1),)
+EVIDENCE_BODIES += (('host.ids', 'src/officer_messaging.py', 'BridgeHost._host_id_scope', "'Owner-facing operations borrow H then D, before either writer starts.\\n\\n        These are owner-client methods, not additional callbacks the bridge may\\n        make on its host; the fourteen-name host dependency contract stays put.\\n        '\nfrom duplum.namespace import Namespace, NamespaceError\ntry:\n    views = self.__store._storage_views\nexcept AttributeError:\n    raise NamespaceError('unavailable') from None\nif type(views) is not StorageViews or views.mode != 'split':\n    raise NamespaceError('unavailable')\nif views.bridge.lock._is_owned() and (not views.host.lock._is_owned()):\n    raise NamespaceError('unavailable')\nwith views.host.lock, views.bridge.lock:\n    if views.host.db.in_transaction or views.bridge.db.in_transaction:\n        raise NamespaceError('unavailable')\n    yield Namespace(views.bridge.db, views.bridge.lock)"), ('host.ids', 'src/officer_messaging.py', 'BridgeHost.reserve_host_id', "'Reserve a fresh control/managed ID before H writes; a failure stays burned.'\nfrom duplum.namespace import NamespaceError\nif category not in ('control', 'managed'):\n    return HostIdReservation.UNAVAILABLE\ntry:\n    with self._host_id_scope() as namespace:\n        namespace.reserve(ident, category)\nexcept NamespaceError as error:\n    if str(error) in ('class_conflict', 'namespace_conflict'):\n        return HostIdReservation.TAKEN\n    return HostIdReservation.UNAVAILABLE\nexcept sqlite3.Error:\n    return HostIdReservation.UNAVAILABLE\nreturn HostIdReservation.RESERVED"), ('host.ids', 'src/officer_messaging.py', 'BridgeHost.host_id_status', '"Read D authority in one snapshot, without reserving an ask\'s future ID."\nfrom duplum.namespace import NamespaceError\ntry:\n    with self._host_id_scope() as namespace:\n        value = namespace.host_id_status(ident)\nexcept (NamespaceError, sqlite3.Error):\n    return HostIdStatus(HostIdState.UNAVAILABLE)\nif value == \'free\':\n    return HostIdStatus(HostIdState.FREE)\nif value == \'delivery\':\n    return HostIdStatus(HostIdState.DELIVERY)\nif isinstance(value, str) and value.startswith(\'reserved:\'):\n    return HostIdStatus(HostIdState.RESERVED, value[len(\'reserved:\'):])\nreturn HostIdStatus(HostIdState.UNAVAILABLE)'))
 
 
 @lru_cache(maxsize=None)

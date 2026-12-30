@@ -18,7 +18,7 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'ordered in 5b4', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'ordered in 5b4', 'ordered in 5c1', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: 6', 'open: 8', 'ordered: 5b1, dormant'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
@@ -876,6 +876,11 @@ def deferred_holder_failures(expected, required=None):
     return failures
 
 
+HOST_ID_ENDPOINT_HOLDER = ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'lock', 'self.__store._storage_views.bridge.lock', 1)
+HOLDERS[HOST_ID_ENDPOINT_HOLDER] = ('ordered in 5c1', 'Dormant owner-client ID operation holds H then D before namespace authority; no H transaction and no writer routing enabled.')
+ORDERED_PHASES[HOST_ID_ENDPOINT_HOLDER] = 'ordered in 5c1'
+
+
 def expected_holders(host_source_present):
     # Two export modes only: never trim the census to the files found, because
     # deleting a product file must leave its expected holders missing.
@@ -1113,7 +1118,8 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
             if (path, owner) in {('src/officer_messaging.py', 'MessagingStore._split_requests'),
-                                 ('src/officer_messaging.py', 'MessagingStore._prune_split')}:
+                                 ('src/officer_messaging.py', 'MessagingStore._prune_split'),
+                                 ('src/officer_messaging.py', 'BridgeHost._host_id_scope')}:
                 ordered = items == ['views.host.lock', 'views.bridge.lock']
             if path == SPLIT_REQUEST_PATH and owner in SPLIT_PUBLIC_OWNERS | RETENTION_PUBLIC_OWNERS:
                 ordered = items == ['self.views.host.lock', 'self.views.bridge.lock']
