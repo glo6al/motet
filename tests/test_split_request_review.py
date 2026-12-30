@@ -114,6 +114,92 @@ class SplitRequestReviewTests(unittest.TestCase):
                 with patch.object(f.store, '_check_directory_owner', return_value=None):
                     self.healthy_claim_and_send(f, request.ident)
 
+    def test_real_host_busy_read_inside_peer_preparation_leaves_the_request_waiting_for_one_later_claim(self):
+        with claude.peer_fixture() as f:
+            request = claude.send(f)
+            before = claude.row(f, request.ident)
+            self.assertEqual((before['state'], before['launched'], before['error']), ('sending', False, ''))
+            original_prepare = f.store.shared.prepare_mod_claim
+            original_rows = f.store.mods.rows
+            inside, locked_for, read_errors = [], [], []
+            previous_timeout = f.store.db.execute('PRAGMA busy_timeout').fetchone()[0]
+            f.store.db.execute('PRAGMA busy_timeout=250')
+
+            def rows():
+                if not inside or locked_for:
+                    return original_rows()
+                with closing(sqlite3.connect(filename(f.store.db), timeout=0, isolation_level=None)) as other:
+                    other.execute('BEGIN EXCLUSIVE')
+                    began = time.monotonic()
+                    try:
+                        return original_rows()
+                    except sqlite3.OperationalError as error:
+                        read_errors.append(error)
+                        raise
+                    finally:
+                        locked_for.append(time.monotonic() - began)
+                        other.rollback()
+
+            def prepare(value):
+                inside.append(True)
+                try:
+                    return original_prepare(value)
+                finally:
+                    inside.pop()
+
+            try:
+                with patch.object(f.store.mods, 'rows', rows), \
+                        patch.object(f.store.shared, 'prepare_mod_claim', prepare):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, 'locked|busy') as refused:
+                        claude.poll(f)
+            finally:
+                f.store.db.execute('PRAGMA busy_timeout=' + str(previous_timeout))
+            self.assertEqual(len(locked_for), 1, 'The host read inside real peer preparation was not reached once.')
+            self.assertGreaterEqual(locked_for[0], .25, 'The real host lock did not outlast the busy timeout.')
+            self.assertEqual(read_errors, [refused.exception], 'The actual busy read was replaced or swallowed.')
+            after = claude.row(f, request.ident)
+            self.assertEqual((after['state'], after['launched'], after['error']), ('sending', False, ''))
+            self.assertEqual(after.get('mod_attempt_id'), before.get('mod_attempt_id'),
+                             'The unavailable preparation created a claim attempt.')
+            self.assertEqual(claude.committed(f, 'SELECT launched FROM shared_bridge_requests WHERE transport_id=?',
+                                             (request.ident,)), [(None,)])
+            self.idle(f)
+            self.healthy_claim_and_send(f, request.ident)
+
+    def test_split_peer_preparation_busy_and_locked_categories_preserve_the_original_error(self):
+        for message in ('database is locked', 'database table is locked: fictional',
+                        'database schema is locked: main', 'database is busy'):
+            with self.subTest(message=message), claude.peer_fixture() as f:
+                request = claude.send(f)
+                error = sqlite3.OperationalError(message)
+                with patch.object(f.store.shared, 'prepare_mod_claim', side_effect=error):
+                    with self.assertRaises(sqlite3.OperationalError) as retry:
+                        claude.poll(f)
+                self.assertIs(retry.exception, error)
+                saved = claude.row(f, request.ident)
+                self.assertEqual((saved['state'], saved['launched'], saved['error']), ('sending', False, ''))
+                self.idle(f)
+                self.healthy_claim_and_send(f, request.ident)
+
+    def test_nonbusy_peer_preparation_operational_error_keeps_the_existing_permanent_refusal(self):
+        original_fixture = worker.worker_fixture
+        for split in (False, True):
+            def fixture(_requested_split, **options):
+                return original_fixture(split, **options)
+            with self.subTest(split=split), patch.object(worker, 'worker_fixture', fixture), \
+                    claude.peer_fixture() as f:
+                request = claude.send(f)
+                error = sqlite3.OperationalError('Fictional preparation failure.')
+                with patch.object(f.store.shared, 'prepare_mod_claim', side_effect=error) as prepare:
+                    self.assertIsNone(claude.poll(f)['claim'])
+                self.assertEqual(prepare.call_count, 1)
+                saved = claude.row(f, request.ident)
+                self.assertEqual((saved['state'], saved['launched']), ('failed', False))
+                self.assertEqual(saved['error'],
+                                 'Claude peer authorization changed before claim. Nothing was submitted.')
+                self.assertIsNone(claude.poll(f)['claim'], 'A permanent preparation failure became a later claim.')
+                self.idle(f)
+
     def test_reader_refuses_real_claim_commit_then_delivery_rolls_back_and_next_poll_and_send_work(self):
         with claude.peer_fixture() as f:
             request = claude.send(f)

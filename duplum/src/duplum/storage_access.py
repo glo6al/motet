@@ -1505,6 +1505,8 @@ CLOSED_CALLS = {
         'self.store.attachments.poll',
         'self.store.owner_pin.prepare',
         'self.validate_poll',
+        'str',
+        'str().startswith',
     }),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.call'): frozenset({
         'self.store.reservation.host_scope',
