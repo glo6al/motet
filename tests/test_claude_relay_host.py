@@ -56,6 +56,13 @@ def wait_for(condition, seconds=10, message='condition'):
         time.sleep(.02)
 
 
+def fixture_failure(error):
+    """What stopped the shared fixture being built, with the cause its namespace fence suppresses ('from None'):
+    Python still keeps that cause as the error's __context__."""
+    return 'the shared fixture could not be built: %r (reason %r); its hidden cause: %r' % (
+        error, getattr(error, 'reason', None), error.__context__)
+
+
 def wall(clock):
     """The time module as one module sees it, its wall clock replaced: patched into that module only, never into
     the process's time.time, so no other thread's clock moves."""
@@ -254,7 +261,10 @@ class RelayHostTests(unittest.TestCase):
         self.addCleanup(quiet.stop)
         self.bridge = standin.StandInBridge(clock=lambda: self.now())
         self.start_id = str(uuid.uuid4())
-        self.setUp_base()
+        try:
+            self.setUp_base()
+        except Exception as error:                        # the fence hides its cause ('from None'): name it, then
+            raise AssertionError(fixture_failure(error)) from error.__context__     # fail exactly as before
         f, permission = self.f, self.permission
         self.bridge.probe = lambda: ('owner lock' if f.messaging.lock._is_owned() else
                                      'writer' if f.owner._writer_active and f.owner._writer_thread == threading.get_ident()
@@ -1614,6 +1624,20 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual(self.bridge.receipts_verdict(**replay), {'state': 'refused'}, 'the frozen refusal')
         self.assertEqual(self.verdict(key)[0], 'first', 'the repair stands')
         self.assertEqual(self.bridge.receipts_verdict(**dict(replay, witness='mirror_conflict')), {'error': 'conflict'})
+
+    def test_a_fixture_that_cannot_be_built_names_its_hidden_cause(self):
+        import test_attachments_native_composition as composition
+        case = RelayHostTests('test_the_offers_two_times_come_from_one_source')
+        lost = OSError(24, 'Too many open files (fictional)')
+        try:
+            with mock.patch.object(composition.namespace, '_sync_directory', side_effect=lost):
+                with self.assertRaises(AssertionError) as failed:
+                    case.setUp()
+        finally:
+            case.doCleanups()
+        self.assertIn('managed_unavailable', str(failed.exception))
+        self.assertIn('Too many open files (fictional)', str(failed.exception), 'the hidden cause is shown')
+        self.assertIs(failed.exception.__cause__, lost)
 
     def test_the_offers_two_times_come_from_one_source(self):
         seen = []
