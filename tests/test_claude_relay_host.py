@@ -1271,6 +1271,64 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual((self.verdict(one)[0], self.verdict(two)[0]), ('first', 'collision'))
         self.assertFalse(self.adapter._repair_due)
 
+    def test_an_unconfirmed_repair_goes_before_a_later_collision(self):
+        owner_id, _, a = self.refused_receipt()
+        lost, verdict = iter([True]), self.bridge.receipts_verdict
+
+        def once_lost(**arguments):
+            if next(lost, False):
+                raise ConnectionError('fictional bridge restart')   # A's repair: H has it as first; the bridge not
+            return verdict(**arguments)
+        self.bridge.receipts_verdict = once_lost
+        self.adapter._repair_due = True
+        self.assertEqual(self.adapter.repair(), 0)
+        claim = dict(attempt_id=self.bridge.holds[owner_id]['hold']['attempt_id'])
+        b = self.completed(owner_id, claim, turn_id='fictional-other-turn', occurred_at=18)   # B arrives
+        with mock.patch.object(relay, 'WAKE', .05):
+            self.adapter._wakeup.set()                    # the worker's next cycle
+            wait_for(lambda: self.verdict(b)[0] == 'collision', 5, "B's collision, once A's repair is in")
+        self.assertEqual(self.verdict(a)[0], 'first')
+        self.assertFalse(self.adapter._repair_due)
+
+    def test_at_start_up_an_unconfirmed_repair_goes_before_a_later_collision(self):
+        owner_id, _, a = self.refused_receipt()
+        lost, verdict = iter([True]), self.bridge.receipts_verdict
+
+        def once_lost(**arguments):
+            if next(lost, False):
+                raise ConnectionError('fictional bridge restart')
+            return verdict(**arguments)
+        self.bridge.receipts_verdict = once_lost
+        self.adapter._repair_due = True
+        self.assertEqual(self.adapter.repair(), 0)       # H has A as first; the bridge still holds A refused
+        claim = dict(attempt_id=self.bridge.holds[owner_id]['hold']['attempt_id'])
+        b = self.completed(owner_id, claim, turn_id='fictional-other-turn', occurred_at=18)
+        self.adapter.stop()
+        restarted = self.mount(start=str(uuid.uuid4()))
+        restarted.recover([self.start_id])
+        self.assertEqual((self.verdict(a)[0], self.verdict(b)[0]), ('first', 'collision'), 'both, in this start')
+        restarted.stop()
+
+    def test_the_check_before_copying_takes_the_lock_within_its_bound(self):
+        owner_id, _, claim = self.handed()
+        self.completed(owner_id, claim)
+        held, go = threading.Event(), threading.Event()
+
+        def hold_the_lock():
+            with self.adapter._lock:
+                held.set()
+                go.wait(10)
+        holder = self.background(hold_the_lock)
+        self.addCleanup(go.set)
+        self.assertTrue(held.wait(5))
+        with mock.patch.object(relay, 'CHECK_BOUND', .5):
+            start = time.monotonic()
+            self.assertEqual(self.adapter.check_before_copy(dict(self.entry)), 'busy', 'refused before copying')
+            elapsed = time.monotonic() - start
+        go.set()
+        self.ended(holder)
+        self.assertLess(elapsed, .5 + 1.0, 'it did not wait on the lock past its bound')
+
     def test_a_conflicting_repair_is_cached_with_the_refusal_it_echoed(self):
         owner_id, _, key = self.refused_receipt()
         found, _ = self.adapter._bridge.receipts_refused(0)
@@ -1304,18 +1362,17 @@ class RelayHostTests(unittest.TestCase):
         owner_id, request = self.offered()
         self.assertIsNotNone(self.poll())
         copies = self.copies()
-        for ask in list(self.adapter._asks.values()):      # the process ends: its lease goes with it
-            self.adapter._close(ask)
-        self.adapter._enabled = False
+        self.adapter.stop()                                # the process ends: its lease and its threads go
+        self.assertTrue(self.adapter.join(10), "the old recorder has really exited, its lookup unanswered")
         stage = lambda: self.f.store.db.execute('SELECT stage FROM attachment_requests WHERE id=?',
                                                 (request['id'],)).fetchone()[0]
         self.f.store._recover()                            # the store's start-up sweep comes first
         with self.f.store._gate():
             self.assertEqual(stage(), 'unknown')
         restarted = self.mount(start=str(uuid.uuid4()))
+        gate.set()
         with mock.patch.object(relay, 'CADENCE', 60):
             self.assertEqual(restarted.recover([self.start_id]), set())
-        gate.set()                                         # the ended process's recorder never runs again
         self.assertEqual(self.bridge.holds[owner_id]['hold']['host_recording'], 'recorded')
         self.assertEqual(restarted.reconcile_pending(), 1)    # the composition's checkpoint
         with self.f.store._gate():
@@ -1386,61 +1443,147 @@ class RelayHostTests(unittest.TestCase):
         self.assertEqual(self.verdict(key), (None, None), 'the same code on two different reads is no refusal')
 
     # The thread bound -------------------------------------------------------------------------------------------
+    def counted(self, adapter=None):
+        """The relay's own count, once every thread seen to have ended has been let go: (threads, slots)."""
+        adapter = adapter or self.adapter
+        with adapter._lock:
+            adapter._reap()
+            return len(adapter._threads), adapter._slots
+
+    def two_chats(self):
+        """A second chat with a staged offer, made before the first chat's ask takes the workspace lease."""
+        first = self.f.binding, self.binding, dict(self.entry)
+        other_id, _ = self.second_chat_offer()
+        second = self.f.binding, self.binding, dict(self.entry)
+        self.f.binding, self.binding, self.entry = first
+        return other_id, second
+
     def test_the_relay_never_has_more_threads_than_its_bound(self):
         gate = self.block('holds.lookup')
-        most = []
-        start = self.adapter._start
+        most, start = [], self.adapter._start
 
         def watched(name, *args, **kwargs):
             thread = start(name, *args, **kwargs)
-            most.append(len(self.adapter._threads))
+            most.append(self.counted()[0])
             return thread
-        first = self.f.binding, self.binding, dict(self.entry)
-        other_id, second = self.second_chat_offer()       # offered on a second chat before the first is asked
-        second_chat = self.f.binding, self.binding, dict(self.entry)
-        self.f.binding, self.binding, self.entry = first
+        other_id, second = self.two_chats()
         with mock.patch.object(relay, 'ASK_THREADS', 2), mock.patch.object(relay, 'MAX_THREADS', 4), \
                 mock.patch.object(self.adapter, '_start', side_effect=watched):
             owner_id, request = self.offered()
             self.assertIsNotNone(self.poll(), 'the first ask takes both slots')
-            self.assertEqual(self.adapter._slots, 2)
-            self.f.binding, self.binding, self.entry = second_chat
+            self.assertEqual(self.counted()[1], 2)
+            self.f.binding, self.binding, self.entry = second
             self.assertIsNone(self.poll(), 'at capacity: refused, before it is answered')
             self.assertNotIn(other_id, self.adapter._asks)
-            self.assertEqual(self.adapter._slots, 2, 'and nothing was started for it')
-            self.assertIsNone(self.adapter._recording(owner_id), 'an ask-less recorder at capacity is not started')
-            self.assertIn(owner_id, self.adapter._fence, 'it is fenced, for the settling worker')
+            self.assertEqual(self.counted()[1], 2, 'and nothing was started for it')
             self.assertLessEqual(max(most), 4)
-            self.assertLessEqual(len(self.adapter._threads), 4)
+            self.assertLessEqual(self.counted()[0], 4)
             gate.set()
             self.recorded(owner_id)
-            wait_for(lambda: self.adapter._slots == 0, message='slots returned')
-        with mock.patch.object(relay, 'CADENCE', .05):
-            wait_for(lambda: not self.adapter.fenced(owner_id), message='the settling worker recorded it')
+            wait_for(lambda: self.counted()[1] == 0, message='slots returned once their threads have ended')
+
+    def test_at_capacity_a_committed_handout_goes_to_the_settling_worker(self):
+        other_id, second = self.two_chats()
+        with mock.patch.object(relay, 'ASK_THREADS', 2), mock.patch.object(relay, 'MAX_THREADS', 4), \
+                mock.patch.object(relay, 'CADENCE', .05):
+            owner_id, request = self.offered()
+            self.assertIsNotNone(self.poll())
+            self.recorded(owner_id)
+            wait_for(lambda: self.counted()[1] == 0, message="the first ask's recorder has gone")
+            gate = self.block('holds.lookup')             # the second ask's recorder waits: both slots in use
+            self.f.binding, self.binding, self.entry = second
+            self.assertIsNotNone(self.poll())
+            self.assertEqual(self.counted()[1], 2)
+            self.bridge.holds[owner_id]['hold']['host_recording'] = 'awaiting'   # its acknowledgement was lost
+            self.assertIsNone(self.adapter._recording(owner_id), 'no slot: the recorder is not started')
+            self.assertIn(owner_id, self.adapter._fence, 'it is fenced, for the settling worker')
+            wait_for(lambda: self.bridge.holds[owner_id]['hold']['host_recording'] == 'recorded', 5,
+                     'recorded by the settling worker, with every slot still in use')
+            wait_for(lambda: not self.adapter.fenced(owner_id), 5, 'and its fence lifted')
+            self.assertEqual(self.counted()[1], 2)
+            gate.set()
+
+    def test_a_retiring_thread_counts_until_it_has_ended(self):
+        leaving, go = threading.Event(), threading.Event()
+
+        def work():
+            leaving.set()                                 # its work is done; it is on its way out
+            go.wait(10)
+        with mock.patch.object(relay, 'ASK_THREADS', 1):
+            with self.adapter._lock:
+                self.assertTrue(self.adapter._reserve(1))
+            thread = self.adapter._start('relay-record', work, slot=True)
+            self.assertTrue(leaving.wait(5))
+            with self.adapter._lock:
+                self.assertFalse(self.adapter._reserve(1), 'still alive: its slot is still held')
+            go.set()
+            thread.join(10)
+            with self.adapter._lock:
+                self.assertTrue(self.adapter._reserve(1), 'seen ended: its slot is free')
+                self.adapter._slots -= 1
+
+    def test_a_start_that_fails_leaves_the_count_as_it_was(self):
+        before = self.counted()
+        with self.adapter._lock:
+            self.assertTrue(self.adapter._reserve(1))
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(RuntimeError):
+                self.adapter._start('relay-record', lambda: None, slot=True)
+        self.assertEqual(self.counted(), before, 'the registration and its reservation are undone')
+        owner_id, request = self.offered()
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            self.assertIsNone(self.poll(), 'a callback whose watchdog cannot start is refused')
+        self.assertEqual(self.counted(), before)
+        self.assertTrue(self.lease_free(request))
 
     def test_no_thread_starts_past_the_bound(self):
-        with mock.patch.object(relay, 'MAX_THREADS', len(self.adapter._threads)):
-            self.assertIsNone(self.adapter._start('relay-settle', lambda: None))
-        self.assertLessEqual(len(self.adapter._threads), relay.MAX_THREADS)
+        with mock.patch.object(relay, 'MAX_THREADS', self.counted()[0]):
+            self.assertIsNone(self.adapter._start('relay-record', lambda: None))
+        self.assertLessEqual(self.counted()[0], relay.MAX_THREADS)
 
     def test_recovery_is_single_entry_and_starts_one_verdict_worker(self):
         with self.assertRaises(relay.LedgerError):
             self.adapter.recover([])
         names = [t.name for t in self.adapter._threads]
-        self.assertEqual(names.count('relay-verdicts'), 1)
+        self.assertEqual(sorted(names), ['relay-settle', 'relay-verdicts'])
 
     def test_stopping_ends_every_relay_thread(self):
         self.block('holds.lookup')
         owner_id, request = self.offered()
         self.assertIsNotNone(self.poll())                 # a watchdog and a recorder, blocked in a lookup
         self.adapter._fence.add(str(uuid.uuid4()))
-        self.adapter._settle()                            # and the settling worker
-        names = sorted(t.name for t in self.adapter._threads)
-        self.assertEqual(names, ['relay-record', 'relay-settle', 'relay-verdicts', 'relay-watch'])
+        self.adapter._settle()                            # and the settling worker, at work
+        threads = list(self.adapter._threads)
+        self.assertEqual(sorted(t.name for t in threads), ['relay-record', 'relay-settle', 'relay-verdicts',
+                                                           'relay-watch'])
         self.adapter.stop()
         self.assertTrue(self.adapter.join(10), 'all joined')
+        self.assertEqual([t.name for t in threads if t.is_alive()], [], 'every one has really exited')
         self.assertTrue(self.lease_free(request))
         self.assertIsNone(self.adapter._start('relay-record', lambda: None), 'and none starts once stopped')
+
+    def test_two_callers_never_both_retry_one_refused_recording(self):
+        with mock.patch.object(self.adapter, '_prepare', side_effect=relay.LedgerError('protected_claude_conflict')):
+            owner_id, _ = self.offered()
+            self.assertIsNotNone(self.poll())
+            wait_for(lambda: self.bridge.holds[owner_id]['hold']['host_recording'] == 'refused', message='refused')
+        facts = copy.deepcopy(self.bridge.holds[owner_id]['hold'])
+        inside, go, tries = threading.Event(), threading.Event(), []
+        acknowledge = self.adapter._acknowledge
+
+        def slow(*args):
+            tries.append(1)
+            inside.set()
+            go.wait(10)
+            return acknowledge(*args)
+        with mock.patch.object(self.adapter, '_acknowledge', side_effect=slow):
+            first = self.background(lambda: self.adapter._commit(owner_id, facts))
+            self.assertTrue(inside.wait(5))
+            self.assertIsNone(self.adapter._commit(owner_id, facts), 'the second caller: not known yet')
+            go.set()
+            self.ended(first)
+            self.assertEqual(self.adapter._commit(owner_id, facts), 'refused', 'spent once it was answered')
+        self.assertEqual(len(tries), 1, 'only one attempt')
 
     def test_a_refused_recording_retry_is_spent_only_on_a_definite_answer(self):
         prepare = self.adapter._prepare

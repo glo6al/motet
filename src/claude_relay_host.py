@@ -28,7 +28,7 @@ from claude_relay_bridge_client import (CONFLICT_CODES, MIN_TIMEOUT, PAGE, REFUS
 LEASE_GRACE = 10.0
 CHECK_BOUND = 5.0                                         # the whole check before copying, its pass included
 ASK_THREADS = 16          # watchdogs and recorders together: a slot is reserved before either is started
-FIXED_THREADS = 2         # the verdict worker and the fence-settling worker, at most one of each
+FIXED_THREADS = 2         # the verdict worker and the fence-settling worker: one each, for the whole start
 MAX_THREADS = FIXED_THREADS + ASK_THREADS                 # the most relay threads alive at once
 BACKOFF = (.1, .2, .5, 1.0)
 CADENCE = 2.0
@@ -67,11 +67,10 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         self._retried = set()                                 # holds refused for good, retried once this start
         self._recorders = set()                               # requests with an ask-less recorder running
         self._receipt = threading.local()                     # the bridge's receipt time, on the verdict thread
-        self._threads, self._slots = set(), 0                 # relay threads alive; ask slots reserved or in use
-        self._stopped, self._wakeup = threading.Event(), threading.Event()
-        self._entered = self._settling = self._repair_due = False
-        self._passes = threading.Condition(self._lock)
-        self._pass_started = self._pass_done = 0
+        self._threads, self._slots = {}, 0                    # relay threads not yet seen ended (each: its slot)
+        self._stopped, self._wakeup, self._settling = threading.Event(), threading.Event(), threading.Event()
+        self._entered = self._repair_due = False
+        self._waiters, self._pass_done, self._retrying = [], 0, set()
         self._pass_lock = threading.Lock()                    # one verdict or repair pass at a time
         if self._mounted and self._owner.namespace.db is not self._db:
             _unavailable()
@@ -146,24 +145,28 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         try:
             state, reason = self._bridge.offers_check(*scope, timeout=CHECK_BOUND)
             if (state, reason) == ('busy', 'unchecked'):
-                if not self._pass_before(end) or end - time.monotonic() < MIN_TIMEOUT:
+                left = end - time.monotonic() if self._pass_before(end) else 0
+                if left < MIN_TIMEOUT:
                     return state                              # not checked in time: refused as busy
-                state, _ = self._bridge.offers_check(*scope, timeout=end - time.monotonic())
+                state, _ = self._bridge.offers_check(*scope, timeout=left)
         except BridgeFailure:
             return 'uncertain'
         return state
 
     def _pass_before(self, end):
-        """Wake the verdict worker and wait, until end, for a pass that started after this call to finish."""
-        with self._lock:
-            wanted = self._pass_started + 1
-            self._wakeup.set()
-            while self._pass_done < wanted:
-                left = end - time.monotonic()
-                if left <= 0 or self._stopped.is_set():
-                    return False
-                self._passes.wait(left)
-            return True
+        """Wake the verdict worker and wait, until end, for a pass that starts after this call to finish. The lock
+        is taken within the deadline, and the wait is on an event of this call's own, so nothing outlasts it."""
+        done = threading.Event()
+        if not self._lock.acquire(timeout=max(0.0, end - time.monotonic())):
+            return False
+        try:
+            if self._stopped.is_set():
+                return False
+            self._waiters.append(done)
+        finally:
+            self._lock.release()
+        self._wakeup.set()
+        return done.wait(max(0.0, end - time.monotonic()))
 
     # The bridge's claim call -----------------------------------------------------------------------------------
     def claim(self, call, owner_id, entry, cutoff):
@@ -199,7 +202,11 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             if not self._enabled or not self._admission or not self._reserve(2):    # only with both its threads'
                 return None                                   # slots: at capacity it is refused, unanswered
             self._live.add(ask)
-        if self._start('relay-watch', self._watch, ask, slot=True) is None:
+        try:
+            watched = self._start('relay-watch', self._watch, ask, slot=True)
+        except RuntimeError:
+            watched = None
+        if watched is None:
             with self._lock:
                 self._slots -= 1
                 self._live.discard(ask)
@@ -342,40 +349,49 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         self._idle.notify_all()
 
     # Threads: every relay thread starts in _start, within MAX_THREADS ---------------------------------------------
+    def _reap(self):                                          # under the lock
+        """A thread, and its slot, stop counting only once it has been seen to have ended."""
+        for thread in [t for t in self._threads if not t.is_alive() and t.ident is not None]:
+            if self._threads.pop(thread):
+                self._slots -= 1
+
     def _reserve(self, count):                                # under the lock
+        self._reap()
         if self._slots + count > ASK_THREADS:
             return False
         self._slots += count
         return True
 
     def _start(self, name, target, *args, slot=False):
-        """Start a relay thread: an ask thread only on a slot already reserved, a fixed one once at most."""
-        thread = threading.Thread(target=self._run, args=(target, args, slot), name=name, daemon=True)
+        """Start a relay thread: an ask thread only on a slot already reserved, a fixed one once in each start.
+        It counts from before it starts until it is seen to have ended; a start that fails is undone."""
+        thread = threading.Thread(target=target, args=args, name=name, daemon=True)
         with self._lock:
+            self._reap()
             if self._stopped.is_set() or len(self._threads) >= MAX_THREADS:
                 if slot:
                     self._slots -= 1
                 return None
-            self._threads.add(thread)
-        thread.start()
-        return thread
-
-    def _run(self, target, args, slot):
+            self._threads[thread] = slot
         try:
-            target(*args)
-        finally:
+            thread.start()
+        except BaseException:
             with self._lock:
-                self._threads.discard(threading.current_thread())
+                self._threads.pop(thread, None)
                 if slot:
                     self._slots -= 1
-                self._idle.notify_all()
+            raise
+        return thread
 
     def join(self, timeout):
-        """Wait, bounded, for every relay thread to end once the adapter is stopped. True if none is left."""
+        """Join, bounded, every relay thread once the adapter is stopped. True if every one has ended."""
         end = time.monotonic() + timeout
         with self._lock:
-            while self._threads and time.monotonic() < end:
-                self._idle.wait(max(0.0, end - time.monotonic()))
+            threads = list(self._threads)
+        for thread in threads:
+            thread.join(max(0.0, end - time.monotonic()))
+        with self._lock:
+            self._reap()
             return not self._threads
 
     def stop(self):
@@ -383,10 +399,10 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         verdict worker and the settling worker exit."""
         self._stopped.set()
         self._wakeup.set()
+        self._settling.set()
         super().stop()
         with self._lock:
             live = list(self._live)
-            self._passes.notify_all()
         for ask in live:
             self._lease_bound(ask)
 
@@ -406,7 +422,10 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             if owner_id is None:
                 self._settle()
                 return None
-        thread = self._start('relay-record', self._record, owner_id, ask, slot=True)
+        try:
+            thread = self._start('relay-record', self._record, owner_id, ask, slot=True)
+        except RuntimeError:
+            thread = None
         if thread is None:
             with self._lock:
                 self._recorders.discard(owner_id)
@@ -489,13 +508,21 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         retry = None
         if facts.get('host_recording') == 'refused':           # B3: tried again once in each start
             retry = (owner_id, facts['call_id'], facts['attempt_id'])
-            with self._lock:
+            with self._lock:                                  # checked and marked in one step
                 if retry in self._retried:
                     return 'refused'                          # as the bridge holds it, until the next start
-        outcome = self._acknowledge(owner_id, facts)
-        if retry is not None and outcome is not None:         # spent only on a definite answer
-            with self._lock:
-                self._retried.add(retry)
+                if retry in self._retrying:
+                    return None                               # another caller is trying it now: not known yet
+                self._retrying.add(retry)
+        outcome = None
+        try:
+            outcome = self._acknowledge(owner_id, facts)
+        finally:
+            if retry is not None:
+                with self._lock:
+                    self._retrying.discard(retry)
+                    if outcome is not None:                   # spent only on a definite answer
+                        self._retried.add(retry)
         return outcome
 
     def _acknowledge(self, owner_id, facts):
@@ -580,13 +607,12 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         with self._lock:
             self._fence = fence
             self._recovered = True
-        self.verdicts()                                       # on recorded attempts, before any new ask
         self._repair_due = True
-        self.repair()                                         # once in each start, until confirmed
+        self.repair()                                         # first, so no later completion meets a refusal
+        self.verdicts()                                       # on recorded attempts, before any new ask
         with self._lock:
             self._admission = self._enabled
-        if fence:
-            self._settle()
+        self._start('relay-settle', self._settle_fence)
         self._start('relay-verdicts', self._wake)
         return set(fence)
 
@@ -613,23 +639,21 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
         return found
 
     def _settle(self):
-        """Start the settling worker unless it is running: at most one."""
-        with self._lock:
-            if self._settling or not self._enabled:
-                return
-            self._settling = True
-        if self._start('relay-settle', self._settle_fence) is None:
-            with self._lock:
-                self._settling = False
+        """Wake the settling worker: one, started at recovery, for the whole start."""
+        self._settling.set()
 
     def _settle_fence(self):
-        """Retry every fenced request (and, if needed, the unrecorded list) until the bridge's answer is definite."""
+        """The settling worker: retry every fenced request (and, if needed, the unrecorded list) until the bridge's
+        answer is definite; with nothing fenced, wait to be woken. Exits only when stopped."""
         while True:
             with self._lock:
                 pending = list(self._fence)
-                if not self._enabled or self._stopped.is_set() or not pending:
-                    self._settling = False
+                if not self._enabled or self._stopped.is_set():
                     return
+            if not pending:
+                self._settling.wait(CADENCE)
+                self._settling.clear()
+                continue
             for owner_id in pending:
                 if owner_id is None:
                     settled = self._recover_unrecorded()
@@ -680,16 +704,16 @@ class RelayClaudeAdapter(ClaudeAttachmentAdapter):
             with self._lock:
                 if self._stopped.is_set() or not self._enabled:
                     return
-                self._pass_started += 1
-                number = self._pass_started
+                waiters, self._waiters = self._waiters, []    # these asked before this pass started
             try:
-                self.verdicts()
                 if self._repair_due:
-                    self.repair()
+                    self.repair()                             # first: a repaired first comes before a collision
+                self.verdicts()
             finally:
                 with self._lock:
-                    self._pass_done = number
-                    self._passes.notify_all()
+                    self._pass_done += 1
+                for done in waiters:
+                    done.set()
 
     def _running(self):
         with self._lock:
