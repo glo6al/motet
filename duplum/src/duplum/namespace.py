@@ -122,6 +122,13 @@ def schema(db, request_exceptions=None):
         NamespaceOperations(db).install_trigger_change(statement)
 
 
+def _ends_by_call(db):
+    """True where Connection.commit() and rollback() end the transaction the namespace begins: the legacy
+    transaction control, the only one before Python 3.12 and the default since. Under autocommit=True both do
+    nothing; under autocommit=False a transaction is always open, so the namespace never begins its own."""
+    return getattr(db, 'autocommit', None) is not True
+
+
 class Namespace:
     """Explicitly bootstrapped same-connection namespace; reads never invent an empty answer."""
     def __init__(self, db, lock):
@@ -162,6 +169,8 @@ class Namespace:
         or a host class (control, managed): the same class again is idempotent, another class refuses."""
         if category not in CLASSES:
             raise NamespaceError('invalid_class')
+        if category != 'attachment' and not _ends_by_call(self.db):
+            raise NamespaceError('unavailable')            # its commit would not make the reservation durable
         with self.lock:
             if NamespaceOperations(self.db).transaction_active():
                 raise NamespaceError('transaction_active')
@@ -182,12 +191,21 @@ class Namespace:
         caller's own transaction, the read takes the namespace's reservation transaction, so no other connection
         commits between them. A read that fails, or finds the file busy, raises unavailable and never answers
         'free'. IDs are compared exactly as stored, with no case or form folding: the host passes them as it stores
-        them."""
+        them.
+
+        The connection is left exactly as it was found. A connection whose commit() and rollback() do nothing
+        (Python's autocommit=True) is refused with unavailable before any statement, since its own transaction
+        could not be ended. A caller's open transaction is used and left open. This relies on the DELETE journal
+        mode the bridge's storage requires (storage._delete_mode): there a caller's open transaction holds a shared
+        lock that keeps every other commit out, so its view is current. Under WAL, a caller's older snapshot could
+        still say 'free'."""
         if type(ident) is not str or not ident:
             raise NamespaceError('invalid_id')
         with self.lock:
             operations = NamespaceOperations(self.db)
             try:
+                if not _ends_by_call(self.db):             # before any statement: nothing to leave behind
+                    raise NamespaceError('unavailable')
                 own = not operations.transaction_active()
                 if own:
                     operations.begin_reservation()

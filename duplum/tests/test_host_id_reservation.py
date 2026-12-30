@@ -15,7 +15,7 @@ from unittest import mock
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / 'src'))
-from duplum import namespace  # noqa: E402
+from duplum import namespace, storage  # noqa: E402
 
 ROOT = PACKAGE.parent
 FREE, OTHER, THIRD = ('fictional-host-id-1', 'fictional-host-id-2', 'fictional-host-id-3')
@@ -191,51 +191,58 @@ class HostIdTests(unittest.TestCase):
             'INSERT INTO "foreign_ids" VALUES(\'%s\',\'attachment\');' % OTHER,
             'INSERT INTO "foreign_ids" VALUES(\'%s\',\'attachment\');' % THIRD])
 
+    def folder(self):
+        """A temporary folder removed only after every connection opened in it is closed: clean-ups run last
+        registered first, and Windows cannot remove a file SQLite still holds open."""
+        folder = tempfile.TemporaryDirectory(prefix='fictional-5c0-')
+        self.addCleanup(folder.cleanup)
+        return folder.name
+
     def connected(self, folder, timeout=0):
         db = sqlite3.connect(Path(folder) / 'fictional-bridge.sqlite3', timeout=timeout, check_same_thread=False)
         self.addCleanup(db.close)
         return db
 
     def test_both_facts_are_read_in_one_snapshot(self):
-        with tempfile.TemporaryDirectory(prefix='fictional-5c0-') as folder:
-            first = self.connected(folder)
-            tables(first)
-            first.execute('INSERT INTO requests VALUES (?, ?)', (FREE, 'fictional payload'))
-            first.commit()
-            other = self.connected(folder)
-            existing, outcome = namespace.NamespaceOperations.existing_class, []
+        folder = self.folder()
+        first = self.connected(folder)
+        tables(first)
+        first.execute('INSERT INTO requests VALUES (?, ?)', (FREE, 'fictional payload'))
+        first.commit()
+        other = self.connected(folder)
+        existing, outcome = namespace.NamespaceOperations.existing_class, []
 
-            class Read:
-                def __init__(self, row):
-                    self.row = row
+        class Read:
+            def __init__(self, row):
+                self.row = row
 
-                def fetchone(self):
-                    return self.row
+            def fetchone(self):
+                return self.row
 
-            def between(operations, ident):                # after the first read, before the second
-                row = existing(operations, ident).fetchone()
-                try:                                       # in one commit: reserve the ID and drop its request row
-                    other.execute('BEGIN IMMEDIATE')
-                    other.execute("INSERT INTO foreign_ids VALUES (?, 'attachment')", (FREE,))
-                    other.execute('DELETE FROM requests WHERE id=?', (FREE,))
-                    other.commit()
-                    outcome.append('committed')
-                except sqlite3.OperationalError:
-                    other.rollback()
-                    outcome.append('held off')
-                return Read(row)
-            ns = namespace.Namespace(first, threading.RLock())
-            with mock.patch.object(namespace.NamespaceOperations, 'existing_class', autospec=True, side_effect=between):
-                status = ns.host_id_status(FREE)
-            self.assertNotEqual(status, 'free', 'occupied throughout: never free')
-            self.assertEqual((status, outcome), ('delivery', ['held off']), 'one snapshot: no commit between the reads')
-            self.assertFalse(first.in_transaction, 'the read transaction is ended')
+        def between(operations, ident):                # after the first read, before the second
+            row = existing(operations, ident).fetchone()
+            try:                                       # in one commit: reserve the ID and drop its request row
+                other.execute('BEGIN IMMEDIATE')
+                other.execute("INSERT INTO foreign_ids VALUES (?, 'attachment')", (FREE,))
+                other.execute('DELETE FROM requests WHERE id=?', (FREE,))
+                other.commit()
+                outcome.append('committed')
+            except sqlite3.OperationalError:
+                other.rollback()
+                outcome.append('held off')
+            return Read(row)
+        ns = namespace.Namespace(first, threading.RLock())
+        with mock.patch.object(namespace.NamespaceOperations, 'existing_class', autospec=True, side_effect=between):
+            status = ns.host_id_status(FREE)
+        self.assertNotEqual(status, 'free', 'occupied throughout: never free')
+        self.assertEqual((status, outcome), ('delivery', ['held off']), 'one snapshot: no commit between the reads')
+        self.assertFalse(first.in_transaction, 'the read transaction is ended')
 
     def test_two_connections_reserving_one_host_id_have_exactly_one_winner(self):
         for first_class, second_class, expected in (('control', 'control', [False, True]),
                                                     ('control', 'managed', ['class_conflict', True])):
-            with self.subTest(first=first_class, second=second_class), \
-                    tempfile.TemporaryDirectory(prefix='fictional-5c0-') as folder:
+            with self.subTest(first=first_class, second=second_class):
+                folder = self.folder()
                 tables(self.connected(folder))
                 one = namespace.Namespace(self.connected(folder, timeout=10), threading.RLock())
                 two = namespace.Namespace(self.connected(folder, timeout=10), threading.RLock())
@@ -283,6 +290,66 @@ class HostIdTests(unittest.TestCase):
                     loser.join(20)
                 self.assertEqual(sorted(results, key=str), sorted(expected, key=str))
                 self.assertEqual(self.rows(self.connected(folder)), [(FREE, first_class)])
+
+    def free_lock(self, folder):
+        """The file's writer lock can be taken at once by another connection: nobody left it held."""
+        probe = self.connected(folder)
+        probe.execute('BEGIN IMMEDIATE')
+        probe.rollback()
+
+    @unittest.skipUnless(hasattr(sqlite3, 'LEGACY_TRANSACTION_CONTROL'),
+                         'connections opened with autocommit= exist from Python 3.12; before it, every connection '
+                         'uses the legacy transaction control these methods end by commit() and rollback()')
+    def test_an_autocommit_connection_is_refused_and_left_as_it_was(self):
+        folder = self.folder()
+        tables(self.connected(folder))
+        db = sqlite3.connect(Path(folder) / 'fictional-bridge.sqlite3', timeout=0, autocommit=True)
+        self.addCleanup(db.close)
+        ns = namespace.Namespace(db, threading.RLock())
+        with self.assertRaises(namespace.NamespaceError) as status:
+            ns.host_id_status(FREE)
+        self.assertEqual(status.exception.code, 'unavailable', 'its own transaction could not be ended')
+        self.assertFalse(db.in_transaction)
+        self.free_lock(folder)
+        for category in namespace.HOST_CLASSES:
+            with self.subTest(category=category):
+                with self.assertRaises(namespace.NamespaceError) as reserved:
+                    ns.reserve(FREE, category)
+                self.assertEqual(reserved.exception.code, 'unavailable', 'its commit would not be durable')
+                self.assertFalse(db.in_transaction)
+                self.free_lock(folder)
+                self.assertEqual(self.rows(self.connected(folder)), [], 'nothing written')
+
+    @unittest.skipUnless(hasattr(sqlite3, 'LEGACY_TRANSACTION_CONTROL'),
+                         'connections opened with autocommit= exist from Python 3.12')
+    def test_a_connection_that_always_holds_a_transaction_reads_in_it_and_never_reserves(self):
+        folder = self.folder()
+        tables(self.connected(folder))
+        db = sqlite3.connect(Path(folder) / 'fictional-bridge.sqlite3', timeout=0, autocommit=False)
+        self.addCleanup(db.close)
+        ns = namespace.Namespace(db, threading.RLock())
+        self.assertEqual(ns.host_id_status(FREE), 'free')
+        self.assertTrue(db.in_transaction, "the caller's transaction is left open, as it was found")
+        self.free_lock(folder)
+        for category in namespace.HOST_CLASSES:
+            with self.subTest(category=category):
+                with self.assertRaises(namespace.NamespaceError) as reserved:
+                    ns.reserve(FREE, category)
+                self.assertEqual(reserved.exception.code, 'transaction_active')
+                self.assertEqual(self.rows(self.connected(folder)), [], 'nothing written')
+
+    def test_the_status_read_relies_on_the_delete_journal_the_storage_requires(self):
+        """The contract names DELETE: there a caller's open read keeps every other commit out. The bridge's
+        storage refuses any other journal, so a caller can never hold an older snapshot that still says free."""
+        self.assertIn('DELETE journal mode', ' '.join(namespace.Namespace.host_id_status.__doc__.split()))
+        folder = self.folder()
+        db = self.connected(folder)
+        self.assertEqual(db.execute('PRAGMA main.journal_mode').fetchone(), ('delete',))
+        storage._delete_mode(db)
+        self.assertEqual(db.execute('PRAGMA main.journal_mode=WAL').fetchone(), ('wal',))
+        with self.assertRaises(storage.StorageError) as wal:
+            storage._delete_mode(db)
+        self.assertEqual(wal.exception.kind, 'journal_mode')
 
     def test_the_attachment_statements_are_the_bases_exactly(self):
         """The statements a new, a repeated and a conflicting attachment reservation run, as traced at 7cf18b6.
