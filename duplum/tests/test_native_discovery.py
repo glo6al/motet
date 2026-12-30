@@ -816,11 +816,16 @@ class BusyChatTests(unittest.TestCase):
 NATIVE_ID = str(uuid.UUID(int=1))
 
 
+# Backup dispatch defers this package until the storage backup command runs.
+DEFERRED_PACKAGES = ('cli',)
+
+
 class DormancyTests(unittest.TestCase):
     def test_no_other_bridge_module_imports_it(self):
         """Every other bridge module is imported in a fresh child process; none of them may bring this one in."""
-        names = sorted(p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')
-                       if p.stem not in ('native_discovery', '__main__', '__init__'))
+        names = sorted([p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')
+                        if p.stem not in ('native_discovery', '__main__', '__init__')]
+                       + list(DEFERRED_PACKAGES))
         self.assertGreater(len(names), 40)
         code = ('import importlib, sys\n'
                 'sys.path.insert(0, %r)\n'
@@ -838,7 +843,8 @@ class DormancyTests(unittest.TestCase):
         """A deferred import inside a function only reaches a module the child above already imports, so calling it
         could import nothing new. A name built at run time from variables is outside what either test can see."""
         import ast
-        modules = {p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')} - {'native_discovery'}
+        modules = ({p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')}
+                   - {'native_discovery'}) | set(DEFERRED_PACKAGES)
         deferred = set()
         for path in (PACKAGE / 'src' / 'duplum').glob('*.py'):
             for function in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
