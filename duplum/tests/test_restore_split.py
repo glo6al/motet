@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from duplum import backup, private_storage as private, restore_engine as engine
 from duplum import restore_state as state, storage
-from split_fixture import build_split_pair
+build_split_pair = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))['build_split_pair']
 
 
 _FIXTURE = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))

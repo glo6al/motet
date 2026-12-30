@@ -17,7 +17,7 @@ class PlacedTests(unittest.TestCase):
     def source(self,split=False):
         value=fixture['CohortTests']();value.setUp();self.addCleanup(value.doCleanups)
         if split:
-            from test_restore_split import SplitRestoreTests
+            SplitRestoreTests = runpy.run_path(str(Path(__file__).with_name('test_restore_split.py')))['SplitRestoreTests']
             case=SplitRestoreTests();case.setUp();self.addCleanup(case.doCleanups)
             return SimpleNamespace(root=case.source)
         return value
