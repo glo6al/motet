@@ -47,8 +47,10 @@ class MoveInspectionOperations:
     def execution_ids(self):
         return self.db.execute('SELECT request_id FROM peer_execution')
 
-    def inbox_open_count(self):
-        return self.db.execute("SELECT COUNT(*) FROM peer_inbox_requests WHERE state IN ('queued','claimed')")
+    def inbox_open_counts(self):
+        return self.db.execute(
+            "SELECT COUNT(p.request_id), COUNT(*) - COUNT(p.request_id) FROM peer_inbox_requests r "
+            "LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')")
 
     def native_claim_results(self):
         return self.db.execute('SELECT id,result FROM antigravity_message_claims')

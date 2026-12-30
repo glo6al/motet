@@ -2363,6 +2363,8 @@ OUTSIDE_PARENTS = {
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight.inspection_window', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', '_readable_intent', 'call', 'owner_protocol.Identity.load', 1):
+        ('open: later', 'Dormant move inspection checks an immutable intent without delivery or write authority.'),
     ('src/officer_move_preflight.py', '_object', 'call', 'package.move_preflight.PreflightUnavailable', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 1):

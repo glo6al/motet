@@ -250,7 +250,7 @@ def exercise(env, config):
                                         reservation_state=reservation, native_guard_predicate=protected))
             control = retry_control(env, store, agent)
             if config.get('compare_put_back'):
-                fresh_id = str(uuid.uuid4())
+                fresh_id = config['fresh_id']
                 control['fresh'] = outcome(lambda: store.submit(agent, 'A fresh fictional request.', fresh_id,
                                                                dict(runtime.AGENTS), author='owner'))
         finally:

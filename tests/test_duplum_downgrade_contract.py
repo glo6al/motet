@@ -382,7 +382,9 @@ class PutBackParityTests(ContractHarness):
                     question='Fictional retained question.', state='answered', launched=True,
                     reply='Fictional retained answer.', error='', created=True)
         retained = dict(body, request_id=ordinary, question='A distinct fictional request.', created=100.0)
-        host_row = dict(body, request_id=str(uuid.UUID(int=912)),
+        host_kept, control_id, managed = (str(uuid.UUID(int=number)) for number in (912, 913, 914))
+        split_only = ((host_kept, 'host_kept'), (control_id, 'control'), (managed, 'managed'))
+        host_row = dict(body, request_id=host_kept,
                         question='A fictional host request.', created=config['now'] + 2)
         original_text = json.dumps(body, ensure_ascii=False, indent=1)
         guard_store = fixtures.intents.messaging.MessagingStore(config['state_dir'], config['sessions_dir'])
@@ -406,6 +408,8 @@ class PutBackParityTests(ContractHarness):
                 db.executemany('INSERT INTO requests VALUES (?,?)',
                                ((host_row['request_id'], json.dumps(host_row)), (refused, original_text),
                                 (ordinary, json.dumps(retained))))
+                # A retired control retains its own protection in the shared file.
+                db.execute('INSERT INTO expired_controls VALUES (?)', (control_id,))
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_historical_bindings'").fetchone():
                     db.execute(namespace.HISTORICAL_SQL)
             with officer_move_preflight.inspection_window(guard_store, nullcontext()) as evidence:
@@ -423,10 +427,12 @@ class PutBackParityTests(ContractHarness):
         manifest = self.child('prepare', config, timeout=30)['manifest']
         config['expected_anchor'] = manifest['anchor']
         approved_archive = database.read_bytes()
-        config.update(ids=[refused, cross], compare_put_back=True,
+        config.update(ids=[refused, cross, host_kept, control_id], compare_put_back=True, fresh_id=managed,
                       now=config['now'] + 10, retention_times=[1 + 86400, 2 + 86400, 100 + 86400, 101 + 86400])
         config['repeat_rows'][refused] = {'agent': target, 'question': body['question']}
         config['repeat_rows'][cross] = {'agent': target, 'question': 'Fictional protected request.'}
+        config['repeat_rows'][host_kept] = {'agent': target, 'question': host_row['question']}
+        config['repeat_rows'][control_id] = {'agent': target, 'question': 'Fictional retired control.'}
 
         # Build the candidate archive using the pure implementation. The release
         # oracle owns the probe on the untouched control and verifies the result.
@@ -440,11 +446,18 @@ class PutBackParityTests(ContractHarness):
             db.execute('DROP TABLE duplum_downgrade_archive')
             db.execute(ARCHIVE_SQL)
             db.execute('INSERT INTO duplum_downgrade_archive VALUES (1,?,?)', (planned.body, planned.seal))
+            db.executemany('INSERT INTO foreign_ids(id,class) VALUES (?,?)', split_only)
             schema = storage.StorageOperations(db).schema_rows()
             contents = {table: tuple(db.execute('SELECT rowid,* FROM ' + table + ' ORDER BY rowid'))
                         for table in RETURNED_ROW_TABLES}
             plan = table_back_plan(schema, contents,
                                    db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'"))
+            self.assertEqual({kind: count for kind, count, _ in plan.omitted_reservations},
+                             {kind: 1 for _, kind in split_only})
+            reservations = next(table for table in plan.tables if table.name == 'foreign_ids')
+            self.assertEqual(reservations.rows, tuple(row for row in contents['foreign_ids'] if row[2] == 'attachment'))
+            db.execute('DELETE FROM foreign_ids')
+            db.executemany('INSERT INTO foreign_ids(rowid,id,class) VALUES (?,?,?)', reservations.rows)
             peer_rows = next(table for table in plan.tables if table.name == 'peer_reply_admissions')
             triggers = self._take_triggers(db, 'peer_reply_admissions')
             db.execute('DROP TABLE peer_reply_admissions')
@@ -460,7 +473,7 @@ class PutBackParityTests(ContractHarness):
                 'SELECT rowid,id,data FROM requests ORDER BY rowid'))
             host = tuple(row for row in original if row.request_id not in (refused, ordinary))
             bridge = tuple(row for row in original if row.request_id in (refused, ordinary))
-            rebuilt = request_order(host, bridge)
+            rebuilt = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True)
             self.assertNotEqual([row.original.request_id for row in rebuilt.rows],
                                 [row.request_id for row in original])
             self.assertEqual(rebuilt.tied_groups, 0)
@@ -491,13 +504,13 @@ class PutBackParityTests(ContractHarness):
                         return probe.put_back_parity(env, config)
                 expected = current(never_moved)
                 self.assertEqual(current(returned), expected)
-                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text)
+                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text, split_only)
             with self.subTest(reader='0.6.8', observation=observation):
                 database.write_bytes(approved_archive)
                 expected = self.child('put_back_parity', config, timeout=30)
                 database.write_bytes(returned)
                 self.assertEqual(self.child('put_back_parity', config, timeout=30), expected)
-                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text)
+                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text, split_only)
 
     @staticmethod
     def _take_triggers(db, table, *, insert_only=False):
@@ -510,7 +523,7 @@ class PutBackParityTests(ContractHarness):
                 selected.append(sql)
         return selected
 
-    def _assert_carried_outcomes(self, observed, refused, cross, ordinary, original_text):
+    def _assert_carried_outcomes(self, observed, refused, cross, ordinary, original_text, split_only):
         if 'retention' in observed:
             snapshots = observed['retention']
             self.assertEqual(snapshots[0]['requests'][refused], original_text)
@@ -532,7 +545,12 @@ class PutBackParityTests(ContractHarness):
         self.assertEqual(by_case[refused, 'changed_words']['result']['status'], 409)
         self.assertTrue(all(by_case[cross, route]['result']['body']['error'] == PROTECTED
                             for route in (*ROUTES, 'changed_words')))
-        for ident in (refused, cross):
+        host_kept, control_id, managed = (ident for ident, _ in split_only)
+        self.assertEqual(by_case[host_kept, 'direct']['result']['body']['request_id'], host_kept)
+        self.assertEqual(by_case[host_kept, 'changed_words']['result']['status'], 409)
+        self.assertTrue(all(by_case[control_id, route]['result']['body']['error'] == EXPIRED
+                            for route in (*ROUTES, 'changed_words')))
+        for ident in (refused, cross, host_kept, control_id):
             for route in (*ROUTES, 'changed_words'):
                 self.assertNotIn('requests', by_case[ident, route]['changed'])
         protected_retry = by_case[cross, 'retry']
@@ -540,7 +558,8 @@ class PutBackParityTests(ContractHarness):
         control = observed['retry_control']
         self.assertEqual(control['source_state'], 'retried', control)
         self.assertEqual(control['delivered']['request_id'], control['request_id'])
-        self.assertEqual((control['fresh']['status'], control['fresh']['body']['state']), (200, 'sending'))
+        self.assertEqual((control['fresh']['status'], control['fresh']['body']['state'],
+                          control['fresh']['body']['request_id']), (200, 'sending', managed))
 
 
 class PlainContractTests(ContractHarness):

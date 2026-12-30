@@ -13,6 +13,11 @@ _BINDINGS = frozenset(('owner_admissions', 'owner_refusals', 'owner_record_ident
 _RETURNED_TABLES = frozenset(name for name, rule in storage.TABLE_MAP.items()
                              if rule.transfer in ('whole', 'historical_import'))
 RETURNED_ROW_TABLES = _RETURNED_TABLES - _BINDINGS
+_OMISSION_REASONS = {
+    'host_kept': 'The shared requests table protects the identifier.',
+    'control': 'Shared controls and expired controls protect the identifier.',
+    'managed': 'Shared managed records protect the identifier.',
+}
 
 
 @dataclass(frozen=True)
@@ -31,22 +36,19 @@ class TableBackPlan:
     omitted_reservations: tuple
 
 
-def _return_reservations(rows, verified_classes, omission_reasons):
-    if ('attachment' in omission_reasons or verified_classes.intersection(omission_reasons)
-            or any(not isinstance(reason, str) or not reason.strip() for reason in omission_reasons.values())):
-        raise FoldBackRefused('The reservation return decisions are inconsistent.')
+def _return_reservations(rows):
     kept, omitted = [], Counter()
     for row in rows:
         if len(row) != 3 or not isinstance(row[2], str):
             raise FoldBackRefused('A reservation row is unreadable.')
         category = row[2]
-        if category == 'attachment' or category in verified_classes:
+        if category == 'attachment':
             kept.append(row)
-        elif category in omission_reasons:
+        elif category in _OMISSION_REASONS:
             omitted[category] += 1
         else:
             raise FoldBackRefused('A reservation class has no verified return decision.')
-    return tuple(kept), tuple((category, count, omission_reasons[category])
+    return tuple(kept), tuple((category, count, _OMISSION_REASONS[category])
                              for category, count in sorted(omitted.items()))
 
 
@@ -59,15 +61,14 @@ def _selected_sequence(sequence_rows):
     return rows[0][0]
 
 
-def table_back_plan(schema_rows, rows_by_table, sequence_rows, *,
-                    verified_reservation_classes=(), omitted_reservation_reasons=None):
+def table_back_plan(schema_rows, rows_by_table, sequence_rows):
     """Plan from a checked D snapshot, using its unchanged stored declarations.
 
     Supply schema rows as (kind, name, table, sql), data rows with rowid first,
     and sequence rows selected only for owner_changes. The archive owns binding
     rows. The writer must recreate their empty tables along with the data tables.
-    Reservation decisions beyond attachment require verified parity or an explicit
-    omission reason. Omission counts contain no identifiers.
+    Shared mode retains attachment reservations and omits its three known
+    split-only classes. Omission counts contain no identifiers.
     """
     if rows_by_table.keys() != RETURNED_ROW_TABLES:
         raise FoldBackRefused('The returning table images are incomplete.')
@@ -88,9 +89,7 @@ def table_back_plan(schema_rows, rows_by_table, sequence_rows, *,
     if any(indexes[table].keys() != names for table, names in expected_indexes.items()):
         raise FoldBackRefused('The returning index declarations are incomplete.')
 
-    foreign_rows, omitted = _return_reservations(
-        tuple(map(tuple, rows_by_table[FOREIGN_TABLE])), frozenset(verified_reservation_classes),
-        {} if omitted_reservation_reasons is None else omitted_reservation_reasons)
+    foreign_rows, omitted = _return_reservations(map(tuple, rows_by_table[FOREIGN_TABLE]))
     tables = []
     for name in sorted(_RETURNED_TABLES):
         rows = foreign_rows if name == FOREIGN_TABLE else tuple(map(tuple, rows_by_table.get(name, ())))

@@ -244,7 +244,8 @@ class IntentPreflightTests(unittest.TestCase):
             self.assertIsNone(f.bridge.lookup(identity.id, identity.digest))
             f.store.close()
             f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
-            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'owner_intent_pending': 1})
+            self.assertEqual(dict(inspect(f.store).reasons), {'intent_unreadable': 1})
+            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'intent_unreadable': 1})
 
     def test_retry_reservation_with_stale_context_survives_refusal_and_recovery(self):
         from duplum.owner_protocol import Refusal
@@ -266,7 +267,8 @@ class IntentPreflightTests(unittest.TestCase):
             self.assertEqual(f.source_raw(), reserved)
             f.store.close()
             f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
-            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'retry_reserved': 1})
+            self.assertEqual(dict(inspect(f.store).reasons), {'retry_stranded': 1})
+            self.assertEqual(dict(inspect(f.store, put_back=True).reasons), {'retry_stranded': 1})
 
 
 class ReadOnlyPreflightTests(unittest.TestCase):
