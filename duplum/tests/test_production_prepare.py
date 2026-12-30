@@ -245,13 +245,22 @@ class PreparationTests(unittest.TestCase):
 
     def test_other_duplum_lock_holder_refuses_without_discard(self):
         result = self.prepare()
-        before = {p.name:p.read_bytes() for p in self.partner.iterdir()}
+
+        def snapshot():
+            with private.open_folder(str(self.partner), private=True, listing=True) as folder:
+                lock = folder.child_stat(storage.LOCK_FILE)
+                files = {name: (self.partner / name).read_bytes()
+                         for name in folder.names() if name != storage.LOCK_FILE}
+                return (lock.st_dev, lock.st_ino, lock.st_size), files
+
         fd = private.open_private_rw(str(self.partner/storage.LOCK_FILE))
         try:
             self.assertTrue(private.try_lock(fd,record_ownership=True))
+            before = snapshot()
             with self.assertRaises(storage.StorageError) as error: self.prepare()
             self.assertEqual(error.exception.kind, 'locked')
-            self.assertEqual({p.name:p.read_bytes() for p in self.partner.iterdir()}, before)
+            self.assertEqual(snapshot(), before)
+            self.assertTrue(private.lock_is_held(fd))
         finally: private.close_lock(fd)
         self.assertTrue((self.partner/result['database']).exists())
 
