@@ -278,8 +278,9 @@ class ProviderFacts:
         """The file's stat through a fresh open, reading no content, while `path` is still that plain regular file
         (device and inode), no shorter than at its last complete read, and can be opened for reading; None when it
         is missing, replaced, cut short, linked or unreadable. As the host's tail (server.py, Tail.poll), a file
-        deleted and written again under a reused inode number and at least as long is not seen as replaced: its
-        carried answer lasts until the next complete read of that chat."""
+        deleted and written again under a reused inode number and at least as long is not seen as replaced. A Claude
+        folder carried so lasts until the next complete read of that chat; a followed Codex chat is not read again,
+        so its follow lasts while the replacement's file clock stays inside the keep-following window."""
         try:
             source, st = codex_transcript.open_regular(root, path)
         except (OSError, codex_transcript.Unavailable):
