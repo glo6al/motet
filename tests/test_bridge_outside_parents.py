@@ -2202,7 +2202,9 @@ OUTSIDE_PARENTS = {
     ('src/server.py', 'H.do_POST', 'call', 'claude.setup_status', 1):
         ('closed: 5b2', 'Split routing and owned D persistence are qualified in 5b2; this exact shared-mode site remains byte-for-byte on its original path.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1):
-        ('ordered: 4d2', 'U5 setup policy writer has an explicit H-then-D entrance with its current transaction unchanged; final routing remains 5b.'),
+        ('ordered: 4d2', 'U5 setup uses the lifetime endpoint and its exact H-then-D D writer; complete 5b4 family qualification awaits the activation proofs.'),
+    ('src/server.py', 'H.do_POST', 'argument', 'bridge_host.<object>', 1):
+        ('ordered: 4d2', 'The sole U5 endpoint argument enters enable_antigravity, whose supplied scope takes H before its D writer; no full-host authority is forwarded. Full 5b4 family qualification remains pending.'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1):
         ('ordered: 4d1', '4d1 O/Click component is qualified; product calls still pass the full host, with final D/client routing in 5a.'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.PeerError', 1):
@@ -3254,17 +3256,17 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
     ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'reference', 'namespace.db', 1):
         ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'call', 'binding.bridge.lock._is_owned', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'argument', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.OwnerOperations', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.begin_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.commit_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
-    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.rollback_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'binding.bridge.lock._is_owned', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'argument', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.OwnerOperations', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.begin_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.commit_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.rollback_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
     ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 2): ('one-side', 'Fixed content-free error value only; no D read or write.'),
     ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'package.host.RequestStorageError()', 2): ('one-side', 'Fixed content-free error value only; no D read or write.'),
     ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 3): ('one-side', 'Fixed content-free error value only; no D read or write.'),
@@ -3276,7 +3278,7 @@ OUTSIDE_PARENTS = {
     ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.host.RequestStorageError', 2): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.host.RequestStorageError()', 2): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.split_requests.SplitNotReady', 2): ('one-side', 'Exception type only; no D storage access.'),
-    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; the five 5b4 families remain open until activation proofs qualify the complete families.'),
 }
 
 
@@ -3387,8 +3389,6 @@ SPLIT_ERROR_WRAPPER_SITES = frozenset({('src/managed_claude_http.py', 'handle_ht
 # Reachable H authority that the ordinary object-call census cannot fully name.
 # These are finite source facts, not permission to inspect their internals.
 RETAINED_FULL_HOST_ARGUMENTS = {
-    ('src/server.py', 'H.do_POST', 'peer_admin.enable_antigravity', 'MESSAGING'):
-        ('open: 5b', 'U5 forwards H to the existing writer; its ordered component is not independent persistence.'),
     ('src/officer_messaging.py', 'MessagingStore.__init__', 'peer_admin.peer_ids', 'self'):
         ('open: later', 'Build 8 startup binding after 6/7 and before 9; construction normalization retains H.'),
     ('src/peer_admin_host.py', 'caught_up', 'admin.caught_up', 'store'):
@@ -3397,7 +3397,6 @@ RETAINED_FULL_HOST_ARGUMENTS = {
 
 RETAINED_HOST_REACH = {
     'directory_factory': ('open: later', 'Build 8 binds the shared directory factory closure that retains H; builds 6/7 precede it and 9 activates. No closure introspection is allowed.'),
-    'antigravity_writer': ('open: 5b', 'U5 still forwards H to the existing Antigravity writer, whose schema helper is also bridge code; an ordered local component does not qualify its independent persistence.'),
     'open_issuer': ('open: later', 'Build 8 retains the native binding after 6/7 and before 9: the preparations map keeps the lifetime endpoint issuer, while the local native-verifier closure explicitly keeps H. Neither permits introspection.'),
     'attachment_mount': ('open: later', 'Build 8 rebinds native authority after builds 6/7 and before 9; the mounted adapter and activity callback retain H but expose only their finite calls.'),
     'bound_callbacks': ('open: later', 'Build 8 binds native/startup callbacks after 6/7 and before 9; _metadata, payload readiness, delivery scope and consume are bound H methods. Verifier read/persistence authority remains explicit 5b/8.'),
@@ -3584,6 +3583,7 @@ QUALIFIED_4D1_PARENTS = frozenset({
 
 
 QUALIFIED_4D2_PARENTS = frozenset({
+    ('src/server.py', 'H.do_POST', 'argument', 'bridge_host.<object>', 1),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._current', 'call', 'claude.attachment_entry', 1),
     ('src/attachments_claude_service.py', 'ClaudeAttachmentService._refuse_blocked_send', 'call', 'lifecycle.blockers', 1),
     ('src/officer_messaging.py', '_Requests.writer', 'call', 'peer.transaction', 1),
@@ -3679,6 +3679,7 @@ ORDERED_EVIDENCE = {
     ('src/server.py', 'H.do_GET', 'call', 'owner.handle_http', 1): ('ordered: 4d1', 'owner.http'),
     ('src/server.py', 'H.do_POST', 'call', 'antigravity.handle_http', 1): ('ordered: 4d2', 'ag.http'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.enable_antigravity', 1): ('ordered: 4d2', 'ag.setup'),
+    ('src/server.py', 'H.do_POST', 'argument', 'bridge_host.<object>', 1): ('ordered: 4d2', 'ag.setup'),
     ('src/server.py', 'H.do_POST', 'call', 'owner.handle_http', 1): ('ordered: 4d1', 'owner.http'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.handle_http', 1): ('ordered: 4c2', 'peer.http'),
     ('src/server.py', 'H.do_POST', 'call', 'peer.handle_shared_http', 1): ('ordered: 4c2', 'peer.http'),
@@ -4598,7 +4599,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
         self.assertTrue({'requests', 'owner_historical_bindings', 'duplum_meta', 'sqlite_sequence'} <= self.tables)
 
     def test_antigravity_and_attachment_closures_are_exact_without_claiming_native_guard_rebinding(self):
-        self.assertEqual(len(QUALIFIED_4D2_PARENTS), 10)
+        self.assertEqual(len(QUALIFIED_4D2_PARENTS), 11)
         self.assertEqual({key for key, (status, _) in OUTSIDE_PARENTS.items() if status == 'ordered: 4d2'},
                          QUALIFIED_4D2_PARENTS)
         self.assertFalse(any(status == 'open: 4d2' for status, _ in OUTSIDE_PARENTS.values()))
@@ -4681,10 +4682,10 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 scope = next(node for node in scope.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == part)
             self.assertEqual(sum(isinstance(node, ast.Call) and dotted(node.func) == '_trigger_definitions' for node in ast.walk(scope)), 1)
 
-    def test_only_the_three_named_direct_full_host_arguments_remain(self):
-        self.assertEqual(len(RETAINED_FULL_HOST_ARGUMENTS), 3)
+    def test_only_the_two_named_direct_full_host_arguments_remain(self):
+        self.assertEqual(len(RETAINED_FULL_HOST_ARGUMENTS), 2)
         self.assertEqual(Counter(status for status, _ in RETAINED_FULL_HOST_ARGUMENTS.values()),
-                         {'open: 5b': 1, 'open: later': 2})
+                         {'open: later': 2})
         for (path, owner, callee, first), (status, reason) in RETAINED_FULL_HOST_ARGUMENTS.items():
             function = source_functions(self.trees[path])[owner]
             actual = [dotted(node.args[0]) for node in ast.walk(function)
@@ -4696,7 +4697,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
 
     def test_retained_hidden_host_reach_has_exact_classes_and_source_facts(self):
         self.assertEqual({key: value[0] for key, value in RETAINED_HOST_REACH.items()}, {
-            'directory_factory': 'open: later', 'antigravity_writer': 'open: 5b',
+            'directory_factory': 'open: later',
             'open_issuer': 'open: later', 'attachment_mount': 'open: later', 'bound_callbacks': 'open: later'})
         def matched(path, owner, expression, kind=ast.Call):
             return [node for node in ast.walk(source_functions(self.trees[path])[owner])
@@ -4705,6 +4706,10 @@ class OutsideParentInventoryTests(unittest.TestCase):
                                     'store.shared.directory_factory = factory', ast.Assign)), 1)
         factory = source_functions(self.trees['src/server.py'])['configure_shared_directory.factory']
         self.assertTrue(any(isinstance(node, ast.Name) and node.id == 'store' for node in ast.walk(factory)))
+        activation = source_functions(self.trees['src/server.py'])['H.do_POST']
+        self.assertEqual([dotted(node.args[0]) for node in ast.walk(activation)
+                          if isinstance(node, ast.Call) and dotted(node.func) == 'peer_admin.enable_antigravity'],
+                         ['MESSAGING.bridge_host'])
         self.assertEqual(len(matched(E_OWNER, 'enable_antigravity', 'writer(store)')), 1)
         self.assertEqual(len(matched(E_AG, 'writer', 'schema(store)')), 1)
         self.assertEqual(len(matched(E_OWNER, 'prepare_open', '_Issuer(store)')), 1)

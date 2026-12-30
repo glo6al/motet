@@ -248,14 +248,8 @@ def _claude_split_context(self):
     return isinstance(node, ast.FunctionDef) and ast.dump(node, include_attributes=False) == ast.dump(expected, include_attributes=False)
 
 
-# These two temporary split refusals are removed deliberately by 5b4.
-# Shared mode retains its statements and physical transaction ownership.
-SPLIT_ANTIGRAVITY_REFUSALS = frozenset({'Messages.poll', 'Messages.report'})
-
-# Removing the one new guard must recover the complete pre-correction method.
-# The fixed direct-child index keeps the guard at its actual write boundary,
-# after the existing read-only refusals and before claim/result persistence.
-SPLIT_ANTIGRAVITY_GUARD_POSITIONS = {'Messages.poll': (8, '8dd356b011aedbaadafe70f98139eef1e8d34ea46033e5e5c7a93bd7192dab7b'), 'Messages.report': (5, 'ae96f404a79990f131c0e992ed584b91a1eb8b9139c4a1b31c9db6a847d80325')}
+# Accepted split paths retain the original method and its exact owned writer.
+ANTIGRAVITY_ACCEPTED_BOUNDARIES = {'Messages.poll': '8dd356b011aedbaadafe70f98139eef1e8d34ea46033e5e5c7a93bd7192dab7b', 'Messages.report': 'ae96f404a79990f131c0e992ed584b91a1eb8b9139c4a1b31c9db6a847d80325'}
 SPLIT_ANTIGRAVITY_WRITE_CALLS = {
     'Messages.poll': frozenset({'DeliveryRecords._borrowed().antigravity_launch',
                                'DeliveryRecords._borrowed().antigravity_insert_claim'}),
@@ -322,21 +316,15 @@ def _version_independent_boundary_dump(node, omitted=None):
     return repr(freeze(node))
 
 
-def _antigravity_split_guard_failures(scopes):
+def _antigravity_accepted_boundary_failures(scopes):
     failures = []
-    for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
+    for owner, original in ANTIGRAVITY_ACCEPTED_BOUNDARIES.items():
         if owner not in scopes: continue
         node = scopes[owner]
         writers = [part for part in ast.walk(node) if _antigravity_writer(part)]
-        valid = len(writers) == 1
-        if valid:
-            writer = writers[0]
-            index, original = SPLIT_ANTIGRAVITY_GUARD_POSITIONS[owner]
-            valid = _antigravity_guard_boundary(writer, index, SPLIT_ANTIGRAVITY_WRITE_CALLS[owner])
-            if valid:
-                valid = hashlib.sha256(_version_independent_boundary_dump(
-                    node, writer.body[index]).encode()).hexdigest() == original
-        if not valid: failures.append(('split_antigravity_refusal_guard', owner))
+        valid = (len(writers) == 1 and not any(_split_antigravity_guard(part) for part in ast.walk(node))
+                 and hashlib.sha256(_version_independent_boundary_dump(node).encode()).hexdigest() == original)
+        if not valid: failures.append(('antigravity_accepted_write_boundary', owner))
     return failures
 
 
@@ -657,7 +645,7 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
         if path == 'duplum/src/duplum/antigravity_delivery.py':
-            failures.extend(_antigravity_split_guard_failures(scopes))
+            failures.extend(_antigravity_accepted_boundary_failures(scopes))
         failures.extend(_backup_authority_failures(sources[path], path))
         failures.extend(_inspection_joint_authority_failures(sources[path], path))
         failures.extend(_payload_read_authority_failures(sources[path], path))
@@ -839,25 +827,23 @@ class StorageAccessContractTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(_split_connection_boundary_shape(node))
 
-    def test_antigravity_poll_and_report_refuse_split_at_the_exact_write_boundary_until_5b4(self):
+    def test_antigravity_poll_and_report_keep_the_exact_accepted_write_boundary(self):
         sources, _ = current_sources()
         scopes = source_facts(sources['duplum/src/duplum/antigravity_delivery.py'])[0]
-        self.assertEqual(SPLIT_ANTIGRAVITY_REFUSALS, {'Messages.poll', 'Messages.report'})
-        self.assertEqual(set(SPLIT_ANTIGRAVITY_GUARD_POSITIONS), SPLIT_ANTIGRAVITY_REFUSALS)
-        self.assertEqual(set(SPLIT_ANTIGRAVITY_WRITE_CALLS), SPLIT_ANTIGRAVITY_REFUSALS)
-        self.assertEqual(_antigravity_split_guard_failures(scopes), [])
-        for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
-            for change in ('removed', 'moved past write'):
+        self.assertEqual(set(ANTIGRAVITY_ACCEPTED_BOUNDARIES), {'Messages.poll', 'Messages.report'})
+        self.assertEqual(set(SPLIT_ANTIGRAVITY_WRITE_CALLS), set(ANTIGRAVITY_ACCEPTED_BOUNDARIES))
+        self.assertEqual(_antigravity_accepted_boundary_failures(scopes), [])
+        for owner in sorted(ANTIGRAVITY_ACCEPTED_BOUNDARIES):
+            for change in ('removed writer', 'restored split refusal'):
                 node = ast.parse(ast.unparse(scopes[owner])).body[0]
-                writer = next(part for part in ast.walk(node) if isinstance(part, ast.With)
-                              and tuple(ast.unparse(item.context_expr) for item in part.items) ==
-                                  ('self._delivery_scope()', 'writer(self.store)'))
-                index = SPLIT_ANTIGRAVITY_GUARD_POSITIONS[owner][0]
-                guard = writer.body.pop(index)
-                if change == 'moved past write': writer.body.append(guard)
+                writer = next(part for part in ast.walk(node) if _antigravity_writer(part))
+                if change == 'removed writer':
+                    writer.items.pop()
+                else:
+                    writer.body.insert(0, ast.parse("if self.store.requests.mode == 'split':\n    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)").body[0])
                 with self.subTest(owner=owner, change=change):
-                    self.assertEqual(_antigravity_split_guard_failures({owner: node}),
-                                     [('split_antigravity_refusal_guard', owner)])
+                    self.assertEqual(_antigravity_accepted_boundary_failures({owner: node}),
+                                     [('antigravity_accepted_write_boundary', owner)])
 
     def test_antigravity_boundary_accepts_common_structures_and_refuses_unsafe_shapes(self):
         guard = ("        if self.store.requests.mode == 'split':\n"

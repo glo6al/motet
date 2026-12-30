@@ -111,7 +111,7 @@ def region_action(f):
     if f.region in ('AG05', 'AG06', 'AG07'):
         return f.service.tick
     if f.region == 'U5':
-        return lambda: owner_api.enable_antigravity(f.store, f.store.shared, delivery.writer,
+        return lambda: owner_api.enable_antigravity(f.store.bridge_host, f.store.shared, delivery.writer,
             delivery_scope=f.store._antigravity_delivery_scope)
     raise AssertionError(f.region)
 

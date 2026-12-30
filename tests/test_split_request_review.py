@@ -321,31 +321,35 @@ class SplitRequestReviewTests(unittest.TestCase):
         with patch.object(f.store.shared, 'directory', directory):
             yield
 
-    def test_split_antigravity_claim_and_report_refuse_before_writing_and_same_file_claude_recovers(self):
+    def test_split_antigravity_claim_and_report_commit_and_same_file_claude_recovers(self):
         for action, region in (('claim', 'AG03'), ('report', 'AG04')):
             with self.subTest(action=action), ag.antigravity_fixture(True, region) as f:
                 if action == 'report':
-                    # The real shared fixture produced the handout and receipt.
-                    # This prepared pending-report state is the reviewer's exact
-                    # regression schedule; only its acknowledgement cell is reset.
                     with f.h, f.d, f.db:
                         f.db.execute('UPDATE antigravity_message_claims SET result=NULL WHERE id=?', (f.ident,))
-                    self.assertEqual(f.db.execute('SELECT result FROM antigravity_message_claims WHERE id=?',
-                                                  (f.ident,)).fetchone(), (None,))
-                before = state(f.store.db), state(f.db)
-                invoke = f.service.poll if action == 'claim' else lambda: f.service.report(f.ident, f.claim['token'], 'failed')
+                before_host = state(f.store.db)
                 if action == 'claim':
-                    self.assertIsNone(invoke(), 'The refused split claim was handed out.')
+                    claim = f.service.poll()
+                    self.assertIsNotNone(claim, 'The eligible owner request was not handed out.')
+                    self.assertEqual(claim['request_id'], f.ident)
+                    self.assertIsNone(f.service.poll(), 'An accepted request was handed out twice.')
                 else:
-                    with self.assertRaises((RequestStorageError, messaging.SplitNotReady, peer_bridge.PeerError)) as refused:
-                        invoke()
-                    self.assertIsInstance(refused.exception, RequestStorageError)
-                    self.assertEqual(str(refused.exception), str(messaging.SplitNotReady()))
-                self.assertEqual((state(f.store.db), state(f.db)), before,
-                                 'An until-5b4 refusal changed rows, counters or transaction state.')
+                    claim = f.claim
+                self.assertIsNone(f.service.report(f.ident, claim['token'], 'failed'))
+                self.assertEqual(f.db.execute('SELECT result FROM antigravity_message_claims WHERE id=?',
+                                              (f.ident,)).fetchone(), ('failed',))
+                row = json.loads(f.db.execute('SELECT data FROM requests WHERE id=?', (f.ident,)).fetchone()[0])
+                self.assertTrue(row['settled'])
+                self.assertEqual(row['state'], 'failed')
+                self.assertEqual(state(f.store.db), before_host, 'An accepted D path wrote H.')
+                self.idle(f)
+                self.assertIsNone(f.service.report(f.ident, claim['token'], 'failed'))
+                with self.assertRaises(peer_bridge.PeerError) as changed:
+                    f.service.report(f.ident, claim['token'], 'accepted')
+                self.assertEqual(changed.exception.status, 409)
                 self.idle(f)
                 with self.claude_after_antigravity(f):
-                    request = claude.send(f, 'A fictional request after the Antigravity refusal.')
+                    request = claude.send(f, 'A fictional request after the Antigravity result.')
                     self.healthy_claim_and_send(f, request.ident)
 
 
