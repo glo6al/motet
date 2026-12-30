@@ -43,8 +43,10 @@ def _object(raw):
     return value
 
 
-def _readable_intent(ident, digest, raw):
+def _readable_intent(ident, digest, raw, text_encoding):
     try:
+        if text_encoding is not None:
+            raw = raw.decode(text_encoding)
         identity = owner_protocol.Identity.load(json.loads(raw))
         return (identity.id, identity.digest) == (ident, digest)
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
@@ -86,13 +88,16 @@ Any incomplete group or unreadable fact refuses the move with no content.
         pending_intents = unreadable_intents = 0
         refused_intents = set()
         if 'owner_intents' in names:
-            for ident, source, phase, digest, raw in db.execute(
-                    'SELECT id,source_id,phase,hash,identity FROM owner_intents'):
+            # Let the identity parser classify malformed text without ending the scan.
+            encoding, = db.execute('PRAGMA encoding').fetchone()
+            for ident, source, phase, digest, raw, identity_type in db.execute(
+                    'SELECT id,source_id,phase,hash,CAST(identity AS BLOB),typeof(identity) FROM owner_intents'):
                 add(ident, 'owner_intents.id')
                 if source is not None:
                     add(source, 'owner_intents.source_id')
                 if phase == 'pending':
-                    if _readable_intent(ident, digest, raw):
+                    text_encoding = encoding if identity_type == 'text' else None
+                    if _readable_intent(ident, digest, raw, text_encoding):
                         pending_intents += 1
                     else:
                         unreadable_intents += 1

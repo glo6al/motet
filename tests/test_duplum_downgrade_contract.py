@@ -473,7 +473,8 @@ class PutBackParityTests(ContractHarness):
                 'SELECT rowid,id,data FROM requests ORDER BY rowid'))
             host = tuple(row for row in original if row.request_id not in (refused, ordinary))
             bridge = tuple(row for row in original if row.request_id in (refused, ordinary))
-            rebuilt = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True)
+            rebuilt = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True,
+                                    latest_owner_writes={})
             self.assertNotEqual([row.original.request_id for row in rebuilt.rows],
                                 [row.request_id for row in original])
             self.assertEqual(rebuilt.tied_groups, 0)
@@ -511,6 +512,71 @@ class PutBackParityTests(ContractHarness):
                 database.write_bytes(returned)
                 self.assertEqual(self.child('put_back_parity', config, timeout=30), expected)
                 self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text, split_only)
+
+    def test_tied_owner_writes_list_in_the_same_order_in_both_readers(self):
+        from duplum.fold_back import RequestRow, request_order
+
+        config = self.fixture('accepted_retained')
+        manifest = self.child('prepare', config, timeout=30)['manifest']
+        config['expected_anchor'] = manifest['anchor']
+        database = Path(config['database'])
+        archived = database.read_bytes()
+        first, second = (str(uuid.UUID(int=number)) for number in (921, 922))
+        tied = {first, second}
+        created = config['now'] + 10
+        base = dict(name='Fictional chat', created=created, author='owner', runtime='codex',
+                    path=str(Path(config['sessions_dir']) / 'fictional.jsonl'), device=1, inode=2,
+                    cursor=0, envelope='Fictional envelope', state='sending', launched=False,
+                    reply='', error='')
+        pending = (dict(base, request_id=first, question='First fictional request.',
+                        agent='x:' + str(uuid.UUID(int=923))),
+                   dict(base, request_id=second, question='Second fictional request.',
+                        agent='x:' + str(uuid.UUID(int=924))))
+        completed = tuple(dict(row, state='answered', launched=True, reply='Fictional reply.') for row in pending)
+
+        def listing(snapshot):
+            return [row for row in snapshot['requests'] if row['request_id'] in tied]
+
+        def current_listing():
+            with closing(fixtures.intents.messaging.MessagingStore(config['state_dir'], config['sessions_dir'])) as store:
+                return listing(store.snapshot())
+
+        # The shared writer really moves the updated row past its same-time neighbour.
+        with closing(fixtures.intents.messaging.MessagingStore(config['state_dir'], config['sessions_dir'])) as store:
+            for row in (pending[0], completed[1], completed[0]):
+                store._save(dict(row))
+        current_control = current_listing()
+        released_control = listing(self.child('inspect', config, timeout=30)['snapshot'])
+        for observed in (current_control, released_control):
+            self.assertEqual([row['request_id'] for row in observed], [second, first])
+            self.assertEqual([row['created'] for row in observed], [created, created])
+
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE requests (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            owner_protocol.initialize(db)
+            bridge = owner_protocol.BridgeAdmissions(db, threading.RLock())
+            admitted = [bridge.admit(owner_protocol.Identity(row), now=created + 1) for row in pending]
+            self.assertTrue(all(receipt['outcome'] == 'accepted' for receipt in admitted))
+            bridge.save(second, admitted[1]['hash'], completed[1])
+            frontier = db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone()[0]
+            bridge.save(first, admitted[0]['hash'], completed[0])
+            rows = tuple(RequestRow(*row) for row in db.execute('SELECT rowid,id,data FROM requests ORDER BY rowid'))
+            writes = dict(db.execute('SELECT id,MAX(seq) FROM owner_changes GROUP BY id'))
+        self.assertEqual([row.request_id for row in rows], [first, second])
+
+        returned = request_order((), rows, owner_changes_frontier=frontier,
+                                 frontier_verified=True, latest_owner_writes=writes)
+        self.assertEqual(returned.tied_groups, 1)
+        self.assertEqual([row.original.request_id for row in returned.rows], [second, first])
+        self.assertEqual({row.original for row in returned.rows}, set(rows))
+
+        database.write_bytes(archived)
+        with closing(sqlite3.connect(database)) as db, db:
+            offset = db.execute('SELECT COALESCE(MAX(rowid),0) FROM requests').fetchone()[0]
+            db.executemany('INSERT INTO requests (rowid,id,data) VALUES (?,?,?)',
+                           ((offset + row.rowid, row.original.request_id, row.original.data) for row in returned.rows))
+        self.assertEqual(current_listing(), current_control)
+        self.assertEqual(listing(self.child('inspect', config, timeout=30)['snapshot']), released_control)
 
     @staticmethod
     def _take_triggers(db, table, *, insert_only=False):

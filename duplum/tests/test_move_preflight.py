@@ -364,6 +364,38 @@ class QuietTests(unittest.TestCase):
                 db.execute('UPDATE peer_execution SET ' + column + '=?', (value,)); db.commit()
                 self.assertEqual(self.check(db, lock), dict(could_not_establish=1))
 
+    def test_put_back_counts_unknown_lifecycle_and_native_results_with_other_work(self):
+        cases = (
+            ('execution', True, False),
+            ('capture', True, False),
+            ('execution', False, False),
+            (None, False, True),
+            ('capture', True, True),
+        )
+        for field, payload, native in cases:
+            with self.subTest(field=field, payload=payload, native=native), records() as (db, lock):
+                if field is not None:
+                    peer = self.peer(db)
+                    if payload:
+                        self.seed(db, peer)
+                    db.execute('UPDATE peer_execution SET ' + field + '=?', ('fictional unknown state',))
+                if native:
+                    db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,?)',
+                               (uid(), 'fictional', 'fictional unknown result'))
+                db.commit()
+                self.seed(db, prepared(request_id=uid(), state='queued'))
+                self.supplied_facts = move.HostFacts({}, 1, 1, 0, frozenset())
+                self.assertEqual(self.check(db, lock), {'could_not_establish': 1})
+                result = self.put_back(db, lock)
+                self.assertEqual(dict(result.reasons), {
+                    'could_not_establish': int(field is not None) + int(native),
+                    'delivery_open': 1,
+                    'owner_copy_admitting': 1,
+                    'owner_intent_pending': 1,
+                })
+                self.assertFalse(result.quiet)
+                self.assertFalse(db.in_transaction)
+
     def test_host_membership_requires_live_evidence_and_classifiable_rows(self):
         with records() as (db, lock):
             with self.assertRaises(move.PreflightUnavailable):
@@ -600,7 +632,7 @@ class QuietTests(unittest.TestCase):
                          "Nothing was changed, and trying again later will not help.",
                 }[expected])
         with self.assertRaises(FoldBackFrontierRefused) as refused:
-            request_order((), (), owner_changes_frontier=2, frontier_verified=False)
+            request_order((), (), owner_changes_frontier=2, frontier_verified=False, latest_owner_writes={})
         self.assertEqual(quiet_refusal_lines(refused.exception), quiet_refusal_lines(
                          move.QuietResult(False, (('could_not_establish', 1),))))
 

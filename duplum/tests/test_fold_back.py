@@ -29,7 +29,8 @@ class RequestOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             host, bridge = load(root / 'h.sqlite3', h), load(root / 'd.sqlite3', d)
-            order = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True)
+            order = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True,
+                                  latest_owner_writes={})
 
         self.assertEqual([item.original.request_id for item in order.rows],
                          ['h-leading', 'd-leading', 'h-tied', 'h-attached', 'd-tied',
@@ -42,7 +43,8 @@ class RequestOrderTests(unittest.TestCase):
     def test_comparable_heads_merge_and_preserve_ties_within_one_side(self):
         h = (timed(7, 'h-first', 1), timed(8, 'h-same', 1), timed(9, 'h-end', 4))
         d = (timed(2, 'd-first', 2), timed(3, 'd-next', 3))
-        order = request_order(h, d, owner_changes_frontier=0, frontier_verified=True)
+        order = request_order(h, d, owner_changes_frontier=0, frontier_verified=True,
+                              latest_owner_writes={})
         self.assertEqual([item.original.request_id for item in order.rows],
                          ['h-first', 'h-same', 'd-first', 'd-next', 'h-end'])
         self.assertEqual(order.tied_groups, 1)
@@ -74,7 +76,17 @@ class RequestOrderTests(unittest.TestCase):
                         *({'owner_changes_frontier': frontier, 'frontier_verified': True}
                           for frontier in (None, True, -1, '0', 3.0, 1 << 63))):
             with self.subTest(options=options), self.assertRaises(FoldBackFrontierRefused):
-                request_order((), (), **options)
+                request_order((), (), latest_owner_writes={}, **options)
+
+    def test_omitted_or_none_owner_writes_refuses_but_empty_mapping_orders_ties(self):
+        d = (timed(4, 'first', 10), timed(5, 'second', 10))
+        frontier = dict(owner_changes_frontier=12, frontier_verified=True)
+        for options in ({}, {'latest_owner_writes': None}):
+            with self.subTest(options=options), self.assertRaisesRegex(FoldBackFrontierRefused, 'sequences'):
+                request_order((), d, **frontier, **options)
+        order = request_order((), d, latest_owner_writes={}, **frontier)
+        self.assertEqual(tuple(row.original for row in order.rows), d)
+        self.assertEqual(order.tied_groups, 1)
 
     def test_malformed_change_sequence_refuses(self):
         for seq in (None, True, 0, -1, '14', 14.0, 1 << 63):
@@ -85,11 +97,15 @@ class RequestOrderTests(unittest.TestCase):
     def test_clock_reversals_do_not_reorder_a_side(self):
         h = (timed(1, 'h-written-first', 3), timed(2, 'h-written-second', 1))
         d = (timed(1, 'd-only', 2),)
-        self.assertEqual([item.original for item in request_order(h, d, owner_changes_frontier=0, frontier_verified=True).rows], [*d, *h])
+        order = request_order(h, d, owner_changes_frontier=0, frontier_verified=True,
+                              latest_owner_writes={})
+        self.assertEqual([item.original for item in order.rows], [*d, *h])
 
     def test_repeated_id_or_reversed_input_refuses(self):
         first, second = timed(1, 'a', 1), timed(2, 'b', 2)
         with self.assertRaises(FoldBackRefused):
-            request_order((first,), (first,), owner_changes_frontier=0, frontier_verified=True)
+            request_order((first,), (first,), owner_changes_frontier=0, frontier_verified=True,
+                          latest_owner_writes={})
         with self.assertRaises(FoldBackRefused):
-            request_order((second, first), (), owner_changes_frontier=0, frontier_verified=True)
+            request_order((second, first), (), owner_changes_frontier=0, frontier_verified=True,
+                          latest_owner_writes={})

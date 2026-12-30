@@ -88,8 +88,6 @@ def _bridge_ties(groups, latest_owner_writes):
 def _post_move_writes(frontier, verified, latest_owner_writes):
     if verified is not True or type(frontier) is not int or not 0 <= frontier <= _SQLITE_MAX_SEQUENCE:
         raise FoldBackFrontierRefused('The move change-log frontier could not be verified.')
-    if latest_owner_writes is None:
-        return {}
     if not isinstance(latest_owner_writes, Mapping) or any(
             type(seq) is not int or not 0 < seq <= _SQLITE_MAX_SEQUENCE
             for seq in latest_owner_writes.values()):
@@ -106,7 +104,8 @@ def request_order(host_rows, bridge_rows, *, owner_changes_frontier=None,
     Between comparable group heads, H wins a tie. Tied D owner rows
     re-saved since the move follow their latest owner_changes sequence.
     The caller supplies the frontier from an independently checked move
-    record and the latest sequence for each owner row in the checked snapshot.
+    record and an explicit mapping of latest owner write sequences from
+    the checked snapshot, which can be empty.
     Each returned row carries both positions for remapping stored cursors.
     """
     latest_owner_writes = _post_move_writes(owner_changes_frontier, frontier_verified, latest_owner_writes)
