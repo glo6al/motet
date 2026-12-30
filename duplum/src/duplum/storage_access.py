@@ -3659,6 +3659,18 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_digest.py', '_rows'),
+    ('duplum/src/duplum/move_digest.py', '_cell_bytes.read_chunk'),
+    ('duplum/src/duplum/move_digest.py', 'digest_d'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.request_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.original_admission_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.original_identity_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.requests'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.historical'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.admissions'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.identities'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.foreign_ids'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.frontier'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.partner_user_version'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.partner_integrity'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.prepared_entry'),
@@ -3683,6 +3695,13 @@ MOVE_IMPLEMENTATION_READERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_request_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_admission_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_identity_row'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.write_historical'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.reserve_host_id'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.clear_frontier'),
+    ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.write_frontier'),
     ('src/attachments_owner_guards.py', 'drop_shared_request_namespace_guards'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'),

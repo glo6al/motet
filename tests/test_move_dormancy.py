@@ -14,23 +14,28 @@ class DormancyTests(unittest.TestCase):
     def test_host_contract_stays_at_fourteen_and_preflight_has_no_daily_importer(self):
         self.assertEqual(len(HOST_CALLS | HOST_MEMBERS), 14)
         found = []
+        split = {'apply_import_d', 'apply_import_h', 'verify_import_d', 'verify_import_h', 'digest_d'}
         for folder in ('src', 'scripts', 'duplum/src'):
             for path in (ROOT / folder).rglob('*.py'):
                 if path.name == 'officer_move_preflight.py':
                     continue  # This dormant adapter imports the bridge's facts type only.
                 tree = ast.parse(path.read_text(encoding='utf-8'))
+                relative = path.relative_to(ROOT).as_posix()
                 for node in ast.walk(tree):
+                    if (relative != 'duplum/src/duplum/move_import.py' and isinstance(node, ast.Attribute)
+                            and node.attr in split):
+                        found.append(relative)
                     if isinstance(node, ast.Import):
                         names = [alias.name for alias in node.names]
                     elif isinstance(node, ast.ImportFrom):
                         names = [node.module or ''] + [alias.name for alias in node.names]
                     else:
                         continue
-                    relative = path.relative_to(ROOT).as_posix()
                     imports = {name.rsplit('.', 1)[-1] for name in names}
                     if relative == 'duplum/src/duplum/move_import.py':
                         imports -= {'move_preflight', 'row_import'}
-                    if imports & {'move_preflight', 'officer_move_preflight', 'row_import', 'move_import'}:
+                    if imports & ({'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
+                                   'move_digest'} | split):
                         found.append(relative)
         self.assertEqual(found, [])
 

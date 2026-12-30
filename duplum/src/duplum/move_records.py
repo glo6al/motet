@@ -83,7 +83,7 @@ class MoveHostOperations:
         self.db = db
 
     def mirror_schema(self):
-        return self.db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='table' "
+        return self.db.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table' "
                                "AND name IN ('owner_copies','owner_mirror_cursor','owner_mirror_reports')")
 
     def copies(self):
@@ -107,6 +107,17 @@ class MoveHostOperations:
 
     def request_ids(self):
         return self.db.execute('SELECT id FROM main.requests')
+
+    def request_row(self, ident):
+        return self.db.execute('SELECT rowid,id,data FROM main.requests WHERE id=?', (ident,)).fetchone()
+
+    def original_admission_row(self, ident):
+        return self.db.execute('SELECT rowid,id,hash,outcome,at,rev FROM main.owner_admissions WHERE id=?',
+                               (ident,)).fetchone()
+
+    def original_identity_row(self, ident):
+        return self.db.execute('SELECT rowid,id,identity FROM main.owner_record_identity WHERE id=?',
+                               (ident,)).fetchone()
 
     def delete_moved(self, ident):
         return self.db.execute('DELETE FROM main.requests WHERE id=?', (ident,))
@@ -160,19 +171,19 @@ class MoveBridgeOperations:
         return self.db.execute("SELECT seq FROM duplum.sqlite_sequence WHERE name='owner_changes'")
 
     def copy_request(self, ident):
-        return self.db.execute('INSERT INTO duplum.requests(id,data) '
-                               'SELECT id,data FROM main.requests WHERE id=?', (ident,))
+        return self.db.execute('INSERT INTO duplum.requests(rowid,id,data) '
+                               'SELECT rowid,id,data FROM main.requests WHERE id=?', (ident,))
 
     def write_historical(self, ident, record):
         return self.db.execute('INSERT INTO duplum.owner_historical_bindings VALUES (?,?)', (ident, record))
 
     def write_imported_admission(self, ident):
-        return self.db.execute('INSERT INTO duplum.owner_admissions '
-                               'SELECT * FROM main.owner_admissions WHERE id=?', (ident,))
+        return self.db.execute('INSERT INTO duplum.owner_admissions(rowid,id,hash,outcome,at,rev) '
+                               'SELECT rowid,id,hash,outcome,at,rev FROM main.owner_admissions WHERE id=?', (ident,))
 
     def write_imported_identity(self, ident):
-        return self.db.execute('INSERT INTO duplum.owner_record_identity '
-                               'SELECT * FROM main.owner_record_identity WHERE id=?', (ident,))
+        return self.db.execute('INSERT INTO duplum.owner_record_identity(rowid,id,identity) '
+                               'SELECT rowid,id,identity FROM main.owner_record_identity WHERE id=?', (ident,))
 
     def reserve_host_id(self, ident):
         return self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'host_kept')", (ident,))
@@ -182,3 +193,48 @@ class MoveBridgeOperations:
 
     def write_frontier(self, value):
         return self.db.execute("INSERT INTO duplum.sqlite_sequence(name,seq) VALUES ('owner_changes',?)", (value,))
+
+
+class MoveSingleBridgeOperations(MoveBridgeOperations):
+    """Named statements on D's own connection."""
+    __slots__ = ()
+
+    def requests(self):
+        return self.db.execute('SELECT rowid,id,data FROM main.requests')
+
+    def historical(self):
+        return self.db.execute('SELECT id,record FROM main.owner_historical_bindings')
+
+    def admissions(self):
+        return self.db.execute('SELECT id,hash,outcome,at,rev FROM main.owner_admissions')
+
+    def identities(self):
+        return self.db.execute('SELECT id,identity FROM main.owner_record_identity')
+
+    def foreign_ids(self):
+        return self.db.execute('SELECT id,class FROM main.foreign_ids')
+
+    def frontier(self):
+        return self.db.execute("SELECT seq FROM main.sqlite_sequence WHERE name='owner_changes'")
+
+    def insert_request_row(self, row):
+        return self.db.execute('INSERT INTO main.requests(rowid,id,data) VALUES (?,?,?)', row)
+
+    def insert_admission_row(self, row):
+        return self.db.execute('INSERT INTO main.owner_admissions(rowid,id,hash,outcome,at,rev) '
+                               'VALUES (?,?,?,?,?,?)', row)
+
+    def insert_identity_row(self, row):
+        return self.db.execute('INSERT INTO main.owner_record_identity(rowid,id,identity) VALUES (?,?,?)', row)
+
+    def write_historical(self, ident, record):
+        return self.db.execute('INSERT INTO main.owner_historical_bindings VALUES (?,?)', (ident, record))
+
+    def reserve_host_id(self, ident):
+        return self.db.execute("INSERT INTO main.foreign_ids VALUES (?,'host_kept')", (ident,))
+
+    def clear_frontier(self):
+        return self.db.execute("DELETE FROM main.sqlite_sequence WHERE name='owner_changes'")
+
+    def write_frontier(self, value):
+        return self.db.execute("INSERT INTO main.sqlite_sequence(name,seq) VALUES ('owner_changes',?)", (value,))

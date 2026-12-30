@@ -1,5 +1,5 @@
 """Two attached private databases with the 6a schema and masked fixture rows."""
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import json
 import math
 from pathlib import Path
@@ -11,7 +11,7 @@ import time
 import unittest
 import uuid
 
-from duplum import historical_binding, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle, storage
+from duplum import historical_binding, move_digest, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle, storage
 from duplum.attachment_marker import bind_bridge_marker
 from duplum.protection import HostProtectionOperation
 
@@ -601,3 +601,271 @@ class MoveFixture(unittest.TestCase):
                 self.db.execute(change)
                 self.assert_no_writes(plan, 'source_changed')
                 self.db.rollback()
+
+    @contextmanager
+    def split_window(self, host):
+        with move_preflight._registered_store(host, self.lock, lambda: (host, self.lock)):
+            with move_preflight.inspection_window(host, self.lock, nullcontext()) as token:
+                yield lambda: move_import.plan_import(host, token, payload_sql=self.payload,
+                                                      host_reader=self.facts, now=1001)
+
+    @staticmethod
+    def readonly(path):
+        return closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True))
+
+    def cloned_pair(self):
+        self.db.commit()
+        root = self.pair['host_text'].parent
+        copies = root / 'split-host.db', root / 'split-bridge.db'
+        for original, copy in zip((self.pair['host_text'], self.pair['database']), copies):
+            with self.readonly(original) as source, closing(sqlite3.connect(copy)) as target:
+                source.backup(target)
+        return copies
+
+    def apply_split_bridge(self, paths):
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                move_import.apply_import_d(bridge, host, plan)
+                self.assertEqual(move_import.verify_import_d(bridge, plan), plan.summary)
+                self.assertTrue(bridge.in_transaction)
+                bridge.commit()
+                host.rollback()
+        return plan._digest
+
+    def apply_split_host(self, paths, expected_digest):
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN IMMEDIATE')
+                bridge.execute('BEGIN')
+                plan = plan_import()
+                self.assertEqual(plan._digest, expected_digest)
+                move_import.apply_import_h(host, bridge, plan, expected_digest=expected_digest)
+                self.assertEqual(move_import.verify_import_h(host, plan), plan.summary)
+                self.assertTrue(host.in_transaction)
+                host.commit()
+                bridge.rollback()
+
+    def assert_attached_matches_paths(self, paths, digest):
+        with self.window() as token:
+            plan = self.apply(token)
+            self.db.commit()
+        self.assertEqual(digest, plan._digest)
+        for original, copy in zip((self.pair['host_text'], self.pair['database']), paths):
+            with self.readonly(original) as attached, self.readonly(copy) as split:
+                self.assertEqual(move_digest.digest_d(split), move_digest.digest_d(attached))
+
+    def assert_split_matches_attached(self):
+        paths = self.cloned_pair()
+        digest = self.apply_split_bridge(paths)
+        self.apply_split_host(paths, digest)
+        self.assert_attached_matches_paths(paths, digest)
+
+    def test_split_matches_attached_import_for_a_pair_with_all_row_kinds(self):
+        self.seed_all()
+        self.memberships = {uid(1): frozenset(('asks.id',)), uid(10): frozenset(('controls.id',))}
+        self.assert_split_matches_attached()
+
+    def test_split_matches_attached_import_with_original_admission_and_display_copy(self):
+        saved, identity = self.seed_admitted(1)
+        self.seed(owner(2))
+        self.db.execute('INSERT INTO duplum.owner_admissions VALUES (?,?,?,?,?)', saved)
+        self.db.execute('INSERT INTO duplum.owner_record_identity VALUES (?,?)', (saved[0], identity))
+        previous = (uid(1), saved[1], 1000, 4000, 4, json.dumps(owner(1, reply='Earlier display')),
+                    json.dumps(dict(warnings=['Fictional warning'], opened=[])), 0)
+        self.db.execute('INSERT INTO main.owner_copies VALUES (?,?,?,?,?,?,?,?)', previous)
+        self.assert_split_matches_attached()
+
+    def test_split_matches_attached_import_with_pruned_admission_and_peer_traffic(self):
+        self.seed_admitted(1)
+        self.db.execute('DELETE FROM main.requests')
+        self.db.execute('DELETE FROM main.owner_record_identity')
+        self.seed_peer()
+        self.memberships = {
+            uid(1): frozenset(('owner_intents.id',)), uid(4): frozenset(('asks.id',)),
+            uid(73): frozenset(('asks.id',)),
+        }
+        for table in ('owner_admissions', 'shared_bridge_requests', 'peer_execution', 'peer_execution_events'):
+            self.db.execute(f'INSERT INTO duplum.{table} SELECT * FROM main.{table}')
+        self.assert_split_matches_attached()
+
+    def test_split_matches_attached_import_without_the_old_owner_table_group(self):
+        for table in ('owner_admissions', 'owner_record_identity', 'owner_refusals', 'owner_changes'):
+            self.db.execute('DROP TABLE main.' + table)
+        self.seed(owner(1))
+        self.assert_split_matches_attached()
+
+    def test_split_copies_exact_request_rowids_and_original_binding_rowids(self):
+        self.seed_all()
+        self.seed_admitted(20)
+        for table, rowid in (('owner_admissions', 41), ('owner_record_identity', 71)):
+            self.db.execute('UPDATE main.' + table + ' SET rowid=? WHERE id=?', (rowid, uid(20)))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as source:
+            original = [tuple(source.execute('SELECT rowid,* FROM ' + table + ' WHERE id=?', (uid(20),)))
+                        for table in ('requests', 'owner_admissions', 'owner_record_identity')]
+        self.assertEqual([rows[0][0] for rows in original], [8, 41, 71])
+        digest = self.apply_split_bridge(paths)
+        self.apply_split_host(paths, digest)
+        with self.readonly(paths[1]) as target:
+            copied = [tuple(target.execute('SELECT rowid,* FROM ' + table + ' WHERE id=?', (uid(20),)))
+                      for table in ('requests', 'owner_admissions', 'owner_record_identity')]
+        self.assertEqual(copied, original)
+        # 6c ruling 4 requires the attached writer to preserve the same source positions.
+        self.assert_attached_matches_paths(paths, digest)
+
+    def test_split_bridge_refuses_stale_source_and_conflicting_target(self):
+        self.seed_admitted(1)
+        self.db.commit()
+        cases = (
+            ('source_changed', "UPDATE requests SET data=data||char(10)", None),
+            ('target_already_populated', None, "INSERT INTO requests VALUES ('fictional-id','{}')"),
+            ('target_namespace_changed', None, "INSERT INTO foreign_ids VALUES ('fictional-id','host_kept')"),
+            ('owner_binding_conflict', None, f"INSERT INTO owner_admissions VALUES ('{uid(1)}',"
+                                              "'fictional-hash','refused',1001,0)"),
+        )
+        with self.readonly(self.pair['host_text']) as host, closing(sqlite3.connect(self.pair['database'])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            for reason, host_sql, bridge_sql in cases:
+                with self.subTest(reason=reason), self.split_window(host) as plan_import:
+                    host.execute('BEGIN')
+                    plan = plan_import()
+                    with self.assertRaisesRegex(move_import.MoveImportRefused, '^writer_required$'):
+                        move_import.apply_import_d(bridge, host, plan)
+                    if host_sql:
+                        host.rollback()
+                        self.db.execute(host_sql)
+                        self.db.commit()
+                        host.execute('BEGIN')
+                    bridge.execute('BEGIN IMMEDIATE')
+                    if bridge_sql:
+                        bridge.execute(bridge_sql)
+                    before = bridge.total_changes
+                    with self.assertRaisesRegex(move_import.MoveImportRefused, '^' + reason + '$'):
+                        move_import.apply_import_d(bridge, host, plan)
+                    self.assertEqual(bridge.total_changes, before)
+                    bridge.rollback()
+                    host.rollback()
+
+    def test_split_host_refuses_stale_source_mirror_or_bridge_before_any_write(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        expected_digest = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            for reason in ('source_changed', 'host_mirror_unprepared', 'host_mirror_capacity', 'verification_failed'):
+                with self.subTest(reason=reason), self.split_window(host) as plan_import:
+                    host.execute('BEGIN IMMEDIATE')
+                    bridge.execute('BEGIN')
+                    plan = plan_import()
+                    if reason == 'source_changed':
+                        host.execute('UPDATE requests SET data=data||char(10)')
+                        plan = plan_import()
+                    elif reason == 'host_mirror_unprepared':
+                        host.execute('DROP TABLE owner_mirror_reports')
+                    elif reason == 'host_mirror_capacity':
+                        host.executemany('INSERT INTO owner_copies VALUES (?,?,1000,4000,0,?,?,0)',
+                                         ((uid(n), 'fictitious-hash', '{}', '{}') for n in range(100, 356)))
+                        plan = plan_import()
+                    if reason == 'verification_failed':
+                        bridge.rollback()
+                        with closing(sqlite3.connect(paths[1])) as mutable:
+                            self.assertTrue(bind_bridge_marker(mutable))
+                            mutable.execute('UPDATE requests SET data=data||char(10)')
+                            mutable.commit()
+                        bridge.execute('BEGIN')
+                    before = host.total_changes
+                    with self.assertRaisesRegex(move_import.MoveImportRefused, '^' + reason + '$'):
+                        step_one_digest = plan._digest if reason == 'host_mirror_capacity' else expected_digest
+                        move_import.apply_import_h(host, bridge, plan, expected_digest=step_one_digest)
+                    self.assertEqual(host.total_changes, before)
+                    host.rollback()
+                    bridge.rollback()
+
+    def test_split_verifiers_compare_all_owned_records_including_explicit_rowids(self):
+        self.seed(owner(1))
+        self.seed_admitted(2)
+        unsent = owner(8, launched=False, state='failed')
+        for field in ('path', 'inode', 'cursor', 'runtime'):
+            del unsent[field]
+        self.seed(unsent)
+        self.memberships = {uid(10): frozenset(('controls.id',))}
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                move_import.apply_import_d(bridge, host, plan)
+                for change in (
+                    'UPDATE requests SET rowid=rowid+100',
+                    'UPDATE requests SET data=data||char(32)',
+                    'DELETE FROM owner_historical_bindings',
+                    'UPDATE owner_admissions SET rev=rev+1',
+                    'UPDATE owner_record_identity SET identity=identity||char(32)',
+                    'DELETE FROM foreign_ids',
+                    "UPDATE sqlite_sequence SET seq=0 WHERE name='owner_changes'",
+                ):
+                    with self.subTest(change=change):
+                        bridge.execute('SAVEPOINT fictional_probe')
+                        bridge.execute(change)
+                        with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
+                            move_import.verify_import_d(bridge, plan)
+                        bridge.execute('ROLLBACK TO fictional_probe')
+                        bridge.execute('RELEASE fictional_probe')
+                bridge.commit()
+                host.rollback()
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN IMMEDIATE')
+                bridge.execute('BEGIN')
+                plan_h = plan_import()
+                move_import.apply_import_h(host, bridge, plan_h, expected_digest=plan._digest)
+                for change in ('DELETE FROM requests', 'DELETE FROM owner_copies',
+                               'UPDATE owner_mirror_cursor SET cursor=0'):
+                    with self.subTest(change=change):
+                        host.execute('SAVEPOINT fictional_probe')
+                        host.execute(change)
+                        with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
+                            move_import.verify_import_h(host, plan_h)
+                        host.execute('ROLLBACK TO fictional_probe')
+                        host.execute('RELEASE fictional_probe')
+                host.rollback()
+
+    def test_split_rolls_back_side_locally_if_the_second_row_write_fails(self):
+        self.seed(owner(1))
+        self.seed(owner(2))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            bridge.execute(f'''CREATE TRIGGER fictional_reject BEFORE INSERT ON requests
+                           WHEN NEW.id='{uid(2)}' BEGIN SELECT RAISE(ABORT,'Fictional rejected write.'); END''')
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                before = move_digest.digest_d(bridge)
+                with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                    move_import.apply_import_d(bridge, host, plan)
+                self.assertEqual(move_digest.digest_d(bridge), before)
+                self.assertTrue(bridge.in_transaction)
+                bridge.rollback()
+                host.rollback()
+            bridge.execute('DROP TRIGGER fictional_reject')
+        expected_digest = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            host.execute(f'''CREATE TRIGGER fictional_reject BEFORE DELETE ON requests
+                         WHEN OLD.id='{uid(2)}' BEGIN SELECT RAISE(ABORT,'Fictional rejected write.'); END''')
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN IMMEDIATE')
+                bridge.execute('BEGIN')
+                plan = plan_import()
+                before = move_digest.digest_d(host)
+                with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                    move_import.apply_import_h(host, bridge, plan, expected_digest=expected_digest)
+                self.assertEqual(move_digest.digest_d(host), before)
+                self.assertTrue(host.in_transaction)
+                host.rollback()
