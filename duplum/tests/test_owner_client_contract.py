@@ -447,6 +447,24 @@ def dormant_host_entries(tree, path):
     return imported, calls
 
 
+DISCOVERY_NAME = re.compile(r'(?:\.+|duplum\.)?native_discovery(?:\.[A-Za-z_][A-Za-z0-9_]*)*')
+DISCOVERY_HOME = 'duplum/src/duplum/native_discovery.py'
+
+
+def native_discovery_mentions(tree, path):
+    """Every string constant that names the dormant discovery module in a spelling an import could use (bare,
+    dotted, relative: a deferred import_module or __import__ needs one) and every attribute access
+    duplum.native_discovery. Plain AST fields only, unchanged across Python versions."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and DISCOVERY_NAME.fullmatch(node.value):
+            found.append((path, 'name', node.value))
+        elif (isinstance(node, ast.Attribute) and node.attr == 'native_discovery'
+              and isinstance(node.value, ast.Name) and node.value.id == 'duplum'):
+            found.append((path, 'attribute', 'duplum.native_discovery'))
+    return found
+
+
 def functions(tree):
     found = {}
     def visit(node, prefix=''):
@@ -489,6 +507,35 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
             ('src/officer_owner_admission.py', 'HostAdmissions.__init__', 'officer_owner_mirror.HostMirror'),
             ('src/officer_owner_admission.py', 'initialize', 'officer_owner_mirror.initialize'),
         ])
+
+    def test_no_product_code_names_the_dormant_discovery_module(self):
+        found = []
+        for folder, prefix in ((ROOT / 'src', 'src/'), (PACKAGE / 'src' / 'duplum', 'duplum/src/duplum/')):
+            for path in sorted(folder.rglob('*.py')):
+                relative = prefix + path.relative_to(folder).as_posix()
+                if relative != DISCOVERY_HOME:
+                    found.extend(native_discovery_mentions(self.trees[path], relative))
+        self.assertEqual(found, [])
+
+    def test_the_discovery_matcher_catches_every_spelling_and_allows_the_rest(self):
+        caught = {
+            "def f():\n    importlib.import_module('duplum.native_discovery')\n": 'name',
+            "def f():\n    __import__('duplum.native_discovery', fromlist=['ProviderFacts'])\n": 'name',
+            "def f():\n    import_module('.native_discovery', 'duplum')\n": 'name',
+            "def f():\n    return getattr(duplum, 'native_discovery')\n": 'name',
+            "name = 'native_discovery'\n": 'name',
+            "where = 'duplum.native_discovery.ProviderFacts'\n": 'name',
+            "import duplum.native_discovery\ndef f():\n    duplum.native_discovery.ProviderFacts()\n": 'attribute',
+        }
+        for source, kind in caught.items():
+            with self.subTest(source=source):
+                kinds = {found[1] for found in native_discovery_mentions(ast.parse(source), 'x.py')}
+                self.assertIn(kind, kinds)
+        for source in ("text = 'native_discovery_extra'\n", "text = 'my_native_discovery'\n",
+                       "other.native_discovery.x()\n", "text = 'Discovery from native records'\n",
+                       "text = 'native discovery'\n"):
+            with self.subTest(source=source):
+                self.assertEqual(native_discovery_mentions(ast.parse(source), 'x.py'), [])
 
     def test_dormant_entrypoint_aliases_are_recorded_without_granting_a_live_caller(self):
         cases = (

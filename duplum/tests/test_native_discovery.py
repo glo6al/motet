@@ -2,6 +2,7 @@
 provider folder of the owner is read and no provider program is started."""
 from contextlib import closing
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -118,10 +119,21 @@ class CodexFollowTests(unittest.TestCase):
         ident, path = self.n.rollout(file_age=10, record_age=10)
         facts = self.n.facts()
         self.assertTrue(self.followed(facts, ident))
+        self.n.wall += 7000                                # its last record is now nearly two hours old
         os.utime(path, (self.n.wall - 7200,) * 2)
-        self.assertTrue(self.followed(facts, ident), 'exactly 120 minutes: kept')
+        self.assertTrue(self.followed(facts, ident), 'exactly 120 minutes by the file clock: kept, the record clock '
+                                                     'no longer fresh')
         os.utime(path, (self.n.wall - 7201,) * 2)
         self.assertFalse(self.followed(facts, ident), 'past it: let go')
+
+    def test_a_backward_clock_step_lets_a_followed_chat_go(self):
+        ident, path = self.n.rollout(file_age=10, record_age=10)
+        facts = self.n.facts()
+        self.assertTrue(self.followed(facts, ident))
+        self.n.wall -= 3600                                # the wall clock steps back: the file is dated ahead
+        self.assertFalse(self.followed(facts, ident), 'a negative age vetoes retention')
+        self.n.wall += 3600
+        self.assertTrue(self.followed(facts, ident), 'back on time, its records are fresh again: started again')
 
     def test_a_cold_start_remembers_no_follow(self):
         ident, _ = self.n.rollout(file_age=3600, record_age=3600)
@@ -151,14 +163,34 @@ class CodexFollowTests(unittest.TestCase):
         facts.refresh()
         self.assertEqual(facts.following(), {root})
 
-    def test_an_unreadable_index_starts_and_ends_nothing(self):
+    def test_an_unreadable_index_offers_no_chat_until_it_reads_again(self):
         ident, path = self.n.rollout()
         facts = self.n.facts()
         self.assertTrue(self.followed(facts, ident))
-        (self.n.codex_root / 'state_5.sqlite').write_bytes(b'not a database')
-        os.utime(path, (self.n.wall - 9000,) * 2)
+        index = self.n.codex_root / 'state_5.sqlite'
+        kept = index.read_bytes()
+        index.write_bytes(b'not a database')
         self.assertFalse(facts.refresh(), 'not read in full')
-        self.assertEqual(facts.following(), {ident}, 'kept as it was')
+        self.assertEqual(facts.following(), frozenset(), 'not known: no chat offered')
+        self.assertNotIn('x:' + ident, facts.snapshot(), 'and none published as reachable')
+        index.write_bytes(kept)
+        self.assertTrue(self.followed(facts, ident), 'read again in full: the same file, inside its clock')
+
+    def test_a_file_changed_between_its_clock_and_its_open_is_not_followed(self):
+        ident, path = self.n.rollout()
+        opened = nd.codex_transcript.open_regular
+
+        def replaced(root, target):
+            source = opened(root, target)
+            if str(target) == str(path):
+                data = path.read_bytes()
+                path.unlink()
+                self.n.write(path, data, 30)              # a new file in its place, after the clock was read
+            return source
+        with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=replaced):
+            facts = self.n.facts()
+            facts.refresh()
+        self.assertEqual(facts.following(), frozenset())
 
     def test_the_follow_set_is_bounded_newest_first(self):
         idents = [self.n.rollout(file_age=age, record_age=age)[0] for age in (30, 10, 20)]
@@ -167,29 +199,68 @@ class CodexFollowTests(unittest.TestCase):
             facts.refresh()
         self.assertEqual(facts.following(), {idents[1], idents[2]})
 
-    def test_the_last_record_is_found_through_long_records_and_never_past_the_bound(self):
-        long = lines(dict(type='event_msg', text='x' * 3_000_000))     # a long last record, after the dated one
-        ident, path = self.n.rollout(tail=long)
-        value, read = nd.tail_value(str(self.n.sessions), str(path), 'timestamp')
-        self.assertEqual(nd.record_time(value), self.n.wall - 60, 'the dated record before a 3 MB one')
-        self.assertGreater(read, 3_000_000)
-        with mock.patch.object(nd, 'TAIL_BYTES', 1_000_000):
-            self.assertEqual(nd.tail_value(str(self.n.sessions), str(path), 'timestamp', nd.TAIL_BYTES)[0], None)
-        nested = self.n.sessions / 'nested.jsonl'
-        self.n.write(nested, lines(dict(timestamp=stamp(NOW - 50)), dict(payload={'timestamp': stamp(NOW)})) +
-                     b'not json\n', 0)
-        self.assertEqual(nd.record_time(nd.tail_value(str(self.n.sessions), str(nested), 'timestamp')[0]), NOW - 50,
-                         'a nested time and a malformed line never count')
+    def tail(self, data, key='timestamp', limit=nd.TAIL_BYTES, budget=None):
+        path = self.n.sessions / 'tail.jsonl'
+        self.n.write(path, data, 0)
+        budget = budget or nd.Budget(nd.SCAN_BUDGET, 60, lambda: 0)
+        with open(path, 'rb', buffering=0) as source:
+            value, why = nd.tail_value(source, len(data), key, budget, limit=limit)
+        return value, why, budget.spent
 
-    def test_one_refresh_reads_within_its_budget_and_the_rest_next_time(self):
+    def test_the_last_record_is_found_through_long_records_and_never_past_the_bound(self):
+        dated = lines(dict(timestamp=stamp(NOW - 60)))
+        value, why, spent = self.tail(dated + lines(dict(type='event_msg', text='x' * 3_000_000)))
+        self.assertEqual(nd.record_time(value), NOW - 60, 'the dated record before a 3 MB one')
+        self.assertLessEqual(spent, len(dated) + 3_000_100, 'each byte read once: slices never overlap')
+        value, why, spent = self.tail(dated + lines(dict(text='x' * 1_100_000)), limit=1_000_000)
+        self.assertEqual((value, why), (None, nd.ABSENT))
+        self.assertLessEqual(spent, 1_000_000, 'never past the bound')
+
+    def test_an_untrustworthy_tail_is_not_known(self):
+        dated = lines(dict(timestamp=stamp(NOW - 60)))
+        self.assertEqual(self.tail(dated + b'{"timestamp": "%s"}' % stamp(NOW).encode())[:2], (None, nd.UNKNOWN),
+                         'an unterminated last record')
+        self.assertEqual(self.tail(dated + b'{"timest\n')[:2], (None, nd.UNKNOWN), 'a torn line after the dated one')
+        with mock.patch.object(nd.json, 'loads', side_effect=RecursionError('fictional depth')):
+            self.assertEqual(self.tail(dated + lines(dict(nested=[[1]])))[:2], (None, nd.UNKNOWN),
+                             'JSON too deep to decode')
+
+        older = lines(dict(note='an older record'))
+
+        class Short(io.BytesIO):
+            def read(self, n=-1):
+                return super().read(n)[len(older):]       # short by one whole record: what is left still parses
+        budget = nd.Budget(nd.SCAN_BUDGET, 60, lambda: 0)
+        self.assertEqual(nd.tail_value(Short(older + dated), len(older + dated), 'timestamp', budget),
+                         (None, nd.UNKNOWN), 'a short read')
+
+    def test_one_refresh_never_reads_past_its_budget_and_resumes_where_it_stopped(self):
         first, _ = self.n.rollout(file_age=10, record_age=10)
         second, _ = self.n.rollout(file_age=20, record_age=20)
         facts = self.n.facts()
-        with mock.patch.object(nd, 'READ_BUDGET', 1):
+        one = None
+        with mock.patch.object(nd, 'SCAN_BUDGET', 600):    # enough for one header and tail, not two
             self.assertFalse(facts.refresh(), 'stopped at its budget')
-            self.assertEqual(len(facts.following()), 1)
+            self.assertLessEqual(facts.last_spent, 600)
+            one = set(facts.following())
+            self.assertEqual(len(one), 1)
+            self.assertTrue(facts.refresh(), 'the followed one is kept without reading: the other now fits')
+            self.assertLessEqual(facts.last_spent, 600)
+        self.assertEqual(set(facts.following()), {first, second}, 'the second refresh began where the first stopped')
+        with mock.patch.object(nd, 'SCAN_SECONDS', 0):
+            self.assertFalse(self.n.facts().refresh(), 'no time: nothing read, read next time')
+
+
+    def test_a_chat_read_but_not_started_never_starves_a_later_one(self):
+        stale = str(uuid.UUID(int=1))                      # first in sorted order: read, its record too old
+        fresh = str(uuid.UUID(int=2))
+        self.n.rollout(stale, file_age=10, record_age=5000)
+        self.n.rollout(fresh, file_age=10, record_age=10)
+        facts = self.n.facts()
+        with mock.patch.object(nd, 'SCAN_BUDGET', 600):    # one rollout's header and tail per refresh, not two
             facts.refresh()
-        self.assertEqual(facts.following(), {first, second}, 'resumed at the next refresh')
+            facts.refresh()
+        self.assertEqual(facts.following(), {fresh}, 'the second refresh began after the first one read')
 
 
 class ViewTests(unittest.TestCase):
@@ -307,13 +378,48 @@ class ClaudeFolderTests(unittest.TestCase):
         sub, _ = self.n.transcript(sub=True)
         twice, _ = self.n.transcript()
         self.n.transcript(twice, folder='other')
-        other, _ = self.n.transcript()
-        agents = self.agents(bare, sub, twice)
+        other, other_path = self.n.transcript()
+        opened, open_regular = [], nd.codex_transcript.open_regular
+
+        def watched(root, path):
+            opened.append(Path(path).name)
+            return open_regular(root, path)
+        with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=watched):
+            agents = self.agents(bare, sub, twice)
         self.assertEqual(agents['c:' + bare], {'runtime': 'Claude'}, 'present without a folder: refused')
         self.assertTrue(self.veto(agents['c:' + bare]))
         self.assertNotIn('c:' + sub, agents, 'a sub-agent transcript is never a root')
         self.assertEqual(agents['c:' + twice], {'runtime': 'Claude'}, 'two files claim it: no folder')
         self.assertNotIn('c:' + other, agents, 'only enrolled chats are read')
+        self.assertEqual(sorted(opened), [bare + '.jsonl'], 'only an enrolled root with one transcript is opened')
+
+    def test_a_failed_inventory_refuses_every_enrolled_chat(self):
+        ident, _ = self.n.transcript(NATIVE_ID)
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[ident])
+        self.assertIn('cwd', facts.agents()['c:' + ident])
+        with mock.patch.object(nd.os, 'scandir', side_effect=OSError('fictional unreadable folder')):
+            self.assertFalse(facts.refresh(claude_ids=[ident]))
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'not known: refused, never the old folder')
+
+    def test_the_hosts_folder_filter_skips_a_launch_link_and_an_empty_folder(self):
+        ident, path = self.n.transcript(NATIVE_ID)
+        with path.open('ab') as target:
+            target.write(lines(dict(type='user', cwd=''), dict(type='user', cwd=7),
+                               dict(type='derived-from', cwd=str(self.n.home / 'elsewhere'))))
+        self.assertEqual(self.agents(ident)['c:' + ident]['cwd'], str(self.n.project))
+
+    def test_a_record_too_long_for_the_tail_refuses_until_the_next_one(self):
+        ident, path = self.n.transcript(NATIVE_ID)
+        with path.open('ab') as target:
+            target.write(lines(dict(type='assistant', text='x' * (nd.TAIL_BYTES + 100))))
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'no folder within the bound: refused')
+        self.assertLessEqual(facts.last_spent, nd.TAIL_BYTES)
+        self.n.folder(path, self.n.project)                # the chat's next record states its folder
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'cleared at the next refresh')
 
 
 NATIVE_ID = str(uuid.UUID(int=1))
