@@ -1484,7 +1484,7 @@ class RelayHostTests(unittest.TestCase):
 
     def test_at_capacity_a_committed_handout_goes_to_the_settling_worker(self):
         other_id, second = self.two_chats()
-        with mock.patch.object(relay, 'ASK_THREADS', 2), mock.patch.object(relay, 'MAX_THREADS', 4), \
+        with mock.patch.object(relay, 'ASK_THREADS', 2), mock.patch.object(relay, 'MAX_THREADS', 6), \
                 mock.patch.object(relay, 'CADENCE', .05):
             owner_id, request = self.offered()
             self.assertIsNotNone(self.poll())
