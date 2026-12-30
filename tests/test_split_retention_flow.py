@@ -80,6 +80,53 @@ def damaged_shared_peer_case(split, runtime, damage):
         return result
 
 
+def legacy_retention_case(split, shape, *, launched=True, young_admission=False):
+    """Real version1 admission, real reader and real prune; no helper process."""
+    old = OLD if not young_admission else NOW - 10
+    with patch('time.time', return_value=old), peers.peer_fixture(split, 'legacy') as f:
+        ident = f.db.execute('SELECT transport_id FROM peer_requests WHERE client_id=?',
+                             (f.legacy_id,)).fetchone()[0]
+        row = json.loads(f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
+        if launched:
+            row.update(launched=True, state='queued', bound_turn='fictional-turn')
+            with f.h, f.d, f.db:
+                f.db.execute('UPDATE peer_requests SET launched=? WHERE transport_id=?', (old + 1, ident))
+                peer_lifecycle.reconcile(f.db, row)
+            with f.h, f.d:
+                f.store._save(row)
+        if shape == 'unknown-field':
+            row['fictional_extra'] = True
+        elif shape == 'nul-text':
+            row['question'] += '\x00'
+        elif shape == 'launched-mismatch':
+            row['launched'] = not launched
+        elif shape == 'created-mismatch':
+            row['created'] = OLD - 10
+        raw = ('{"broken":' if shape == 'invalid-json' else '{}' if shape == 'empty-object'
+               else json.dumps(dict(row, attachment_owner_version=1)) if shape == 'protected' else json.dumps(row))
+        with f.h, f.d, f.db:
+            f.db.execute('UPDATE requests SET data=? WHERE id=?', (raw, ident))
+        admission = f.db.execute('SELECT * FROM peer_requests WHERE transport_id=?', (ident,)).fetchone()
+        passes = []
+        for _ in range(3):
+            with f.h:
+                selected = f.store._rows()
+                f.store._prune(selected, NOW)
+            body = f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()
+            state = peer_lifecycle.get(f.db, ident)
+            if state is not None:
+                state = dict(state)
+                state.pop('request_id'); state.pop('agent')
+                if 'hold' in state['evidence']:
+                    state['evidence']['hold'] = dict(state['evidence']['hold'], episode_id='fictional-episode')
+            passes.append(dict(body_present=body is not None, exact_body=body is None or body[0] == raw,
+                               admission_unchanged=f.db.execute('SELECT * FROM peer_requests WHERE transport_id=?',
+                                                              (ident,)).fetchone() == admission,
+                               lifecycle=state, host_idle=not f.store.db.in_transaction,
+                               delivery_idle=not f.db.in_transaction))
+        return passes
+
+
 class HostCommitConnection(sqlite3.Connection):
     lose_next_commit = False
     def commit(self):
@@ -90,6 +137,22 @@ class HostCommitConnection(sqlite3.Connection):
 
 
 class SplitRetentionFlowTests(unittest.TestCase):
+    def test_version_one_odd_bodies_keep_shared_retention_and_hold_results(self):
+        cases = [(shape, launched, False) for shape in
+                 ('unknown-field', 'nul-text', 'launched-mismatch', 'created-mismatch')
+                 for launched in (False, True)]
+        cases += [('created-mismatch', True, True)]
+        cases += [(shape, True, False) for shape in ('invalid-json', 'empty-object', 'protected')]
+        for shape, launched, young in cases:
+            with self.subTest(shape=shape, launched=launched, young_admission=young):
+                shared = legacy_retention_case(False, shape, launched=launched, young_admission=young)
+                split = legacy_retention_case(True, shape, launched=launched, young_admission=young)
+                self.assertEqual(split, shared)
+                self.assertEqual([item['body_present'] for item in split],
+                                 [shape in ('invalid-json', 'empty-object', 'protected')] * 3)
+                self.assertTrue(all(item['exact_body'] and item['admission_unchanged']
+                                    and item['host_idle'] and item['delivery_idle'] for item in split))
+
     # Reuse the real two-file preparation without inheriting its test methods.
     setUpClass = classmethod(unit.SplitRetentionTests.setUpClass.__func__)
     tearDownClass = classmethod(unit.SplitRetentionTests.tearDownClass.__func__)

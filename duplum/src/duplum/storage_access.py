@@ -268,6 +268,7 @@ PRIVILEGED_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_shared_before'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_request_ids'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_codex_missing'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_legacy_ids'),
 })
 IMPLEMENTATION_READERS = DELIVERY_IMPLEMENTATION_READERS | JOINT_IMPLEMENTATION_READERS | PRIVILEGED_IMPLEMENTATION_READERS
 
@@ -3350,6 +3351,8 @@ CLOSED_CALLS = {
         'expired.add',
         'frozenset',
         'ids.append',
+        'operations.retention_legacy_ids',
+        'operations.retention_legacy_ids().fetchall',
         'operations.retention_shared_before',
         'operations.retention_shared_before().fetchall',
         'owner_protocol._timestamp',
@@ -3417,6 +3420,8 @@ CLOSED_CALLS = {
         '_unavailable',
         'operations.retention_clear_shared_preview',
         'operations.retention_delete_request',
+        'operations.retention_legacy_ids',
+        'operations.retention_legacy_ids().fetchall',
         'operations.retention_shared_before',
         'operations.retention_shared_before().fetchall',
         'originals.items',

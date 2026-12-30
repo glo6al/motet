@@ -133,6 +133,11 @@ class DeliveryRecords:
                     WHERE e.request_id=shared_bridge_requests.transport_id AND e.execution='running'
                         AND e.capture<>'captured' AND e.agent GLOB 'x:*'))''', (before,))
 
+    def retention_legacy_ids(self):
+        """Only retained physical version1 bodies need their own-age check."""
+        return self.db.execute('''SELECT r.transport_id FROM peer_requests AS r
+            INNER JOIN requests AS q ON q.id=r.transport_id''')
+
     def retention_request_ids(self, ids):
         """Read physical D presence; an unavailable read never means absent."""
         ids = tuple(ids)
