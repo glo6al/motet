@@ -26,6 +26,8 @@ REASONS = frozenset(('could_not_establish', 'could_not_read', 'classification_re
     'delivery_open', 'candidate_pending', 'lifecycle_open', 'receipt_owed', 'inbox_open',
     'plugin_open', 'antigravity_open', 'owner_intent_pending', 'owner_copy_admitting',
     'retry_reserved', 'cross_column_quarantine'))
+_PUT_BACK_CARRIED = frozenset(('classification_refused', 'cross_column_quarantine'))
+_PUT_BACK_RETENTION_STATES = frozenset(('unknown', 'expired'))
 
 
 class PreflightUnavailable(ValueError):
@@ -224,7 +226,7 @@ def _finished(db, row, meta):
             or row.get('settled') is True or row.get('execution_outcome') in ('completed', 'dropped'))
 
 
-def _scan(db, evidence, payload_sql, host_reader, snapshot=None):
+def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=False):
     counts, names = Counter(), _tables(db)
     MoveInspectionOperations(db).require_foreign_ids()
     rows = _rows(db, payload_sql)
@@ -234,7 +236,9 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None):
     cross = cross_column_ids(db, evidence, protected_ids=facts.protected_ids,
         moving_ids=frozenset(source.id for source in rows if source.kind in _MOVED))
     if cross:
-        return QuietResult(False, (('cross_column_quarantine', len(cross)),))
+        if not collect_all:
+            return QuietResult(False, (('cross_column_quarantine', len(cross)),))
+        counts['cross_column_quarantine'] = len(cross)
     for source in rows:
         kind, row, meta = source.kind, source.row, source.admission
         if kind == 'refuse':
@@ -242,7 +246,10 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None):
         elif kind in _MOVED:
             finished = _finished(db, row, meta)
             if not finished:
-                counts['delivery_open'] += 1
+                if collect_all and row['state'] in _PUT_BACK_RETENTION_STATES:
+                    counts['delivery_retained'] += 1
+                else:
+                    counts['delivery_open'] += 1
             if (row.get('candidate_reply') and not finished) or row.get('capture_disposition') == 'pending':
                 counts['candidate_pending'] += 1
             if row.get('transport') == 'claude_mod' and row.get('launched') and not finished:
@@ -297,7 +304,7 @@ def import_snapshot(db, evidence, *, payload_sql, host_reader):
     return result, snapshot[0]
 
 
-def quiet_check(db, evidence=None, *, payload_sql, host_reader=None):
+def quiet_check(db, evidence=None, *, payload_sql, host_reader=None, _collect_all=False):
     """Return fixed codes/counts from one read-only snapshot, never content.
 
 A missing fact refuses the move, never daily messaging. A burned attachment
@@ -310,7 +317,7 @@ The caller must have no SQL transaction; no caller work is committed.
     try:
         MoveInspectionOperations(db).begin_snapshot()  # Deferred read snapshot; no writer reservation.
         started = True
-        result = _scan(db, evidence, payload_sql, host_reader)
+        result = _scan(db, evidence, payload_sql, host_reader, collect_all=_collect_all)
     except _Unestablished:
         result = QuietResult(False, (('could_not_establish', 1),))
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
@@ -322,3 +329,11 @@ The caller must have no SQL transaction; no caller work is committed.
             except sqlite3.Error:
                 result = QuietResult(False, (('could_not_read', 1),))
     return result
+
+
+
+def put_back_quiet_check(db, evidence=None, *, payload_sql, host_reader=None):
+    """Count other live work even when a row will be carried back unchanged."""
+    result = quiet_check(db, evidence, payload_sql=payload_sql, host_reader=host_reader, _collect_all=True)
+    reasons = tuple((code, count) for code, count in result.reasons if code not in _PUT_BACK_CARRIED)
+    return QuietResult(not reasons, reasons)
