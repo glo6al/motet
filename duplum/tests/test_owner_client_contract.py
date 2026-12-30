@@ -370,9 +370,17 @@ class OwnerClientSourceTests(unittest.TestCase):
 
 
 
-DORMANT_HOST_MODULES = frozenset({'officer_owner_admission', 'officer_owner_mirror'})
+DORMANT_HOST_MODULES = frozenset({'officer_owner_admission', 'officer_owner_mirror',
+                                  'native_discovery'})     # D1.1: the bridge's discovery from native records
 DORMANT_ENTRIES = frozenset({'officer_owner_admission.initialize', 'officer_owner_admission.HostAdmissions',
-                             'officer_owner_mirror.initialize', 'officer_owner_mirror.HostMirror'})
+                             'officer_owner_mirror.initialize', 'officer_owner_mirror.HostMirror',
+                             'native_discovery.ProviderFacts', 'native_discovery.claude_rows'})
+
+
+def dormant_name(name):
+    """A dormant module's bare name, however the import spells it: `duplum.native_discovery`, `.native_discovery`."""
+    last = (name or '').rsplit('.', 1)[-1]
+    return last if last in DORMANT_HOST_MODULES else None
 
 
 def dormant_host_entries(tree, path):
@@ -395,12 +403,18 @@ def dormant_host_entries(tree, path):
     for node in nodes:
         if isinstance(node, ast.Import):
             for item in node.names:
-                if item.name in DORMANT_HOST_MODULES:
-                    imported.append((path, owner(node), item.name))
-                    aliases[item.asname or item.name] = item.name
-        elif isinstance(node, ast.ImportFrom) and node.module in DORMANT_HOST_MODULES:
-            imported.append((path, owner(node), node.module))
-            aliases.update((item.asname or item.name, node.module + '.' + item.name) for item in node.names)
+                if dormant_name(item.name):
+                    imported.append((path, owner(node), dormant_name(item.name)))
+                    aliases[item.asname or item.name] = dormant_name(item.name)
+        elif isinstance(node, ast.ImportFrom) and dormant_name(node.module):
+            imported.append((path, owner(node), dormant_name(node.module)))
+            aliases.update((item.asname or item.name, dormant_name(node.module) + '.' + item.name)
+                           for item in node.names)
+        elif isinstance(node, ast.ImportFrom) and any(dormant_name(item.name) for item in node.names):
+            for item in node.names:                       # `from duplum import native_discovery`, `from . import ...`
+                if dormant_name(item.name):
+                    imported.append((path, owner(node), dormant_name(item.name)))
+                    aliases[item.asname or item.name] = dormant_name(item.name)
         elif (isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute))
               and (node.func.id if isinstance(node.func, ast.Name) else node.func.attr) in ('__import__', 'import_module')
               and node.args and isinstance(node.args[0], ast.Constant)
