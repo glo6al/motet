@@ -82,6 +82,48 @@ class QuietTests(unittest.TestCase):
             self.supplied_facts = move.HostFacts({}, 0, 0, 0, frozenset({ident}))
             self.assertEqual(self.check(db, lock), dict(cross_column_quarantine=1))
 
+    def put_back(self, db, lock):
+        with move.inspection_window(db, lock, nullcontext()) as token:
+            return move.put_back_quiet_check(db, token, payload_sql=FixtureProtection(),
+                                            host_reader=self.reader(db))
+
+    def test_put_back_keeps_other_open_work_when_carrying_both_refused_kinds(self):
+        with records() as (db, lock):
+            conflict, refused = uid(), uid()
+            db.execute('INSERT INTO peer_reply_admissions VALUES (?,?)', (conflict, 'fictional'))
+            db.execute('INSERT INTO requests VALUES (?,?)', (refused, 'Fictional unreadable payload'))
+            db.commit()
+            self.supplied_facts = move.HostFacts({}, 0, 0, 0, frozenset({conflict}))
+
+            self.seed(db, prepared())
+            self.assertEqual(self.check(db, lock), {'cross_column_quarantine': 1})
+            self.assertEqual(self.put_back(db, lock), (False, (('delivery_open', 1),)))
+            self.assertFalse(db.in_transaction)
+
+            db.execute('DELETE FROM requests WHERE id=?', (prepared()['request_id'],))
+            db.commit()
+            self.assertEqual(self.put_back(db, lock), (True, ()))
+            self.assertEqual(db.execute('SELECT data FROM requests WHERE id=?', (refused,)).fetchone(),
+                             ('Fictional unreadable payload',))
+            self.assertEqual(db.execute('SELECT request_id FROM peer_reply_admissions').fetchall(),
+                             [(conflict,)])
+
+    def test_put_back_splits_retained_deliveries_without_changing_move_answer(self):
+        with records() as (db, lock):
+            for state in ('unknown', 'expired', 'queued', 'answered'):
+                self.seed(db, prepared(request_id=uid(), state=state, launched=True))
+            self.assertEqual(self.check(db, lock), {'delivery_open': 3})
+            self.assertEqual(self.put_back(db, lock),
+                             (False, (('delivery_open', 1), ('delivery_retained', 2))))
+
+    def test_put_back_keeps_unreadable_facts_and_unestablished_states_refused(self):
+        with records() as (db, lock):
+            result = move.put_back_quiet_check(db, payload_sql=FixtureProtection())
+            self.assertEqual(result, (False, (('could_not_establish', 1),)))
+            db.execute('DROP TABLE requests')
+            db.commit()
+            self.assertEqual(self.put_back(db, lock), (False, (('could_not_read', 1),)))
+
     def test_missing_or_invalid_host_facts_refuse(self):
         with records() as (db, lock), move.inspection_window(db, lock, nullcontext()) as token:
             valid = move.HostFacts({}, 0, 0, 0, frozenset())
