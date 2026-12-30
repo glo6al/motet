@@ -35,6 +35,8 @@ MOVE_CASES = (
  ('require_foreign_ids', (), ('SELECT id,class FROM foreign_ids LIMIT 0',)),
  ('execution_ids', (), ('SELECT request_id FROM peer_execution',)),
  ('inbox_open_counts', (), ("SELECT COUNT(p.request_id), COUNT(*) - COUNT(p.request_id) FROM peer_inbox_requests r LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')",)),
+ ('admission_conflict_ids', (), ('SELECT transport_id FROM peer_requests INTERSECT SELECT transport_id FROM shared_bridge_requests',)),
+ ('put_back_inbox_entries', (), ("SELECT r.request_id,p.request_id IS NULL FROM peer_inbox_requests r LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')",)),
  ('native_claim_results', (), ('SELECT id,result FROM antigravity_message_claims',)),
  ('notice_payloads', (), ('SELECT state,data FROM peer_reply_deliveries',)),
  ('put_back_notices', (), ('SELECT state,data,request_id,created,pruned FROM peer_reply_deliveries',)),

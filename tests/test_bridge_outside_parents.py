@@ -2365,19 +2365,21 @@ OUTSIDE_PARENTS = {
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', '_readable_intent', 'call', 'owner_protocol.Identity.load', 1):
         ('open: later', 'Dormant move inspection checks an immutable intent without delivery or write authority.'),
-    ('src/officer_move_preflight.py', '_object', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+    ('src/officer_move_preflight.py', '_object', 'call', 'package.move_preflight.PreflightDamaged', 1):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', '_object', 'call', 'package.move_preflight.PreflightDamaged', 2):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 2):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightDamaged', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts.add', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightDamaged', 2):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 3):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightDamaged', 3):
+        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts.add', 'call', 'package.move_preflight.PreflightDamaged', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.HostFacts', 1):
-        ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'call', 'package.move_preflight.PreflightUnavailable', 4):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_owner_admission.py', 'HostAdmissions._check_id', 'argument', 'owner_protocol.id', 1):
         ('open: 5a', 'Immutable identity and protocol metadata in dormant owner admission; activation and client wiring remain 5a.'),
@@ -2777,21 +2779,25 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/officer_messaging.py', 'validate_target', 'appearance', 'codex.MessagingError()', 3):
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
-    ('src/officer_move_preflight.py', '_object', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+    ('src/officer_move_preflight.py', '_object', 'appearance', 'package.move_preflight.PreflightDamaged()', 1):
+        ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', '_object', 'appearance', 'package.move_preflight.PreflightDamaged()', 2):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
     ('src/officer_move_preflight.py', 'inspection_window', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
     ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.HostFacts()', 1):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightDamaged', 1):
+        ('open: later', 'Dormant move inspection preserves the distinction between invalid contents and read failures.'),
     ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 2):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightDamaged()', 1):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 3):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightDamaged()', 2):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightUnavailable()', 4):
+    ('src/officer_move_preflight.py', 'read_host_facts', 'appearance', 'package.move_preflight.PreflightDamaged()', 3):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
-    ('src/officer_move_preflight.py', 'read_host_facts.add', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+    ('src/officer_move_preflight.py', 'read_host_facts.add', 'appearance', 'package.move_preflight.PreflightDamaged()', 1):
         ('open: later', 'Dormant move inspection value or refusal; only an explicit offline inspection caller can use it in builds 6-9.'),
     ('src/officer_owner_admission.py', 'HostAdmissions._check_id', 'appearance', 'owner_protocol.id', 1):
         ('open: 5a', 'Dormant owner admission/mirror protocol value or client lock; no production import activates this route before owner wiring in 5a.'),

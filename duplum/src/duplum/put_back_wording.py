@@ -8,7 +8,7 @@ _TIME = frozenset(('delivery_retained', 'owner_copy_admitting'))
 _OPEN = frozenset(('delivery_open', 'candidate_pending', 'lifecycle_open', 'receipt_owed',
                    'inbox_open', 'antigravity_open', 'owner_intent_pending', 'retry_reserved'))
 _NEVER = frozenset(('could_not_read', 'could_not_establish', 'intent_unreadable', 'retry_stranded',
-                    'inbox_orphaned'))
+                    'inbox_orphaned', 'damaged', 'admission_conflict'))
 
 
 _UNFINISHED = ("Can't put the records back yet: something is still unfinished. "
@@ -32,6 +32,8 @@ def quiet_wait_class(result):
     if result.quiet:
         return None
     reasons = {reason for reason, count in result.reasons if count}
+    if 'check_failed' in reasons:
+        return 'check_failed'
     known = _TIME | _OPEN | _NEVER | {'plugin_open'}
     if not reasons or reasons & _NEVER or reasons - known:
         return 'N'
@@ -46,6 +48,12 @@ def quiet_refusal_lines(result, *, verified_backup=None):
     wait = quiet_wait_class(result)
     if wait is None:
         return ()
+    if wait == 'check_failed':
+        return ("Can't put the records back yet: Duplum's records could not be checked just now. "
+                "Nothing was changed. Run this again.",
+                "If it keeps happening, running it again will not fix it. The way back is then to restore "
+                "a backup made before the records moved. To see your backups:",
+                'duplum storage backup --list')
     if wait == 'N':
         if verified_backup is not None:
             return (_UNREADABLE,
@@ -55,8 +63,7 @@ def quiet_refusal_lines(result, *, verified_backup=None):
                     'To restore it:', verified_backup.restore_command)
         # The move date is available only after an independent move record exists.
         return (_UNREADABLE,
-                "To have the records with Motet's again, restore a backup made before they moved. "
-                "The one made for the move is not on this computer, so use the newest you have from before it. "
+                "To have the records with Motet's again, restore the newest backup you have from before they moved. "
                 "Anything since that backup is not in it.",
                 'To see your backups:', 'duplum storage backup --list')
     return (_RETAINED,) if wait == 'T' else (_UNFINISHED,)
