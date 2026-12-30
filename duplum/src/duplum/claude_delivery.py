@@ -1044,6 +1044,11 @@ class ClaudeMod:
                 prepared[row['request_id']] = self.shared.prepare_mod_claim(row)
             except peer_bridge.PeerRetry:
                 continue  # A later poll can verify the same unclaimed request before its deadline.
+            except sqlite3.OperationalError as error:
+                if self.store.requests.mode == 'split' and str(error).startswith((
+                        'database is locked', 'database table is locked', 'database schema is locked', 'database is busy')):
+                    raise  # A busy preparation is not a permanent authorization decision.
+                prepared[row['request_id']] = None
             except Exception:
                 prepared[row['request_id']] = None
         for row in owner_pins:
