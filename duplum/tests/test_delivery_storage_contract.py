@@ -256,38 +256,83 @@ SPLIT_ANTIGRAVITY_REFUSALS = frozenset({'Messages.poll', 'Messages.report'})
 # The fixed direct-child index keeps the guard at its actual write boundary,
 # after the existing read-only refusals and before claim/result persistence.
 SPLIT_ANTIGRAVITY_GUARD_POSITIONS = {'Messages.poll': (8, '8dd356b011aedbaadafe70f98139eef1e8d34ea46033e5e5c7a93bd7192dab7b'), 'Messages.report': (5, 'ae96f404a79990f131c0e992ed584b91a1eb8b9139c4a1b31c9db6a847d80325')}
+SPLIT_ANTIGRAVITY_WRITE_CALLS = {
+    'Messages.poll': frozenset({'DeliveryRecords._borrowed().antigravity_launch',
+                               'DeliveryRecords._borrowed().antigravity_insert_claim'}),
+    'Messages.report': frozenset({'DeliveryRecords._borrowed().antigravity_record_result'}),
+}
+
+
+def _split_antigravity_guard(node):
+    """Recognize the exact unconditional refusal using common AST fields."""
+    if (not isinstance(node, ast.If) or node.orelse or len(node.body) != 1
+            or not isinstance(node.test, ast.Compare) or len(node.test.ops) != 1
+            or not isinstance(node.test.ops[0], ast.Eq) or len(node.test.comparators) != 1
+            or _call_name(node.test.left) != 'self.store.requests.mode'
+            or not isinstance(node.test.comparators[0], ast.Constant)
+            or node.test.comparators[0].value != 'split'):
+        return False
+    refusal = node.body[0]
+    return (isinstance(refusal, ast.Raise) and refusal.cause is None
+            and isinstance(refusal.exc, ast.Call) and isinstance(refusal.exc.func, ast.Name)
+            and refusal.exc.func.id == 'RequestStorageError' and not refusal.exc.keywords
+            and len(refusal.exc.args) == 1 and isinstance(refusal.exc.args[0], ast.Name)
+            and refusal.exc.args[0].id == 'REQUEST_LAYOUT_UNAVAILABLE')
+
+
+def _antigravity_writer(node):
+    if not isinstance(node, ast.With) or len(node.items) != 2:
+        return False
+    scope, writer = node.items
+    return (isinstance(scope.context_expr, ast.Call) and scope.optional_vars is None
+            and _call_name(scope.context_expr.func) == 'self._delivery_scope'
+            and not scope.context_expr.args and not scope.context_expr.keywords
+            and isinstance(writer.context_expr, ast.Call)
+            and isinstance(writer.context_expr.func, ast.Name) and writer.context_expr.func.id == 'writer'
+            and len(writer.context_expr.args) == 1 and not writer.context_expr.keywords
+            and _call_name(writer.context_expr.args[0]) == 'self.store'
+            and isinstance(writer.optional_vars, ast.Name) and writer.optional_vars.id == 'proof')
+
+
+def _antigravity_guard_boundary(writer, index, write_calls):
+    """The one direct refusal precedes every named claim/result write."""
+    if not _antigravity_writer(writer):
+        return False
+    guards = [number for number, part in enumerate(writer.body) if _split_antigravity_guard(part)]
+    all_guards = sum(_split_antigravity_guard(part) for part in ast.walk(writer))
+    writes = [number for number, statement in enumerate(writer.body)
+              if any(isinstance(part, ast.Call) and _call_name(part.func) in write_calls
+                     for part in ast.walk(statement))]
+    return guards == [index] and all_guards == 1 and bool(writes) and min(writes) > index
 
 def _version_independent_boundary_dump(node, omitted=None):
     # Serialize fields explicitly: ast.dump defaults differ across Python
     # versions. Preserve every common empty/optional field; skip only the
-    # empty generic-parameter field that Python 3.9 does not have.
+    # empty generic-parameter field absent on 3.9 and eager-import is_lazy=0
+    # added in 3.15. Active lazy imports and every other field remain pinned.
     def freeze(value):
         if isinstance(value, ast.AST):
             return type(value).__name__, tuple(
                 (field, freeze(item)) for field, item in ast.iter_fields(value)
-                if not (field == 'type_params' and item == []))
+                if not (field == 'type_params' and item == [])
+                and not (isinstance(value, (ast.Import, ast.ImportFrom))
+                         and field == 'is_lazy' and item == 0))
         if isinstance(value, list): return tuple(freeze(item) for item in value if omitted is None or item is not omitted)
         return value
     return repr(freeze(node))
 
 
 def _antigravity_split_guard_failures(scopes):
-    entrance = ast.parse("""if self.store.requests.mode == 'split':
-    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
-""").body[0]
     failures = []
     for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
         if owner not in scopes: continue
         node = scopes[owner]
-        writers = [part for part in ast.walk(node) if isinstance(part, ast.With)
-                   and tuple(ast.unparse(item.context_expr) for item in part.items) ==
-                       ('self._delivery_scope()', 'writer(self.store)')]
+        writers = [part for part in ast.walk(node) if _antigravity_writer(part)]
         valid = len(writers) == 1
         if valid:
             writer = writers[0]
-            indices = [index for index, part in enumerate(writer.body) if ast.dump(part) == ast.dump(entrance)]
             index, original = SPLIT_ANTIGRAVITY_GUARD_POSITIONS[owner]
-            valid = indices == [index]
+            valid = _antigravity_guard_boundary(writer, index, SPLIT_ANTIGRAVITY_WRITE_CALLS[owner])
             if valid:
                 valid = hashlib.sha256(_version_independent_boundary_dump(
                     node, writer.body[index]).encode()).hexdigest() == original
@@ -799,6 +844,7 @@ class StorageAccessContractTests(unittest.TestCase):
         scopes = source_facts(sources['duplum/src/duplum/antigravity_delivery.py'])[0]
         self.assertEqual(SPLIT_ANTIGRAVITY_REFUSALS, {'Messages.poll', 'Messages.report'})
         self.assertEqual(set(SPLIT_ANTIGRAVITY_GUARD_POSITIONS), SPLIT_ANTIGRAVITY_REFUSALS)
+        self.assertEqual(set(SPLIT_ANTIGRAVITY_WRITE_CALLS), SPLIT_ANTIGRAVITY_REFUSALS)
         self.assertEqual(_antigravity_split_guard_failures(scopes), [])
         for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
             for change in ('removed', 'moved past write'):
@@ -812,6 +858,73 @@ class StorageAccessContractTests(unittest.TestCase):
                 with self.subTest(owner=owner, change=change):
                     self.assertEqual(_antigravity_split_guard_failures({owner: node}),
                                      [('split_antigravity_refusal_guard', owner)])
+
+    def test_antigravity_boundary_accepts_common_structures_and_refuses_unsafe_shapes(self):
+        guard = ("        if self.store.requests.mode == 'split':\n"
+                 "            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n")
+        sources = {
+            'Messages.poll': ("def poll(self):\n"
+                "    from fictional import DirectoryError\n"
+                "    with self._delivery_scope(), writer(self.store) as proof:\n"
+                "        current = self.read_current()\n" + guard +
+                "        if current:\n"
+                "            DeliveryRecords._borrowed(self.store.db).antigravity_launch(1, 'fictional')\n"
+                "        DeliveryRecords._borrowed(self.store.db).antigravity_insert_claim('fictional', 'token')\n"),
+            'Messages.report': ("def report(self):\n"
+                "    with self._delivery_scope(), writer(self.store) as proof:\n"
+                "        current = self.read_current()\n" + guard +
+                "        DeliveryRecords._borrowed(self.store.db).antigravity_record_result('accepted', 'fictional')\n"),
+        }
+        for owner, source in sources.items():
+            def boundary(text):
+                method = ast.parse(text).body[0]
+                writers = [node for node in ast.walk(method) if _antigravity_writer(node)]
+                return (len(writers) == 1 and _antigravity_guard_boundary(
+                    writers[0], 1, SPLIT_ANTIGRAVITY_WRITE_CALLS[owner]))
+            with self.subTest(owner=owner, shape='valid'):
+                self.assertTrue(boundary(source))
+            rejected = {
+                'removed': source.replace(guard, ''),
+                'moved after write': source.replace(guard, '') + guard,
+                'nested': source.replace(guard, '        if current:\n' +
+                                        ''.join('    ' + line for line in guard.splitlines(True))),
+                'duplicate': source + guard,
+                'wrong mode': source.replace("mode == 'split'", "mode == 'shared'"),
+                'wrong exception': source.replace('raise RequestStorageError(', 'raise ValueError('),
+                'conditional raise': source.replace('            raise RequestStorageError(',
+                    '            if current:\n                raise RequestStorageError('),
+                'wrong writer': source.replace('writer(self.store)', 'other_writer(self.store)'),
+                'wrong binding': source.replace('as proof:', 'as other:'),
+            }
+            for shape, text in rejected.items():
+                with self.subTest(owner=owner, shape=shape):
+                    self.assertFalse(boundary(text))
+
+    def test_antigravity_fingerprint_ignores_only_documented_eager_import_metadata(self):
+        source = ("def poll(self):\n"
+                  "    from fictional import DirectoryError\n"
+                  "    import fictional\n"
+                  "    return fictional\n")
+        original = ast.parse(source).body[0]
+        expected = _version_independent_boundary_dump(original)
+        changed = deepcopy(original)
+        imports = [node for node in ast.walk(changed) if isinstance(node, (ast.Import, ast.ImportFrom))]
+        for node in imports:
+            # Simulate the documented 3.15 field on older local interpreters.
+            if 'is_lazy' not in node._fields:
+                node._fields = (*node._fields, 'is_lazy')
+            node.is_lazy = 0
+        self.assertEqual(_version_independent_boundary_dump(changed), expected)
+        imported_from = next(node for node in imports if isinstance(node, ast.ImportFrom))
+        imported_from.is_lazy = 1
+        self.assertNotEqual(_version_independent_boundary_dump(changed), expected)
+        imported_from.is_lazy = 0
+        imported_from.module = 'different_fictional'
+        self.assertNotEqual(_version_independent_boundary_dump(changed), expected)
+        imported_from.module = 'fictional'
+        imported_from._fields = (*imported_from._fields, 'fictional_import_mode')
+        imported_from.fictional_import_mode = 0
+        self.assertNotEqual(_version_independent_boundary_dump(changed), expected)
 
 
     def test_registry_names_use_the_same_separator_on_both_path_platforms(self):
