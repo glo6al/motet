@@ -54,7 +54,14 @@ STOP_PENDING = 'Duplum is stopping but has not finished. Run this again in a min
 STOP_NO_ANSWER = 'Duplum did not answer, so it may still be running. Run this again in a minute.'
 STARTED_SERVICE = 'Duplum is running.'
 ALREADY_RUNNING = 'Duplum is already running.'
+CHECK_STARTING = (STARTING + ' Check again with:', 'duplum service status')
 START_NOT_SET_UP = ('Duplum is not set up on this computer. Set it up with:', 'duplum service install')
+START_NO_ANSWER = ('Duplum is running but did not answer, so nothing was started. '
+                   'Try again in a minute, or stop it first with:', 'duplum service stop')
+START_ENDED = ('Duplum started, then stopped before it was ready. This computer may start it again by itself. '
+               'Check with:', 'duplum service status')
+START_UNCONFIRMED = ('Duplum was started but did not answer, so it may not be running. Check with:',
+                     'duplum service status')
 FILE_LIMIT = 65536
 _COMMAND_LOCK = Lock()
 
@@ -175,11 +182,49 @@ class Service:
         if not self.fixture or action not in ('install', 'status', 'remove', 'stop', 'start'):
             return 1, (COMMAND_DISABLED,)
         with _COMMAND_LOCK:
-            if action in ('stop', 'start'):
-                return self._stop_or_start(action)
+            if action == 'stop':
+                return self._stop_service(self._live_for_stop_start())
+            if action == 'start':
+                return self._start_service()
             return self._run(action)
 
-    def _stop_or_start(self, action):
+    def _live_for_stop_start(self):
+        try:
+            return self.probe.status()
+        except OSError as error:
+            self.log(error)
+            return None
+
+    def _stop_service(self, live):
+        if live is None:
+            return 1, (STOP_NO_ANSWER,)
+        if live.running:
+            result = self.probe.stop_for_owner()
+            if result is StopResult.STOPPED:
+                return 0, STOPPED_SERVICE
+            return 1, (STOP_PENDING if result is StopResult.PENDING else STOP_NO_ANSWER,)
+        if self.probe.locks_free() is not True:
+            return 1, (STOP_NO_ANSWER,)
+        try:
+            if self.manager.inspect() == 'missing' and ServiceFiles(self.home).read(
+                    self.manager.path, registration=True) is None:
+                return 1, (STOP_NOT_SET_UP,)
+        except OSError as error:
+            self.log(error)
+        return 0, (ALREADY_STOPPED,)
+
+    @staticmethod
+    def _before_start(live):
+        if live is None:
+            return 1, START_NO_ANSWER
+        if live.running:
+            return 0, (ALREADY_RUNNING,) if live.ready else CHECK_STARTING
+        return None
+
+    def _start_service(self):
+        result = self._before_start(self._live_for_stop_start())
+        if result is not None:
+            return result
         try:
             manager_state = self.manager.inspect()
         except OSError as error:
@@ -196,41 +241,11 @@ class Service:
             return 1, (CHANGED_ENTRY,)
         if existing is not None and existing != self.manager.render():
             return 1, (CHANGED_ENTRY,)
-        installed = manager_state == 'owned'
-        if installed != (existing is not None):
+        if (manager_state == 'owned') != (existing is not None):
             return 1, (HALF_INSTALLED + ' Nothing was changed.',)
-
-        live = self._live_for_stop_start()
-        if action == 'stop':
-            return self._stop_service(live, installed)
-        if live is not None and live.running:
-            return 0, (ALREADY_RUNNING,)
-        if not installed:
+        if manager_state == 'missing':
             return 1, START_NOT_SET_UP
-        if live is None:
-            return 1, (START_FAILED,)
-        return self._start_service(files)
 
-    def _live_for_stop_start(self):
-        try:
-            return self.probe.status()
-        except OSError as error:
-            self.log(error)
-            return None
-
-    def _stop_service(self, live, installed):
-        if live is None:
-            return 1, (STOP_NO_ANSWER,)
-        if live.running:
-            result = self.probe.stop_for_owner()
-            if result is StopResult.STOPPED:
-                return 0, STOPPED_SERVICE
-            return 1, (STOP_PENDING if result is StopResult.PENDING else STOP_NO_ANSWER,)
-        if self.probe.locks_free() is not True:
-            return 1, (STOP_NO_ANSWER,)
-        return (0, (ALREADY_STOPPED,)) if installed else (1, (STOP_NOT_SET_UP,))
-
-    def _start_service(self, files):
         try:
             release = self.resolve()
             for path, contents in self.launchers.items():
@@ -243,11 +258,9 @@ class Service:
             self.log(error)
             return 1, (START_FAILED,)
 
-        live = self._live_for_stop_start()
-        if live is None:
-            return 1, (START_FAILED,)
-        if live.running:
-            return 0, (ALREADY_RUNNING,)
+        result = self._before_start(self._live_for_stop_start())
+        if result is not None:
+            return result
         try:
             self.manager.start()
         except OSError as error:
@@ -255,17 +268,29 @@ class Service:
             live = self._live_for_stop_start()
             if live is not None and live.ready:
                 return 0, (ALREADY_RUNNING,)
-        else:
-            try:
-                self.probe.wait_ready(release)
-            except OSError as error:
-                self.log(error)
-            live = self._live_for_stop_start()
-            if live is not None and live.ready:
-                return 0, (STARTED_SERVICE,)
+            if live is not None and live.running:
+                return 0, CHECK_STARTING
+            return 1, (START_FAILED,)
+
+        try:
+            self.probe.wait_ready(release)
+        except OSError as error:
+            self.log(error)
+        live = self._live_for_stop_start()
+        if live is not None and live.ready:
+            return 0, (STARTED_SERVICE,)
         if live is not None and live.running:
-            return 0, (STARTING + ' Check again with:', 'duplum service status')
-        return 1, (START_FAILED,)
+            return 0, CHECK_STARTING
+        try:
+            held = self.probe.holds_records()
+        except OSError as error:
+            self.log(error)
+            return 1, START_UNCONFIRMED
+        if held is True:
+            return 0, CHECK_STARTING
+        if held is False:
+            return 1, START_ENDED
+        return 1, START_UNCONFIRMED
 
     def _run(self, action):
         files = ServiceFiles(self.home)
