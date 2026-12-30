@@ -305,8 +305,8 @@ class ManagedLimitTests(unittest.TestCase):
                 held.sync()
             with self.assertRaises(backup.BackupError) as caught:
                 backup.make_backup(self.state)
-            self.assertEqual(caught.exception.kind, 'stray')
-            self.assertEqual(caught.exception.details['paths'], (layout.MANAGED,))
+            self.assertEqual(caught.exception.kind, 'managed_limit')
+            self.assertEqual(caught.exception.details, {})
             self.assertEqual(private.path_identity(str(path)), archive.identity()[:2])
             with ExitStack() as observed:
                 archive_after, _ = files.inventory(archive, observed)

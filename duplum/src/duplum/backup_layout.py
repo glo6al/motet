@@ -29,7 +29,7 @@ MAX_MANAGED_INVENTORY = 4096 * 8 + 4
 def managed_file(name):
     parts = name.split('/')
     return (len(parts) == 2 and parts[0] == MANAGED and parts[1] in
-            (REGISTRY, REGISTRY_LOCK, REGISTRY_EXPECTED) or
+            (REGISTRY, REGISTRY_LOCK, REGISTRY_EXPECTED, REGISTRY + '-journal') or
             len(parts) == 3 and parts[0] == MANAGED and
             RUN_ID.fullmatch(parts[1]) is not None and parts[2] in RUN_FILES)
 

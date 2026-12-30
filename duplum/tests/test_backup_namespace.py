@@ -1,5 +1,5 @@
 """The offline namespace table and bounded managed-run backup cohort."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-from duplum import backup_files as files, backup_layout as layout
+from duplum import backup, backup_files as files, backup_layout as layout
 from duplum import backup_namespace as native, private_storage as private, storage
 
 
@@ -59,6 +59,148 @@ class NamespaceTests(unittest.TestCase):
 
     def refuse(self, kind):
         return self.fixture.refuse(kind)
+
+    @contextmanager
+    def hold_native(self, relative):
+        fd = private.open_private_rw(str(self.root / relative))
+        self.assertTrue(private.try_lock(fd))
+        key = str(Path(relative))
+        self.fixture.held_locks[key] = fd
+        try:
+            yield fd
+        finally:
+            self.fixture.held_locks.pop(key)
+            private.close_lock(fd)
+
+    def test_regular_finder_noise_is_ignored_in_each_native_folder(self):
+        relative = self.add_run(('token',))
+        self.mkdir(layout.NEW_CHAT)
+        folders = (layout.MANAGED, relative, layout.NEW_CHAT)
+        for folder in folders:
+            for name in ('.DS_Store', '._fictional'):
+                self.write(folder+'/'+name)
+        # The managed folder, one run folder and its token are the whole count.
+        with patch.object(layout, 'MAX_MANAGED_INVENTORY', 3):
+            with self.fixture.open() as source:
+                self.assertFalse(any('/.DS_Store' in name or '/._' in name
+                                     for name in source['files']))
+                for folder in folders:
+                    self.write(folder+'/._arrived-later')
+                source['verify']()
+        for folder in folders:
+            path = folder+'/unknown'
+            self.write(path)
+            self.assertEqual(self.refuse('managed_stray').paths, (path,))
+            (self.root/path).unlink()
+
+    def test_new_finder_noise_during_real_copy_does_not_change_the_cohort(self):
+        relative = self.add_run(('token',))
+        self.mkdir(layout.NEW_CHAT)
+        original_copy = files.copy
+        copied = []
+
+        def copy(fd, parent, name):
+            if not copied:
+                for folder in (layout.MANAGED, relative, layout.NEW_CHAT):
+                    self.write(folder+'/._arrived-during-copy')
+            copied.append(name)
+            return original_copy(fd, parent, name)
+
+        with patch.object(files, 'copy', side_effect=copy):
+            result = backup.make_backup(self.root)
+        self.assertTrue(copied)
+        verified = backup.verify_backup(Path(result).parent, Path(result).name)
+        self.assertFalse(any('/._' in name for name in verified['files']))
+        self.assertIn(relative+'/token', verified['files'])
+
+    def test_empty_new_chat_companion_is_a_named_managed_stray(self):
+        self.mkdir(layout.NEW_CHAT)
+        for suffix in ('-journal', '-wal', '-shm'):
+            path = layout.NEW_CHAT+'/'+layout.NEW_CHAT_DATABASE+suffix
+            self.write(path, b'')
+            self.assertEqual(self.refuse('managed_stray').paths, (path,))
+            (self.root/path).unlink()
+
+    def test_finder_named_directories_and_links_are_not_ignored(self):
+        relative = self.add_run(())
+        self.mkdir(layout.NEW_CHAT)
+        for folder in (layout.MANAGED, relative, layout.NEW_CHAT):
+            path = folder+'/.DS_Store'
+            self.mkdir(path)
+            self.assertEqual(self.refuse('managed_stray').paths, (path,))
+            (self.root/path).rmdir()
+            if os.name != 'nt':
+                (self.root/path).symlink_to(self.root/storage.HOST_DATABASE)
+                self.assertEqual(self.refuse('managed_stray').paths, (path,))
+                (self.root/path).unlink()
+
+    def test_native_lock_data_uses_the_already_locked_descriptor(self):
+        self.managed(complete=True)
+        self.witness('initialized')
+        self.mkdir(layout.NEW_CHAT)
+        self.write(layout.NEW_CHAT+'/'+layout.NEW_CHAT_LOCK, b'')
+        names = (layout.MANAGED+'/'+layout.REGISTRY_LOCK,
+                 layout.NEW_CHAT+'/'+layout.NEW_CHAT_LOCK)
+        identities = {private.path_identity(str(self.root/name)): name for name in names}
+        held = {}
+        original_lock, original_read = private.try_lock, os.read
+        original_open = files.open_source
+
+        def lock(fd, *args, **kwargs):
+            result = original_lock(fd, *args, **kwargs)
+            identity = private.file_identity(fd)[:2]
+            if result and identity in identities:
+                held[identities[identity]] = fd
+            return result
+
+        def read(fd, size):
+            name = identities.get(private.file_identity(fd)[:2])
+            if name is not None and fd != held.get(name):
+                raise PermissionError('fictional second-descriptor lock read')
+            return original_read(fd, size)
+
+        def open_source(parent, name, policy='private'):
+            identity = private.path_identity(str(Path(parent.path)/name))
+            if identity in identities:
+                raise PermissionError('fictional second data open')
+            return original_open(parent, name, policy)
+
+        with patch.object(private, 'try_lock', side_effect=lock), \
+                patch.object(os, 'read', side_effect=read), \
+                patch.object(files, 'open_source', side_effect=open_source):
+            with self.fixture.open() as source:
+                self.assertEqual(set(held), set(names))
+                for name in names:
+                    self.assertEqual(source['files'][name], held[name])
+                source['verify']()
+                for name in names:
+                    self.assertEqual(os.fstat(held[name]).st_size, 0)
+
+    def test_creating_registry_journal_is_opaque_but_initialized_refuses(self):
+        self.managed(complete=True)
+        self.witness('creating')
+        registry = layout.MANAGED+'/'+layout.REGISTRY
+        journal = registry+'-journal'
+        self.write(registry, b'fictional interrupted registry')
+        self.write(journal, b'fictional interrupted journal')
+        with self.fixture.open() as source:
+            self.assertNotIn(registry, source['databases'])
+            for name in (registry, journal):
+                os.lseek(source['files'][name], 0, os.SEEK_SET)
+                self.assertEqual(os.read(source['files'][name], 100), (self.root/name).read_bytes())
+            source['verify']()
+        self.witness('initialized')
+        self.assertEqual(self.refuse('journal').program, 'Motet')
+
+    def test_both_controls_name_only_the_foreign_control_after_running_probe(self):
+        relative = self.add_run(('run.lock', 'control.json', 'control.sock'))
+        for windows, foreign in ((False, 'control.json'), (True, 'control.sock')):
+            with self.subTest(windows=windows), patch.object(native, '_WINDOWS_CONTROL', windows):
+                with self.hold_native(relative+'/run.lock'):
+                    error = self.refuse('running')
+                    self.assertEqual(error.running, ('Motet',))
+                    self.assertFalse(hasattr(error, 'paths'))
+                self.assertEqual(self.refuse('managed_stray').paths, (relative+'/'+foreign,))
 
     def test_table_all_eleven_rows_and_lone_lock(self):
         defaults=dict(anchor=False,authority=False,lock=False,managed=False,expected=False,
@@ -164,25 +306,23 @@ class NamespaceTests(unittest.TestCase):
             self.assertEqual(source['skipped'],[relative+'/control.sock'])
             self.assertNotIn(relative+'/control.sock',source['files'])
         self.write(relative+'/control.json')
-        self.refuse('stray')
+        self.refuse('managed_stray')
 
     def test_run_unknown_directory_wal_and_symlink_refuse(self):
         relative=self.add_run(())
         for name in ('unknown','ledger.sqlite3-wal','ledger.sqlite3-shm'):
-            self.write(relative+'/'+name);self.refuse('stray');(self.root/relative/name).unlink()
-        self.mkdir(relative+'/nested');self.refuse('stray');(self.root/relative/'nested').rmdir()
+            self.write(relative+'/'+name);self.refuse('managed_stray');(self.root/relative/name).unlink()
+        self.mkdir(relative+'/nested');self.refuse('managed_stray');(self.root/relative/'nested').rmdir()
         if os.name!='nt':
             (self.root/relative/'manifest.json').symlink_to(self.root/storage.HOST_DATABASE)
-            self.refuse('stray')
+            self.refuse('managed_stray')
 
     def test_managed_registry_and_run_busy_refuse(self):
         relative=self.add_run()
         self.write(layout.MANAGED_LOCK,b'')
         self.write(layout.MANAGED+'/'+layout.REGISTRY_LOCK,b'')
         for name in (layout.MANAGED_LOCK,layout.MANAGED+'/'+layout.REGISTRY_LOCK,relative+'/run.lock'):
-            fd=private.open_private_rw(str(self.root/name));self.assertTrue(private.try_lock(fd))
-            try:self.assertEqual(self.refuse('running').running,('Motet',))
-            finally:private.close_lock(fd)
+            with self.hold_native(name):self.assertEqual(self.refuse('running').running,('Motet',))
 
     def test_run_is_probed_again_after_copy(self):
         relative=self.add_run()
@@ -222,10 +362,8 @@ class NamespaceTests(unittest.TestCase):
 
     def test_new_chat_busy_unknown_and_hot_journal_refuse(self):
         self.mkdir(layout.NEW_CHAT);self.write(layout.NEW_CHAT+'/'+layout.NEW_CHAT_LOCK,b'')
-        fd=private.open_private_rw(str(self.root/layout.NEW_CHAT/layout.NEW_CHAT_LOCK));self.assertTrue(private.try_lock(fd))
-        try:self.refuse('running')
-        finally:private.close_lock(fd)
-        self.write(layout.NEW_CHAT+'/unknown');self.refuse('stray');(self.root/layout.NEW_CHAT/'unknown').unlink()
+        with self.hold_native(layout.NEW_CHAT+'/'+layout.NEW_CHAT_LOCK):self.refuse('running')
+        self.write(layout.NEW_CHAT+'/unknown');self.refuse('managed_stray');(self.root/layout.NEW_CHAT/'unknown').unlink()
         self.fixture.database(self.root/layout.NEW_CHAT/layout.NEW_CHAT_DATABASE)
         self.write(layout.NEW_CHAT+'/'+layout.NEW_CHAT_DATABASE+'-journal',b'journal')
         self.refuse('journal')
@@ -310,9 +448,11 @@ class NamespaceTests(unittest.TestCase):
         # Four fixed entries and eight entries in the full run.
         with patch.object(layout,'MAX_MANAGED_INVENTORY',12):
             with self.fixture.open() as source:source['verify']()
-        with patch.object(layout,'MAX_MANAGED_INVENTORY',11):self.refuse('stray')
+        with patch.object(layout,'MAX_MANAGED_INVENTORY',11):
+            self.assertFalse(hasattr(self.refuse('managed_limit'), 'paths'))
         self.mkdir(layout.MANAGED+'/b1234567-1234-4234-8234-123456789abc')
-        with patch.object(layout,'MAX_MANAGED_INVENTORY',12):self.refuse('stray')
+        with patch.object(layout,'MAX_MANAGED_INVENTORY',12):
+            self.assertFalse(hasattr(self.refuse('managed_limit'), 'paths'))
 
 
 # The fixture is loaded as data; do not collect its separate test class twice.
