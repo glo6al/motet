@@ -66,11 +66,11 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
  '12': ('done: 5b2',
         'duplum/src/duplum/owner_protocol.py',
         ('BridgeAdmissions.save', 'BridgeAdmissions.prune', 'save_in', 'prune_in')),
- '13': ('5b4', 'duplum/src/duplum/owner_api.py', ('enable_antigravity',)),
- '14': ('5b4',
+ '13': ('done: 5b4', 'duplum/src/duplum/owner_api.py', ('enable_antigravity',)),
+ '14': ('done: 5b4',
         'duplum/src/duplum/antigravity_delivery.py',
         ('Messages.poll', 'Messages.report', 'Messages.capture', 'Messages.tick')),
- '15': ('5b4',
+ '15': ('done: 5b4',
         'duplum/src/duplum/peer_reply_delivery.py',
         ('ReplyDelivery.put', 'ReplyDelivery.event_in_transaction', 'ReplyDelivery.tick')),
  '16': ('done: 5b2', 'duplum/src/duplum/peer_inbox.py', ('cleanup',)),
@@ -89,7 +89,7 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
          'release_due',
          '_automatic_retire',
          '_automatic_retire_in_transaction')),
- '24': ('5b4', 'duplum/src/duplum/antigravity_delivery.py', ('Messages.poll', 'Messages.report')),
+ '24': ('done: 5b4', 'duplum/src/duplum/antigravity_delivery.py', ('Messages.poll', 'Messages.report')),
  '25': ('5c',
         'src/officer_messaging.py',
         ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
@@ -122,7 +122,7 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
  '5': ('done: 5b2',
        'src/officer_messaging.py',
        ('_Requests.put', '_Requests.save', '_Requests.rows', '_Requests.write_in')),
- '5w': ('5b4', 'src/officer_messaging.py', ('_Requests.writer',)),
+ '5w': ('done: 5b4', 'src/officer_messaging.py', ('_Requests.writer',)),
  '6': ('done: 5b2', 'duplum/src/duplum/peer_bridge.py', ('SharedBridge.authorize_mod_claim_in_transaction',)),
  '7': ('done: 5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.put',)),
  '8': ('done: 5b2',
@@ -163,8 +163,8 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_copy'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_cursor'): '6b dormant offline',
  ('duplum/src/duplum/alone.py', 'AloneStore._write_request'): 'unchanged D',
- ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'): '5b4',
- ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'): '5b4',
+ ('duplum/src/duplum/antigravity_delivery.py', 'Messages.poll'): 'done: 5b4',
+ ('duplum/src/duplum/antigravity_delivery.py', 'Messages.report'): 'done: 5b4',
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__'): '8',
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._end_connections'): 'done: 5b2',
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._receipt_only'): 'done: 5b2',
@@ -183,9 +183,9 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup'): 'done: 5b2',
  ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.setup_code'): 'done: 5b2',
  ('duplum/src/duplum/cli/watch_peer.py', 'main'): 'unchanged D',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_insert_claim'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_launch'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_record_result'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_insert_claim'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_launch'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.antigravity_record_result'): 'done: 5b4',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_clear_connection'): 'done: 5b2',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_agent'): 'done: 5b2',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.claude_deactivate_enrollment'): 'done: 5b2',
@@ -240,19 +240,19 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_changed_request'): 'done: 5b2',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_progress_evidence'): 'done: 5b2',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.replace_request'): 'done: 5b2',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_expire_nonces'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_insert_nonce'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_mark_pruned'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_active_credentials'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_credential'): '5b4',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_update'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_expire_nonces'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_insert_nonce'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_mark_pruned'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_active_credentials'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_revoke_credential'): 'done: 5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.reply_update'): 'done: 5b4',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_expire_nonces'): 'unchanged D',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_admission'): 'unchanged D',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_credential'): 'unchanged D',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_nonce'): 'unchanged D',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_insert_service'): 'unchanged D',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_set_launched'): 'unchanged D',
- ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_update_policy'): '5b4',
+ ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_update_policy'): 'done: 5b4',
  ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.update_delivery_request'): 'unchanged D',
  ('duplum/src/duplum/namespace.py', 'Namespace._reserve'): 'unchanged D',
  ('duplum/src/duplum/namespace_records.py', 'NamespaceOperations.insert_foreign'): 'unchanged D',
@@ -261,7 +261,7 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('duplum/src/duplum/owner_admin_records.py', 'OwnerAdminOperations.update_release_evidence'): 'unchanged D',
  ('duplum/src/duplum/owner_api.py', '_automatic_retire_in_transaction'): 'done: 5b2',
  ('duplum/src/duplum/owner_api.py', 'dismiss_waiting'): 'done: 5b2',
- ('duplum/src/duplum/owner_api.py', 'enable_antigravity'): '5b4',
+ ('duplum/src/duplum/owner_api.py', 'enable_antigravity'): 'done: 5b4',
  ('duplum/src/duplum/owner_api.py', 'record_opened'): 'done: 5b2',
  ('duplum/src/duplum/owner_api.py', 'release_due'): 'done: 5b2',
  ('duplum/src/duplum/owner_api.py', 'retire'): 'done: 5b2',
@@ -309,8 +309,8 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('duplum/src/duplum/peer_recovery.py', 'settle'): 'unchanged D',
  ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery._revoke'): 'unchanged D',
  ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.authenticate'): 'unchanged D',
- ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.put'): '5b4',
- ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'): '5b4',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.put'): 'done: 5b4',
+ ('duplum/src/duplum/peer_reply_delivery.py', 'ReplyDelivery.tick'): 'done: 5b4',
  ('duplum/src/duplum/peer_reply_delivery.py', 'revoke_offline.revoke'): 'unchanged D',
  ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'): 'done: 5b2',
  ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload'): '5c',
@@ -319,7 +319,7 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger.prune_payload'): '5c',
  ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'): 'done: 5b3',
  ('src/officer_messaging.py', 'MessagingStore._prune_rows'): 'done: 5b3',
- ('src/officer_messaging.py', 'MessagingStore._save'): '5b4',
+ ('src/officer_messaging.py', 'MessagingStore._save'): 'done: 5b4',
  ('src/officer_messaging.py', 'MessagingStore._write_request'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.put'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.write_in'): 'done: 5b2',
@@ -379,8 +379,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = 'd670d2d33c068d1d402df961d382f91739eb141a2c64c452737029a65ad0af3c'
-WRITER_SIGNATURE = 'b3772f7341422212d91a38f7440b6f9830e1e0c3680dfd38c078e43ca91efc32'
+FAMILY_SIGNATURE = '5a7e718a24733c1a8dcbe5ba52fa8e5d3963bb5539a3d898a375f62d2161d5bd'
+WRITER_SIGNATURE = 'f56444ac1a5792e7d3231a1e86f7fe589400acc9c6fbbee3c99ee50bfaab7e00'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
@@ -688,7 +688,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   _,parsed,_=current_facts()
   for key,(category,path,owners) in FAMILIES.items():
    with self.subTest(family=key):
-    self.assertIn(category,{'5b2','done: 5b2','done: 5b3','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
+    self.assertIn(category,{'5b2','done: 5b2','done: 5b3','done: 5b4','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
     self.assertTrue(owners)
     for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
 
@@ -708,7 +708,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(set(found),set(WRITERS),
       'Unlisted or missing persistence owner(s): '+repr(sorted(set(found)^set(WRITERS))))
   for key,category in WRITERS.items():
-   with self.subTest(owner=key):self.assertIn(category,{'5b2','done: 5b2','done: 5b3','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
+   with self.subTest(owner=key):self.assertIn(category,{'5b2','done: 5b2','done: 5b3','done: 5b4','5b3','5b4','5c','5d','8','unchanged D','6b dormant offline'})
 
  def test_each_cross_side_pair_keeps_its_real_structural_anchors(self):
   _,parsed,_=current_facts()
