@@ -1,5 +1,6 @@
-"""5c0: the bridge's host-ID operations, dormant. A host ID (a control, a managed decision or stop, a new unsent
-record) is reserved on the bridge before the host writes it, and its status can be read first. SQLite and the
+"""5c0: the bridge's host-ID operations, dormant. A host ID (a control, or a managed decision or stop) is reserved
+on the bridge before the host writes it, and its status can be read first. An unsent ask never reserves: it only
+reads the status, since its retry later sends that same ID as a bridge delivery. SQLite and the
 bridge package only; fixture databases, fictional IDs."""
 import hashlib
 import json
@@ -53,7 +54,7 @@ class HostIdTests(unittest.TestCase):
                 self.assertFalse(db.in_transaction, 'committed in its own transaction')
 
     def test_another_class_refuses(self):
-        for first, then in (('control', 'managed'), ('managed', 'unsent'), ('unsent', 'attachment'),
+        for first, then in (('control', 'managed'), ('managed', 'control'), ('managed', 'attachment'),
                             ('attachment', 'control')):
             with self.subTest(first=first, then=then):
                 db, ns = self.fresh()
@@ -142,7 +143,7 @@ class HostIdTests(unittest.TestCase):
 
     def test_an_unknown_class_or_id_is_refused_and_a_writer_is_never_joined(self):
         db, ns = self.fresh()
-        for category in ('legacy', '', None, 'Control'):
+        for category in ('unsent', 'legacy', '', None, 'Control'):
             with self.subTest(category=category), self.assertRaises(namespace.NamespaceError) as refused:
                 ns.reserve(FREE, category)
             self.assertEqual(refused.exception.code, 'invalid_class')
@@ -155,6 +156,19 @@ class HostIdTests(unittest.TestCase):
             ns.reserve(FREE, 'control')
         self.assertEqual(joined.exception.code, 'transaction_active')
         db.rollback()
+        self.assertEqual(self.rows(db), [])
+
+    def test_an_unsent_ask_never_reserves_and_its_retry_is_still_a_delivery(self):
+        db, ns = self.fresh()
+        self.assertEqual(namespace.HOST_CLASSES, ('control', 'managed'))
+        with self.assertRaises(namespace.NamespaceError) as refused:
+            ns.reserve(FREE, 'unsent')
+        self.assertEqual(refused.exception.code, 'invalid_class')
+        self.assertEqual(ns.host_id_status(FREE), 'free', 'the ask only reads the status')
+        table, column = namespace.BRIDGE_COLUMNS[0]
+        db.execute(f'INSERT INTO {table} ({column}) VALUES (?)', (FREE,))   # the retry's bridge delivery
+        db.commit()
+        self.assertEqual(ns.host_id_status(FREE), 'delivery')
         self.assertEqual(self.rows(db), [])
 
     def test_attachment_reservations_are_byte_for_byte_as_before(self):
