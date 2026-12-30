@@ -205,8 +205,6 @@ class ServiceArtifacts(unittest.TestCase):
                     self.expect(query, stdout=reply)
                 self.expect(command)
                 self.assertEqual(service.run('start'), (0, ('Duplum is running.',)))
-                for query, reply in queries:
-                    self.expect(query, stdout=reply)
                 self.assertEqual(service.run('stop'), (0, (
                     'Duplum has been stopped. It starts again when you next log in, or with:', 'duplum service start')))
                 self.assertEqual(manager.path.read_bytes(), registration)
