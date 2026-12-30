@@ -951,9 +951,9 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
     files, identities, paths, folder_pins = {}, {}, [], []
     running, lock_pins = [], []
 
-    def pin(parent, leaf, relative):
-        fd = parent.open(leaf, private=True, single_link=True)
-        stack.callback(os.close, fd)
+    def pin(parent, leaf, relative, *, borrowed=None):
+        fd = parent.open(leaf, private=True, single_link=True) if borrowed is None else borrowed
+        if borrowed is None:stack.callback(os.close, fd)
         files[relative] = fd
         identities[relative] = private_storage.file_identity(fd)
         paths.append((os.path.join(directory, *relative.split('/')), identities[relative][:2]))

@@ -23,7 +23,7 @@ def open_directory(reference):
         yield reference
         return
     with reference.root.folder(reference.name,private=True,listing=True) as folder:
-        if folder.identity()!=reference.facts:
+        if folder.identity()[:2]!=reference.facts[:2]:
             raise BackupError('changed')
         yield folder
 
