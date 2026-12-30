@@ -22,7 +22,8 @@ REQUEST_COLUMN = ('requests', 'id')
 FUTURE_COLUMNS = (('owner_admissions', 'id'),)
 CONFLICT = 'owner request storage protection conflict'
 LOOKUP_BATCH = 64
-HOST_CLASSES = ('control', 'managed', 'unsent')     # IDs the host reserves before writing (5c0, dormant)
+HOST_CLASSES = ('control', 'managed')     # IDs the host reserves before writing (5c0, dormant). An unsent ask
+# never reserves: its ID is the one its retry later sends as a bridge delivery, which a reservation would refuse.
 CLASSES = ('attachment',) + HOST_CLASSES
 
 
@@ -158,7 +159,7 @@ class Namespace:
 
     def reserve(self, ident, category='attachment'):
         """Commit before the host admission starts; no failed later host write can remove this ID. An attachment
-        or a host class (control, managed, unsent): the same class again is idempotent, another class refuses."""
+        or a host class (control, managed): the same class again is idempotent, another class refuses."""
         if category not in CLASSES:
             raise NamespaceError('invalid_class')
         with self.lock:

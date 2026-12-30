@@ -374,6 +374,8 @@ HOLDERS = {
         ('one-side, needs no H', 'Fixed bridge namespace/membership read on its already-bound connection.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.foreign_class', 'lock', 'self.lock', 1):
         ('one-side, needs no H', 'Fixed bridge namespace/membership read on its already-bound connection.'),
+    ('duplum/src/duplum/namespace.py', 'Namespace.host_id_status', 'lock', 'self.lock', 1):
+        ('one-side, needs no H', 'Fixed bridge namespace/membership read on its already-bound connection.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.lookup', 'lock', 'self.lock', 1):
         ('open: 8', 'Build 8 binds the live D namespace after builds 6/7; idle-H prefix commits and D-only epoch accounting are required before build 9 activation.'),
     ('duplum/src/duplum/namespace.py', 'Namespace.reserve', 'lock', 'self.lock', 1):
