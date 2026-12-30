@@ -72,7 +72,7 @@ def _validate_layout(folder, manifest):
             raise BackupError('verification')
         actual = {name for name, value in snapshot.items()
                   if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], tuple)}
-        if actual != set(_directories(manifest['files'])):
+        if actual != set(_manifest_directories(manifest)):
             raise BackupError('verification')
         for name, metadata in manifest['files'].items():
             with ExitStack() as opened:
@@ -177,12 +177,42 @@ def _locked_destination(path, create=False):
         finally:private.close_lock(fd)
 
 
-def _directories(names):
+def _directories(names, recorded=()):
     result={'','attachments','attachments/objects'}
+    result.update(recorded)
     for name in names:
         parts=name.split('/')[:-1]
         result.update('/'.join(parts[:n]) for n in range(1,len(parts)+1))
     return sorted(result)
+
+
+def _manifest_directories(manifest):
+    return _directories(manifest['files'], manifest.get('directories', ()))
+
+
+def _directory_identities(source):
+    result={}
+    for relative,reference in source['directories'].items():
+        with files.open_directory(reference) as held:
+            result[relative]=list(held.identity()[:2])
+    return result
+
+
+def _lock_identities(source):
+    return {relative:list(private.file_identity(fd)[:2]) for relative,fd in source['locks'].items()}
+
+
+def _source_metadata(source, cohort):
+    identities, metadata, formats = {}, {}, {}
+    for relative,reference in cohort.items():
+        with ExitStack() as opened:
+            fd=files.open_ref(reference,opened)
+            identities[relative]=private.file_identity(fd)
+            metadata[relative]=dict(size=os.fstat(fd).st_size,sha256=files.digest(fd),
+                                    identity=list(identities[relative][:2]))
+            if relative in source['databases']:formats[relative]=_header(fd)
+            if private.file_identity(fd)!=identities[relative]:raise BackupError('changed')
+    return identities,metadata,formats
 
 def _unique_pairs(pairs):
     value={}
@@ -197,7 +227,8 @@ def _source_pins(source, cohort, stack):
         with ExitStack() as opened:
             fd = files.open_ref(reference, opened)
             parent = files.subfolder(source['folder'], relative.split('/')[:-1], opened)
-            checked = parent.open(relative.split('/')[-1], private=True, single_link=True)
+            checked = files.open_source(parent, relative.split('/')[-1],
+                                        reference.policy if isinstance(reference, files.FileRef) else 'private')
             try:
                 if private.file_identity(checked) != private.file_identity(fd):
                     raise BackupError('changed')
@@ -212,7 +243,7 @@ def _ownership_integer(text):
 def _owned_record(folder,name):
     try:
         value=json.loads(files.read(folder,name,16*1024*1024),object_pairs_hook=_unique_pairs,parse_int=_ownership_integer)
-        if (set(value)!={'version','generation','name','identity','ordinal','files','directories'} or type(value['version']) is not int or value['version']!=1
+        if (set(value)!={'version','generation','name','identity','ordinal','files','directories'} or type(value['version']) is not int or value['version'] not in (1,2)
             or not re.fullmatch('[0-9a-f]{32}',value['generation'])
             or not isinstance(value['identity'],list) or len(value['identity'])!=2
             or any(type(part) is not int or part<0 for part in value['identity'])
@@ -220,12 +251,19 @@ def _owned_record(folder,name):
             or not isinstance(value['files'],list) or not isinstance(value['directories'],list)
             or name!=OWNED+value['generation']+'.json' or not NAME.fullmatch(value['name'])
             or not value['name'].endswith('-'+value['generation'][:8])):raise ValueError()
-        if value['files']!=sorted(set(value['files'])) or value['directories']!=_directories(value['files']):raise ValueError()
-        probe=dict(version=1,ordinal=value['ordinal'],generation=value['generation'],kind='pre-move' if '-pre-move-' in value['name'] else 'manual',
+        if value['files']!=sorted(set(value['files'])) or value['directories']!=_directories(value['files'],value['directories'] if value['version']==2 else ()):raise ValueError()
+        probe=dict(version=value['version'],ordinal=value['ordinal'],generation=value['generation'],kind='pre-move' if '-pre-move-' in value['name'] else 'manual',
                    created=value['name'][:8][:4]+'-'+value['name'][4:6]+'-'+value['name'][6:8]+'T'+value['name'][9:11]+':'+value['name'][11:13]+':'+value['name'][13:15]+'Z',
                    layout='split' if PARTNER in value['files'] else 'unsplit',origin=1 if PARTNER in value['files'] else None,
                    files={name:dict(size=0,sha256='0'*64) for name in value['files']},
                    formats={name:dict(application_id=0,user_version=0) for name in value['files'] if name in (HOST,LEDGER,PARTNER)})
+        if value['version']==2:
+            from duplum import backup_layout as layout
+            for metadata in probe['files'].values():metadata['identity']=[0,0]
+            probe.update(directories={path:[0,0] for path in value['directories']},locks={},skipped=[])
+            if layout.ANCHOR in probe['files']:probe['locks'][layout.MANAGED_LOCK]=[0,0]
+            journal=layout.NEW_CHAT+'/'+layout.NEW_CHAT_DATABASE
+            if journal in probe['files']:probe['formats'][journal]=dict(application_id=0,user_version=0)
         decode(encode(probe))
         return value
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError):raise BackupError('not_backup') from None
@@ -259,7 +297,7 @@ def _cleanup(folder,on_event):
                             raise BackupError('not_backup')
                 if 'manifest.json' in pins:
                     manifest=decode(files.read(child,'manifest.json'))
-                    if (manifest['generation']!=record['generation'] or name_for(manifest)!=record['name'] or manifest['ordinal']!=record['ordinal'] or sorted(manifest['files'])!=record['files']):raise BackupError('not_backup')
+                    if (manifest['generation']!=record['generation'] or name_for(manifest)!=record['name'] or manifest['ordinal']!=record['ordinal'] or sorted(manifest['files'])!=record['files'] or _manifest_directories(manifest)!=record['directories']):raise BackupError('not_backup')
                     snapshot=_validate_layout(child,manifest)
             files.remove_tree(folder,partial,expected_snapshot=snapshot)
             if on_event:on_event('cleared_partial',{'name':record['name']})
@@ -284,7 +322,7 @@ def _removal_record(folder, receipt):
         manifest = decode(encode(record['manifest']))
         if receipt != REMOVING + manifest['generation'] + '.json':
             raise ValueError()
-        directories = set(_directories(manifest['files']))
+        directories = set(_manifest_directories(manifest))
         paths = directories | set(manifest['files']) | {'manifest.json'}
         if not isinstance(record['snapshot'], dict) or set(record['snapshot']) != paths:
             raise ValueError()
@@ -542,23 +580,20 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
     _destination_preflight(state, destination)
     current=now if now is not None else datetime.datetime.now(datetime.timezone.utc)
     if not isinstance(current,datetime.datetime) or current.tzinfo is None:raise BackupError('time')
-    manifest=dict(version=1,generation=uuid.uuid4().hex,kind=kind,created=current.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+    manifest=dict(version=2,generation=uuid.uuid4().hex,kind=kind,created=current.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
     previous_mask=os.umask(0o077);published=False
     try:
         with _command_lock(state), (storage.check_pair_offline(state) if cohort is None else nullcontext(cohort)) as source, ExitStack() as stack:
             if source.get('_offline_active') is not True or _canonical(source['folder'].path)!=state:raise BackupError('verification')
+            if not callable(source.get('verify')) or not {'directories','locks','databases','skipped'} <= source.keys():raise BackupError('verification')
+            source['verify']()
             cohort=dict(source['files'])
             before,objects=files.inventory(source['objects'],stack,prefix='attachments/objects',pin=True,ignore_noise=True,attachment_names=True)
             cohort.update(objects)
             _source_pins(source,cohort,stack)
-            identities, metadata, formats = {}, {}, {}
-            for relative, reference in cohort.items():
-                with ExitStack() as opened:
-                    fd = files.open_ref(reference, opened)
-                    identities[relative] = private.file_identity(fd)
-                    metadata[relative] = dict(size=os.fstat(fd).st_size, sha256=files.digest(fd))
-                    if relative in (HOST, LEDGER, PARTNER):
-                        formats[relative] = _header(fd)
+            directories=_directory_identities(source)
+            locks=_lock_identities(source)
+            identities,metadata,formats=_source_metadata(source,cohort)
             needed=sum(v['size'] for v in metadata.values());needed+=((needed+9)//10)+16384+len(metadata)*512
             space_path=destination if os.path.isdir(destination) else os.path.dirname(destination)
             try:
@@ -567,7 +602,7 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
             free=shutil.disk_usage(space_path).free
             if free<needed:raise BackupError('space',needed=needed,free=free)
             manifest.update(layout='split' if PARTNER in cohort else 'unsplit',origin=source['report']['origin'],files=metadata,
-                            formats=formats)
+                            formats=formats,directories=directories,locks=locks,skipped=sorted(source['skipped']))
             name=name_for(manifest);partial=name+'.partial'
             with _locked_destination(destination,True) as output:
                 destination_identity=output.identity()[:2]
@@ -579,10 +614,12 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
                 output.mkdir(partial);output.sync()
                 with output.folder(partial,private=True) as created:
                     partial_identity=list(created.identity()[:2])
-                files.write(output,reservation,encode(dict(version=1,generation=manifest['generation'],name=name,identity=partial_identity,ordinal=manifest['ordinal'],files=sorted(manifest['files']),directories=_directories(manifest['files']))));output.sync()
+                files.write(output,reservation,encode(dict(version=2,generation=manifest['generation'],name=name,identity=partial_identity,ordinal=manifest['ordinal'],files=sorted(manifest['files']),directories=_manifest_directories(manifest))));output.sync()
                 try:
-                    with output.folder(partial,private=True,listing=True,writable=True) as target,ExitStack() as tree:
-                        files.subfolder(target,['attachments','objects'],tree,True)
+                    with output.folder(partial,private=True,listing=True,writable=True) as target:
+                        for relative in _manifest_directories(manifest):
+                            if relative:
+                                with ExitStack() as created:files.subfolder(target,relative.split('/'),created,True)
                         for relative, reference in sorted(cohort.items()):
                             with ExitStack() as opened:
                                 fd = files.open_ref(reference, opened)
@@ -600,6 +637,9 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
                                 if identities[relative] != private.file_identity(fd) or files.digest(fd) != metadata[relative]['sha256']:
                                     raise BackupError('changed')
                         _source_pins(source,cohort,stack)
+                        if directories!=_directory_identities(source):raise BackupError('changed')
+                        if locks!=_lock_identities(source):raise BackupError('changed')
+                        source['verify']()
                         files.write(target,MANIFEST_TEMP,encode(manifest))
                         private.publish_no_replace(target,MANIFEST_TEMP,target,'manifest.json');target.sync()
                         _validate_layout(target,manifest)
@@ -636,7 +676,7 @@ def make_backup(state_dir, *, to=None, kind='manual', now=None, on_event=None, c
         return _published_path(destination,name,destination_identity)
     except storage.StorageError as error:
         if published:return _published_path(destination,name,destination_identity)
-        raise BackupError(error.kind,**{key:getattr(error,key) for key in ('running','program') if hasattr(error,key)}) from None
+        raise BackupError(error.kind,**{key:getattr(error,key) for key in ('running','program','paths') if hasattr(error,key)}) from None
     except KeyboardInterrupt:
         if published:return _published_path(destination,name,destination_identity)
         raise BackupError('interrupted') from None

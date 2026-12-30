@@ -59,3 +59,7 @@ I33_STATE = 'The folder where your records are kept.'
 SPACE_LINE = 'It needs about {needed}. {free} is free.'
 SPACE_LOW = 'It needs about {needed}. Less than 1 MB is free.'
 SPACE_FILLED = 'The disk filled up while it was being made. It needs about {needed}.'
+
+I35 = 'This backup was made by an earlier Duplum and this version cannot restore it, so nothing was restored.'
+I35_SUFFIX = 'cannot be restored by this version'
+I36 = "Motet's record of the files you sent to agents is incomplete, so no backup was made. Nothing was changed."

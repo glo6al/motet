@@ -38,7 +38,8 @@ class BackupLayoutTests(unittest.TestCase):
                 files.close()
 
     def test_no_host_import_or_call_and_real_start_loads_no_backup(self):
-        forbidden = {'backup', 'storage_backup', 'make_backup'}
+        dormant = {'backup', 'backup_files', 'backup_manifest', 'backup_namespace', 'storage_backup'}
+        forbidden = dormant | {'make_backup'}
         found = []
         for folder in ('src', 'scripts'):
             for path in (ROOT / folder).rglob('*.py'):
@@ -57,8 +58,9 @@ class BackupLayoutTests(unittest.TestCase):
         self.assertEqual(found, [])
         native_import = builtins.__import__
         def checked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == 'duplum.backup' or (name == 'duplum' and 'backup' in (fromlist or ())):
-                raise AssertionError('Ordinary startup imported backup')
+            if (name.startswith('duplum.') and name.split('.')[1] in dormant or
+                    name == 'duplum' and dormant.intersection(fromlist or ())):
+                raise AssertionError('Ordinary startup imported an offline backup helper')
             return native_import(name, globals, locals, fromlist, level)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

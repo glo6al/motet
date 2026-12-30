@@ -202,6 +202,9 @@ class StorageOperations:
     def tables(self):
         return self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
 
+    def backup_native_signal(self):
+        return self.db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='owner_attachment_namespace_identity' OR (type='table' AND name IN ('owner_attachment_links','owner_attachment_outcomes','owner_attachment_payload_permit')) OR (type='trigger' AND substr(name,1,26)='owner_attachment_guard_v1_') LIMIT 1")
+
     def secure_delete_on(self):
         return self.db.execute('PRAGMA secure_delete = ON')
 
@@ -943,9 +946,10 @@ def _prepare_locked(folder, *, names=None):
 def check_pair_offline(state_dir, reader=CURRENT_READER):
     """Pin the complete backup cohort and hold all existing locks without writes."""
     from duplum import backup_layout as layout
+    from duplum import backup_files as backup_io, backup_namespace as native_backup
     stack = ExitStack()
     files, identities, paths, folder_pins = {}, {}, [], []
-    running = []
+    running, lock_pins = [], []
 
     def pin(parent, leaf, relative):
         fd = parent.open(leaf, private=True, single_link=True)
@@ -958,15 +962,25 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
     def hold_lock(parent, leaf, program):
         checked = parent.open(leaf, private=True, single_link=True)
         try:
-            identity = private_storage.file_identity(checked)[:2]
+            identity = private_storage.file_identity(checked)
             fd = private_storage.open_private_rw(os.path.join(parent.path, leaf))
         finally:
             os.close(checked)
         stack.callback(private_storage.close_lock, fd)
-        if private_storage.file_identity(fd)[:2] != identity:
+        if private_storage.file_identity(fd) != identity:
             raise StorageError('changed', 'Backup source changed.')
         if not private_storage.try_lock(fd) and program not in running:
             running.append(program)
+        lock_pins.append((parent, leaf, fd, identity))
+        return fd
+
+    def native_lock(parent, leaf, program):
+        fd = hold_lock(parent, leaf, program)
+        if running:
+            error = StorageError('running', 'Backup source is running.')
+            error.running = tuple(running)
+            raise error
+        return fd
 
     def database_ready(parent, leaf, fd, program):
         if any(name.startswith(leaf + '-') for name in parent.names()):
@@ -1033,6 +1047,7 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
         ledger_fd = pin(attachments, layout.LEDGER, layout.LEDGER_PATH)
         objects = stack.enter_context(attachments.folder(layout.OBJECTS, private=True, listing=True))
         folder_pins.append((attachments, layout.OBJECTS, objects))
+        native = native_backup.Capture(folder, stack, pin, native_lock).acquire()
         database_ready(folder, HOST_DATABASE, host_fd, 'Motet')
         database_ready(attachments, layout.LEDGER, ledger_fd, 'Motet')
         if host is not None:
@@ -1051,11 +1066,76 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
         with closing(_connect(os.path.join(directory, HOST_DATABASE), readonly=True, immutable=True)) as db:
             _delete_mode(db)
             _same_markers(host, read_host_marker(db, reader))
+            native.classify(StorageOperations(db).backup_native_signal().fetchone() is not None)
+        databases = {HOST_DATABASE, layout.LEDGER_PATH} | native.databases
+        if host is not None:
+            databases.add('duplum/' + DATABASE)
+        for relative in native.databases:
+            parent = native.managed if relative.startswith(layout.MANAGED + '/') else native.new_chat
+            database_ready(parent, relative.rsplit('/', 1)[-1], files[relative], 'Motet')
+            with closing(_connect(os.path.join(directory, *relative.split('/')), readonly=True, immutable=True)) as db:
+                _delete_mode(db)
+        files.update(native.references)
+        identities.update({relative: ref.identity for relative, ref in native.references.items()})
+        digests = {}
+        for relative, reference in files.items():
+            with ExitStack() as opened:
+                fd = backup_io.open_ref(reference, opened)
+                digests[relative] = backup_io.digest(fd)
         require_names()
-        for fd in files.values():
-            os.lseek(fd, 0, os.SEEK_SET)
+        directories = {'': folder, layout.ATTACHMENT_DIRECTORY: attachments, layout.OBJECTS_PATH: objects}
+        if host is not None:
+            directories['duplum'] = partner_folder
+        directories.update(native.directories)
         cohort = {'files': files, 'report': _report(host, partner, reader), 'objects': objects,
-                  'identities': identities, 'folder': folder, '_offline_active': True}
+                  'identities': identities, 'folder': folder, '_offline_active': True,
+                  'directories': directories, 'locks': native.locks, 'databases': databases,
+                  'skipped': native.skipped}
+
+        def verify():
+            if not cohort['_offline_active']:
+                raise StorageError('changed', 'Backup source scope ended.')
+            try:
+                require_names()
+                native.verify()
+                for parent, leaf, fd, identity in lock_pins:
+                    if private_storage.file_identity(fd) != identity:
+                        raise StorageError('changed', 'Backup source changed.')
+                    checked = parent.open(leaf, private=True, single_link=True)
+                    try:
+                        if private_storage.file_identity(checked) != identity:
+                            raise StorageError('changed', 'Backup source changed.')
+                    finally:
+                        os.close(checked)
+                for relative, reference in files.items():
+                    with ExitStack() as opened:
+                        fd = backup_io.open_ref(reference, opened)
+                        if (private_storage.file_identity(fd) != identities[relative]
+                                or backup_io.digest(fd) != digests[relative]):
+                            raise StorageError('changed', 'Backup source changed.')
+                        if relative in databases:
+                            parent = (folder if relative == HOST_DATABASE else attachments if relative == layout.LEDGER_PATH
+                                      else partner_folder if relative == 'duplum/' + DATABASE
+                                      else native.managed if relative.startswith(layout.MANAGED + '/') else native.new_chat)
+                            database_ready(parent, relative.rsplit('/', 1)[-1], fd,
+                                           'Duplum' if relative == 'duplum/' + DATABASE else 'Motet')
+            except native_backup.CaptureError as error:
+                converted = StorageError(error.kind, 'Backup source changed.')
+                for key, value in error.details.items():setattr(converted, key, value)
+                raise converted from None
+            except StorageError:
+                raise
+            except OSError:
+                raise StorageError('changed', 'Backup source changed.') from None
+        cohort['verify'] = verify
+        verify()
+        for reference in files.values():
+            if isinstance(reference, int):os.lseek(reference, 0, os.SEEK_SET)
+    except native_backup.CaptureError as error:
+        stack.close()
+        converted = StorageError(error.kind, 'Backup attachment records are incomplete.')
+        for key, value in error.details.items():setattr(converted, key, value)
+        raise converted from None
     except StorageError:
         stack.close()
         raise
@@ -1073,19 +1153,7 @@ def check_pair_offline(state_dir, reader=CURRENT_READER):
         raise
     try:
         yield cohort
-        try:
-            require_names()
-            database_ready(folder, HOST_DATABASE, host_fd, 'Motet')
-            database_ready(attachments, layout.LEDGER, ledger_fd, 'Motet')
-            if host is not None:
-                database_ready(partner_folder, DATABASE, partner_fd, 'Duplum')
-            for relative, fd in files.items():
-                if private_storage.file_identity(fd) != identities[relative]:
-                    raise StorageError('changed', 'Backup source changed.')
-        except OSError as error:
-            if isinstance(error, StorageError):
-                raise
-            raise StorageError('changed', 'Backup source changed.') from None
+        verify()
     finally:
         cohort['_offline_active'] = False
         stack.close()

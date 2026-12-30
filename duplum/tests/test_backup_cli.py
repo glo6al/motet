@@ -394,6 +394,25 @@ class BackupCliTests(unittest.TestCase):
             wording.I19_LOCATION_MANY, os.path.join(STATE, 'backups')])
         self.assertEqual(checked, [(os.path.join(STATE, 'backups'), records[1]['name']), (os.path.join(STATE, 'backups'), NAME)])
 
+    def test_legacy_backup_listing_ends_with_approved_restore_limit(self):
+        record = {'name': NAME, 'version': 1, 'ordinal': 1,
+                  'created': '2026-12-30T08:15:00Z', 'kind': 'manual'}
+        def unsupported(*args):
+            raise backup.BackupError('verification')
+        rc, out, err = self.invoke(['--list'], list_backups=lambda p: [record], verify_backup=unsupported)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertTrue(out.splitlines()[1].endswith('cannot be restored by this version'))
+        self.assertNotIn('damaged', out)
+        self.assertEqual(wording.I35_SUFFIX, 'cannot be restored by this version')
+
+    def test_incomplete_attachment_record_uses_exact_approved_refusal(self):
+        def incomplete(*args, **kwargs):
+            raise backup.BackupError('attachments_incomplete')
+        rc, out, err = self.invoke(make_backup=incomplete)
+        self.assertEqual((rc, out), (1, ''))
+        self.assertEqual(err.splitlines(), ["Motet's record of the files you sent to agents is incomplete, so no backup was made. Nothing was changed."])
+        self.assertEqual(err.strip(), wording.I36)
+
     def test_single_and_empty_human_list(self):
         rc, out, err = self.invoke(['--list'], list_backups=lambda p: [])
         self.assertEqual((rc, out.splitlines(), err), (0, [wording.I19B, os.path.join(STATE, 'backups')], ''))

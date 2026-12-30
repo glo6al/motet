@@ -21,7 +21,7 @@ checker = _checker()
 PATH = 'duplum/src/duplum/storage.py'
 READ_NAMES = frozenset({'synchronous', 'journal_mode', 'host_application_id', 'host_user_version',
     'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id',
-    'schema_rows', 'application_id_schema', 'fullfsync', 'integrity_check', 'user_version_schema'})
+    'schema_rows', 'backup_native_signal', 'application_id_schema', 'fullfsync', 'integrity_check', 'user_version_schema'})
 CONTROL_NAMES = frozenset({'set_full_sync', 'secure_delete_on', 'set_proof_origin', 'attach_recovery_scope', 'attach_partner',
     'create_born_table', 'install_binding_triggers', 'set_application_id', 'insert_meta', 'enable_fullfsync'})
 GATES = frozenset({'_delete_mode', '_read_meta', 'read_host_marker'})
@@ -30,6 +30,7 @@ BOUNDARIES = frozenset({'_full_sync', 'open_checked', 'initialize_proof', 'recov
 EXPRESSIONS = {
     'fullfsync': "self.db.execute('PRAGMA fullfsync')",
     'enable_fullfsync': "self.db.execute('PRAGMA fullfsync=ON')",
+    'backup_native_signal': 'self.db.execute("SELECT 1 FROM main.sqlite_schema WHERE name=\'owner_attachment_namespace_identity\' OR (type=\'table\' AND name IN (\'owner_attachment_links\',\'owner_attachment_outcomes\',\'owner_attachment_payload_permit\')) OR (type=\'trigger\' AND substr(name,1,26)=\'owner_attachment_guard_v1_\') LIMIT 1")',
     'set_full_sync': "self.db.execute('PRAGMA ' + schema + '.synchronous=FULL')",
     'synchronous': "self.db.execute('PRAGMA ' + schema + '.synchronous')",
     'journal_mode': "self.db.execute('PRAGMA ' + schema + '.journal_mode')",
@@ -80,7 +81,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
         self.assertEqual(access.STORAGE_IMPLEMENTATION_WRITERS, controls)
-        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (15, 10, 3, 4))
+        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (16, 10, 3, 4))
         self.assertTrue({(PATH, name) for name in GATES} <= access.CLOSED_READERS)
         self.assertTrue({(PATH, name) for name in BOUNDARIES} <= access.CLOSED_BOUNDARIES)
         self.assertFalse({(PATH, name) for name in GATES | BOUNDARIES} & remaining)
