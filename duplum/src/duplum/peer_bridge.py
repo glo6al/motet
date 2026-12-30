@@ -23,6 +23,7 @@ import uuid
 from duplum import channel_checks
 from duplum import codex_transcript
 from duplum import private_storage
+from duplum import storage
 
 RETENTION = 86400
 TTL = 900
@@ -157,6 +158,7 @@ def windows_state_file(path, create=True):
 
 def open_database(state):
     state = private_directory(state, True)
+    storage.restore_gate(state)
     path = os.path.join(state, 'officer-messages.sqlite3')
     if private_storage.WIN:
         # The checked handle stays open, without delete sharing, while SQLite opens the same name, so the file

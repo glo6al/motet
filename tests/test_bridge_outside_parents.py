@@ -955,6 +955,10 @@ BRIDGE_TABLE_NAMES = frozenset({
 })
 
 OUTSIDE_PARENTS = {
+    ('src/attachments_native_namespace.py', '_reader', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata before the owner database read; separate managed registry reads keep their existing scope.'),
+    ('src/attachments_native_deletion.py', '_retained_layout', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata after the existing attachment writer lock and before the retained ledger read.'),
     ('src/attachments_files.py', '_restore_gate', 'appearance', 'package.storage.StorageError', 1):
         ('one-side', 'Restore metadata refusal type only; no record access.'),
     ('src/attachments_files.py', '_restore_gate', 'reference', 'package.storage.StorageError', 1):

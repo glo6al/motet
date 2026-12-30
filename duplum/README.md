@@ -47,6 +47,26 @@ Keep the proof folder until uncertain outcomes are understood; never repeat an u
 
 Run its isolated tests from the repository root using the command in the CI workflow. They run with only Duplum's source and tests on the project import path, without Motet's source.
 
+The restore crash tests use 17 child processes by default: two complete event
+censuses, 10 explicitly named representative crash points, two batch verifiers
+and three directory-flush retry checks. Each crashed operation has its own
+single-thread child. Each batch verifier starts fresh from the crashed
+operations and checks every independent fixture; it does not start fresh for
+each fixture. The same original-byte, backup-byte, lock, gate and privacy
+assertions apply in both modes. Each batch has a 30-second deadline, one live
+child at a time and no grandchildren.
+
+Before landing a restore change, explicitly set the test-only environment
+variable `DUPLUM_RESTORE_FULL_MATRIX=1` and run `test_restore_engine_crashes.py`
+with the same isolated test command. This keeps every instrumented cut: 521
+restore points with both resume and undo continuations, plus 430 undo points.
+That is 1,472 independent crash cases and 2,949 children in total, including
+two census children and three retry children. Every full case uses fresh
+operation and recovery processes within one 30-second deadline. The full
+matrix is off by default, and a changed census fails until the stated counts
+are updated. This switch is read only by tests; it cannot enable the dormant
+restore command.
+
 <details>
 <summary>What Duplum contains</summary>
 

@@ -26,6 +26,7 @@ import time
 from attachments_owner_guards import LINKS, OUTCOMES, OwnerAttachmentGuard, OwnerGuardError, _table
 from attachments_owner_marker import CLEAR, UNCERTAIN, sqlite_marker_available
 import private_storage as ps
+from duplum import storage as duplum_storage
 
 OWNER_DB = 'officer-messages.sqlite3'
 ANCHOR = 'native-attachment-namespace.expected'
@@ -256,6 +257,8 @@ def _sidecars_absent(path):
 
 @contextmanager
 def _reader(path, expected=None, *, strict=True):
+    if path.name.casefold() == OWNER_DB:
+        duplum_storage.restore_gate(str(path.parent))
     with _open(path) as (_, observed):
         _require(expected is None or observed == expected, 'foreign')
         if strict:

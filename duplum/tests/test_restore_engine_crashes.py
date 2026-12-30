@@ -1,4 +1,12 @@
-"""Real child deaths at restore mutations, on disposable fictional records."""
+"""Default 17 children; explicit DUPLUM_RESTORE_FULL_MATRIX=1 runs 2,949.
+
+Full mode keeps 521 restore cuts with both continuations and 430 undo cuts, with
+fresh operation/recovery processes per case. Default mode names 6 restore and
+4 undo cuts. It prepares independent fixtures in the controller and uses one
+fresh verifier per batch, not per case. Every case retains the full byte,
+lock, gate and privacy assertions. Every batch shares one 30-second deadline,
+one live single-thread child, no grandchildren. Census drift fails closed.
+"""
 from contextlib import closing, contextmanager, ExitStack
 import json
 import _thread
@@ -25,6 +33,54 @@ DATA = ('officer-messages.sqlite3', 'attachments/ledger.sqlite3',
         'duplum/duplum.sqlite3', 'duplum/duplum-origin.json', 'attachments/objects')
 LOCKS = ('officer-messages.lock', 'attachments/writer.lock')
 DEATH = 73
+FULL_MATRIX = os.environ.get('DUPLUM_RESTORE_FULL_MATRIX') == '1'
+FULL_RESTORE_EVENTS = 521
+FULL_UNDO_EVENTS = 430
+DEFAULT_CHILDREN = 17
+FULL_CHILDREN = 2949
+assert FULL_CHILDREN == 2 + 2 * (2 * FULL_RESTORE_EVENTS + FULL_UNDO_EVENTS) + 3
+assert DEFAULT_CHILDREN == 2 + 6 + 1 + 4 + 1 + 3
+_CHILDREN_STARTED = 0
+_CASE_PROOFS = []
+
+# Label, kind, phase, detail, occurrence, optional earlier anchor. The
+# after-rename/before-done cut is the undurable middle of the transition;
+# a process cannot observe the inside of the atomic native rename itself.
+RESTORE_POINTS = (
+    ('after intent publication', 'rename', 'after', 'intent.json', 1, None),
+    ('before staging creation', 'create', 'before', 'stage-<id>', 1, None),
+    ('during a multi-block copy', 'copy-write', 'after', '1048576', 1, None),
+    ('after a completed copy', 'copy', 'after', 'stage-<id>', 1, None),
+    ('before a file flush', 'file-fsync', 'before', None, 1, None),
+    ('after destination creation', 'mkdir', 'after', 'attachments', 1, None),
+)
+UNDO_POINTS = (
+    ('before parking rename', 'rename', 'before', 'ledger.sqlite3', 1, None),
+    ('after parking rename before flush', 'rename', 'after', 'ledger.sqlite3', 1, None),
+    ('after durable parking before done', 'receipt', 'before', 'park.done:attachments/ledger.sqlite3', 1, None),
+    ('after retirement before root flush', 'folder-sync', 'before', '.', 1, ('rename', 'after', 'retired.json')),
+)
+assert len(RESTORE_POINTS) == 6 and len(UNDO_POINTS) == 4
+assert {point[1] for point in RESTORE_POINTS + UNDO_POINTS} == {'copy', 'copy-write', 'rename', 'file-fsync', 'folder-sync', 'receipt', 'mkdir', 'create'}
+
+
+def representative_points(roster, operation):
+    result = []
+    for label, kind, phase, detail, occurrence, anchor in (RESTORE_POINTS if operation == 'restore' else UNDO_POINTS):
+        after = -1
+        if anchor is not None:
+            matches = [entry for entry in roster if (entry['kind'], entry['phase'], entry['detail']) == anchor]
+            if not matches:
+                raise AssertionError(('Missing representative anchor', operation, label, anchor))
+            after = matches[0]['index']
+        matches = [entry for entry in roster if entry['kind'] == kind and entry['phase'] == phase
+                   and (detail is None or entry['detail'] == detail) and entry['index'] > after]
+        if len(matches) < occurrence:
+            raise AssertionError(('Missing representative stop', operation, label))
+        result.append((label, matches[occurrence - 1]))
+    if len({entry['index'] for _, entry in result}) != len(result):
+        raise AssertionError('Representative stops must be distinct')
+    return result
 
 
 def snapshot(base):
@@ -158,7 +214,7 @@ class Case:
                 self.temporary.cleanup()
 
     def run(self, action, *, expected=0, **values):
-        global _HALTED
+        global _HALTED, _CHILDREN_STARTED
         if _HALTED:
             raise AssertionError('A previous child terminated unexpectedly; no further children may run')
         if self.count == 2:
@@ -181,6 +237,7 @@ class Case:
                 self.child = subprocess.Popen([sys.executable, '-I', '-S', '-B', str(Path(__file__).resolve()),
                     '--restore-case-child', str(specification)], env=dict(os.environ), stdout=stream,
                     stderr=subprocess.STDOUT)
+                _CHILDREN_STARTED += 1
             except OSError:
                 _HALTED = True
                 raise
@@ -213,6 +270,9 @@ class Case:
         proof = dict(identities[0],
             started_ns=started, finished_ns=time.time_ns(), returncode=code,
             controller_pid=os.getpid(), controller_threads=self.controller_threads)
+        proof.update(action=action, operation=values.get('operation'), entry=values.get('entry'),
+            continuation=values.get('continuation'), batch_cases=values.get('cases'))
+        _CASE_PROOFS.append(proof)
         return proof, trace
 
 
@@ -284,11 +344,23 @@ def case_child(specification):
             tests = CrashTests()
             if request['kind'] == 'ancestor': tests._retry_ancestor_case()
             else: tests._retry_both_case(request['kind'])
+        elif action == 'verify-batch':
+            cases = request['cases']
+            if len(cases) not in (len(RESTORE_POINTS), len(UNDO_POINTS)):
+                raise AssertionError('Unexpected representative batch length')
+            seen = set()
+            for item in cases:
+                previous = Path(item['case']).resolve()
+                if previous == case or previous.parent != case.parent or previous in seen:
+                    raise AssertionError('Expected independent sibling fixture folders')
+                seen.add(previous)
+                root, image = _paths(previous)
+                CrashTests()._verify_case(root, image, item, _expected(previous))
         else:
             if action == 'operation':
                 prepare(case, request['operation'])
             root, image = _paths(case)
-            if action == 'operation':
+            if action in ('operation', 'mutate'):
                 with instrument(root, request['cut']):
                     mechanic = engine.Engine(root, fixture=True)
                     report = mechanic.restore(image) if request['operation'] == 'restore' else mechanic.undo()
@@ -367,20 +439,46 @@ class CrashTests(unittest.TestCase):
             case.run('verify', operation=operation, entry=entry, continuation=continuation)
             return dict(proof, operation=operation, entry=entry, continuation=continuation)
 
-    def test_every_restore_death_resumes_and_undoes_without_losing_originals(self):
-        roster = census('restore')
-        self.assertTrue(roster)
-        self.assertTrue({'copy', 'copy-write', 'rename', 'file-fsync', 'folder-sync', 'receipt'} <= {entry['kind'] for entry in roster})
-        for entry in roster:
-            for continuation in ('restore', 'undo'):
-                self.exercise_cut('restore', entry, continuation)
+    def _representative_batch(self, operation, roster):
+        requests, deadlines = [], []
+        with ExitStack() as fixtures:
+            for number, (label, entry) in enumerate(representative_points(roster, operation)):
+                case = fixtures.enter_context(Case())
+                prepare(case.path, operation)
+                proof, trace = case.run('mutate', expected=DEATH, operation=operation, cut=entry['index'], entry=entry)
+                self.assertEqual(trace[-1], entry, label)
+                self.assertEqual(proof['returncode'], DEATH, label)
+                requests.append(dict(case=str(case.path), operation=operation, entry=entry,
+                    continuation='restore' if operation == 'restore' and number % 2 else 'undo'))
+                deadlines.append(case.deadline)
+            verifier = fixtures.enter_context(Case())
+            verifier.deadline = min(deadlines)
+            verifier.run('verify-batch', cases=requests)
 
-    def test_every_undo_death_resumes_without_losing_originals(self):
+    def test_restore_crash_points_in_default_or_full_mode(self):
+        before = _CHILDREN_STARTED
+        roster = census('restore')
+        self.assertEqual(len(roster), FULL_RESTORE_EVENTS, 'Update the stated full child count when the census changes.')
+        self.assertTrue({'copy', 'copy-write', 'rename', 'file-fsync', 'folder-sync', 'receipt'} <= {entry['kind'] for entry in roster})
+        if FULL_MATRIX:
+            for entry in roster:
+                for continuation in ('restore', 'undo'):
+                    self.exercise_cut('restore', entry, continuation)
+        else:
+            self._representative_batch('restore', roster)
+        self.assertEqual(_CHILDREN_STARTED - before, 1 + 4 * FULL_RESTORE_EVENTS if FULL_MATRIX else 8)
+
+    def test_undo_crash_points_in_default_or_full_mode(self):
+        before = _CHILDREN_STARTED
         roster = census('undo')
-        self.assertTrue(roster)
+        self.assertEqual(len(roster), FULL_UNDO_EVENTS, 'Update the stated full child count when the census changes.')
         self.assertTrue({'rename', 'file-fsync', 'folder-sync', 'receipt'} <= {entry['kind'] for entry in roster})
-        for entry in roster:
-            self.exercise_cut('undo', entry, 'undo')
+        if FULL_MATRIX:
+            for entry in roster:
+                self.exercise_cut('undo', entry, 'undo')
+        else:
+            self._representative_batch('undo', roster)
+        self.assertEqual(_CHILDREN_STARTED - before, 1 + 2 * FULL_UNDO_EVENTS if FULL_MATRIX else 6)
 
     def test_already_renamed_retry_flushes_both_parents_before_done(self):
         for kind in ('source', 'destination'):

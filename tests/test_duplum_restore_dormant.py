@@ -14,10 +14,28 @@ from duplum import private_storage, storage
 
 
 def writer_references(source, path=None):
+    """Inspect static imports and literal/concatenated dynamic names, not general dataflow."""
     found = []
     tree=ast.parse(source)
     parents={child:node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     wrapper=ast.parse('def _require_restore_scope(held):\n from duplum.restore_locks import _require_held\n _require_held(held)\n').body[0]
+    imports = {'__import__'}
+    modules = {'importlib'}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names if alias.name == 'importlib')
+        elif isinstance(node, ast.ImportFrom) and node.module == 'importlib':
+            imports.update(alias.asname or alias.name for alias in node.names if alias.name == 'import_module')
+
+    def literal_string(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = literal_string(node.left), literal_string(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             names = [node.module or ''] + [alias.name for alias in node.names]
@@ -26,6 +44,13 @@ def writer_references(source, path=None):
         elif isinstance(node, ast.Call):
             names = [node.func.attr] if isinstance(node.func, ast.Attribute) else (
                 [node.func.id] if isinstance(node.func, ast.Name) else [])
+            dynamic = (isinstance(node.func, ast.Name) and node.func.id in imports or
+                isinstance(node.func, ast.Attribute) and node.func.attr == 'import_module'
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in modules)
+            if dynamic and node.args:
+                imported = literal_string(node.args[0])
+                if imported is not None:
+                    names.append(imported)
         else:
             continue
         forbidden=('restore_journal','restore_locks','hold_restore_locks','restore_engine')
@@ -41,6 +66,17 @@ def writer_references(source, path=None):
 
 
 class RestoreDormancyTests(unittest.TestCase):
+    def test_dynamic_literal_and_concatenated_imports_are_writer_references(self):
+        for source in (
+                "import importlib\nimportlib.import_module('duplum.restore_engine')",
+                "import importlib\nimportlib.import_module('duplum.restore_' + 'engine')",
+                "import importlib as loader\nloader.import_module('duplum.restore_locks')",
+                "from importlib import import_module as load\nload('duplum.restore_journal')",
+                "__import__('duplum.restore_engine')"):
+            with self.subTest(source=source):
+                self.assertTrue(writer_references(source))
+        self.assertEqual(writer_references("import importlib\nimportlib.import_module('duplum.storage')"), [])
+
     def test_no_product_caller_or_import(self):
         found = []
         for folder in ('src', 'scripts', 'duplum/src'):

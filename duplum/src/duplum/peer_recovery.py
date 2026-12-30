@@ -20,6 +20,7 @@ from duplum import codex_transcript
 from duplum import peer_bridge
 from duplum import peer_lifecycle
 from duplum import private_storage
+from duplum import storage
 from duplum.delivery_records import DeliveryRecords
 from duplum.offline_records import OfflineOperations
 
@@ -644,6 +645,11 @@ def recovery_available():
 
 
 def recover(state_dir, selected=None, *, retire_selected=None, apply=False, codex_sessions=None, claude_projects=None, claude_store=None):
+    state_dir = os.path.abspath(os.path.expanduser(state_dir))
+    try:
+        storage.restore_gate(state_dir)
+    except storage.StorageError:
+        fail(storage.RESTORE_STATUS)
     if not recovery_available():
         fail(UNAVAILABLE)
     if apply and not selected and not retire_selected:
@@ -651,7 +657,6 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
     combined = (selected or []) + (retire_selected or [])
     if len(combined) > MAX_SELECTED or len(set(combined)) != len(combined):
         fail('Client-ID allowlist is duplicated or exceeds its bound.')
-    state_dir = os.path.abspath(os.path.expanduser(state_dir))
     private_directory(state_dir)
     roots = {k:os.path.abspath(os.path.expanduser(v)) if v else None for k,v in
              dict(codex_sessions=codex_sessions, claude_projects=claude_projects, claude_store=claude_store).items()}
@@ -667,6 +672,7 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
                 held = False
             if not held:
                 fail('The bridge writer is active; stop it before applying recovery.')
+            storage.restore_gate(state_dir)
         dbpath = os.path.join(state_dir, 'officer-messages.sqlite3')
         _, dbstat = sources.open(state_dir, dbpath, private=True)
         connection = sqlite3.connect('file:' + quote(dbpath) + '?mode=' + ('rw' if apply else 'ro'), uri=True, timeout=0.2)
@@ -728,6 +734,8 @@ def recover(state_dir, selected=None, *, retire_selected=None, apply=False, code
         if apply:
             OfflineOperations(connection).commit_apply()
         return {'applied': apply, 'requests': results}
+    except storage.StorageError:
+        fail(storage.RESTORE_STATUS)
     except (sqlite3.Error, OSError, codex_transcript.Unavailable):
         fail('Recovery could not safely read or lock its local evidence; nothing was applied.')
     finally:
