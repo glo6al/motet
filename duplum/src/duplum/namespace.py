@@ -175,21 +175,31 @@ class Namespace:
                 raise
 
     def host_id_status(self, ident):
-        """What the host may do with an ID, read before its own write: 'free' only where a reservation of any class
-        would succeed; 'delivery' where a request row already has it; 'reserved:<class>' where it is reserved. A
-        read that fails, or finds the file busy, raises unavailable and never answers 'free'."""
+        """What the host may do with an ID, read before its own write, true of one moment: 'free' only where a
+        reservation of any class would succeed; 'delivery' where a row a reservation refuses already has it (a
+        request, a bridge delivery, or an owner admission, accepted or refused); 'reserved:<class>' where it is
+        reserved, which is what the bridge's triggers refuse. Both facts come from one snapshot: without the
+        caller's own transaction, the read takes the namespace's reservation transaction, so no other connection
+        commits between them. A read that fails, or finds the file busy, raises unavailable and never answers
+        'free'. IDs are compared exactly as stored, with no case or form folding: the host passes them as it stores
+        them."""
         if type(ident) is not str or not ident:
             raise NamespaceError('invalid_id')
         with self.lock:
+            operations = NamespaceOperations(self.db)
             try:
-                old = NamespaceOperations(self.db).existing_class(ident).fetchone()
-                if old is not None:
-                    return 'reserved:' + old[0]
-                if NamespaceOperations(self.db).conflict(ident, _columns(self.db)).fetchone():
-                    return 'delivery'
+                own = not operations.transaction_active()
+                if own:
+                    operations.begin_reservation()
+                try:
+                    old = operations.existing_class(ident).fetchone()
+                    taken = old is None and operations.conflict(ident, _columns(self.db)).fetchone() is not None
+                finally:
+                    if own:
+                        operations.rollback_reservation()
             except sqlite3.Error:
                 raise NamespaceError('unavailable') from None
-            return 'free'
+            return 'reserved:' + old[0] if old is not None else 'delivery' if taken else 'free'
 
     def backfill(self, ids):
         """Reserve proved attachment IDs in the caller's writer, allowing their existing payloads."""
