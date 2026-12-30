@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 
 from duplum import private_storage
 from duplum.__main__ import main
-from duplum.service_config import Release, ReleaseError
+from duplum.service_config import OnlineStatusError, Release, ReleaseError
 from duplum.service_managers import ManagerError, ManagerUnavailable
-from duplum.service_owner import OwnerUnavailable
+from duplum.service_owner import OwnerIncompatible, OwnerUnavailable
 from duplum.service_runtime import RunningStatus, StopLocks
 from duplum.services import LiveStatus, Service, ServiceFiles
 
@@ -31,6 +31,11 @@ ALREADY_RUNNING = ('Duplum is already running.',)
 STARTING = ('Duplum is running but not ready yet. Check again with:', 'duplum service status')
 START_NOT_SET_UP = ('Duplum is not set up on this computer. Set it up with:', 'duplum service install')
 START_FAILED = ('Duplum is set up to start when you log in, but it could not be started now. Nothing was changed.',)
+INCOMPATIBLE = ('This program and Duplum are on different versions. Nothing was changed.',)
+START_NOT_KNOWN = ('This program could not tell whether Duplum is running, so nothing was started. '
+                   'Try again in a minute.',)
+START_FAILED_UNCONFIRMED = ('The start did not finish cleanly, so Duplum may be running. Check with:',
+                            'duplum service status')
 START_NO_ANSWER = ('Duplum is running but did not answer, so nothing was started. '
                    'Try again in a minute, or stop it first with:', 'duplum service stop')
 START_ENDED = ('Duplum started, then stopped before it was ready. This computer may start it again by itself. '
@@ -86,6 +91,15 @@ class StopStartTests(unittest.TestCase):
     def assert_no_manager_changes(self):
         for name in ('start', 'stop', 'kill', 'register', 'unregister', 'refresh'):
             getattr(self.manager, name).assert_not_called()
+
+    def check_manager_start_refusal(self, observed, code, message):
+        self.manager.start.reset_mock()
+        self.manager.start.side_effect = ManagerError('fixture start failure')
+        with patch.object(self.probe, 'status', side_effect=(NOT_RUNNING, NOT_RUNNING, observed)) as status:
+            self.assert_command('start', code, message)
+        self.assertEqual(status.call_count, 3)
+        self.manager.start.assert_called_once_with()
+        self.probe.wait_ready.assert_not_called()
 
     def test_shipped_commands_are_dormant_and_do_not_touch_the_real_machine(self):
         self.service.fixture = False
@@ -185,6 +199,22 @@ class StopStartTests(unittest.TestCase):
         self.manager.inspect.assert_not_called()
         self.resolve.assert_not_called()
         self.assert_no_manager_changes()
+
+    def test_incompatible_status_refuses_both_commands_without_manager_or_stop(self):
+        self.client.status.side_effect = OwnerIncompatible('fixture incompatible')
+        for action in ('start', 'stop'):
+            with self.subTest(action=action):
+                self.assert_command(action, 1, INCOMPATIBLE)
+        self.assertEqual(self.manager.mock_calls, [])
+        self.client.request_stop.assert_not_called()
+        self.held.assert_not_called()
+
+    def test_failed_records_check_distinguishes_unknown_from_a_silent_holder(self):
+        self.held.side_effect = OSError('fixture records check failed')
+        self.assert_command('start', 1, START_NOT_KNOWN)
+        self.assert_command('stop', 1, NO_ANSWER)
+        self.assertEqual(self.manager.mock_calls, [])
+        self.client.request_stop.assert_not_called()
 
     @contextmanager
     def hold(self, path):
@@ -337,20 +367,45 @@ class StopStartTests(unittest.TestCase):
         self.assert_command('start', 1, START_NO_ANSWER)
         self.assert_no_manager_changes()
 
-    def test_start_rechecks_after_preflight_and_after_a_manager_race(self):
+    def test_start_rechecks_after_preflight(self):
         self.register()
         with patch.object(self.probe, 'status', side_effect=(NOT_RUNNING, NOT_READY)):
             self.assert_command('start', 0, STARTING)
+        with patch.object(self.probe, 'status', side_effect=(NOT_RUNNING, OSError())):
+            self.assert_command('start', 1, START_NOT_KNOWN)
+        with patch.object(self.probe, 'status', side_effect=(NOT_RUNNING, OnlineStatusError(incompatible=True))):
+            self.assert_command('start', 1, INCOMPATIBLE)
         self.manager.start.assert_not_called()
-        for live, code, text in ((RUNNING, 0, ALREADY_RUNNING), (NOT_READY, 0, STARTING),
-                                 (NOT_RUNNING, 1, START_FAILED)):
-            with self.subTest(live=live):
-                self.manager.start.reset_mock(side_effect=True)
-                self.manager.start.side_effect = ManagerError('fixture start failure')
-                with patch.object(self.probe, 'status', side_effect=(NOT_RUNNING, NOT_RUNNING, live)):
-                    self.assert_command('start', code, text)
-                self.manager.start.assert_called_once_with()
         self.probe.wait_ready.assert_not_called()
+
+    def test_manager_start_refusal_can_find_an_already_running_ready_copy(self):
+        self.register()
+        self.check_manager_start_refusal(RUNNING, 0, ALREADY_RUNNING)
+        self.locks.free.assert_not_called()
+
+    def test_manager_start_refusal_can_find_a_running_copy_that_is_not_ready(self):
+        self.register()
+        self.check_manager_start_refusal(NOT_READY, 0, STARTING)
+        self.locks.free.assert_not_called()
+
+    def test_manager_start_refusal_proves_idle_only_with_all_locks_free(self):
+        self.register()
+        self.check_manager_start_refusal(NOT_RUNNING, 1, START_FAILED)
+        self.locks.free.assert_called_once_with()
+        self.held.assert_called_once_with()
+
+    def test_manager_start_refusal_with_unconfirmed_outcome_reports_uncertainty(self):
+        self.register()
+        for observed in (OnlineStatusError(), OnlineStatusError(incompatible=True), OSError('fixture probe failure')):
+            with self.subTest(observed=observed):
+                self.check_manager_start_refusal(observed, 1, START_FAILED_UNCONFIRMED)
+        self.locks.free.assert_not_called()
+        for free in (False, OSError('fixture lock check failure')):
+            with self.subTest(free=free):
+                self.locks.free.side_effect = [free]
+                self.check_manager_start_refusal(NOT_RUNNING, 1, START_FAILED_UNCONFIRMED)
+        with patch.object(self.probe, 'locks_free', return_value=1):
+            self.check_manager_start_refusal(NOT_RUNNING, 1, START_FAILED_UNCONFIRMED)
 
     def test_start_never_launches_unchecked_release_or_launcher(self):
         self.register()
