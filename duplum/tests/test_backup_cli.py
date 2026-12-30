@@ -16,7 +16,7 @@ from duplum import backup
 from duplum.cli import storage_backup, backup_wording as wording
 
 NAME = '20261230T081500Z-manual-3f9a0c12'
-STATE = '/fictional-state'
+STATE = os.path.normpath('/fictional-state')
 
 
 def expected_list_command(to=None):
@@ -92,9 +92,9 @@ class BackupCliTests(unittest.TestCase):
         def make(state, **kwargs):
             self.assertEqual(state, STATE)
             self.assertIsNone(kwargs['to'])
-            return STATE + '/backups/' + NAME
+            return os.path.join(STATE, 'backups', NAME)
         rc, out, err = self.invoke(make_backup=make)
-        self.assertEqual((rc, out, err), (0, wording.I1 + '\n' + STATE + '/backups/' + NAME + '\n', ''))
+        self.assertEqual((rc, out, err), (0, wording.I1 + '\n' + os.path.join(STATE, 'backups', NAME) + '\n', ''))
 
     def test_json_done_is_machine_only(self):
         rc, out, err = self.invoke(['--json'], make_backup=lambda *a, **k: '/fictional-copy')
@@ -317,14 +317,29 @@ class BackupCliTests(unittest.TestCase):
         self.assertNotIn(wording.I8, err.getvalue())
         self.assertNotIn(wording.I11, err.getvalue())
 
+    def test_native_display_splits_inventory_paths_and_normalizes_default_folder(self):
+        import ntpath
+        from types import SimpleNamespace
+        state = 'C:/fictional-state'
+        args = SimpleNamespace(state_dir=state, to=None, remove=None, list=True, json=False)
+        with patch.object(storage_backup.os, 'path', ntpath):
+            lines = storage_backup._sentences('stray', {'paths': ('attachments/objects/notes.txt',)}, args)
+            self.assertEqual(lines, [wording.I17, r'C:\fictional-state\attachments\objects\notes.txt'])
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), patch.object(backup, 'list_backups', return_value=[]) as listed:
+                rc = storage_backup.run(args)
+            listed.assert_called_once_with(r'C:\fictional-state\backups')
+            self.assertEqual((rc, out.getvalue().splitlines(), err.getvalue()),
+                             (0, [wording.I19B, r'C:\fictional-state\backups'], ''))
+
     def test_new_refusals_and_operation_specific_endings(self):
         cases = [
             ('source_overlap', {}, [], [wording.I16D]),
             ('destination_missing', {}, [], [wording.I16E]),
             ('destination_link', {}, [], [wording.I16F]),
             ('backup_busy', {}, [], [wording.I18]),
-            ('stray', {'paths': ('attachments/objects/.rogue',)}, [], [wording.I17, STATE + '/attachments/objects/.rogue']),
-            ('stray', {'paths': ('attachments/objects/.one', 'attachments/objects/.two')}, [], [wording.I17_MANY, STATE + '/attachments/objects/.one', STATE + '/attachments/objects/.two']),
+            ('stray', {'paths': ('attachments/objects/.rogue',)}, [], [wording.I17, os.path.join(STATE, 'attachments', 'objects', '.rogue')]),
+            ('stray', {'paths': ('attachments/objects/.one', 'attachments/objects/.two')}, [], [wording.I17_MANY, os.path.join(STATE, 'attachments', 'objects', '.one'), os.path.join(STATE, 'attachments', 'objects', '.two')]),
             ('remove_interrupted', {}, ['--remove', NAME], [wording.I31, expected_list_command()]),
             ('damaged_backup', {'path': '/fictional-copy/' + NAME}, ['--remove', NAME], [wording.I32, '/fictional-copy/' + NAME]),
         ]
@@ -376,17 +391,17 @@ class BackupCliTests(unittest.TestCase):
         self.assertEqual(out.splitlines(), [wording.I19_MANY,
             '27 Dec 2026 at 11:02, made before the move: ' + records[1]['name'],
             '29 Dec 2026 at 13:19, made by you, damaged: ' + NAME,
-            wording.I19_LOCATION_MANY, STATE + '/backups'])
-        self.assertEqual(checked, [(STATE + '/backups', records[1]['name']), (STATE + '/backups', NAME)])
+            wording.I19_LOCATION_MANY, os.path.join(STATE, 'backups')])
+        self.assertEqual(checked, [(os.path.join(STATE, 'backups'), records[1]['name']), (os.path.join(STATE, 'backups'), NAME)])
 
     def test_single_and_empty_human_list(self):
         rc, out, err = self.invoke(['--list'], list_backups=lambda p: [])
-        self.assertEqual((rc, out.splitlines(), err), (0, [wording.I19B, STATE + '/backups'], ''))
+        self.assertEqual((rc, out.splitlines(), err), (0, [wording.I19B, os.path.join(STATE, 'backups')], ''))
         record = {'name': NAME, 'ordinal': 1, 'created': '2026-12-30T08:15:00Z', 'kind': 'manual'}
         rc, out, err = self.invoke(['--list'], list_backups=lambda p: [record], verify_backup=lambda *a: record)
         self.assertEqual((rc, err), (0, ''))
         self.assertEqual(out.splitlines()[0], wording.I19_ONE)
-        self.assertEqual(out.splitlines()[-2:], [wording.I19_LOCATION_ONE, STATE + '/backups'])
+        self.assertEqual(out.splitlines()[-2:], [wording.I19_LOCATION_ONE, os.path.join(STATE, 'backups')])
 
     def test_failed_output_falls_back_for_remove_list_and_stays_quiet_if_both_fail(self):
         class BrokenOutput(io.StringIO):
@@ -394,7 +409,7 @@ class BackupCliTests(unittest.TestCase):
                 raise BrokenPipeError()
         for flags, operation, expected in (
                 (['--remove', NAME], 'remove_backup', [wording.I13.format(name=NAME)]),
-                (['--list'], 'list_backups', [wording.I19B, STATE + '/backups'])):
+                (['--list'], 'list_backups', [wording.I19B, os.path.join(STATE, 'backups')])):
             with self.subTest(flags=flags):
                 err = io.StringIO()
                 with redirect_stdout(BrokenOutput()), redirect_stderr(err), patch.object(backup, operation, return_value=[]):
