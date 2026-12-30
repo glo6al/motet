@@ -706,6 +706,32 @@ class WorkerOrderTests(unittest.TestCase):
                 self.assertEqual([after[i] for i in (4, 5, 8, 11)], [back[i] for i in (4, 5, 8, 11)])
                 self.clean(f)
 
+    def test_tick_leaves_due_payload_rows_with_no_request_id_and_still_expires_valid_ones_in_both_layouts(self):
+        from duplum.delivery_records import DeliveryRecords
+        bound = messaging.peer_inbox.CLEANUP_ROWS
+        for split in (False, True):
+            with self.subTest(split=split), worker_fixture(split) as f:
+                now = int(f.now * 1000)
+                ident = str(uuid.uuid4())
+                with f.h, f.d, f.db:
+                    # Damaged payload rows with no request_id fill a whole batch, due before the valid entry.
+                    f.db.executemany('INSERT INTO peer_inbox_payloads VALUES (NULL,?,?,?,NULL,NULL)',
+                                     [(now - 100, 'Fictional damaged body.', 'Fictional preview.')] * bound)
+                    view = DeliveryRecords._borrowed(f.db)
+                    view.inbox_insert_request(ident, str(uuid.uuid4()), '5' * 64, '4' * 64, 'fictional-credential',
+                                              now - 10, now - 1)
+                    view.inbox_insert_payload(ident, now - 1, 'Fictional body.', 'Fictional preview.', None)
+                with patch.object(server, 'codex_desktop_running', return_value=False):
+                    for _ in range(2):  # A fixed number of ticks: nothing here can loop.
+                        f.store.tick()
+                self.assertEqual(f.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id=?', (ident,)).fetchone(),
+                                 ('expired',))
+                self.assertEqual(f.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads WHERE request_id IS NULL').fetchone(),
+                                 (bound,))
+                self.assertEqual(f.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads WHERE request_id IS NOT NULL').fetchone(),
+                                 (0,))
+                self.clean(f)
+
     def test_shared_worker_factories_add_no_acquisition_statement_or_connection_context(self):
         with worker_fixture(False) as f:
             statements = []
