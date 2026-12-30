@@ -58,6 +58,9 @@ CHECK_STARTING = (STARTING + ' Check again with:', 'duplum service status')
 START_NOT_SET_UP = ('Duplum is not set up on this computer. Set it up with:', 'duplum service install')
 START_NO_ANSWER = ('Duplum is running but did not answer, so nothing was started. '
                    'Try again in a minute, or stop it first with:', 'duplum service stop')
+START_NOT_KNOWN = 'This program could not tell whether Duplum is running, so nothing was started. Try again in a minute.'
+START_FAILED_UNCONFIRMED = ('The start did not finish cleanly, so Duplum may be running. Check with:',
+                            'duplum service status')
 START_ENDED = ('Duplum started, then stopped before it was ready. This computer may start it again by itself. '
                'Check with:', 'duplum service status')
 START_UNCONFIRMED = ('Duplum was started but did not answer, so it may not be running. Check with:',
@@ -183,20 +186,23 @@ class Service:
             return 1, (COMMAND_DISABLED,)
         with _COMMAND_LOCK:
             if action == 'stop':
-                return self._stop_service(self._live_for_stop_start())
+                return self._stop_service()
             if action == 'start':
                 return self._start_service()
             return self._run(action)
 
     def _live_for_stop_start(self):
         try:
-            return self.probe.status()
+            return self.probe.status(), None
         except OSError as error:
             self.log(error)
-            return None
+            return None, error
 
-    def _stop_service(self, live):
+    def _stop_service(self):
+        live, error = self._live_for_stop_start()
         if live is None:
+            if isinstance(error, OnlineStatusError) and error.incompatible:
+                return 1, (str(error),)
             return 1, (STOP_NO_ANSWER,)
         if live.running:
             result = self.probe.stop_for_owner()
@@ -214,15 +220,17 @@ class Service:
         return 0, (ALREADY_STOPPED,)
 
     @staticmethod
-    def _before_start(live):
+    def _before_start(live, error):
+        if isinstance(error, OnlineStatusError):
+            return (1, (str(error),)) if error.incompatible else (1, START_NO_ANSWER)
         if live is None:
-            return 1, START_NO_ANSWER
+            return 1, (START_NOT_KNOWN,)
         if live.running:
             return 0, (ALREADY_RUNNING,) if live.ready else CHECK_STARTING
         return None
 
     def _start_service(self):
-        result = self._before_start(self._live_for_stop_start())
+        result = self._before_start(*self._live_for_stop_start())
         if result is not None:
             return result
         try:
@@ -258,25 +266,26 @@ class Service:
             self.log(error)
             return 1, (START_FAILED,)
 
-        result = self._before_start(self._live_for_stop_start())
+        result = self._before_start(*self._live_for_stop_start())
         if result is not None:
             return result
         try:
             self.manager.start()
         except OSError as error:
             self.log(error)
-            live = self._live_for_stop_start()
-            if live is not None and live.ready:
-                return 0, (ALREADY_RUNNING,)
-            if live is not None and live.running:
-                return 0, CHECK_STARTING
-            return 1, (START_FAILED,)
+            live, _ = self._live_for_stop_start()
+            if live is not None:
+                if live.running:
+                    return 0, (ALREADY_RUNNING,) if live.ready else CHECK_STARTING
+                if self.probe.locks_free() is True:
+                    return 1, (START_FAILED,)
+            return 1, START_FAILED_UNCONFIRMED
 
         try:
             self.probe.wait_ready(release)
         except OSError as error:
             self.log(error)
-        live = self._live_for_stop_start()
+        live, _ = self._live_for_stop_start()
         if live is not None and live.ready:
             return 0, (STARTED_SERVICE,)
         if live is not None and live.running:

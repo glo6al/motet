@@ -34,6 +34,7 @@ class MissingProgram(ReleaseError):
 
 class OnlineStatusError(OSError):
     def __init__(self, *, incompatible=False):
+        self.incompatible = incompatible
         if incompatible:
             super().__init__('This program and Duplum are on different versions. Nothing was changed.')
         else:
