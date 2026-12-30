@@ -199,14 +199,15 @@ def _rotated(keys, after):
 
 class ProviderFacts:
     def __init__(self, codex_root, sessions, claude_root, *, transport_ready, desktop_running, antigravity_ready,
-                 window_minutes=WINDOW_MINUTES, now=time.time, monotonic=time.monotonic):
+                 window_minutes=WINDOW_MINUTES, now=time.time, monotonic=time.monotonic, clock_tick=None):
         self._codex_root, self._sessions, self._claude_root = codex_root, sessions, claude_root
         self._transport_ready, self._desktop_running = transport_ready, desktop_running
         self._antigravity_ready = antigravity_ready
         self.window = int(window_minutes) * 60
         self._now, self._monotonic = now, monotonic
-        self._follow = {}                                 # Codex native id -> (rollout path, st_dev, st_ino)
-        self._seen = {}                                   # Claude native id -> (path, st_dev, st_ino, folder)
+        self._tick = time.get_clock_info('time').resolution if clock_tick is None else float(clock_tick)
+        self._follow = {}                                 # Codex native id -> (rollout path, st_dev, st_ino, size read)
+        self._seen = {}                                   # Claude native id -> (path, st_dev, st_ino, size read, folder)
         self._codex_after = self._claude_after = None     # where the last refresh stopped
         self._claude_first = True                         # the providers take turns at going first
         self._sampled, self._desktop = None, False
@@ -273,33 +274,46 @@ class ProviderFacts:
         return found
 
     @staticmethod
-    def _held(root, path, dev, ino):
+    def _held(root, path, dev, ino, size):
         """The file's stat through a fresh open, reading no content, while `path` is still that plain regular file
-        (device and inode) and can be opened for reading; None when it is missing, replaced, linked or unreadable."""
+        (device and inode), no shorter than at its last complete read, and can be opened for reading; None when it
+        is missing, replaced, cut short, linked or unreadable. As the host's tail (server.py, Tail.poll), a file
+        deleted and written again under a reused inode number and at least as long is not seen as replaced: its
+        carried answer lasts until the next complete read of that chat."""
         try:
             source, st = codex_transcript.open_regular(root, path)
         except (OSError, codex_transcript.Unavailable):
             return None
         source.close()
-        return st if (st.st_dev, st.st_ino) == (dev, ino) else None
+        return st if (st.st_dev, st.st_ino) == (dev, ino) and st.st_size >= size else None
+
+    def _age(self, stamp):
+        """Seconds from `stamp` to the wall clock read now. A stamp ahead of it by no more than the clock's own
+        stated resolution counts as now: on a coarse clock, something written in the current tick can read as
+        slightly ahead. Anything further ahead is None, a veto, as ruled: a clock that stepped back."""
+        age = self._now() - stamp
+        if age >= 0:
+            return age
+        return 0.0 if -age <= self._tick else None
 
     def _refresh_codex(self, budget):
         """Each file age is taken against the wall clock read after that file's stat, so an app writing during the
-        refresh never dates its file ahead; only a clock that stepped back does, and that vetoes, as ruled."""
+        refresh never dates its file ahead by more than one tick of that clock; only a clock that stepped back does,
+        and that vetoes, as ruled."""
         try:
             rollouts = self._rollouts()
         except (OSError, codex_transcript.Unavailable):
             rollouts = None                               # not known: only what complete evidence gave is kept
         follow, ages = {}, {}
-        for ident, (path, dev, ino) in self._follow.items():
+        for ident, (path, dev, ino, size) in self._follow.items():
             if rollouts is not None:
                 if ident not in rollouts:
                     continue                              # archived, a child or removed: let go at once
                 path = rollouts[ident][0]
-            st = self._held(self._sessions, path, dev, ino)
-            age = None if st is None else self._now() - st.st_mtime
-            if age is not None and 0 <= age <= self.window * RETAIN:
-                follow[ident], ages[ident] = (path, dev, ino), age
+            st = self._held(self._sessions, path, dev, ino, size)
+            age = None if st is None else self._age(st.st_mtime)
+            if age is not None and age <= self.window * RETAIN:
+                follow[ident], ages[ident] = (path, dev, ino, size), age
         complete = rollouts is not None
         starts = []
         for ident, (path, project) in (rollouts or {}).items():
@@ -309,7 +323,8 @@ class ProviderFacts:
                 st = os.lstat(path)
             except OSError:
                 continue
-            if 0 <= self._now() - st.st_mtime < self.window:   # a candidate: the open's own stat decides
+            age = self._age(st.st_mtime)
+            if age is not None and age < self.window:         # a candidate: the open's own stat decides
                 starts.append(ident)
         for ident in _rotated(starts, self._codex_after):
             if budget.out():
@@ -332,7 +347,7 @@ class ProviderFacts:
         return complete
 
     def _starts(self, path, project, ident, budget):
-        """((path, device, inode), file age) when the rollout is a verified root whose file clock and last complete
+        """((path, device, inode, size read), file age) when the rollout is a verified root whose file clock and last complete
         timestamped record are both inside the window, all read through one open, up to the size seen at that open,
         and the path still names that file afterwards; otherwise None."""
         try:
@@ -340,8 +355,8 @@ class ProviderFacts:
         except (OSError, codex_transcript.Unavailable):
             return None
         with source:
-            age = self._now() - st.st_mtime               # the clock of the very file this open reads
-            if not 0 <= age < self.window:
+            age = self._age(st.st_mtime)                  # the clock of the very file this open reads
+            if age is None or not age < self.window:
                 return None
             raw = source.raw
             try:
@@ -351,9 +366,10 @@ class ProviderFacts:
                 return None
             stamp, _ = tail_value(raw, st.st_size, 'timestamp', budget)
         last = record_time(stamp)
-        if last is None or not 0 <= self._now() - last < self.window or not _same(path, st):
+        record = None if last is None else self._age(last)
+        if record is None or not record < self.window or not _same(path, st):
             return None
-        return (path, st.st_dev, st.st_ino), age
+        return (path, st.st_dev, st.st_ino, st.st_size), age
 
     def _sample(self):
         """The desktop process check, at most once in PROBE_INTERVAL seconds; never run by a reader."""
@@ -424,9 +440,9 @@ class ProviderFacts:
                 seen[ident] = found
         if complete:
             self._claude_after = None
-        for ident, (path, dev, ino, folder) in list(seen.items()):
+        for ident, (path, dev, ino, size, folder) in list(seen.items()):
             if ident in reached or ((paths is None or paths[ident] == path)
-                                    and self._held(self._claude_root, path, dev, ino) is not None):
+                                    and self._held(self._claude_root, path, dev, ino, size) is not None):
                 agents['c:' + ident]['cwd'] = folder
             else:
                 seen.pop(ident)                           # missing, moved, replaced or unreadable: dropped at once
@@ -434,7 +450,7 @@ class ProviderFacts:
         return agents, complete
 
     def _folder(self, path, budget):
-        """(path, device, inode, folder) from the last complete record within the size seen at open, when the path
+        """(path, device, inode, size read, folder) from the last complete record within the size seen at open, when the path
         still names that file afterwards; None when there is none or it is not known."""
         try:
             source, st = codex_transcript.open_regular(self._claude_root, path)
@@ -444,7 +460,7 @@ class ProviderFacts:
             folder, _ = tail_value(source.raw, st.st_size, 'cwd', budget, accept=claude_folder)
         if not folder or not _same(path, st):
             return None
-        return path, st.st_dev, st.st_ino, folder[:FOLDER_CAP]
+        return path, st.st_dev, st.st_ino, st.st_size, folder[:FOLDER_CAP]
 
     def _view_of(self, desktop):
         ready = bool(self._transport_ready())
