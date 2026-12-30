@@ -7,12 +7,35 @@ import re
 import stat
 import sys
 from collections import namedtuple
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from duplum import private_storage as private
 from duplum.backup_manifest import BackupError
 
 BLOCK = 1024*1024
-FileRef = namedtuple('FileRef', 'root parts identity parents')
+FileRef = namedtuple('FileRef', 'root parts identity parents policy', defaults=('private',))
+DirectoryRef = namedtuple('DirectoryRef', 'root name facts')
+
+
+@contextmanager
+def open_directory(reference):
+    """Borrow a pinned folder or check one run folder without retaining it."""
+    if not isinstance(reference, DirectoryRef):
+        yield reference
+        return
+    with reference.root.folder(reference.name,private=True,listing=True) as folder:
+        if folder.identity()!=reference.facts:
+            raise BackupError('changed')
+        yield folder
+
+
+def open_source(folder, name, policy='private'):
+    """Use the same held-descriptor rule for SQLite's generated companions."""
+    if policy == 'sqlite_companion':
+        from duplum.storage import _private_companion
+        return _private_companion(folder, name)
+    if policy != 'private':
+        raise BackupError('changed')
+    return folder.open(name, private=True, single_link=True)
 
 
 def open_ref(value, stack):
@@ -23,7 +46,7 @@ def open_ref(value, stack):
     for part,identity in zip(value.parts[:-1],value.parents[1:]):
         folder=stack.enter_context(folder.folder(part,private=True,listing=True))
         if folder.identity()[:2]!=identity:raise BackupError('changed')
-    fd=folder.open(value.parts[-1],private=True,single_link=True)
+    fd=open_source(folder,value.parts[-1],value.policy)
     stack.callback(os.close,fd)
     if private.file_identity(fd)!=value.identity:raise BackupError('changed')
     return fd
