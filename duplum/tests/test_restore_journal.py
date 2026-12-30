@@ -137,6 +137,50 @@ class JournalTests(unittest.TestCase):
             self.assertEqual((self.path/session.progress/'retired.json').read_bytes(),b'fictional owner edit')
             with self.assertRaises(state.RestoreError):state.read_pending(self.path)
 
+    def test_retirement_flushes_both_parents_before_attesting_the_retired_marker(self):
+        with hold_restore_locks(self.path) as held:
+            session = self.session(held)
+            self.undo_receipts(held, session)
+            rename, sync, read = private.publish_no_replace, private.NoLinkFolder.sync, state._read
+            renamed, flushed, checked = [], set(), []
+
+            def retired(source, old, destination, new):
+                result = rename(source, old, destination, new)
+                if old == state.JOURNAL and new == 'retired.json':
+                    renamed.extend((source.identity()[:2], destination.identity()[:2]))
+                return result
+
+            def synced(folder):
+                result = sync(folder)
+                if renamed:
+                    flushed.add(folder.identity()[:2])
+                return result
+
+            def attested(folder, name):
+                if name == 'retired.json' and renamed:
+                    self.assertEqual(set(renamed) - flushed, set(), 'Retirement was attested before both parent flushes.')
+                    checked.append(True)
+                return read(folder, name)
+
+            with mock.patch.object(private, 'publish_no_replace', retired), \
+                    mock.patch.object(private.NoLinkFolder, 'sync', synced), mock.patch.object(state, '_read', attested):
+                writer.retire(held, session)
+            self.assertEqual(len(renamed), 2)
+            self.assertTrue(checked)
+
+    def test_file_reader_enforces_its_own_exact_byte_limit_before_decoding(self):
+        path = self.path / 'intent.json'
+        with os.fdopen(private.create_private_file(str(path)), 'wb') as output:
+            output.write(b' ' * state.LIMIT)
+        with private.open_folder(self.path, private=True) as root:
+            self.assertEqual(len(state._read(root, 'intent.json')[0]), state.LIMIT)
+            with path.open('ab') as output:
+                output.write(b' ')
+            with self.assertRaises(state.RestoreError) as caught:
+                state._read(root, 'intent.json')
+        self.assertEqual(caught.exception.code, 'changed')
+        self.assertEqual(path.stat().st_size, state.LIMIT + 1)
+
     def test_receipts_are_immutable_and_done_requires_prepare(self):
         with hold_restore_locks(self.path) as held:
             session=self.session(held)
@@ -258,6 +302,7 @@ class JournalTests(unittest.TestCase):
     def test_concurrent_begin_and_reader_preserve_one_complete_intent(self):
         stopped, published, ready = threading.Event(), threading.Event(), threading.Barrier(3, timeout=20)
         errors, results, seen = [], [], []
+        first_held, second_finished = threading.Event(), threading.Event()
         def read():
             try:
                 while not stopped.is_set():
@@ -271,10 +316,20 @@ class JournalTests(unittest.TestCase):
         def begin(letter):
             ready.wait()
             try:
+                if letter == 'b':
+                    self.assertTrue(first_held.wait(20))
                 with hold_restore_locks(self.path) as held:
+                    if letter == 'a':
+                        first_held.set()
+                        self.assertTrue(second_finished.wait(20))
                     results.append(writer.begin(held, dict(INTENT, restore_id=letter * 32)))
             except state.RestoreError as error:
                 errors.append(error.code)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                if letter == 'b':
+                    second_finished.set()
         reader = threading.Thread(target=read)
         writers = [threading.Thread(target=begin, args=(letter,)) for letter in ('a', 'b')]
         reader.start()
@@ -294,6 +349,62 @@ class JournalTests(unittest.TestCase):
         self.assertIn(errors[0], ('running', 'changed'))
         self.assertTrue(seen)
         self.assertTrue(all(pending == results[0].pending for pending in seen))
+
+    def test_simultaneous_nonblocking_attempts_can_both_refuse_without_writes(self):
+        identities = {}
+        for label, path in (('host', self.path / 'officer-messages.lock'),
+                            ('attachment', self.path / 'attachments' / 'writer.lock')):
+            fd = private.open_private_rw(str(path))
+            try:
+                identities[label] = private.file_identity(fd)[:2]
+            finally:
+                os.close(fd)
+        before = {str(path.relative_to(self.path)): path.read_bytes()
+                  for path in self.path.rglob('*') if path.is_file()}
+        host_held, attachment_held, first_finished = (threading.Event() for _ in range(3))
+        failures = []
+        native = private.try_lock
+
+        def controlled(fd):
+            held = native(fd)
+            identity = private.file_identity(fd)[:2]
+            name = threading.current_thread().name
+            if name == 'first-attempt' and identity == identities['host'] and held:
+                host_held.set()
+                self.assertTrue(attachment_held.wait(20))
+            if name == 'second-attempt' and identity == identities['attachment'] and held:
+                attachment_held.set()
+                self.assertTrue(first_finished.wait(20))
+            return held
+
+        def attempt(first):
+            try:
+                if not first:
+                    self.assertTrue(host_held.wait(20))
+                with hold_restore_locks(self.path):
+                    self.fail('A split lock set was accepted')
+            except state.RestoreError as error:
+                failures.append(error.code)
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                if first:
+                    first_finished.set()
+
+        threads = [threading.Thread(target=attempt, args=(True,), name='first-attempt'),
+                   threading.Thread(target=attempt, args=(False,), name='second-attempt')]
+        with mock.patch.object(private, 'try_lock', controlled):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+        self.assertFalse(any(thread.is_alive() for thread in threads), repr(failures))
+        self.assertEqual(failures, ['running', 'running'])
+        self.assertIsNone(state.read_pending(self.path))
+        self.assertEqual(before, {str(path.relative_to(self.path)): path.read_bytes()
+                                 for path in self.path.rglob('*') if path.is_file()})
+        with hold_restore_locks(self.path) as held:
+            held.verify()
 
     def test_process_death_before_and_after_publication(self):
         child = """import json,os,sys

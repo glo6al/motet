@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from types import MappingProxyType
 from duplum import private_storage as private
 from duplum.backup_manifest import NAME
@@ -121,7 +122,7 @@ def receipt_set(folder,digest,intent):
     try:child=folder.folder('receipts',private=True,listing=True)
     except FileNotFoundError:return ()
     with child:
-        for name in sorted(child.names()):
+        for name in _names(child):
             if name.startswith('.receipt-'):continue
             value=_read(child,name)
             if value is None:raise RestoreError('changed')
@@ -147,6 +148,16 @@ def stage(intent,receipts):
     return 'placed' if ('placed','') in done else 'set_aside'
 
 
+def _names(folder):
+    result=[]
+    for name in folder.names():
+        if name == '.DS_Store' or name.startswith('._'):
+            if not stat.S_ISREG(folder.child_stat(name).st_mode):raise RestoreError('journal')
+            continue
+        result.append(name)
+    return sorted(result)
+
+
 def find(root,observed=False):
     marker=read_root(root);sessions=[]
     try:aside=root.folder('restore-set-aside',private=True,listing=True)
@@ -154,21 +165,23 @@ def find(root,observed=False):
         if marker is not None or observed:raise RestoreError('journal')
         return None
     with aside:
-        for name in sorted(aside.names()):
+        for name in _names(aside):
             with aside.folder(name,private=True,listing=True) as folder:
                 item=_read(folder,'intent.json')
                 if item is None:
                     # Unpublished setup has no authority to touch any records.
-                    if not any(not leaf.startswith('.intent-') for leaf in folder.names()):
+                    if not any(not leaf.startswith('.intent-') for leaf in _names(folder)):
                         continue
                     item=_read(folder,'intent.json')
                     if item is None:raise RestoreError('journal')
                 raw,_=item;pending=decode(raw);digest=hashlib.sha256(raw).hexdigest();intent=pending._asdict()
-                if name!=pending.set_aside or folder.identity()[:2]!=tuple(pending.progress_identity) or root.identity()[:2]!=tuple(pending.root_identity):raise RestoreError('changed')
+                if name!=pending.set_aside:raise RestoreError('changed')
                 retired=_read(folder,'retired.json')
                 if retired is not None and retired[0]!=raw:raise RestoreError('journal')
                 entries=receipt_set(folder,digest,intent);current=stage(intent,entries)
-                session=Session(intent,digest,'restore-set-aside/'+name,tuple(pending.progress_identity),root.identity()[:2],marker.identity if marker and marker.digest==digest else None,pending._replace(stage=current))
+                if not (current=='undone' and retired is not None):
+                    if folder.identity()[1]!=pending.progress_identity[1] or root.identity()[1]!=pending.root_identity[1]:raise RestoreError('changed')
+                session=Session(intent,digest,'restore-set-aside/'+name,folder.identity()[:2],root.identity()[:2],marker.identity if marker and marker.digest==digest else None,pending._replace(stage=current))
                 if marker is not None and marker.digest==digest or current!='undone' or retired is None:sessions.append(session)
     if len(sessions)>1 or marker is not None and not any(item.digest==marker.digest for item in sessions):raise RestoreError('journal')
     return sessions[0] if sessions else None

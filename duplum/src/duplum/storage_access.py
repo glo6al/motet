@@ -2430,6 +2430,7 @@ CLOSED_CALLS = {
         'secrets.randbelow',
     }),
     ('duplum/src/duplum/storage.py', 'open_checked'): frozenset({
+        'os.path.dirname',
         'OpenedStorage',
         'StorageError',
         'StorageOperations',
@@ -2887,6 +2888,7 @@ CLOSED_CALLS = {
         'zip',
     }),
     ('duplum/src/duplum/cli/watch_bridge_preflight.py', 'inspect'): frozenset({
+        'storage.restore_gate',
         'OfflineOperations',
         'OfflineOperations().execution_counts',
         'OfflineOperations().preflight_snapshot',
@@ -2914,6 +2916,7 @@ CLOSED_CALLS = {
         'str',
     }),
     ('duplum/src/duplum/cli/watch_peer.py', 'main'): frozenset({
+        'storage.restore_gate',
         'BridgeUnavailable',
         'DeliveryRecords._borrowed',
         'DeliveryRecords._borrowed().shared_service_policy',
@@ -2966,6 +2969,7 @@ CLOSED_CALLS = {
         '_valid',
     }),
     ('duplum/src/duplum/peer_recovery.py', 'recover'): frozenset({
+        'storage.restore_gate',
         'OfflineOperations',
         'OfflineOperations().begin_apply',
         'OfflineOperations().commit_apply',

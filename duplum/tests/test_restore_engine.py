@@ -68,6 +68,83 @@ class MechanicsTests(unittest.TestCase):
         self.assertIsNone(state.read_pending(self.root))
         self.assertEqual({name: private.path_identity(str(self.root / name)) for name in locks}, locks)
 
+    def test_staged_copy_folder_is_flushed_before_its_prepare_receipt(self):
+        copied, pending, prepared = [], set(), []
+        copy, sync, append = engine.files.copy, private.NoLinkFolder.sync, journal.append_receipt
+
+        def copying(fd, folder, name):
+            result = copy(fd, folder, name)
+            copied.append((folder.identity()[:2], name))
+            pending.add(folder.identity()[:2])
+            return result
+
+        def synced(folder):
+            result = sync(folder)
+            pending.discard(folder.identity()[:2])
+            return result
+
+        def before_prepare(held, session, operation, relative, metadata):
+            if operation == 'place.prepare':
+                self.assertFalse(pending, 'A staged copy has no completed parent-folder flush.')
+                prepared.append(relative)
+            return append(held, session, operation, relative, metadata)
+
+        with patch.object(engine.files, 'copy', copying), patch.object(private.NoLinkFolder, 'sync', synced), \
+                patch.object(journal, 'append_receipt', before_prepare):
+            self.mechanic.restore(self.image)
+        self.assertEqual(len(copied), 3)
+        self.assertEqual(set(prepared), {backup.HOST, backup.LEDGER, engine.OBJECTS})
+
+    def test_undo_rechecks_a_copy_changed_after_its_initial_roster(self):
+        report = self.mechanic.restore(self.image)
+        target = self.root / backup.LEDGER
+        edited = b'fictional owner edit after the initial undo check'
+        original = (Path(report['set_aside']) / backup.LEDGER).read_bytes()
+        append = journal.append_receipt
+
+        def after_undo_begin(held, session, operation, relative, metadata):
+            result = append(held, session, operation, relative, metadata)
+            if operation == 'undo.begin':
+                target.write_bytes(edited)
+            return result
+
+        with patch.object(journal, 'append_receipt', after_undo_begin), self.assertRaises(state.RestoreError) as caught:
+            self.mechanic.undo()
+        self.assertEqual(caught.exception.code, 'changed')
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertEqual((Path(report['set_aside']) / backup.LEDGER).read_bytes(), original)
+        with hold_restore_locks(self.root) as held:
+            session = journal.load(held)
+            entries = {(entry['operation'], entry['relative']) for entry in journal.receipts(held, session)}
+        self.assertNotIn(('park.prepare', backup.LEDGER), entries)
+
+    def test_move_checks_the_target_again_before_recording_done(self):
+        manifest = backup.read_manifest(self.image)
+        with hold_restore_locks(self.root) as held:
+            expected = engine._measure(held.root, backup.HOST)
+            session = journal.begin(held, dict(restore_id='e' * 32, created='2026-12-30T12:00:00Z',
+                backup_name=self.image.name, backup_generation=manifest['generation'],
+                backup_manifest_sha256=hashlib.sha256((self.image / 'manifest.json').read_bytes()).hexdigest(),
+                original={backup.HOST: expected}, planned={}))
+            target = session.progress + '/old/' + backup.HOST
+            metadata = engine._record(backup.HOST, target, expected)
+            rename, edited = private.publish_no_replace, []
+
+            def changed_after_rename(source, old, destination, new):
+                result = rename(source, old, destination, new)
+                if Path(source.path) == self.root and old == backup.HOST:
+                    (Path(destination.path) / new).write_bytes(b'fictional edit after rename')
+                    edited.append(True)
+                return result
+
+            with patch.object(private, 'publish_no_replace', changed_after_rename), self.assertRaises(state.RestoreError) as caught:
+                engine._move(held, session, 'aside', backup.HOST, metadata)
+            self.assertEqual(caught.exception.code, 'changed')
+            self.assertEqual(edited, [True])
+            self.assertEqual((self.root / target).read_bytes(), b'fictional edit after rename')
+            entries = {(entry['operation'], entry['relative']) for entry in journal.receipts(held, session)}
+            self.assertNotIn(('aside.done', backup.HOST), entries)
+
 
     def test_missing_originals_are_restored_then_undo_restores_absence(self):
         (self.root / backup.HOST).unlink()

@@ -41,6 +41,10 @@ def _names(folder):
     names = []
     with folder.iter_names() as entries:
         for name in entries:
+            if name == '.DS_Store' or name.startswith('._'):
+                if not stat.S_ISREG(folder.child_stat(name).st_mode):
+                    raise RestoreError('changed')
+                continue
             if len(names) == state.MAX_INVENTORY:
                 raise RestoreError('limit')
             names.append(name)
@@ -119,7 +123,7 @@ def _same(actual, expected, identity=True):
     if actual is None or expected is None:
         return actual is expected
     return all(actual[key] == expected[key] for key in ('kind', 'size', 'sha256')) and (
-        not identity or actual['identity'][:2] == expected['identity'][:2])
+        not identity or actual['identity'][1] == expected['identity'][1])
 
 
 def _expected(source, manifest):

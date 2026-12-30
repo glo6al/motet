@@ -26,6 +26,7 @@ from attachments_requests import (
 )
 from attachments_resources import ResourceLocks
 from attachments_store import AttachmentStore, SCHEMA_VERSION
+from duplum import storage as duplum_storage
 from attachments_types import AttachmentError, TOKEN, canonical, destination, digest, fail, ident, integer, key, now
 
 INDEX_SOURCE = 'native_delete_copy_source'
@@ -152,6 +153,7 @@ def _retained_layout(root, binding):
     lock = os.open(attachment_root / 'writer.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        duplum_storage.restore_gate(str(root))
         if tuple(private(os.fstat(lock))[:2]) != binding.identities[3] or _path_ids(root) != binding.identities:
             _layout_error()
         for sidecar in ('ledger.sqlite3-journal', 'ledger.sqlite3-wal', 'ledger.sqlite3-shm'):

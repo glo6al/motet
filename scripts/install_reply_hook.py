@@ -9,6 +9,8 @@ import stat
 import sys
 
 import watch_reply_hook as hook
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'duplum' / 'src'))
+from duplum import storage
 
 MARK = 'watch-peer-reply-hook-v1'
 LIMIT = 1024 * 1024
@@ -141,6 +143,8 @@ def main():
     args=parser.parse_args()
     if not args.remove or args.setup or args.credential_file:
         raise ValueError('Automatic reply notices have been removed; use --remove, optionally with --revoke.')
+    if args.revoke:
+        storage.restore_gate(str(Path.home() / '.live-room'))
     if not hook_folders_available():
         # Nothing was ever installed here. Revocation touches only Motet's database, under Motet's own lifetime lock.
         if args.revoke:
@@ -184,6 +188,11 @@ def main():
     print('Removed owned reply hooks.')
 
 
-if __name__=='__main__':
+def entrypoint():
     try:main()
+    except storage.StorageError:raise SystemExit(storage.RESTORE_STATUS)
     except Exception:raise SystemExit('Reply notices are retired. Only --remove (optionally --revoke while Motet is stopped) is supported. If removal failed, preserve the private backup and review configuration.')
+
+
+if __name__=='__main__':
+    entrypoint()

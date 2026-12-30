@@ -15,6 +15,7 @@ if not __package__:
 from duplum import peer_bridge
 from duplum import peer_lifecycle
 from duplum import private_storage
+from duplum import storage
 from duplum.offline_records import OfflineOperations
 
 
@@ -23,6 +24,7 @@ def inspect(state_dir):
     path = directory / 'officer-messages.sqlite3'
     if directory.resolve() != directory or path.resolve() != path:
         raise ValueError('Use a plain private state directory.')
+    storage.restore_gate(str(directory))
     if private_storage.WIN:
         # Owner and access list, checked on handles opened without following a link or junction.
         try:
@@ -68,6 +70,9 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(inspect(args.state_dir), indent=2))
+    except storage.StorageError:
+        print(storage.RESTORE_STATUS, file=sys.stderr)
+        return 1
     except (OSError, ValueError, sqlite3.Error):
         print('Bridge preflight could not verify the private state snapshot; no records were changed.', file=sys.stderr)
         return 1

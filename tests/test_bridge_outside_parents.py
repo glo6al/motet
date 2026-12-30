@@ -1117,6 +1117,10 @@ OUTSIDE_PARENTS = {
         ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open now uses that same endpoint; its native verifier explicitly retains H and persistence remains 5b.'),
     ('src/peer_admin_host.py', 'waiting', 'argument', 'bridge_host.<object>', 1):
         ('ordered: 4d1', 'This exact 5a1 local core argument uses the lifetime restricted endpoint; component ordering stays pinned. Open now uses that same endpoint; its native verifier explicitly retains H and persistence remains 5b.'),
+    ('src/attachments_native_namespace.py', '_reader', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata before the owner database read; separate managed registry reads keep their existing scope.'),
+    ('src/attachments_native_deletion.py', '_retained_layout', 'call', 'package.storage.restore_gate', 1):
+        ('one-side', 'Read only immutable restore metadata after the existing attachment writer lock and before the retained ledger read.'),
     ('src/attachments_files.py', '_restore_gate', 'appearance', 'package.storage.StorageError', 1):
         ('one-side', 'Restore metadata refusal type only; no record access.'),
     ('src/attachments_files.py', '_restore_gate', 'reference', 'package.storage.StorageError', 1):

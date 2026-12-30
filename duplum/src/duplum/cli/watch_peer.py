@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[4]
 from duplum import peer_bridge as p
 from duplum import channel_checks as claude_channel
 from duplum import private_storage
+from duplum import storage
 from duplum.delivery_records import DeliveryRecords
 from duplum.offline_records import OfflineOperations
 
@@ -367,6 +368,8 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if not 1 <= args.port <= 65535:
         raise ValueError('Use a valid Motet port.')
+    if args.command != 'config':
+        storage.restore_gate(args.state_dir)
     if args.command in NEEDS_BRIDGE and not p.bridge_available():
         raise BridgeUnavailable(p.BRIDGE_UNAVAILABLE)
     if args.command == 'config':
@@ -482,6 +485,9 @@ def entrypoint():
         main()
     except (AntigravityPathError, BridgeUnavailable) as error:
         print(str(error), file=sys.stderr)
+        sys.exit(1)
+    except storage.StorageError:
+        print(storage.RESTORE_STATUS, file=sys.stderr)
         sys.exit(1)
     except Exception:
         print('Motet setup failed. Check the command, selected policy, and private state files.', file=sys.stderr)

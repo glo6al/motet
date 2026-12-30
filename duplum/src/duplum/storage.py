@@ -560,12 +560,12 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
     opened = OpenedStorage()
     try:
         opened.folder = private_storage.open_folder(state_dir, private=True, listing=True, writable=True, alone=True)
-        restore_gate(state_dir)
+        restore_gate(state_dir if layout.proof else os.path.dirname(state_dir))
         opened.origin = _origin(opened.folder, layout)
         if set(layout.forbidden_files) & set(opened.folder.names()):
             raise StorageError('schema', 'A shared inbox is unavailable in the Duplum proof window.')
         opened.owner_fd = _lock(opened.folder, state_dir, layout.lock_file, proof=layout.proof)
-        restore_gate(state_dir)
+        restore_gate(state_dir if layout.proof else os.path.dirname(state_dir))
         path = os.path.join(state_dir, layout.database)
         fd = opened.folder.open(layout.database, private=True, single_link=True)
         try:
