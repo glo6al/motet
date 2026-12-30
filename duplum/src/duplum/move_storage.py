@@ -242,16 +242,19 @@ def _host_marker(db, reader):
     return marker
 
 
-def _require_empty(db, marker, origin):
-    if marker != dict(id=1, version=storage.FORMAT_VERSION, min_reader=storage.CURRENT_READER,
-                      state='prepared', origin=origin):
-        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+def _prepared_schema():
     with closing(sqlite3.connect(':memory:')) as reference:
         expected = storage.StorageOperations(reference)
         for name in storage.BORN_TABLE_SQL:
             expected.create_born_table(name)
         expected.install_binding_triggers()
-        schema = expected.schema_rows().fetchall()
+        return expected.schema_rows().fetchall()
+
+
+def _require_empty(db, marker, origin, schema):
+    if marker != dict(id=1, version=storage.FORMAT_VERSION, min_reader=storage.CURRENT_READER,
+                      state='prepared', origin=origin):
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     operations = MoveOperations(db)
     if (storage.StorageOperations(db).schema_rows('duplum').fetchall() != schema
             or operations.partner_user_version().fetchone() != (0,)
@@ -290,7 +293,7 @@ def _recover_locked(scope, reader):
                 raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
             result = MoveRecovery('already_moved', origin)
         elif paired:
-            _require_empty(db, partner, origin)
+            _require_empty(db, partner, origin, _prepared_schema())
             result = MoveRecovery('reuse', origin)
         else:
             result = None
@@ -319,7 +322,7 @@ def _staged_state(scope, names, reader):
         partner = storage._read_meta(db, reader, 'duplum')
         if storage.StorageOperations(db).partner_application_id().fetchone() != (origin,):
             raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-        _require_empty(db, partner, origin)
+        _require_empty(db, partner, origin, _prepared_schema())
     return MoveRecovery('finish', origin)
 
 
@@ -381,6 +384,7 @@ def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
             if any(entry.startswith(name + '-') for entry in folder.names()):
                 raise storage.StorageError('recovery', _LAYOUT_REFUSAL)
         origin = _origin(scope)
+        expected = _prepared_schema()
         with _connection(scope, storage.DATABASE, origin=origin, write_partner=True) as db:
             schemas = ('main', 'duplum')
             storage._delete_mode(db, schemas)
@@ -397,7 +401,7 @@ def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
                     raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
                 if backend.partner_application_id().fetchone() != (origin,):
                     raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-                _require_empty(db, storage._read_meta(db, reader, 'duplum'), origin)
+                _require_empty(db, storage._read_meta(db, reader, 'duplum'), origin, expected)
                 yield db
             finally:
                 if MoveBridgeOperations(db).transaction_active():

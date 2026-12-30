@@ -395,7 +395,17 @@ class MoveStorageTests(unittest.TestCase):
         proof = backup_for(self.h)
         with self.scope() as held:
             move.prepare_move(held, proof)
-            with move.open_move_writer(held, proof) as db:
+            attached = []
+            connect = sqlite3.connect
+
+            def outside_writer(*args, **kwargs):
+                self.assertFalse(any(connection.in_transaction for connection in attached))
+                connection = connect(*args, **kwargs)
+                if args[0] != ':memory:':
+                    attached.append(connection)
+                return connection
+
+            with patch.object(sqlite3, 'connect', outside_writer), move.open_move_writer(held, proof) as db:
                 for recheck in (False, True):
                     if recheck:
                         held.check_paths()
