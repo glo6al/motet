@@ -22,7 +22,6 @@ class Case:
     pin_age: int = None
     stage: str = ''
     native_mark: str = ''
-    provider_parent_verified: bool = True
     desktop: str = 'running'
     probe: bool = True
     worker_failed: bool = False
@@ -53,7 +52,7 @@ ROWS = (
     Case('X11', 'W', file_age=7260, record_age=7260, scan=False, difference='Warm-up'),
     Case('X12', 'X', stage='sub', native_mark='sub'),
     Case('X13', 'R', change='archive', renewed='X'),
-    Case('X14', 'Q', stage='sub', provider_parent_verified=False, difference='must not promote'),
+    Case('X14', 'Q', stage='sub', difference='synthetic'),
     Case('X15', 'Q', file_age=120, record_age=3600),
     Case('X16', 'R', file_age=7200, record_age=7260, followed=True),
     Case('X17', 'STOP', file_age=7260, record_age=7260, activity='task_aborted'),
@@ -64,7 +63,7 @@ ROWS = (
     Case('C02', 'R', 'claude', stage='inside'),
     Case('C03', 'C', 'claude', stage='outside', difference='pending D1'),
     Case('C04', 'R', 'claude', change='outside', difference='pending D1', renewed='C'),
-    Case('C05', 'C', 'claude', stage='sub', provider_parent_verified=False, difference='must not promote'),
+    Case('C05', 'C', 'claude', stage='sub', difference='synthetic'),
     Case('C06', 'L', 'claude', activity='lease_absent'),
     Case('A01', 'R', 'antigravity'),
     Case('A02', 'A', 'antigravity', helper=False),
@@ -91,7 +90,7 @@ VARIANTS = (
     replace(BY_ID['X18'], id='X18/rejoin', change='rejoin', renewed='R'),
     replace(BY_ID['X18'], id='X18/rejoin-stop', change='rejoin_stop', renewed='R'),
     replace(BY_ID['C01'], id='C01/no-stage', stage='absent'),
-    replace(BY_ID['C01'], id='C01/legacy-no-stage', stage='absent', activity='legacy', difference='pending D1'),
+    replace(BY_ID['C01'], id='C01/legacy-no-stage', stage='absent', activity='legacy'),
     replace(BY_ID['C02'], id='C02/legacy-inside', activity='legacy'),
     replace(BY_ID['C04'], id='C04/parent-race', change='parent'),
     replace(BY_ID['C04'], id='C04/final-veto', change='final_veto', renewed='R'),
@@ -165,7 +164,9 @@ def expectation(code, case):
 
 
 def provider_answer(case):
-    """No-feed reference. Parent proof is explicit and cannot be inferred from stage flags."""
+    """No-feed reference, decided by the native records alone (rulings on D1, choices 5 and 6). A root header or
+    transcript proves the parent; the latest native cwd record proves the folder. A stage-only mark with no native
+    producer ('synthetic', as X14 and C05) is not native evidence."""
     if case.difference == 'pending D1':
         return None
     if case.provider == 'antigravity':
@@ -173,8 +174,6 @@ def provider_answer(case):
     if case.provider == 'claude':
         if case.native_mark == 'sub':
             return 'I'
-        if not case.provider_parent_verified:
-            return 'C'
         return {'lease_absent': 'L', 'opted_out': 'OPTED'}.get(case.activity, 'R')
     if case.native_mark:
         return 'X'
@@ -185,7 +184,7 @@ def provider_answer(case):
     file_age, record_age = (0, 0) if case.change in ('append', *CODEX_REJOINS) else (case.file_age, case.record_age)
     follow = ((case.followed and not case.cold and file_age <= 7200)
               or (0 <= file_age < 1200 and 0 <= record_age < 1200))
-    if follow and case.provider_parent_verified:
+    if follow:
         return 'R'
     return {'task_aborted': 'STOP', 'proof_race': 'CHANGED', 'no_index': 'CHANGED'}.get(case.activity, 'Q')
 
@@ -286,6 +285,8 @@ class DiscoveryComparison(unittest.TestCase):
                 def change_after_prepare(request):
                     prepared = prepare(request)
                     f.stage[f.aid].update({'cwd': str(f.outside)} if case.change == 'outside' else {'sub': True})
+                    if case.change == 'outside':
+                        f.claude_folder(f.outside)        # and in the native file
                     return prepared
                 f.stack.enter_context(patch.object(f.store.shared, 'prepare_mod_claim', side_effect=change_after_prepare))
                 if case.change == 'outside':
@@ -296,6 +297,8 @@ class DiscoveryComparison(unittest.TestCase):
                 def veto_after_poll_snapshot(*args):
                     flags = {'sub': True} if case.change == 'final_veto' else {'cwd': str(f.outside)}
                     f.stage[f.aid].update(flags)
+                    if case.change == 'final_folder_veto':
+                        f.claude_folder(f.outside)        # and in the native file
                     return authorize(*args)
 
                 with patch.object(f.store.shared, 'authorize_mod_claim_in_transaction', side_effect=veto_after_poll_snapshot):
@@ -344,11 +347,8 @@ class DiscoveryComparison(unittest.TestCase):
                     # through the ordinary R profile must not fill in those columns.
                     self.assertEqual(no_feed[:3], (None, None, None))
                     self.assertEqual(no_feed[3], REFUSED)
-                elif case.difference == 'must not promote':
-                    self.assertNotEqual(no_feed[0][0], 'reachable')
-                    self.assertEqual(actual, no_feed)
                 elif case.difference:
-                    expected = {'P': 'Q', 'S-loss': 'R', 'Cold': 'Q', 'Warm-up': 'Q', 'Fresh': 'R'}
+                    expected = {'P': 'Q', 'S-loss': 'R', 'Cold': 'Q', 'Warm-up': 'Q', 'Fresh': 'R', 'synthetic': 'R'}
                     self.assertEqual(no_feed, expectation(expected[case.difference], case))
                     self.assertNotEqual(actual, no_feed)
                 else:
@@ -370,6 +370,29 @@ class DiscoveryComparison(unittest.TestCase):
                     self.assertFalse(current['launched'])
                     self.assertFalse(current.get('mod_attempt_id'))
                     self.assertEqual(f.store.shared.result(REQUEST)['error'], FINAL_VETO)
+
+    def test_the_native_files_hold_the_facts_that_decide_the_no_feed_column(self):
+        """The amended rows are decided by what the provider's own files say, not by the stage or a label."""
+        import json
+        def records(path):
+            return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+        def latest_cwd(path):
+            return [r['cwd'] for r in records(path) if 'cwd' in r][-1]
+        for row, folder in (('C01/legacy-no-stage', 'project'), ('C02/legacy-inside', 'inside'), ('C03', 'outside'),
+                            ('C05', 'project')):
+            case = next(c for c in (*ROWS, *VARIANTS) if c.id == row)
+            with self.subTest(row=row), ExitStack() as stack:
+                f = Fixture(case, stack)
+                f.claude_record()
+                self.assertEqual(latest_cwd(f.path), str(getattr(f, folder)), 'the latest native folder')
+                self.assertNotIn('subagents', f.path.parts, 'a root transcript, not a sub-agent')
+        for row in ('X14', 'C05'):
+            self.assertEqual(BY_ID[row].native_mark, '', row + ': its parent mark is the stage\'s alone')
+        with ExitStack() as stack:
+            f = Fixture(BY_ID['X14'], stack)
+            [head, *_] = records(f.rollout())
+            self.assertFalse({'parent_thread_id', 'is_subagent'} & set(head['payload']), 'a root rollout header')
 
     def test_p01_isolated_proof_contract(self):
         case = BY_ID['X03']
