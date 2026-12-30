@@ -252,6 +252,28 @@ class CodexFollowTests(unittest.TestCase):
         self.assertFalse(facts.refresh())
         self.assertEqual(facts.following(), {kept}, 'cut shorter: dropped; the other is kept')
 
+    def test_a_reused_inode_number_keeps_a_codex_follow_while_its_clock_keeps_it(self):
+        """The named limit for Codex, the same as the host's tail today (server.py, Tail.poll keeps a followed file
+        by its inode and the size it read): a followed chat is not read again, so a file deleted and written again
+        where the system hands it the old number, and at least as long, stays followed, whatever it now holds,
+        while its file clock stays inside the 120-minute window; not just until a next read."""
+        ident, path = self.n.rollout(file_age=10, record_age=10)
+        facts = self.n.facts()
+        self.assertTrue(self.followed(facts, ident))
+        old = path.stat()
+        data = path.read_bytes().replace(stamp(self.n.wall - 10).encode(), stamp(self.n.wall - 5000).encode()) + b'\n'
+        # one more line, blank and skipped as malformed, so the file is longer than the original by construction
+        path.unlink()
+        self.n.write(path, data, 10)                      # its last record now far outside the start window
+        if path.stat().st_ino != old.st_ino:
+            self.skipTest('this system gave the new file a new inode number, so the limit does not arise here')
+        self.assertGreaterEqual(path.stat().st_size, old.st_size)
+        fresh = self.n.facts()
+        self.assertFalse(self.followed(fresh, ident), 'read afresh, the replacement would not start a follow')
+        self.assertTrue(self.followed(facts, ident), 'the limit: still followed, never read again')
+        os.utime(path, (self.n.wall - 7201,) * 2)
+        self.assertFalse(self.followed(facts, ident), 'until its file clock ends it')
+
     def test_a_file_replaced_while_it_is_read_is_not_followed(self):
         ident, path = self.n.rollout()
         opened = nd.codex_transcript.open_regular
@@ -536,9 +558,9 @@ class ClaudeFolderTests(unittest.TestCase):
         return not claude_delivery.local_parent('c:' + NATIVE_ID, item) or not claude_delivery.within_project(
             item.get('cwd'), str(self.n.project))
 
-    def listing(self, ident, facts):
+    def listing(self, ident, facts, agents=None):
         """The directory's real Claude rows: the delivery service's own readiness rule, an active connection that
-        receives, and the native facts."""
+        receives, and the native facts (or `agents`, the host's stage rows, for the same call the host makes)."""
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         peer_bridge.schema(db)
@@ -555,7 +577,20 @@ class ClaudeFolderTests(unittest.TestCase):
         entry = dict(agent='c:' + ident, id='fictional-enrollment', project=str(self.n.project), active=True,
                      grant_id='fictional-grant', receipt_only=0, peer_protocol=1, generation='fictional-generation',
                      last_seen=time.time())
-        return nd.claude_rows(mod.readiness_cause, [entry], facts.agents())['c:' + ident]
+        return nd.claude_rows(mod.readiness_cause, [entry], facts.agents() if agents is None else agents)['c:' + ident]
+
+    def test_an_enrolled_chat_with_no_transcript_reads_as_the_host_reads_one_with_no_stage_row(self):
+        """Parity, not a promotion. Today the host lists an enrolled chat it has no stage row for by calling the
+        same readiness rule with no item (src/server.py:8194-8195, `active.get(aid)` is None), so no folder check
+        applies (claude_delivery.py:782, :801), and D0 pins that answer as reachable (row C01/no-stage). The host
+        has no stage row exactly when it has found no transcript; D1.1 has none in the same case."""
+        ident = NATIVE_ID                                 # enrolled, but no transcript written anywhere
+        facts = self.n.facts()
+        self.assertTrue(facts.refresh(claude_ids=[ident]))
+        self.assertNotIn('c:' + ident, facts.agents(), 'a complete inventory with no transcript: absent')
+        bridge, host = self.listing(ident, facts), self.listing(ident, facts, agents={})
+        self.assertEqual(bridge, host)
+        self.assertEqual(bridge['capability'], 'reachable', "today's answer, as D0 pins it")
 
     def test_the_latest_native_folder_decides_the_real_listing_and_a_return_clears_it(self):
         ident, path = self.n.transcript(NATIVE_ID)
@@ -637,12 +672,14 @@ class ClaudeFolderTests(unittest.TestCase):
     def test_a_reused_inode_number_keeps_the_old_folder_until_the_next_complete_read(self):
         """The named limit, the same as the host's today (server.py, Tail.poll compares the inode and the size
         read): a file deleted and written again where the system hands it the old number, and at least as long,
-        is not seen as replaced. Its carried folder lasts until the next complete read of that chat."""
+        is not seen as replaced. A Claude chat's carried folder lasts until the next complete read of that chat;
+        for Codex, where a followed chat is not read again, see the Codex limit test."""
         ident, path = self.n.transcript(NATIVE_ID)
         facts = self.n.facts()
         facts.refresh(claude_ids=[ident])
         old = path.stat()
-        data = path.read_bytes().replace(str(self.n.project).encode(), str(self.n.home / 'fictional-other').encode())
+        moved = str(self.n.project) + '-moved'          # longer than the original by construction
+        data = path.read_bytes().replace(str(self.n.project).encode(), moved.encode())
         path.unlink()
         self.n.write(path, data, 0)
         if path.stat().st_ino != old.st_ino:
@@ -652,7 +689,7 @@ class ClaudeFolderTests(unittest.TestCase):
             facts.refresh(claude_ids=[ident])
         self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'the limit: the old answer')
         facts.refresh(claude_ids=[ident])
-        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.home / 'fictional-other'),
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], moved,
                          'the next complete read replaces it')
 
     def test_a_chat_the_budget_did_not_reach_keeps_its_last_complete_folder(self):
