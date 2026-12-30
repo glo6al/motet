@@ -565,6 +565,10 @@ def open_checked(state_dir, *, layout=PRODUCTION_LAYOUT, reader=CURRENT_READER):
             marker = _read_meta(opened.db, reader)
             if marker['origin'] != opened.origin:
                 raise StorageError('origin', 'Duplum records do not match their origin.')
+            if marker['state'] == 'split':
+                from duplum.attachment_marker import bind_bridge_marker
+                if not bind_bridge_marker(opened.db):
+                    raise StorageError('schema_marker_unavailable', 'Duplum attachment checks are unavailable.')
             opened._checked_marker = marker, reader
         return opened
     except BaseException:

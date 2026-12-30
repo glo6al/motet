@@ -9,7 +9,6 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
-import unittest
 
 from duplum import namespace, private_storage, split_guards, storage
 from duplum.delivery_records import DeliveryRecords
@@ -72,19 +71,7 @@ def _synthetic_host(db):
     db.commit()
 
 
-def require_marker_json(db):
-    """Skip only for absent SQLite functions, never a failing marker probe."""
-    try:
-        db.execute("""SELECT json_valid('{}'), json_type('{}'),
-                      (SELECT key FROM json_each('{"x":1}'))""").fetchone()
-    except sqlite3.OperationalError as error:
-        if str(error) not in ('no such function: json_valid', 'no such function: json_type',
-                              'no such table: json_each'):
-            raise
-        raise unittest.SkipTest('SQLite does not provide the JSON functions.') from None
-
-
-def build_split_pair(host_state_dir):
+def build_split_pair(host_state_dir, *, bridge_authorizer=None):
     """Validate copied DDL before tombstoning, then return a realistic split pair."""
     host = Path(host_state_dir)
     host = host.parent.resolve() / host.name
@@ -105,7 +92,8 @@ def build_split_pair(host_state_dir):
             rows = list(host_db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema'))
             partner = host / 'duplum'
             with closing(sqlite3.connect(str(partner / prepared['database']))) as db, db:
-                require_marker_json(db)
+                if bridge_authorizer is not None:
+                    db.set_authorizer(bridge_authorizer)
                 triggers = split_guards.bridge_trigger_definitions(db)
                 existing = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
                 for kind, name, table, sql in rows:

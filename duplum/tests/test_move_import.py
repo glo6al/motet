@@ -12,6 +12,7 @@ import unittest
 import uuid
 
 from duplum import historical_binding, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle, storage
+from duplum.attachment_marker import bind_bridge_marker
 from duplum.protection import HostProtectionOperation
 
 fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
@@ -49,6 +50,7 @@ class MoveFixture(unittest.TestCase):
         self.db = sqlite3.connect(self.pair['host_text'])
         self.addCleanup(self.db.close)
         self.db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
+        self.assertTrue(bind_bridge_marker(self.db))
         self.lock = threading.RLock()
         self.enter = move_preflight._registered_store(self.db, self.lock, lambda: (self.db, self.lock))
         self.enter.__enter__()

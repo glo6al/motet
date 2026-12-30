@@ -2417,6 +2417,7 @@ CLOSED_CALLS = {
         '_lock',
         '_origin',
         '_read_meta',
+        'bind_bridge_marker',
         'opened.close',
         'opened.folder.names',
         'opened.folder.open',

@@ -2,7 +2,6 @@
 from contextlib import nullcontext
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import sys
 import tempfile
@@ -10,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import attachments_owner_guards as guards
-from attachments_owner_marker import MARKER, sqlite_marker_available, sqlite_payload_state
+from duplum.attachment_marker import CLEAR, bridge_payload_state
 import officer_messaging as messaging
 import officer_move_preflight
 from duplum import move_import, namespace, owner_protocol, private_storage, split_guards, storage
@@ -19,8 +18,6 @@ from test_attachments_owner_guards import fixture_row, held_key, insert, uid
 
 MARKED = '{"attachment_owner_version":1}'
 ESCAPED_MARKER = r'{"\u0061ttachment_owner_version":null}'
-REQUIRE_MARKER_JSON = runpy.run_path(str(Path(__file__).resolve().parents[1] /
-                                       'duplum/tests/split_fixture.py'))['require_marker_json']
 
 
 class SplitGuardTests(unittest.TestCase):
@@ -33,8 +30,6 @@ class SplitGuardTests(unittest.TestCase):
         self.store = messaging.MessagingStore(str(root / 'state'), str(sessions))
         self.addCleanup(self.store.close)
         self.host = self.store.db
-        REQUIRE_MARKER_JSON(self.host)
-        self.assertTrue(sqlite_marker_available(self.host))
         path = root / 'fictional-bridge.sqlite3'
         os.close(private_storage.create_private_file(str(path)))
         self.bridge = sqlite3.connect(str(path))
@@ -176,10 +171,10 @@ class SplitGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(guards.OwnerGuardError, 'triggers are unavailable'):
             guards.OwnerAttachmentGuard.probe_split(self.host)
 
-    def test_bridge_request_triggers_pin_the_shared_marker_expression(self):
+    def test_bridge_request_triggers_pin_the_bound_marker_expression(self):
         for event in ('insert', 'update'):
             name = 'duplum_foreign_ids_requests_id_' + event
-            self.assertIn('OR ' + sqlite_payload_state('NEW.data') + f' = {MARKER}', self.bridge_triggers[name])
+            self.assertIn('OR ' + bridge_payload_state('NEW.data') + f' <> {CLEAR}', self.bridge_triggers[name])
         normal = uid()
         with self.bridge:
             self.bridge.execute('INSERT INTO requests VALUES (?,?)', (normal, r'{"nested":{"attachment_owner_version":null}}'))

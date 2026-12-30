@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from duplum import storage
+from duplum import namespace, storage
 from duplum.production_schema import check_split_schema
 
 # Like the journal fixture, this helper is test data, not an installed module.
@@ -35,6 +35,39 @@ class SplitSchemaTests(unittest.TestCase):
         with closing(sqlite3.connect(self.pair['host_text'])) as db:
             db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
             self.assertIsNone(check_split_schema(db, 'duplum', host_schema='main'))
+
+    def test_split_schema_build_validates_and_fences_writes_without_sqlite_json(self):
+        def without_json(action, first, second, *_):
+            if (action == sqlite3.SQLITE_FUNCTION and (second or '').startswith('json')
+                    or action == sqlite3.SQLITE_READ and (first or '').startswith('json')):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        pair = build_split_pair(Path(self.temp.name).resolve() / 'fictional-no-json',
+                                bridge_authorizer=without_json)
+        insert = 'INSERT INTO requests VALUES (?,?)'
+        marked = r'{"x":"✓","\u0061ttachment_owner_version":null}'
+        with closing(sqlite3.connect(pair['database'])) as db:
+            db.set_authorizer(without_json)
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("SELECT json_valid('{}')")
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'duplum_bridge_attachment_state'):
+                db.execute(insert, ('unbound', '{}'))
+            self.assertIsNone(check_split_schema(db))
+            ordinary = r'{"x":"✓","attachment_owner_version\u0000":null}'
+            db.execute(insert, ('ordinary', ordinary))
+            db.commit()
+            for sql, args in ((insert, ('marked', marked)), ('UPDATE requests SET data=?', (marked,))):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                    db.execute(sql, args)
+            for broken in (b'\xc0\x80', b'\xed\xa0\x80', b'\xf4\x90\x80\x80'):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                    db.execute('INSERT INTO requests VALUES (?,CAST(? AS TEXT))', ('broken', b'{"x":"' + broken + b'"}'))
+            self.assertEqual(db.execute('SELECT id,data FROM requests').fetchall(), [('ordinary', ordinary)])
+        with storage.open_checked(str(pair['partner'])) as opened:
+            opened.db.set_authorizer(without_json)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                opened.db.execute(insert, ('marked', marked))
 
     def test_fixture_has_real_tombstones_host_tables_and_empty_log_frontier(self):
         with closing(sqlite3.connect(self.pair['host'])) as host:
@@ -178,12 +211,12 @@ class SplitSchemaTests(unittest.TestCase):
                 self.db.execute('RELEASE old_policy')
 
     def test_marker_unavailable_refuses_the_actual_split_schema(self):
-        def without_json(action, first, second, *_):
-            if action == sqlite3.SQLITE_FUNCTION and second == 'json_valid':
+        def without_marker(action, first, second, *_):
+            if action == sqlite3.SQLITE_FUNCTION and second == 'duplum_bridge_attachment_state':
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
-        self.db.set_authorizer(without_json)
+        self.db.set_authorizer(without_marker)
         self.assertEqual(self.check(), 'schema_marker_unavailable')
 
     def test_second_meta_row(self):
