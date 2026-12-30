@@ -451,17 +451,44 @@ DISCOVERY_NAME = re.compile(r'(?:\.+|duplum\.)?native_discovery(?:\.[A-Za-z_][A-
 DISCOVERY_HOME = 'duplum/src/duplum/native_discovery.py'
 
 
+def static_text(node):
+    """The text of a string constant, or of string constants joined by + or in an f-string whose fields are plain
+    string constants; None for anything only known at run time."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = static_text(node.left), static_text(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.FormattedValue) and node.conversion == -1 and node.format_spec is None:
+        return static_text(node.value)
+    if isinstance(node, ast.JoinedStr):
+        parts = [static_text(value) for value in node.values]
+        return None if None in parts else ''.join(parts)
+    return None
+
+
 def native_discovery_mentions(tree, path):
-    """Every string constant that names the dormant discovery module in a spelling an import could use (bare,
-    dotted, relative: a deferred import_module or __import__ needs one) and every attribute access
-    duplum.native_discovery. Plain AST fields only, unchanged across Python versions."""
+    """Every string that names the dormant discovery module in a spelling an import could use (bare, dotted,
+    relative: a deferred import_module or __import__ needs one), written as one constant or built from constants,
+    and every attribute access native_discovery on a name the module binds to the duplum package by an import. A
+    name built at run time from variables is outside what a static census can see. Plain AST fields only,
+    unchanged across Python versions."""
+    package = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname is None and (alias.name == 'duplum' or alias.name.startswith('duplum.')):
+                    package.add('duplum')
+                elif alias.asname is not None and alias.name == 'duplum':
+                    package.add(alias.asname)
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and DISCOVERY_NAME.fullmatch(node.value):
-            found.append((path, 'name', node.value))
+        text = static_text(node) if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)) else None
+        if text is not None and DISCOVERY_NAME.fullmatch(text):
+            found.append((path, 'name', text))
         elif (isinstance(node, ast.Attribute) and node.attr == 'native_discovery'
-              and isinstance(node.value, ast.Name) and node.value.id == 'duplum'):
-            found.append((path, 'attribute', 'duplum.native_discovery'))
+              and isinstance(node.value, ast.Name) and node.value.id in package):
+            found.append((path, 'attribute', node.value.id + '.native_discovery'))
     return found
 
 
@@ -526,6 +553,9 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
             "name = 'native_discovery'\n": 'name',
             "where = 'duplum.native_discovery.ProviderFacts'\n": 'name',
             "import duplum.native_discovery\ndef f():\n    duplum.native_discovery.ProviderFacts()\n": 'attribute',
+            "import duplum as d\ndef f():\n    d.native_discovery.ProviderFacts()\n": 'attribute',
+            "def f():\n    importlib.import_module('duplum.native_' + 'discovery')\n": 'name',
+            "def f():\n    importlib.import_module(f'duplum.{\"native_\"}discovery')\n": 'name',
         }
         for source, kind in caught.items():
             with self.subTest(source=source):
@@ -533,6 +563,8 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
                 self.assertIn(kind, kinds)
         for source in ("text = 'native_discovery_extra'\n", "text = 'my_native_discovery'\n",
                        "other.native_discovery.x()\n", "text = 'Discovery from native records'\n",
+                       "duplum = Fictional()\nduplum.native_discovery = 1\n", "text = 'native_' + suffix\n",
+                       "text = f'native_{suffix}'\n",
                        "text = 'native discovery'\n"):
             with self.subTest(source=source):
                 self.assertEqual(native_discovery_mentions(ast.parse(source), 'x.py'), [])
