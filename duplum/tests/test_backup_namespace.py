@@ -396,16 +396,47 @@ class NamespaceTests(unittest.TestCase):
         self.refuse('journal')
 
     def test_folder_and_canonical_lock_replacements_refuse(self):
-        self.write(layout.MANAGED_LOCK,b'')
-        with self.assertRaises(storage.StorageError) as error:
-            with self.fixture.open():self.write(layout.MANAGED_LOCK,b'')
-        self.assertEqual(error.exception.kind,'changed')
+        self.write(layout.MANAGED_LOCK, b'')
+        if os.name != 'nt':
+            with self.assertRaises(storage.StorageError) as error:
+                with self.fixture.open():self.write(layout.MANAGED_LOCK, b'')
+            self.assertEqual(error.exception.kind, 'changed')
         self.managed()
-        with self.assertRaises(storage.StorageError) as error:
-            with self.fixture.open():
-                (self.root/layout.MANAGED).rename(self.root/'fictional-old-managed')
-                self.mkdir(layout.MANAGED)
-        self.assertEqual(error.exception.kind,'changed')
+        if os.name != 'nt':
+            with self.assertRaises(storage.StorageError) as error:
+                with self.fixture.open():
+                    (self.root/layout.MANAGED).rename(self.root/'fictional-old-managed')
+                    self.mkdir(layout.MANAGED)
+            self.assertEqual(error.exception.kind, 'changed')
+
+        # Model changed named entries without unlinking Windows' held files/folders.
+        # Both simulations also run on POSIX, beside its real replacement checks.
+        self.write('fictional-replacement-lock', b'')
+        self.mkdir('fictional-replacement-managed')
+        original_open = private.NoLinkFolder.open
+        original_stat = private.NoLinkFolder.child_stat
+        seen = []
+
+        def open_replacement(parent, name, *args, **kwargs):
+            if Path(parent.path) == self.root and name == layout.MANAGED_LOCK:
+                seen.append('lock')
+                name = 'fictional-replacement-lock'
+            return original_open(parent, name, *args, **kwargs)
+
+        def stat_replacement(parent, name):
+            if Path(parent.path) == self.root and name == layout.MANAGED:
+                seen.append('folder')
+                name = 'fictional-replacement-managed'
+            return original_stat(parent, name)
+
+        for label, method, replacement in (('lock', 'open', open_replacement),
+                                           ('folder', 'child_stat', stat_replacement)):
+            with self.subTest(replacement=label), self.fixture.open() as source:
+                with patch.object(private.NoLinkFolder, method, replacement):
+                    with self.assertRaises(storage.StorageError) as error:
+                        source['verify']()
+                    self.assertEqual(error.exception.kind, 'changed')
+                self.assertIn(label, seen)
 
     def test_source_content_digest_is_checked_even_with_unchanged_facts(self):
         relative=self.add_run(('token',))
