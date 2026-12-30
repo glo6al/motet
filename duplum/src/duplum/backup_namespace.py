@@ -108,7 +108,10 @@ class Capture:
         return child
 
     def _fixed_file(self, parent, name, relative, marker=False):
-        if self._exists(parent, name) is None:return None
+        info = self._exists(parent, name)
+        if info is None:return None
+        if (parent is self.managed or parent is self.new_chat) and not stat.S_ISREG(info.st_mode):
+            raise CaptureError('managed_stray', paths=(relative,))
         try:
             borrowed = self._locked.get((parent.identity()[:2], name))
             if borrowed is None and name == layout.REGISTRY + '-journal':
@@ -120,7 +123,11 @@ class Capture:
         return fd
 
     def _lock(self, parent, name):
-        if self._exists(parent, name) is None:return None
+        info = self._exists(parent, name)
+        if info is None:return None
+        if (parent is self.managed or parent is self.new_chat) and not stat.S_ISREG(info.st_mode):
+            relative = (layout.MANAGED if parent is self.managed else layout.NEW_CHAT) + '/' + name
+            raise CaptureError('managed_stray', paths=(relative,))
         fd = self.hold_lock(parent, name, 'Motet')
         self._locked[(parent.identity()[:2], name)] = fd
         return fd
