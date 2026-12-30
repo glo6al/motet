@@ -227,8 +227,9 @@ def _source_pins(source, cohort, stack):
         with ExitStack() as opened:
             fd = files.open_ref(reference, opened)
             parent = files.subfolder(source['folder'], relative.split('/')[:-1], opened)
-            checked = files.open_source(parent, relative.split('/')[-1],
-                                        reference.policy if isinstance(reference, files.FileRef) else 'private')
+            policy = (reference.policy if isinstance(reference, files.FileRef) else
+                      'sqlite_companion' if relative == 'managed-claude/registry.sqlite3-journal' else 'private')
+            checked = files.open_source(parent, relative.split('/')[-1], policy)
             try:
                 if private.file_identity(checked) != private.file_identity(fd):
                     raise BackupError('changed')
