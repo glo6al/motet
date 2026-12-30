@@ -207,6 +207,15 @@ class Fixture:
         self.path = base / (NATIVE + '.jsonl')
         self.private_write(self.path, lines(dict(type='custom-title', customTitle=TITLE, sessionId=NATIVE,
                                                 cwd=str(self.project), timestamp=stamp(self.wall))), 0)
+        folder = {'inside': self.inside, 'outside': self.outside}.get(self.case.stage)
+        if folder is not None:                  # the native file holds the folder the stage reports
+            self.claude_folder(folder)
+
+    def claude_folder(self, folder):
+        """The chat's latest native cwd record: where it is working now."""
+        with self.path.open('ab') as target:
+            target.write(lines(dict(type='user', sessionId=NATIVE, cwd=str(folder), timestamp=stamp(self.wall))))
+        os.utime(self.path, (self.wall,) * 2)
 
     def antigravity_record(self):
         base = Path(self.ag.roots(str(self.home))[0])
