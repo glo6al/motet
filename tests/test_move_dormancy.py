@@ -33,7 +33,7 @@ class DormancyTests(unittest.TestCase):
                     if relative == 'duplum/src/duplum/fold_back_tables.py':
                         imports -= {'fold_back'}
                     if imports & {'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
-                                  'fold_back', 'downgrade_archive', 'fold_back_tables'}:
+                                  'fold_back', 'downgrade_archive', 'fold_back_tables', 'put_back_wording'}:
                         found.append(relative)
         self.assertEqual(found, [])
 

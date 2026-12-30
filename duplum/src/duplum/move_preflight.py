@@ -28,6 +28,7 @@ REASONS = frozenset(('could_not_establish', 'could_not_read', 'classification_re
     'retry_reserved', 'cross_column_quarantine'))
 _PUT_BACK_CARRIED = frozenset(('classification_refused', 'cross_column_quarantine'))
 _PUT_BACK_RETENTION_STATES = frozenset(('unknown', 'expired'))
+_NOTICE_STATES = frozenset(('waiting_reply', 'pending', 'dispatching', 'queued', 'failed', 'unknown'))
 
 
 class PreflightUnavailable(ValueError):
@@ -226,6 +227,19 @@ def _finished(db, row, meta):
             or row.get('settled') is True or row.get('execution_outcome') in ('completed', 'dropped'))
 
 
+def _notice_retention_can_repair(state, record, stored, attempted):
+    if not stored:
+        return False
+    request_id, created, pruned = stored
+    enrollment, attempt = record.get('mod_enrollment'), record.get('attempt_id')
+    old_state = record.get('state')
+    return (state in ('queued', 'failed', 'unknown') and type(old_state) is str and old_state in _NOTICE_STATES
+            and pruned == 0 and record.get('request_id') == request_id
+            and peer_reply_delivery.stamp(created)
+            and (attempted is None or peer_reply_delivery.stamp(attempted))
+            and (not (enrollment and attempt) or type(enrollment) is type(attempt) is str))
+
+
 def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=False):
     counts, names = Counter(), _tables(db)
     MoveInspectionOperations(db).require_foreign_ids()
@@ -277,14 +291,23 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
                 counts['antigravity_open'] += 1
         elif result not in ('accepted', 'failed', 'unknown'):
             raise _Unestablished('Delivery result could not be established.')
-    for state, raw in MoveInspectionOperations(db).notice_payloads():
+    operations = MoveInspectionOperations(db)
+    notices = operations.put_back_notices() if collect_all else operations.notice_payloads()
+    for state, raw, *stored in notices:
         record = _json(raw)
-        if (state not in ('waiting_reply', 'pending', 'dispatching', 'queued', 'failed', 'unknown')
-                or 'state' in record and record['state'] != state):
-            raise _Unestablished('Notice state could not be established.')
         attempted = record.get('attempted_at')
+        if state not in _NOTICE_STATES or 'state' in record and record['state'] != state:
+            if not collect_all:
+                raise _Unestablished('Notice state could not be established.')
+            reason = ('delivery_retained' if _notice_retention_can_repair(state, record, stored, attempted)
+                      else 'could_not_establish')
+            counts[reason] += 1
+            continue
         if attempted is not None and not peer_reply_delivery.stamp(attempted):
-            raise _Unestablished('Notice attempt could not be established.')
+            if not collect_all:
+                raise _Unestablished('Notice attempt could not be established.')
+            counts['could_not_establish'] += 1
+            continue
         can_acknowledge = bool(record.get('mod_enrollment') and record.get('attempt_id'))
         # queued is the acknowledgement itself, before retention's ack_binding.
         if state in (*peer_reply_delivery.LIVE, 'dispatching') or (state != 'queued' and attempted is not None and can_acknowledge and not record.get('ack_binding')):
