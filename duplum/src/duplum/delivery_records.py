@@ -232,7 +232,8 @@ class DeliveryRecords:
         self.db.execute('CREATE INDEX IF NOT EXISTS peer_inbox_expiry ON peer_inbox_payloads(expires_at,request_id)')
 
     def cleanup_inbox(self, now, limit):
-        ids = self.db.execute('''SELECT request_id FROM peer_inbox_payloads WHERE expires_at<=?
+        # A damaged payload row with no request_id is left where it is and takes no slot.
+        ids = self.db.execute('''SELECT request_id FROM peer_inbox_payloads WHERE expires_at<=? AND request_id IS NOT NULL
                         ORDER BY expires_at,request_id LIMIT ?''', (now, limit)).fetchall()
         self.db.executemany('DELETE FROM peer_inbox_payloads WHERE request_id=?', ids)
         self.db.executemany("UPDATE peer_inbox_requests SET state='expired' WHERE request_id=?", ids)

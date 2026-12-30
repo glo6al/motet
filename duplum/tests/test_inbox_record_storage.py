@@ -388,6 +388,38 @@ class InboxStorageCases(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT state FROM peer_inbox_requests WHERE request_id IS NULL').fetchone(),
                          ('expired',))
 
+    def nameless_payloads(self, count, expires):
+        # Damaged payload rows with no request_id; nothing writes one, but the table allows it.
+        self.db.executemany('INSERT INTO peer_inbox_payloads VALUES (NULL,?,?,?,NULL,NULL)',
+                            [(expires, 'Fictional damaged body.', 'Fictional preview.')] * count)
+        self.db.commit()
+
+    def nameless(self):
+        return self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads WHERE request_id IS NULL').fetchone()[0]
+
+    def test_due_payload_rows_with_no_request_id_take_no_slot_and_stay_where_they_are(self):
+        self.nameless_payloads(peer_inbox.CLEANUP_ROWS, NOW - 100)
+        with self.db:
+            self.assertEqual(peer_inbox.cleanup(self.db, NOW), 0)
+        self.assertEqual(self.nameless(), peer_inbox.CLEANUP_ROWS)
+        # Beside valid due entries, those drain completely and the drain ends; a fixed number of calls, so no hang.
+        ids = sorted(uid() for _ in range(5))
+        for ident in ids:
+            self.seed(ident, NOW - 10, expires=NOW - 1)
+        with self.db:
+            self.assertEqual([peer_inbox.cleanup(self.db, NOW) for _ in range(3)], [5, 0, 0])
+        with patch.object(peer_inbox, 'CLEANUP_ROWS', 2):
+            for ident in ids:
+                self.db.execute("UPDATE peer_inbox_requests SET state='queued' WHERE request_id=?", (ident,))
+                self.db.execute('INSERT INTO peer_inbox_payloads VALUES (?,?,?,?,NULL,NULL)',
+                                (ident, NOW - 1, 'Fictional body.', 'Fictional preview.'))
+            self.db.commit()
+            with self.db:
+                self.assertEqual([peer_inbox.cleanup(self.db, NOW) for _ in range(4)], [2, 2, 1, 0])
+        self.assertEqual(set(self.states().values()), {'expired'})
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM peer_inbox_payloads WHERE request_id IS NOT NULL').fetchone(), (0,))
+        self.assertEqual(self.nameless(), peer_inbox.CLEANUP_ROWS)
+
     def test_an_entry_that_still_has_a_payload_row_is_never_expired_by_the_open_entry_part(self):
         ident = uid()
         # A damaged record: its payload row expires after the request does.
