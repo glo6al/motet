@@ -13,6 +13,7 @@ from duplum import backup_layout as layout, private_storage as private, storage
 
 class CohortTests(unittest.TestCase):
     def setUp(self):
+        self.held_locks = {}
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve() / 'fictional-state'
@@ -56,7 +57,19 @@ class CohortTests(unittest.TestCase):
     def open(self): return storage.check_pair_offline(str(self.root))
 
     def bytes(self):
-        return {str(path.relative_to(self.root)):path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+        result = {}
+        for path in self.root.rglob('*'):
+            if not path.is_file():
+                continue
+            relative = str(path.relative_to(self.root))
+            fd = self.held_locks.get(relative)
+            if fd is None:
+                result[relative] = path.read_bytes()
+            else:
+                named = path.stat()
+                result[relative] = ('held-lock', private.file_identity(fd), os.fstat(fd).st_size,
+                                    (named.st_dev, named.st_ino, named.st_size))
+        return result
 
     def refuse(self, kind):
         before=self.bytes()
@@ -69,8 +82,36 @@ class CohortTests(unittest.TestCase):
     def hold(self, relative):
         fd=private.open_private_rw(str(self.root/relative))
         self.assertTrue(private.try_lock(fd))
+        self.held_locks[str(Path(relative))] = fd
         self.addCleanup(private.close_lock,fd)
         return fd
+
+    def test_snapshot_reads_all_nonlocks_and_no_held_lock_bytes(self):
+        fd = self.hold(storage.HOST_LOCK)
+        native, seen = Path.read_bytes, []
+        def read(path):
+            self.assertNotEqual(path, self.root / storage.HOST_LOCK)
+            seen.append(str(path.relative_to(self.root)))
+            return native(path)
+        with patch.object(Path, 'read_bytes', read):
+            snapshot = self.bytes()
+        expected = {str(path.relative_to(self.root)) for path in self.root.rglob('*') if path.is_file()}
+        self.assertEqual(set(seen), expected - {storage.HOST_LOCK})
+        self.assertEqual(snapshot[storage.HOST_LOCK][1], private.file_identity(fd))
+        self.assertTrue(all(isinstance(snapshot[name], bytes) for name in seen))
+
+    def test_snapshot_keeps_held_lock_identity_and_size_checks(self):
+        fd = self.hold(storage.HOST_LOCK)
+        before = self.bytes()
+        identity = private.file_identity(fd)
+        altered = (identity[0], identity[1] + 1) + identity[2:]
+        with patch.object(private, 'file_identity', return_value=altered):
+            self.assertNotEqual(self.bytes(), before)
+        # Prove the separate size check still notices growth even if the
+        # identity provider reports the same saved facts.
+        os.write(fd, b'fictional lock growth')
+        with patch.object(private, 'file_identity', return_value=identity):
+            self.assertNotEqual(self.bytes(), before)
 
     def test_unsplit_pins_exact_files_and_never_opens_partner(self):
         before=self.bytes()
