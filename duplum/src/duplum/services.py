@@ -75,7 +75,7 @@ class ServiceFiles:
         if not parts or '..' in parts:
             raise FileConflict()
         with ExitStack() as stack:
-            parent = stack.enter_context(private_storage.open_folder(self.home, writable=writable))
+            parent = stack.enter_context(private_storage.open_folder(os.fspath(self.home), writable=writable))
             for part in parts[:-1]:
                 try:
                     child = parent.folder(part, writable=writable)

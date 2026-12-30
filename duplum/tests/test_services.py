@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from duplum import private_storage
 from duplum.__main__ import main
 from duplum.service_config import MissingProgram, Release, ReleaseError
 from duplum.service_managers import ManagerError, ManagerUnavailable
@@ -110,6 +111,11 @@ class ServicesTests(unittest.TestCase):
                     self.assertEqual(stderr.getvalue(), '')
                     for command in ('storage', 'service', 'credentials'):
                         self.assertEqual(command in output, command in visible)
+
+    def test_registration_preflight_passes_the_native_path_to_the_checked_opener(self):
+        with patch.object(private_storage, 'open_folder', wraps=private_storage.open_folder) as opener:
+            self.assertIsNone(ServiceFiles(self.home).read(self.manager.path, registration=True))
+        opener.assert_called_once_with(os.fspath(self.home), writable=False)
 
     def test_online_status_and_remove_preserve_a_manual_process(self):
         self.assertEqual(self.service.run('status'), (0, (
