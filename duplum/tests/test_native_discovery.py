@@ -33,6 +33,17 @@ def lines(*records):
     return b''.join(json.dumps(record).encode() + b'\n' for record in records)
 
 
+def one_chat_budget(*paths):
+    """A byte budget that fits one of these small rollouts' header and tail, never two. A file under one header
+    slice is read whole for its header, then whole again for its tail. Sized from the files themselves, since
+    each carries its folder's path and a runner's temporary folder can be longer than this machine's."""
+    sizes = [path.stat().st_size for path in paths]
+    assert max(sizes) < nd.HEADER_CHUNK
+    budget = 2 * max(sizes) + 8
+    assert budget < 2 * (min(sizes) + max(sizes)), 'room for one chat, not two'
+    return budget
+
+
 class Native:
     """A throwaway home with a Codex index and rollouts, and Claude transcripts, on a fixed clock."""
 
@@ -354,17 +365,18 @@ class CodexFollowTests(unittest.TestCase):
         self.assertEqual(nd.tail_value(Failing(dated), len(dated), 'timestamp', budget), (None, nd.UNKNOWN))
 
     def test_one_refresh_never_reads_past_its_budget_and_resumes_where_it_stopped(self):
-        first, _ = self.n.rollout(file_age=10, record_age=10)
-        second, _ = self.n.rollout(file_age=20, record_age=20)
+        first, first_path = self.n.rollout(file_age=10, record_age=10)
+        second, second_path = self.n.rollout(file_age=20, record_age=20)
+        budget = one_chat_budget(first_path, second_path)
         facts = self.n.facts()
         one = None
-        with mock.patch.object(nd, 'SCAN_BUDGET', 600):    # enough for one header and tail, not two
+        with mock.patch.object(nd, 'SCAN_BUDGET', budget):
             self.assertFalse(facts.refresh(), 'stopped at its budget')
-            self.assertLessEqual(facts.last_spent, 600)
+            self.assertLessEqual(facts.last_spent, budget)
             one = set(facts.following())
             self.assertEqual(len(one), 1)
             self.assertTrue(facts.refresh(), 'the followed one is kept without reading: the other now fits')
-            self.assertLessEqual(facts.last_spent, 600)
+            self.assertLessEqual(facts.last_spent, budget)
         self.assertEqual(set(facts.following()), {first, second}, 'the second refresh began where the first stopped')
         with mock.patch.object(nd, 'SCAN_SECONDS', 0):
             self.assertFalse(self.n.facts().refresh(), 'no time: nothing read, read next time')
@@ -388,10 +400,10 @@ class CodexFollowTests(unittest.TestCase):
     def test_a_chat_read_but_not_started_never_starves_a_later_one(self):
         stale = str(uuid.UUID(int=1))                      # first in sorted order: read, its record too old
         fresh = str(uuid.UUID(int=2))
-        self.n.rollout(stale, file_age=10, record_age=5000)
-        self.n.rollout(fresh, file_age=10, record_age=10)
+        _, stale_path = self.n.rollout(stale, file_age=10, record_age=5000)
+        _, fresh_path = self.n.rollout(fresh, file_age=10, record_age=10)
         facts = self.n.facts()
-        with mock.patch.object(nd, 'SCAN_BUDGET', 600):    # one rollout's header and tail per refresh, not two
+        with mock.patch.object(nd, 'SCAN_BUDGET', one_chat_budget(stale_path, fresh_path)):
             facts.refresh()
             facts.refresh()
         self.assertEqual(facts.following(), {fresh}, 'the second refresh began after the first one read')
@@ -715,7 +727,8 @@ class DormancyTests(unittest.TestCase):
                 'print(len(%r), "duplum.native_discovery" in sys.modules)\n' % (str(PACKAGE / 'src'), names, names))
         with tempfile.TemporaryDirectory(prefix='d1-child-') as home:
             child = subprocess.run([sys.executable, '-I', '-S', '-c', code], capture_output=True, text=True,
-                                   timeout=60, env={'PATH': os.environ.get('PATH', ''), 'HOME': home})
+                                   timeout=60, env=dict({'PATH': os.environ.get('PATH', ''), 'HOME': home},
+                                                **{k: os.environ[k] for k in ('SYSTEMROOT',) if k in os.environ}))
         self.assertEqual(child.returncode, 0, child.stderr[-2000:])
         self.assertEqual(child.stdout.split(), [str(len(names)), 'False'], 'every module imported; this one not')
 
