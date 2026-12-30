@@ -104,7 +104,7 @@ OPEN_PARENTS = {
 }
 
 HOST_CLOSED_PARENTS = {
-    ('officer_messaging.py', '_Requests.save'): '5a lifetime request service; 5b2 committed split save owns D, while the preparing 5b4 participant joins only its current-thread H-before-D writer; AG guards remain and shared saves are unchanged.',
+    ('officer_messaging.py', '_Requests.save'): '5a lifetime request service; 5b2 committed split save owns D, while the preparing 5b4 participant joins only its current-thread H-before-D writer; AG activation is qualified separately; shared saves are unchanged.',
     ('officer_messaging.py', 'MessagingStore._save'): '5a lifetime request service; 5b2 committed D save still precedes history; preparing 5b4 commit=False requires the exact active thread/store writer and saved result; shared commits are unchanged.',
     ('officer_messaging.py', 'MessagingStore._write_request'): '5a host service boundary; 5b2 shared/native host writer only, with every split delivery save bypassing this path.',
     ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
@@ -112,7 +112,7 @@ HOST_CLOSED_PARENTS = {
     ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'release_overdue'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'handle_http'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
-    ('officer_messaging.py', '_Requests.writer'): '5a declared request writer; preparing 5b4 adds the exact H guard then nested D owned boundary, while the shared suffix and AG refusal gates remain unchanged.',
+    ('officer_messaging.py', '_Requests.writer'): '5a declared request writer; preparing 5b4 adds the exact H guard then nested D owned boundary, while the shared suffix remains unchanged; AG activation is qualified separately.',
 }
 
 

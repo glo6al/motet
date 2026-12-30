@@ -656,7 +656,7 @@ for _key, (_status, _) in RETENTION_HOLDERS.items():
 # checks. This is a single named shape, not a general ancestor-lock exception.
 PREPARING_REQUEST_WRITER = ('src/officer_messaging.py', '_Requests.writer', 'lock', 'self.__store._storage_views.bridge.lock', 1)
 HOLDERS[PREPARING_REQUEST_WRITER] = ('ordered in 5b4',
-    'Preparing writer only: exact H outer lock, read-only guard, then D; AG claim/report guards and U5 remain unchanged.')
+    'Preparing writer only: exact H outer lock, read-only guard, then D; AG claim/report and U5 activation are qualified separately; full family closure awaits their proofs.')
 ORDERED_PHASES[PREPARING_REQUEST_WRITER] = 'ordered in 5b4'
 
 C2_HOST_HOLDERS = {

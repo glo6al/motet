@@ -11,7 +11,6 @@ import time
 
 from duplum import antigravity
 from duplum.delivery_records import DeliveryRecords
-from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 from duplum import peer_bridge
 from duplum import private_storage
 
@@ -169,8 +168,6 @@ class Messages:
                     if time.time() >= row['created'] + 900:
                         row.update(state='failed', error='The message expired before delivery.', execution_outcome='dropped')
                         self.store.requests.save(row, commit=False, ordinary_proof=proof); continue
-                    if self.store.requests.mode == 'split':
-                        raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
                     if row.get('origin') == 'peer':
                         ledger = DeliveryRecords._borrowed(self.store.db).antigravity_peer_claim(row['request_id'])
                         if not ledger or ledger[1] is not None:
@@ -210,8 +207,6 @@ class Messages:
             row = next((r for r in self._rows() if r['request_id'] == request_id), None)
             if row is None:
                 raise peer_bridge.PeerError(409, 'The delivery is no longer retained.')
-            if self.store.requests.mode == 'split':
-                raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
             DeliveryRecords._borrowed(self.store.db).antigravity_record_result(result, request_id)
             if not row.get('settled') and not row.get('tracking_stopped'):
                 if result == 'failed':

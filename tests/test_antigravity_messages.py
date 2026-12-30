@@ -578,7 +578,7 @@ class AntigravityMessagesTests(unittest.TestCase):
             headers = (('X-Live-Room-Key', 'fictional-owner-key'),)
             with patch.object(antigravity_messages, 'writer', wraps=original) as writer:
                 self.assertEqual(self.http(port, '/antigravity-messages/setup', headers=headers)[0], 200)
-                writer.assert_called_once_with(self.store)
+                writer.assert_called_once_with(self.store.bridge_host)
             with patch.object(antigravity_messages, 'writer', side_effect=sqlite3.OperationalError('fictional contention')):
                 status, text = self.http(port, '/antigravity-messages/setup', headers=headers)
                 self.assertEqual((status, text), (503, 'Antigravity messaging setup unavailable.'))

@@ -7685,7 +7685,7 @@ class H(BaseHTTPRequestHandler):
                 antigravity_messages_install.install(HOME, os.path.dirname(HERE), self.server.server_address[1])
                 MESSAGING.antigravity.configuration()
                 import peer_admin
-                peer_admin.enable_antigravity(MESSAGING, MESSAGING.shared, antigravity_messages.writer,
+                peer_admin.enable_antigravity(MESSAGING.bridge_host, MESSAGING.shared, antigravity_messages.writer,
                                              delivery_scope=MESSAGING._antigravity_delivery_scope)
                 return self.send(200, json.dumps(MESSAGING.antigravity.status()).encode(), 'application/json')
             except (OSError, ValueError, sqlite3.Error):
