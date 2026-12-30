@@ -2635,6 +2635,7 @@ CLOSED_CALLS = {
     ('duplum/src/duplum/namespace.py', 'Namespace.reserve'): frozenset({
         'NamespaceError',
         'NamespaceOperations',
+        '_ends_by_call',
         'NamespaceOperations().begin_reservation',
         'NamespaceOperations().commit_reservation',
         'NamespaceOperations().rollback_reservation',
