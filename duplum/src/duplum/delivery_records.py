@@ -275,9 +275,13 @@ class DeliveryRecords:
         # to another caller and this boundary must not commit or undo it.
         if self.db.in_transaction:
             raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
-        with self.db:
+        try:
             self.db.execute('BEGIN IMMEDIATE')
             yield self.db
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def claude_readiness_enrollment_ids(self):
         return self.db.execute('SELECT id FROM claude_mod_enrollments WHERE active=1')

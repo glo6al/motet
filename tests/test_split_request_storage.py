@@ -843,6 +843,9 @@ class SplitRequestTests(unittest.TestCase):
     def test_save_query_count_is_constant_when_unrelated_history_grows(self):
         _, row = self.admit_owner()
         def save_queries():
+            # Measure two real updates, not an update followed by an idle save.
+            # Only this target is reset; unrelated retained history stays put.
+            self.assertEqual(self.entry.save(dict(row, state='sending', launched=False)), 'saved')
             statements = []
             self.store.db.set_trace_callback(lambda statement: statements.append(('H', statement)))
             self.delivery.set_trace_callback(lambda statement: statements.append(('D', statement)))

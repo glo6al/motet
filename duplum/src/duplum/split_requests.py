@@ -1,4 +1,4 @@
-"""Dormant split-file request ownership; no product path selects this entry.
+"""Request ownership selected only by explicitly split storage views.
 
 Host protection remains a typed host operation. Bodies come only from its
 masked observations. The host lock precedes the bridge lock; a participant
@@ -8,6 +8,7 @@ process, and these observations are not a two-file SQLite snapshot.
 from contextlib import contextmanager, nullcontext
 import copy
 import json
+import sqlite3
 
 from duplum import historical_binding, owner_protocol, peer_lifecycle, peer_progress, row_classifier
 from duplum.delivery_records import DeliveryRecords
@@ -20,6 +21,14 @@ from duplum.storage_views import StorageViews
 
 _MESSAGE = REQUEST_LAYOUT_UNAVAILABLE
 _ENCODINGS = {'UTF-8': 'utf-8', 'UTF-16le': 'utf-16-le', 'UTF-16be': 'utf-16-be'}
+
+
+def _unavailable(error):
+    """Keep transient database failures in their existing retry category."""
+    if isinstance(error, sqlite3.Error) and not (
+            isinstance(error, sqlite3.OperationalError) and str(error).startswith('no such table:')):
+        raise error
+    raise SplitNotReady() from None
 
 
 class SplitNotReady(ValueError):
@@ -60,6 +69,7 @@ class SplitRequestStore:
         self.protection = host_protection
         self.namespace = Namespace(views.bridge.db, views.bridge.lock)
         self.progress = _ProgressStore(self)
+        self._unreadable_peer_rows = 0
 
     @contextmanager
     def _held(self, nonblocking=False):
@@ -200,8 +210,8 @@ class SplitRequestStore:
         with self.views.host.lock, self.views.bridge.lock:
             try:
                 return self._provenance(request_id, row, self._snapshot())
-            except Exception:
-                raise SplitNotReady() from None
+            except Exception as error:
+                _unavailable(error)
 
     def rows(self, *, nonblocking=False):
         if type(nonblocking) is not bool:
@@ -221,13 +231,25 @@ class SplitRequestStore:
                 body, verdict = bodies[ident]
                 if ident in host and verdict == 1:
                     continue
-                if verdict != 0 or type(body) is not str:
-                    raise SplitNotReady()
-                row = json.loads(body)
-                if type(row) is not dict or row.get('request_id') != ident:
-                    raise SplitNotReady()
+                peer = ident in bridge and self._skippable_peer(ident)
+                try:
+                    if verdict != 0 or type(body) is not str:
+                        raise ValueError()
+                    row = json.loads(body)
+                    if type(row) is not dict or row.get('request_id') != ident:
+                        raise ValueError()
+                except (ValueError, TypeError, UnicodeError, RecursionError):
+                    if not peer:
+                        raise
+                    self._unreadable_peer_rows += 1
+                    continue
+                # Database and host-protection failures remain availability
+                # failures; only this proven peer's bad payload is skipped.
                 owner = self._provenance(ident, row, snapshot)
                 if owner == 'refuse' or ident in host and owner != 'host' or ident in bridge and owner == 'host':
+                    if peer:
+                        self._unreadable_peer_rows += 1
+                        continue
                     raise SplitNotReady()
                 if owner == 'bridge-owner':
                     binding = OwnerOperations(self.views.bridge.db).binding(ident).fetchone()
@@ -235,11 +257,21 @@ class SplitRequestStore:
                 if owner == 'bridge-peer':
                     admission = peer_lifecycle.exact_admission(self.views.bridge.db, ident)
                     if row_classifier.classify_row(ident, body, payload_state=verdict, admission=admission).kind != 'peer':
-                        raise SplitNotReady()
+                        self._unreadable_peer_rows += 1
+                        continue
                 result.append(row)
             return result
-        except Exception:
-            raise SplitNotReady() from None
+        except Exception as error:
+            _unavailable(error)
+
+    def _skippable_peer(self, ident):
+        """A corrupt peer body cannot erase another kind of retained authority."""
+        db = self.views.bridge.db
+        if (OwnerOperations(db).binding(ident).fetchone() is not None
+                or OwnerOperations(db).historical_binding(ident).fetchone() is not None
+                or peer_lifecycle.exact_admission(db, ident) is None):
+            return False
+        return not self._reserved(ident)
 
     def _payload(self, row, *, compact=False):
         try:
@@ -255,10 +287,14 @@ class SplitRequestStore:
             if verdict != 0 or captured != payload:
                 return None
             return payload
-        except Exception:
-            raise SplitNotReady() from None
+        except Exception as error:
+            _unavailable(error)
 
     def write_in(self, row, *, observations=(), hold_observed=False):
+        # Ownership does not prove acquisition history. The routed Claude
+        # parents enter reservation.host_scope (H) before their D region;
+        # _Requests.write_in/put preserve that parent, and save takes H then D.
+        # The exact caller and parent census pins those entrances separately.
         if not self.views.host.lock._is_owned() or not self.views.bridge.lock._is_owned():
             raise SplitNotReady()
         with self.views.host.lock, self.views.bridge.lock:
@@ -275,8 +311,8 @@ class SplitRequestStore:
             try:
                 snapshot = self._snapshot_one(ident)
                 owner = self._provenance(ident, row, snapshot)
-            except Exception:
-                raise SplitNotReady() from None
+            except Exception as error:
+                _unavailable(error)
             if owner in ('host', 'refuse'):
                 return 'refused'
             db = self.views.bridge.db
@@ -305,7 +341,13 @@ class SplitRequestStore:
                     owner_protocol._validate_row_in(db, ident, binding[0], value)
                 except owner_protocol.RecordError:
                     return 'refused'
+                if owner_protocol._json(value) == owner_protocol._json(previous_row):
+                    row.clear()
+                    row.update(value)
+                    return 'saved'
                 owner_protocol.save_in(db, ident, binding[0], value)
+                row.clear()
+                row.update(value)
                 return 'saved'
             if not retained:
                 return 'pruned'
@@ -328,6 +370,8 @@ class SplitRequestStore:
                 peer_progress.ensure(self.progress, value)
                 for observation in observations:
                     peer_progress.observe(self.progress, value, observation)
+            row.clear()
+            row.update(value)
             return 'saved'
 
     def save(self, row, *, observations=(), hold_observed=False):

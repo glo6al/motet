@@ -1,5 +1,6 @@
 """Bounded storage regression fence, not runtime isolation or Python flow analysis."""
 import ast
+import hashlib
 from collections import Counter
 from copy import copy, deepcopy
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -228,6 +229,70 @@ def _connection_context_shape(node):
     return (len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value is not None
             and ast.dump(body[0].value, include_attributes=False)
             == ast.dump(ast.parse('self.db', mode='eval').body, include_attributes=False))
+
+
+def _split_connection_boundary_shape(node):
+    """One exact D-owned boundary: BEGIN, body and COMMIT share rollback handling."""
+    expected = ast.parse("""@contextmanager
+def _claude_split_context(self):
+    if self.db.in_transaction:
+        raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+    try:
+        self.db.execute('BEGIN IMMEDIATE')
+        yield self.db
+        self.db.commit()
+    except BaseException:
+        self.db.rollback()
+        raise
+""").body[0]
+    return isinstance(node, ast.FunctionDef) and ast.dump(node, include_attributes=False) == ast.dump(expected, include_attributes=False)
+
+
+# These two temporary split refusals are removed deliberately by 5b4.
+# Shared mode retains its statements and physical transaction ownership.
+SPLIT_ANTIGRAVITY_REFUSALS = frozenset({'Messages.poll', 'Messages.report'})
+
+# Removing the one new guard must recover the complete pre-correction method.
+# The fixed direct-child index keeps the guard at its actual write boundary,
+# after the existing read-only refusals and before claim/result persistence.
+SPLIT_ANTIGRAVITY_GUARD_POSITIONS = {'Messages.poll': (8, '8dd356b011aedbaadafe70f98139eef1e8d34ea46033e5e5c7a93bd7192dab7b'), 'Messages.report': (5, 'ae96f404a79990f131c0e992ed584b91a1eb8b9139c4a1b31c9db6a847d80325')}
+
+def _version_independent_boundary_dump(node, omitted=None):
+    # Serialize fields explicitly: ast.dump defaults differ across Python
+    # versions. Preserve every common empty/optional field; skip only the
+    # empty generic-parameter field that Python 3.9 does not have.
+    def freeze(value):
+        if isinstance(value, ast.AST):
+            return type(value).__name__, tuple(
+                (field, freeze(item)) for field, item in ast.iter_fields(value)
+                if not (field == 'type_params' and item == []))
+        if isinstance(value, list): return tuple(freeze(item) for item in value if omitted is None or item is not omitted)
+        return value
+    return repr(freeze(node))
+
+
+def _antigravity_split_guard_failures(scopes):
+    entrance = ast.parse("""if self.store.requests.mode == 'split':
+    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+""").body[0]
+    failures = []
+    for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
+        if owner not in scopes: continue
+        node = scopes[owner]
+        writers = [part for part in ast.walk(node) if isinstance(part, ast.With)
+                   and tuple(ast.unparse(item.context_expr) for item in part.items) ==
+                       ('self._delivery_scope()', 'writer(self.store)')]
+        valid = len(writers) == 1
+        if valid:
+            writer = writers[0]
+            indices = [index for index, part in enumerate(writer.body) if ast.dump(part) == ast.dump(entrance)]
+            index, original = SPLIT_ANTIGRAVITY_GUARD_POSITIONS[owner]
+            valid = indices == [index]
+            if valid:
+                valid = hashlib.sha256(_version_independent_boundary_dump(
+                    node, writer.body[index]).encode()).hexdigest() == original
+        if not valid: failures.append(('split_antigravity_refusal_guard', owner))
+    return failures
 
 
 def _transaction_state_shape(node):
@@ -534,6 +599,9 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
             failures.append(('duplicate_owner', key))
         if path not in facts or name not in facts[path][0]:
             failures.append(('missing_member', key))
+        elif key == ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context'):
+            if not _split_connection_boundary_shape(facts[path][0][name]):
+                failures.append(('split_connection_boundary_shape', key))
         elif key in access.CONNECTION_CONTEXT_IMPLEMENTATIONS:
             if not _connection_context_shape(facts[path][0][name]):
                 failures.append(('connection_context_shape', key))
@@ -543,6 +611,8 @@ def check_storage_access(sources, *, remaining=None, implementation=None, closed
         elif name not in facts[path][1]:
             failures.append(('stale_member', key))
     for path, (scopes, raw, calls) in facts.items():
+        if path == 'duplum/src/duplum/antigravity_delivery.py':
+            failures.extend(_antigravity_split_guard_failures(scopes))
         failures.extend(_backup_authority_failures(sources[path], path))
         failures.extend(_inspection_joint_authority_failures(sources[path], path))
         failures.extend(_payload_read_authority_failures(sources[path], path))
@@ -705,6 +775,44 @@ class StorageAccessContractTests(unittest.TestCase):
     def test_current_source_has_only_the_explicit_remaining_families_and_named_read_object(self):
         sources, host = current_sources()
         self.assertEqual(check_storage_access(sources, include_host=host), [])
+
+    def test_split_boundary_keeps_begin_commit_and_rollback_in_one_try(self):
+        sources, _ = current_sources()
+        scope = source_facts(sources['duplum/src/duplum/delivery_records.py'])[0]['DeliveryRecords._claude_split_context']
+        self.assertTrue(_split_connection_boundary_shape(scope))
+        for change in ('begin outside try', 'commit removed', 'rollback removed', 'deferred begin'):
+            node = ast.parse(ast.unparse(scope)).body[0]
+            attempt = node.body[1]
+            if change == 'begin outside try':
+                node.body.insert(1, attempt.body.pop(0))
+            elif change == 'commit removed':
+                attempt.body.pop()
+            elif change == 'rollback removed':
+                attempt.handlers[0].body.pop(0)
+            else:
+                attempt.body[0].value.args[0] = ast.Constant(value='BEGIN')
+            with self.subTest(change=change):
+                self.assertFalse(_split_connection_boundary_shape(node))
+
+    def test_antigravity_poll_and_report_refuse_split_at_the_exact_write_boundary_until_5b4(self):
+        sources, _ = current_sources()
+        scopes = source_facts(sources['duplum/src/duplum/antigravity_delivery.py'])[0]
+        self.assertEqual(SPLIT_ANTIGRAVITY_REFUSALS, {'Messages.poll', 'Messages.report'})
+        self.assertEqual(set(SPLIT_ANTIGRAVITY_GUARD_POSITIONS), SPLIT_ANTIGRAVITY_REFUSALS)
+        self.assertEqual(_antigravity_split_guard_failures(scopes), [])
+        for owner in sorted(SPLIT_ANTIGRAVITY_REFUSALS):
+            for change in ('removed', 'moved past write'):
+                node = ast.parse(ast.unparse(scopes[owner])).body[0]
+                writer = next(part for part in ast.walk(node) if isinstance(part, ast.With)
+                              and tuple(ast.unparse(item.context_expr) for item in part.items) ==
+                                  ('self._delivery_scope()', 'writer(self.store)'))
+                index = SPLIT_ANTIGRAVITY_GUARD_POSITIONS[owner][0]
+                guard = writer.body.pop(index)
+                if change == 'moved past write': writer.body.append(guard)
+                with self.subTest(owner=owner, change=change):
+                    self.assertEqual(_antigravity_split_guard_failures({owner: node}),
+                                     [('split_antigravity_refusal_guard', owner)])
+
 
     def test_registry_names_use_the_same_separator_on_both_path_platforms(self):
         for kind in (PurePosixPath, PureWindowsPath):

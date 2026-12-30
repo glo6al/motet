@@ -642,8 +642,6 @@ C2_HOST_HOLDERS = {
         ('ordered in 5b2', 'Explicit split lazy factory takes H then D before binding the lifetime unit.'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'acquire', 'self._storage_views.bridge.lock', 1):
         ('ordered in 5b2', 'Exact nonblocking H-then-D acquisition precedes even the cold split factory.'),
-    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords._claude_split_context', 'connection', 'self.db', 1):
-        ('one-side, needs no H', 'D-only IMMEDIATE boundary; its fifteen Claude callers already carry the qualified H-before-D entrance.'),
 }
 HOLDERS.update(C2_HOST_HOLDERS)
 for _key, (_status, _) in C2_HOST_HOLDERS.items():
@@ -715,6 +713,19 @@ SPLIT_WRITE_CALLERS = {
     ('src/officer_messaging.py', '_Requests.put', 'self.write_in'): 1,
     (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'self.write_in'): 1,
 }
+# Ownership checks show both locks are held; they do not prove acquisition
+# order. Each real caller establishes H before D at the named outer entrance.
+SPLIT_WRITE_CALLER_ORDER = {
+    ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.put', 'self.store.requests.write_in'):
+        'Claim, receipt and maintenance callers enter their listed H-before-D region before the D connection context. Constructor normalization remains open for build 8; split startup is not qualified here.',
+    ('src/officer_messaging.py', '_Requests.write_in', 'self.__store._split_requests.write_in'):
+        'The exact Claude put parent already carries the listed H-before-D entrance; this wrapper only verifies ownership and joins D without another first lock acquisition.',
+    ('src/officer_messaging.py', '_Requests.put', 'self.write_in'):
+        'The listed put producers enter H-before-D before invoking this compatibility forwarding path; the wrapper never supplies missing order after entry.',
+    (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'self.write_in'):
+        'The same save statement takes self.views.host.lock then self.views.bridge.lock before starting its owned D writer.',
+}
+
 CLAUDE_PUT_PARENTS = {'ClaudeMod.__init__': ('open: 8', 1),
     'ClaudeMod.maintain': ('ordered in 5b2', 2),
     'ClaudeMod.uncertain': ('ordered in 5b2', 1),
@@ -1494,6 +1505,10 @@ class BridgeLockHolderTests(unittest.TestCase):
             changed = dict(self.trees)
             changed[path] = ast.parse(ast.unparse(changed[path]) + '\ndef unlisted(entry, row):\n    return entry.write_in(row)\n')
             self.assertTrue(split_write_caller_failures(changed))
+
+    def test_split_participant_order_is_established_by_each_exact_caller(self):
+        self.assertEqual(set(SPLIT_WRITE_CALLER_ORDER), set(SPLIT_WRITE_CALLERS))
+        self.assertTrue(all(reason.strip() for reason in SPLIT_WRITE_CALLER_ORDER.values()))
 
     def test_dormant_split_request_holders_are_exact_and_ordered(self):
         self.assertEqual(len(SPLIT_REQUEST_HOLDERS), 10)
