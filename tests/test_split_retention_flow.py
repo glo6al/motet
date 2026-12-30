@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import unittest
+import uuid
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -128,21 +129,63 @@ def legacy_retention_case(split, shape, *, launched=True, young_admission=False)
         return passes
 
 
-def damaged_admission_worker_case(split, damage, *, failing_sink=False):
+def damaged_admission_worker_case(split, damage, *, failing_sink=False, version=2, body=False):
     """Five real worker ticks, recording sends without starting a provider."""
     with worker.worker_fixture(split, 'W04') as f:
-        builder = progress_fixture.ProgressTests('runTest'); builder.db = f.db
-        with f.h, f.d, patch.object(progress_fixture, 'CREATED', f.now - messaging.RETENTION - 10), \
-                patch('time.time', return_value=f.now - messaging.RETENTION - 8):
-            _, row = builder.admit(turn='fictional-turn')
+        old = f.now - messaging.RETENTION - 10
+        if version == 2:
+            builder = progress_fixture.ProgressTests('runTest'); builder.db = f.db
+            with f.h, f.d, patch.object(progress_fixture, 'CREATED', old), \
+                    patch('time.time', return_value=old + 2):
+                _, row = builder.admit(turn='fictional-turn')
+            table = 'shared_bridge_requests'
+        else:
+            with patch('time.time', return_value=old):
+                principals = []
+                with f.h, f.d:
+                    for name in ('source', 'target'):
+                        endpoint = peer_bridge.enroll(f.db, 'Fictional ' + name, 'codex', str(uuid.uuid4()),
+                            str(f.root), dict(path=str(f.root / (name + '.jsonl')), inode=1, device=1))
+                        principals.append(peer_bridge.principal(f.db, endpoint['endpoint_id']))
+                transport = dict(runtime='codex', path=str(f.root / 'fictional-peer.jsonl'), inode=1, device=1,
+                                 cursor=0, current_turn='', bound_turn='', final='')
+                client = str(uuid.uuid4())
+                with patch.object(f.store.peers, '_preflight', return_value=transport):
+                    f.store.peers.send(principals[0], principals[1]['id'], 'A fictional legacy message.', client)
+                ident = f.db.execute('SELECT transport_id FROM peer_requests WHERE client_id=?', (client,)).fetchone()[0]
+                row = json.loads(f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()[0])
+            table = 'peer_requests'
         ident = row['request_id']
+        if damage in ('dual', 'dual-id-text'):
+            # Both admissions are made by their normal writers before the
+            # fixture damages their immutable ID membership into an alias.
+            builder = progress_fixture.ProgressTests('runTest'); builder.db = f.db
+            with f.h, f.d, patch.object(progress_fixture, 'CREATED', old), patch('time.time', return_value=old + 2):
+                _, other = builder.admit(turn='fictional-second-turn')
+            with f.h, f.d, f.db:
+                f.db.execute('DELETE FROM requests WHERE id=?', (other['request_id'],))
+                f.db.execute('UPDATE shared_bridge_requests SET transport_id=? WHERE transport_id=?',
+                             (ident, other['request_id']))
         with f.h, f.d, f.db:
-            f.db.execute('DELETE FROM requests WHERE id=?', (ident,))
+            if not body:
+                f.db.execute('DELETE FROM requests WHERE id=?', (ident,))
             if damage == 'target':
                 f.db.execute("UPDATE shared_bridge_requests SET target='x:nope' WHERE transport_id=?", (ident,))
             elif damage == 'launch':
                 f.db.execute("UPDATE shared_bridge_requests SET launched='bad' WHERE transport_id=?", (ident,))
-        before = f.db.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?', (ident,)).fetchone()
+            elif damage in ('id-text', 'id-upper', 'id-empty'):
+                changed = {'id-text': 'fictional-damaged-transport', 'id-upper': ident.upper(), 'id-empty': ''}[damage]
+                f.db.execute('UPDATE ' + table + ' SET transport_id=? WHERE transport_id=?', (changed, ident))
+                if body:
+                    f.db.execute('UPDATE requests SET id=? WHERE id=?', (changed, ident))
+                ident = changed
+            elif damage == 'dual-id-text':
+                changed = 'fictional-dual-admission'
+                f.db.execute('UPDATE peer_requests SET transport_id=? WHERE transport_id=?', (changed, ident))
+                f.db.execute('UPDATE shared_bridge_requests SET transport_id=? WHERE transport_id=?', (changed, ident))
+                ident = changed
+        before = f.db.execute('SELECT * FROM ' + table + ' WHERE transport_id=?', (ident,)).fetchone()
+        before_body = f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()
         state = peer_lifecycle.get(f.db, ident)
         sink = io.StringIO(); calls = []
         def refuse_log(text):
@@ -154,7 +197,8 @@ def damaged_admission_worker_case(split, damage, *, failing_sink=False):
             for index in range(5):
                 with patch('time.time', return_value=f.now + index):
                     f.store.tick()
-        retained = f.db.execute('SELECT * FROM shared_bridge_requests WHERE transport_id=?', (ident,)).fetchone()
+        retained = f.db.execute('SELECT * FROM ' + table + ' WHERE transport_id=?', (ident,)).fetchone()
+        after_body = f.db.execute('SELECT data FROM requests WHERE id=?', (ident,)).fetchone()
         # The ruled exclusion may keep the old preview. The immutable cells,
         # lifecycle and absence of a body must remain unchanged.
         return dict(sent=sum(kind == 'send' for kind, _ in f.detached),
@@ -162,7 +206,8 @@ def damaged_admission_worker_case(split, damage, *, failing_sink=False):
                     lifecycle_unchanged=peer_lifecycle.get(f.db, ident) == state,
                     absent=f.db.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone() is None,
                     idle=not f.store.db.in_transaction and not f.db.in_transaction,
-                    diagnostic=sink.getvalue(), diagnostic_calls=calls, ident=ident)
+                    diagnostic=sink.getvalue(), diagnostic_calls=calls, ident=ident,
+                    body_unchanged=before_body == after_body, admission_unchanged=retained == before)
 
 
 class HostCommitConnection(sqlite3.Connection):
@@ -208,6 +253,28 @@ class SplitRetentionFlowTests(unittest.TestCase):
         self.assertEqual(broken_sink['sent'], 1)
         self.assertTrue(broken_sink['idle'])
         self.assertEqual(broken_sink['diagnostic_calls'], [line])
+
+    def test_damaged_admission_ids_leave_the_record_alone_and_send_the_healthy_message_once(self):
+        cases = [(version, damage, False) for version in (1, 2)
+                 for damage in ('id-text', 'id-upper', 'id-empty')]
+        cases += [(version, damage, True) for version in (1, 2) for damage in ('id-text', 'id-upper')]
+        for version, damage, body in cases:
+            with self.subTest(version=version, damage=damage, body=body):
+                shared = damaged_admission_worker_case(False, damage, version=version, body=body)
+                split = damaged_admission_worker_case(True, damage, version=version, body=body)
+                self.assertEqual((shared['sent'], split['sent']), (1, 1))
+                self.assertTrue(split['admission_unchanged'] and split['body_unchanged'] and split['idle'])
+                self.assertTrue(split['lifecycle_unchanged'])
+                self.assertEqual(split['diagnostic'],
+                                 'Peer retention metadata damaged; skipped.\n' if version == 2 or body else '')
+                if split['ident']:
+                    self.assertNotIn(split['ident'], split['diagnostic'])
+
+    def test_one_id_in_both_admission_tables_keeps_the_existing_refusal(self):
+        for damage in ('dual', 'dual-id-text'):
+            with self.subTest(damage=damage):
+                with self.assertRaises(messaging.peer_admin.ReadUnavailable):
+                    damaged_admission_worker_case(True, damage, version=1)
 
     # Reuse the real two-file preparation without inheriting its test methods.
     setUpClass = classmethod(unit.SplitRetentionTests.setUpClass.__func__)

@@ -444,8 +444,8 @@ class SplitRequestStore:
         if admission is None:
             raise SplitNotReady()
         target, created, launched, version = admission
-        valid_key = owner_protocol._uuid(ident) and type(version) is int and version == (1 if legacy else 2)
-        damaged = (type(target) is not str or target[:2] not in ('x:', 'c:', 'a:')
+        valid_key = type(version) is int and version == (1 if legacy else 2)
+        damaged = (not owner_protocol._uuid(ident) or type(target) is not str or target[:2] not in ('x:', 'c:', 'a:')
                    or not owner_protocol._uuid(target[2:]) or not owner_protocol._timestamp(created)
                    or launched is not None and not owner_protocol._timestamp(launched))
         if valid_key and damaged:
@@ -549,7 +549,7 @@ class SplitRequestStore:
                     prepared[ident] = (self._retention_shared_one(ident, now, legacy=ident in legacy_ids)
                                        if ident in shared_ids | legacy_ids else self._retention_one(ident))
                 for ident in shared + legacy:
-                    if type(ident) is not str or not ident:
+                    if type(ident) is not str:
                         raise SplitNotReady()
                     if ident not in prepared:
                         prepared[ident] = self._retention_shared_one(ident, now, legacy=ident in legacy_ids)
@@ -627,7 +627,7 @@ class SplitRequestStore:
                 ids.append(ident)
                 seen.add(ident)
             for ident in shared + legacy:
-                if type(ident) is not str or not ident:
+                if type(ident) is not str:
                     raise SplitNotReady()
                 if ident not in seen:
                     ids.append(ident)
