@@ -55,11 +55,11 @@ class MoveFixture(unittest.TestCase):
         self.addCleanup(self.enter.__exit__, None, None, None)
         self.payload = Mask()
         self.memberships = {}
+        self.protected = frozenset()
         self.pending = 0
 
     def facts(self, kinds):
-        # The fixture masks a marker-only body with no retained link or outcome.
-        return move_preflight.HostFacts(dict(self.memberships), self.pending, 0, 0, frozenset())
+        return move_preflight.HostFacts(dict(self.memberships), self.pending, 0, 0, self.protected)
 
     def plan(self, token):
         return move_import.plan_import(self.db, token, payload_sql=self.payload, host_reader=self.facts, now=1001)
@@ -210,6 +210,10 @@ class MoveFixture(unittest.TestCase):
             del legacy[field]
         self.seed(legacy)
         self.db.execute('INSERT INTO main.requests VALUES (?,?)', (uid(9), 'Fictional masked bytes'))
+        self.protected = frozenset((uid(9),))
+        self.db.commit()
+        with self.window() as token, self.assertRaisesRegex(move_import.MoveImportRefused, '^attachment_namespace_unprepared$'):
+            self.plan(token)
         self.db.execute("INSERT INTO main.foreign_ids VALUES (?,'attachment')", (uid(9),))
         self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'attachment')", (uid(9),))
         self.db.execute('INSERT INTO duplum.shared_bridge_requests SELECT * FROM main.shared_bridge_requests')

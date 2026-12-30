@@ -35,6 +35,11 @@ def preparation_references(source, path):
         '    return check(db, schema, host_schema=host_schema)\n').body[0]
     found = []
     for node in ast.walk(tree):
+        if path != 'src/attachments_owner_guards.py' and (
+                isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == 'SPLIT_HOST_KEYS'
+                or isinstance(node, ast.Attribute) and node.attr == 'SPLIT_HOST_KEYS'
+                or isinstance(node, ast.keyword) and node.arg == 'keys_by_table'):
+            found.append(path)
         if isinstance(node, ast.ImportFrom):
             names = [node.module or ''] + [a.name for a in node.names]
         elif isinstance(node, ast.Import):
@@ -88,7 +93,10 @@ class DormantPreparationTests(unittest.TestCase):
 
     def test_split_guard_installation_and_probe_are_dormant(self):
         for source in ('from duplum import split_guards', 'guards.bridge_trigger_definitions(db)',
-                       'guards.drop_shared_request_namespace_guards(db)', 'OwnerAttachmentGuard.probe_split(db)'):
+                       'guards.drop_shared_request_namespace_guards(db)', 'OwnerAttachmentGuard.probe_split(db)',
+                       'OwnerAttachmentGuard._probe(db, lock, SPLIT_HOST_KEYS)',
+                       'OwnerAttachmentGuard._probe(db, lock, guards.SPLIT_HOST_KEYS)',
+                       'OwnerAttachmentGuard(db, lock, keys_by_table=other)'):
             for path in ('src/officer_messaging.py', 'duplum/src/duplum/__main__.py', 'duplum/src/duplum/worker.py'):
                 with self.subTest(source=source, path=path):
                     self.assertEqual(preparation_references(source, path), [path])

@@ -72,6 +72,18 @@ def _synthetic_host(db):
     db.commit()
 
 
+def require_marker_json(db):
+    """Skip only for absent SQLite functions, never a failing marker probe."""
+    try:
+        db.execute("""SELECT json_valid('{}'), json_type('{}'),
+                      (SELECT key FROM json_each('{"x":1}'))""").fetchone()
+    except sqlite3.OperationalError as error:
+        if str(error) not in ('no such function: json_valid', 'no such function: json_type',
+                              'no such table: json_each'):
+            raise
+        raise unittest.SkipTest('SQLite does not provide the JSON functions.') from None
+
+
 def build_split_pair(host_state_dir):
     """Validate copied DDL before tombstoning, then return a realistic split pair."""
     host = Path(host_state_dir)
@@ -93,10 +105,8 @@ def build_split_pair(host_state_dir):
             rows = list(host_db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema'))
             partner = host / 'duplum'
             with closing(sqlite3.connect(str(partner / prepared['database']))) as db, db:
-                try:
-                    triggers = split_guards.bridge_trigger_definitions(db)
-                except split_guards.SplitGuardError:
-                    raise unittest.SkipTest('Split guards require the SQLite marker check.') from None
+                require_marker_json(db)
+                triggers = split_guards.bridge_trigger_definitions(db)
                 existing = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
                 for kind, name, table, sql in rows:
                     if kind == 'table' and name in storage.SPLIT_BRIDGE_TABLES and name not in existing and name != 'sqlite_sequence':

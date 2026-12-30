@@ -16,7 +16,10 @@ def bridge_trigger_definitions(db):
     for event in ('INSERT', 'UPDATE'):
         name = f'{namespace.TRIGGER_PREFIX}requests_id_{event.lower()}'
         condition = (f'EXISTS (SELECT 1 FROM foreign_ids WHERE id=NEW.id) '
-                     f'OR {sqlite_payload_state("NEW.data")} = {MARKER}')
+                     f'OR {sqlite_payload_state("NEW.data")} = {MARKER} '
+                     "OR CASE WHEN typeof(NEW.data)='text' "
+                     "AND instr(CAST(NEW.data AS BLOB), x'00')=0 AND json_valid(NEW.data) "
+                     "THEN json_type(NEW.data)<>'object' ELSE 1 END")
         triggers[name] = (f'CREATE TRIGGER {name} BEFORE {event} ON requests WHEN {condition} '
                           f"BEGIN SELECT RAISE(ROLLBACK, '{namespace.CONFLICT}'); END")
     return triggers

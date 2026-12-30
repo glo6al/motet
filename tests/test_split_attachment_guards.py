@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import sys
 import tempfile
@@ -18,6 +19,8 @@ from test_attachments_owner_guards import fixture_row, held_key, insert, uid
 
 MARKED = '{"attachment_owner_version":1}'
 ESCAPED_MARKER = r'{"\u0061ttachment_owner_version":null}'
+REQUIRE_MARKER_JSON = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                       'duplum/tests/split_fixture.py'))['require_marker_json']
 
 
 class SplitGuardTests(unittest.TestCase):
@@ -30,8 +33,8 @@ class SplitGuardTests(unittest.TestCase):
         self.store = messaging.MessagingStore(str(root / 'state'), str(sessions))
         self.addCleanup(self.store.close)
         self.host = self.store.db
-        if not sqlite_marker_available(self.host):
-            self.skipTest('Installed guards require the SQLite marker check.')
+        REQUIRE_MARKER_JSON(self.host)
+        self.assertTrue(sqlite_marker_available(self.host))
         path = root / 'fictional-bridge.sqlite3'
         os.close(private_storage.create_private_file(str(path)))
         self.bridge = sqlite3.connect(str(path))
@@ -152,6 +155,17 @@ class SplitGuardTests(unittest.TestCase):
                 finally:
                     self.host.rollback()
 
+    def test_host_without_attachments_drops_only_the_two_request_namespace_triggers(self):
+        before = dict(self.host.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
+        self.assertIsNone(guards.OwnerAttachmentGuard.probe(self.host))
+        self.assertTrue(set(guards.SHARED_REQUEST_NAMESPACE) <= before.keys())
+        with self.host:
+            self.host.execute('BEGIN IMMEDIATE')
+            guards.drop_shared_request_namespace_guards(self.host)
+        after = dict(self.host.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
+        self.assertEqual(after, {name: sql for name, sql in before.items()
+                                 if name not in guards.SHARED_REQUEST_NAMESPACE})
+
     def test_split_host_requires_its_retained_guard_set_and_no_request_namespace_triggers(self):
         self.install_host_guard()
         with self.assertRaisesRegex(guards.OwnerGuardError, 'triggers are unavailable'):
@@ -201,6 +215,38 @@ class SplitGuardTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'namespace_conflict')
                 self.assertEqual(self.bridge.execute(f'SELECT {column} FROM {table} WHERE rowid=75').fetchall(),
                                  [(ordinary,)])
+
+    def test_bridge_refuses_unclear_nonobjects_and_keeps_valid_unmarked_unicode(self):
+        ordinary = uid()
+        with self.bridge:
+            self.bridge.execute('INSERT INTO requests VALUES (?,?)', (ordinary, '{}'))
+        cases = {
+            'nan': '{"attachment_owner_version":1,"value":NaN}',
+            'infinity': '{"attachment_owner_version":1,"value":Infinity}',
+            'deep': '{"attachment_owner_version":1,"value":' + '[' * 10000 + '0' + ']' * 10000 + '}',
+            'blob': MARKED.encode('ascii'),
+            'malformed': '{"value":}',
+            'array': '[]',
+            'nul': '{}\x00',
+        }
+        for case, payload in cases.items():
+            with self.subTest(case=case):
+                ident = uid()
+                self.assert_guard_refusal(self.bridge, 'INSERT INTO requests VALUES (?,?)', (ident, payload))
+                self.assert_guard_refusal(self.bridge, 'UPDATE requests SET data=? WHERE id=?', (payload, ordinary))
+                with self.bridge:
+                    self.assertEqual(self.bridge.execute('DELETE FROM requests WHERE id=?', (ident,)).rowcount, 0)
+                    self.assertEqual(self.bridge.execute('SELECT data FROM requests WHERE id=?',
+                                                         (ordinary,)).fetchone(), ('{}',))
+
+        for payload in ('{"text":"é"}', '{"text":"\x7f"}'):
+            with self.subTest(payload=payload), self.bridge:
+                ident = uid()
+                self.bridge.execute('UPDATE requests SET data=? WHERE id=?', (payload, ordinary))
+                self.bridge.execute('INSERT INTO requests VALUES (?,?)', (ident, payload))
+                self.assertEqual(self.bridge.execute('SELECT data FROM requests WHERE id=?',
+                                                     (ident,)).fetchone(), (payload,))
+                self.assertEqual(self.bridge.execute('DELETE FROM requests WHERE id=?', (ident,)).rowcount, 1)
 
     def test_move_refuses_legacy_protected_bridge_columns_without_carrying_them(self):
         self.install_host_guard()
