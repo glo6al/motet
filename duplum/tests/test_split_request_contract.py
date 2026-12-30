@@ -144,7 +144,7 @@ SPLIT_ERROR_CATCHES = {
     ('src/officer_messaging.py', '_Requests.write_in'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope'): 1,
     ('src/officer_messaging.py', 'MessagingStore._rows'): 1,
-    ('src/officer_messaging.py', 'MessagingStore._save'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._save'): 2,
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
     ('src/officer_messaging.py', 'MessagingStore._prune'): 1,
@@ -239,7 +239,7 @@ def split_error_permissions(tree, path):
 SPLIT_FACTORY_READS = {
     ('src/officer_messaging.py', '_Requests.write_in'): ('self.__store', 'write_in'),
     ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
-    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', ('save', 'write_in')),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split'): ('self', 'prune'),
 }
@@ -248,9 +248,12 @@ SPLIT_FACTORY_READS = {
 SPLIT_FACTORY_PRUNE_ROUTE = "if self._storage_views.mode == 'split':\n            try:\n                return self._prune_split(rows, now, ordinary_only=ordinary_only)\n            except SplitNotReady:\n                raise self._split_unavailable() from None"
 
 
+SPLIT_FACTORY_PARTICIPANT_SAVE = "def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):\n    if not commit and self._storage_views.mode == 'split':\n        if not getattr(self._split_request_writer, 'active', False) or admission is not None:\n            raise SplitNotReady()\n        try:\n            result = self._split_requests.write_in(row, observations=observations, hold_observed=hold_observed)\n        except SplitNotReady:\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE) from None\n        if result != 'saved':\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n        self._count_split_result(result)\n        return result\n    if self._storage_views.mode == 'split':\n        try:\n            if admission is not None:\n                raise SplitNotReady()\n            result = self._split_requests.save(row, observations=observations, hold_observed=hold_observed)\n            self._count_split_result(result)\n            if result == 'saved':\n                self._history_outcome(row)\n            return result\n        except SplitNotReady:\n            raise self._split_unavailable() from None\n    runtime = self._native_owner_runtime\n    progress = {'observations': observations} if observations else {}\n    if hold_observed:\n        progress['hold_observed'] = True\n    if commit and runtime is not None and (not self.db.in_transaction):\n        with ExitStack() as held:\n            with runtime.ledger.ordinary_writer() as proof:\n                if admission is not None:\n                    held.enter_context(admission())\n                self._write_request(row, proof, **progress)\n        self._history_outcome(row)\n        return\n    try:\n        with ExitStack() as held:\n            if admission is not None:\n                held.enter_context(admission())\n            self._write_request(row, ordinary_proof, **progress)\n            if commit:\n                self.db.commit()\n        if commit:\n            self._history_outcome(row)\n    except BaseException:\n        self.db.rollback()\n        raise"
+
+
 def split_factory_reader_failures(tree, path):
     parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    found = {}; bad = []
+    found = {}; members = {}; bad = []
     def visit(node, owner=''):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owner = owner + '.' + node.name if owner else node.name
@@ -258,10 +261,17 @@ def split_factory_reader_failures(tree, path):
             key = path, owner; found[key] = found.get(key, 0) + 1
             wanted = SPLIT_FACTORY_READS.get(key)
             member = parents.get(id(node)); call = parents.get(id(member))
+            expected = () if wanted is None else ((wanted[1],) if isinstance(wanted[1], str) else wanted[1])
+            if isinstance(member, ast.Attribute): members.setdefault(key, []).append(member.attr)
             if (wanted is None or ast.unparse(node.value) != wanted[0]
-                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
+                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr not in expected
                     or not isinstance(call, ast.Call) or call.func is not member):
                 bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner == 'MessagingStore._save':
+                actual = _scope_nodes(tree).get(owner)
+                expected = _tree(SPLIT_FACTORY_PARTICIPANT_SAVE).body[0]
+                if actual is None or ast.dump(actual) != ast.dump(expected):
+                    bad.append((owner, 'participant active-marker, strict saved result or shared save shape changed'))
             elif owner == 'MessagingStore._prune_split':
                 methods = _scope_nodes(tree)
                 actual = methods.get(owner)
@@ -286,8 +296,15 @@ def split_factory_reader_failures(tree, path):
             bad.append((owner, 'split factory obtained through reflection'))
         for child in ast.iter_child_nodes(node): visit(child, owner)
     visit(tree)
-    if found != {key: 1 for key in SPLIT_FACTORY_READS if key[0] == path}:
+    counts = {key: (1 if isinstance(value[1], str) else len(value[1]))
+              for key, value in SPLIT_FACTORY_READS.items() if key[0] == path}
+    if found != counts:
         bad.append(('<factory readers>', 'split factory caller set or count changed'))
+    for key, value in SPLIT_FACTORY_READS.items():
+        if key[0] != path: continue
+        expected = [value[1]] if isinstance(value[1], str) else list(value[1])
+        if sorted(members.get(key, [])) != sorted(expected):
+            bad.append((key, 'split factory destination multiplicity changed'))
     return bad
 
 

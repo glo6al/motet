@@ -452,7 +452,7 @@ def guard_declarations(tree, tables):
     return tuple(result)
 
 
-STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'closed: 5b2', 'closed: 5b3',
+STATUSES = frozenset({'one-side', 'ordered: 4b', 'ordered: 4c1', 'ordered: 4c2', 'ordered: 4d1', 'ordered: 4d2', 'ordered: 4d3', 'ordered: 5b2', 'ordered: 5b4', 'closed: 5b2', 'closed: 5b3',
                       'open: 4d1', 'open: 4d2', 'open: 4d3', 'open: 5a', 'open: 5b', 'open: 5c', 'open: 5d',
                       'open: later'})
 
@@ -658,7 +658,8 @@ def ordered_site_failures(trees,rows,classes,evidence=None):
           and tuple(ast.unparse(item.context_expr) for item in part.items)==items] if node else []
  def calls(node,callee):
   return [part for part in local_nodes(node) if isinstance(part,ast.Call) and ast.unparse(part.func)==callee] if node else []
- valid={'worker.windows': not worker_component_failures(trees)}
+ valid={'worker.windows': not worker_component_failures(trees),
+        'split.ag.prepare': not split_writer_preparation_failures(trees)}
  for group,path,owner,items,count in EVIDENCE_SCOPES:
   valid[group]=valid.get(group,True) and len(withs(path,owner,items))==count
  for group,path,owner,callee,count in EVIDENCE_CALLS:
@@ -719,6 +720,36 @@ SPLIT_RETENTION_SITE_CLASSES = {('src/officer_messaging.py', 'MessagingStore._pr
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host', 'appearance', 'package.split_requests.SplitNotReady()', 1): 'one-side',
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'appearance', 'package.split_requests.SplitNotReady()', 1): 'one-side'
 }
+
+SPLIT_WRITER_PREPARATION_SHAPES = {'_Requests.writer': "@contextmanager\ndef writer(self):\n    store = self.__store\n    try:\n        views = store._storage_views\n        if views.mode == 'split':\n            if views.bridge.lock._is_owned() and (not views.host.lock._is_owned()):\n                raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n            with views.host.lock:\n                if views.host.db.in_transaction:\n                    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n                guard = store._attachment_guard\n                if guard is not None:\n                    guard.require_unshadowed()\n                    guard.require_schema()\n                    guard.require_neutral()\n                with views.bridge.lock:\n                    if views.host.db.in_transaction or views.bridge.db.in_transaction:\n                        raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n                    active = store._split_request_writer\n                    if active is None:\n                        active = store._split_request_writer = threading.local()\n                    operations = OwnerOperations(views.bridge.db)\n                    try:\n                        operations.begin_transaction(True)\n                        active.active = True\n                        yield None\n                        operations.commit_transaction()\n                    except BaseException:\n                        operations.rollback_transaction()\n                        raise\n                    finally:\n                        active.active = False\n            return\n        with store.lock:\n            runtime = store._native_owner_runtime\n            if runtime is not None:\n                with runtime.ledger.ordinary_writer() as proof:\n                    yield proof\n            else:\n                with peer_bridge.transaction(store.db):\n                    guard = store._attachment_guard\n                    if guard is not None:\n                        guard.require_schema()\n                        guard.require_neutral()\n                    yield None\n    except OwnerGuardError as error:\n        raise RequestStorageError(str(error)) from None", 'MessagingStore._save': "def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):\n    if not commit and self._storage_views.mode == 'split':\n        if not getattr(self._split_request_writer, 'active', False) or admission is not None:\n            raise SplitNotReady()\n        try:\n            result = self._split_requests.write_in(row, observations=observations, hold_observed=hold_observed)\n        except SplitNotReady:\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE) from None\n        if result != 'saved':\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n        self._count_split_result(result)\n        return result\n    if self._storage_views.mode == 'split':\n        try:\n            if admission is not None:\n                raise SplitNotReady()\n            result = self._split_requests.save(row, observations=observations, hold_observed=hold_observed)\n            self._count_split_result(result)\n            if result == 'saved':\n                self._history_outcome(row)\n            return result\n        except SplitNotReady:\n            raise self._split_unavailable() from None\n    runtime = self._native_owner_runtime\n    progress = {'observations': observations} if observations else {}\n    if hold_observed:\n        progress['hold_observed'] = True\n    if commit and runtime is not None and (not self.db.in_transaction):\n        with ExitStack() as held:\n            with runtime.ledger.ordinary_writer() as proof:\n                if admission is not None:\n                    held.enter_context(admission())\n                self._write_request(row, proof, **progress)\n        self._history_outcome(row)\n        return\n    try:\n        with ExitStack() as held:\n            if admission is not None:\n                held.enter_context(admission())\n            self._write_request(row, ordinary_proof, **progress)\n            if commit:\n                self.db.commit()\n        if commit:\n            self._history_outcome(row)\n    except BaseException:\n        self.db.rollback()\n        raise"}
+SPLIT_WRITER_PRIVATE_STATE_SITES = {('src/officer_messaging.py', '_Requests.writer', 'Store', 'store._split_request_writer'), ('src/officer_messaging.py', 'MessagingStore._save', 'Load', 'self._split_request_writer'), ('src/officer_messaging.py', 'MessagingStore.__init__', 'Store', 'self._split_request_writer'), ('src/officer_messaging.py', '_Requests.writer', 'Load', 'store._split_request_writer')}
+
+def split_writer_preparation_failures(trees):
+    path = 'src/officer_messaging.py'
+    tree = trees.get(path)
+    if tree is None: return []
+    scopes = source_functions(tree)
+    failures = []
+    for owner, original in SPLIT_WRITER_PREPARATION_SHAPES.items():
+        node = scopes.get(owner)
+        if node is None or ast.dump(node) != ast.dump(ast.parse(original).body[0]):
+            failures.append((owner, 'exact preparing writer/participant scope changed'))
+    sites = []
+    def visit(node, path, owner=''):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = (owner + '.' if owner else '') + node.name
+        if isinstance(node, ast.Attribute) and node.attr == '_split_request_writer':
+            sites.append((path, owner, type(node.ctx).__name__, ast.unparse(node)))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('getattr','hasattr','setattr','delattr') and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant) and node.args[1].value == '_split_request_writer'):
+            failures.append((path, owner, 'private writer marker obtained reflectively'))
+        for child in ast.iter_child_nodes(node): visit(child, path, owner)
+    for filename, parsed in trees.items(): visit(parsed, filename)
+    if len(sites) != 4 or set(sites) != SPLIT_WRITER_PRIVATE_STATE_SITES:
+        failures.append(('private writer marker', 'exact host field reader/writer set changed'))
+    return failures
+
 
 def split_retention_failures(trees):
     import hashlib
@@ -3223,6 +3254,29 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
     ('src/claude_relay_host.py', 'RelayClaudeAdapter._write_claim', 'reference', 'namespace.db', 1):
         ('one-side', 'Dormant relay (C2b.1) identity guard only: the namespace of the owner ledger must be on the connection of that ledger, so a namespace moved out fails the writer instead of crossing; no SQL, lock or call.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'binding.bridge.lock._is_owned', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.lock', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'argument', 'binding.bridge.db', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.OwnerOperations', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.begin_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.commit_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.rollback_transaction', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 2): ('one-side', 'Fixed content-free error value only; no D read or write.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'package.host.RequestStorageError()', 2): ('one-side', 'Fixed content-free error value only; no D read or write.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 3): ('one-side', 'Fixed content-free error value only; no D read or write.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'package.host.RequestStorageError()', 3): ('one-side', 'Fixed content-free error value only; no D read or write.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.host.RequestStorageError', 4): ('one-side', 'Existing host guard-error value moved to ordinal four; no D read or write.'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'package.host.RequestStorageError()', 4): ('one-side', 'Existing host guard-error value moved to ordinal four; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.host.RequestStorageError', 1): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.host.RequestStorageError()', 1): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.host.RequestStorageError', 2): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.host.RequestStorageError()', 2): ('one-side', 'Fixed content-free participant refusal value only; no D read or write.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'appearance', 'package.split_requests.SplitNotReady', 2): ('one-side', 'Exception type only; no D storage access.'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b4', 'Preparing writer/participant component only: exact nested H guard then D owned transaction and thread-local active marker; AG guards and the five 5b4 families remain open.'),
 }
 
 
@@ -3743,6 +3797,18 @@ ORDERED_EVIDENCE = {
     ('src/officer_messaging.py', 'MessagingStore._rows', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'split.rows'),
     ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.save', 1): ('ordered: 5b2', 'split.save'),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record', 'call', 'package.split_requests.rows', 1): ('ordered: 5b2', 'split.nonblocking'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'binding.bridge.lock._is_owned', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.lock', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.lock', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'appearance', 'binding.bridge.db.in_transaction', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'reference', 'binding.bridge.db', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'argument', 'binding.bridge.db', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.OwnerOperations', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.begin_transaction', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.commit_transaction', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', '_Requests.writer', 'call', 'package.owner_records.rollback_transaction', 1): ('ordered: 5b4', 'split.ag.prepare'),
+    ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.write_in', 1): ('ordered: 5b4', 'split.ag.prepare'),
 }
 
 E_OWNER = 'duplum/src/duplum/owner_api.py'
@@ -3774,6 +3840,7 @@ EVIDENCE_ROUTES = {
  'split.participant': ('split.participant', 'split.factory'),
  'split.rows': ('split.rows', 'split.factory'),
  'split.save': ('split.save', 'split.factory'),
+    'split.ag.prepare': ('split.ag.prepare', 'split.factory'),
 }
 EVIDENCE_SCOPES = (
  ('owner.record', E_OWNER, 'record', ('store.reservation.host_scope()', 'store.lock'), 1),
@@ -3982,7 +4049,7 @@ SPLIT_ERROR_CATCHES = {
     ('src/officer_messaging.py', '_Requests.write_in'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_maintenance_scope'): 1,
     ('src/officer_messaging.py', 'MessagingStore._rows'): 1,
-    ('src/officer_messaging.py', 'MessagingStore._save'): 1,
+    ('src/officer_messaging.py', 'MessagingStore._save'): 2,
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): 1,
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): 1,
     ('src/officer_messaging.py', 'MessagingStore._prune'): 1,
@@ -4072,7 +4139,7 @@ def split_error_permissions(tree, path):
 SPLIT_FACTORY_READS = {
     ('src/officer_messaging.py', '_Requests.write_in'): ('self.__store', 'write_in'),
     ('src/officer_messaging.py', 'MessagingStore._rows'): ('self', 'rows'),
-    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', 'save'),
+    ('src/officer_messaging.py', 'MessagingStore._save'): ('self', ('save', 'write_in')),
     ('src/officer_messaging.py', 'MessagingStore.delivery_record'): ('self', 'rows'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split'): ('self', 'prune'),
 }
@@ -4080,9 +4147,12 @@ SPLIT_FACTORY_READS = {
 SPLIT_FACTORY_PRUNE_ROUTE = "if self._storage_views.mode == 'split':\n            try:\n                return self._prune_split(rows, now, ordinary_only=ordinary_only)\n            except SplitNotReady:\n                raise self._split_unavailable() from None"
 
 
+SPLIT_FACTORY_PARTICIPANT_SAVE = "def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):\n    if not commit and self._storage_views.mode == 'split':\n        if not getattr(self._split_request_writer, 'active', False) or admission is not None:\n            raise SplitNotReady()\n        try:\n            result = self._split_requests.write_in(row, observations=observations, hold_observed=hold_observed)\n        except SplitNotReady:\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE) from None\n        if result != 'saved':\n            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)\n        self._count_split_result(result)\n        return result\n    if self._storage_views.mode == 'split':\n        try:\n            if admission is not None:\n                raise SplitNotReady()\n            result = self._split_requests.save(row, observations=observations, hold_observed=hold_observed)\n            self._count_split_result(result)\n            if result == 'saved':\n                self._history_outcome(row)\n            return result\n        except SplitNotReady:\n            raise self._split_unavailable() from None\n    runtime = self._native_owner_runtime\n    progress = {'observations': observations} if observations else {}\n    if hold_observed:\n        progress['hold_observed'] = True\n    if commit and runtime is not None and (not self.db.in_transaction):\n        with ExitStack() as held:\n            with runtime.ledger.ordinary_writer() as proof:\n                if admission is not None:\n                    held.enter_context(admission())\n                self._write_request(row, proof, **progress)\n        self._history_outcome(row)\n        return\n    try:\n        with ExitStack() as held:\n            if admission is not None:\n                held.enter_context(admission())\n            self._write_request(row, ordinary_proof, **progress)\n            if commit:\n                self.db.commit()\n        if commit:\n            self._history_outcome(row)\n    except BaseException:\n        self.db.rollback()\n        raise"
+
+
 def split_factory_reader_failures(tree, path):
     parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    found = {}; bad = []
+    found = {}; members = {}; bad = []
     def visit(node, owner=''):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             owner = owner + '.' + node.name if owner else node.name
@@ -4090,10 +4160,17 @@ def split_factory_reader_failures(tree, path):
             key = path, owner; found[key] = found.get(key, 0) + 1
             wanted = SPLIT_FACTORY_READS.get(key)
             member = parents.get(id(node)); call = parents.get(id(member))
+            expected = () if wanted is None else ((wanted[1],) if isinstance(wanted[1], str) else wanted[1])
+            if isinstance(member, ast.Attribute): members.setdefault(key, []).append(member.attr)
             if (wanted is None or ast.unparse(node.value) != wanted[0]
-                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr != wanted[1]
+                    or not isinstance(member, ast.Attribute) or member.value is not node or member.attr not in expected
                     or not isinstance(call, ast.Call) or call.func is not member):
                 bad.append((owner, 'unlisted split factory read or captured value'))
+            elif owner == 'MessagingStore._save':
+                actual = _scope_nodes(tree).get(owner)
+                expected = _tree(SPLIT_FACTORY_PARTICIPANT_SAVE).body[0]
+                if actual is None or ast.dump(actual) != ast.dump(expected):
+                    bad.append((owner, 'participant active-marker, strict saved result or shared save shape changed'))
             elif owner == 'MessagingStore._prune_split':
                 methods = _scope_nodes(tree)
                 actual = methods.get(owner)
@@ -4118,8 +4195,15 @@ def split_factory_reader_failures(tree, path):
             bad.append((owner, 'split factory obtained through reflection'))
         for child in ast.iter_child_nodes(node): visit(child, owner)
     visit(tree)
-    if found != {key: 1 for key in SPLIT_FACTORY_READS if key[0] == path}:
+    counts = {key: (1 if isinstance(value[1], str) else len(value[1]))
+              for key, value in SPLIT_FACTORY_READS.items() if key[0] == path}
+    if found != counts:
         bad.append(('<factory readers>', 'split factory caller set or count changed'))
+    for key, value in SPLIT_FACTORY_READS.items():
+        if key[0] != path: continue
+        expected = [value[1]] if isinstance(value[1], str) else list(value[1])
+        if sorted(members.get(key, [])) != sorted(expected):
+            bad.append((key, 'split factory destination multiplicity changed'))
     return bad
 
 def split_factory_permissions(tree, path):
@@ -4300,6 +4384,18 @@ class OutsideParentInventoryTests(unittest.TestCase):
         factory.body = ast.parse('return nullcontext()').body
         changed = dict(self.trees, **{'src/officer_messaging.py': ast.fix_missing_locations(tree)})
         self.assertTrue(worker_component_failures(changed))
+
+    def test_preparing_split_writer_and_participant_keep_exact_scopes_and_private_state(self):
+        self.assertEqual(split_writer_preparation_failures(self.trees), [])
+        self.assertEqual(len(SPLIT_WRITER_PRIVATE_STATE_SITES), 4)
+        path = 'src/officer_messaging.py'
+        for owner in ('_Requests.writer', 'MessagingStore._save'):
+            changed = copy.deepcopy(self.trees[path])
+            source_functions(changed)[owner].body = [ast.Pass()]
+            with self.subTest(owner=owner):
+                self.assertTrue(split_writer_preparation_failures(dict(self.trees, **{path: changed})))
+        changed = ast.parse(ast.unparse(self.trees[path]) + '\ndef unlisted_writer_state(store): return store._split_request_writer\n')
+        self.assertTrue(split_writer_preparation_failures(dict(self.trees, **{path: changed})))
 
     def test_split_retention_keeps_exact_shared_path_fact_flow_and_parents(self):
         self.assertEqual(split_retention_failures(self.trees), [])

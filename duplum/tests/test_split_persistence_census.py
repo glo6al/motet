@@ -319,6 +319,7 @@ WRITERS = {('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant off
  ('src/attachments_owner_transport.py', 'OwnerAttachmentLedger.prune_payload'): '5c',
  ('src/officer_messaging.py', 'MessagingStore._hold_pruned_codex'): 'done: 5b3',
  ('src/officer_messaging.py', 'MessagingStore._prune_rows'): 'done: 5b3',
+ ('src/officer_messaging.py', 'MessagingStore._save'): '5b4',
  ('src/officer_messaging.py', 'MessagingStore._write_request'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.put'): 'done: 5b2',
  ('src/officer_messaging.py', '_Requests.write_in'): 'done: 5b2',
@@ -379,7 +380,7 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
 FAMILY_SIGNATURE = 'd670d2d33c068d1d402df961d382f91739eb141a2c64c452737029a65ad0af3c'
-WRITER_SIGNATURE = '31343470b71d8c4590c2b699fd652203995831940dce894d713d98ef6e3fd033'
+WRITER_SIGNATURE = 'b3772f7341422212d91a38f7440b6f9830e1e0c3680dfd38c078e43ca91efc32'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'

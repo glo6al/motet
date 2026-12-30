@@ -457,6 +457,7 @@ CLOSED_BOUNDARIES = frozenset({
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
     ('src/officer_messaging.py', 'MessagingStore._split_requests'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.prune'),
+    ('src/officer_messaging.py', '_Requests.writer'),
 })
 CLOSED_WRITERS = frozenset({
     ('duplum/src/duplum/antigravity_delivery.py', 'Messages.__init__'),
@@ -3460,6 +3461,22 @@ CLOSED_CALLS = {
         'self._snapshot_one',
         'sys.stderr.write',
         'type',
+    }),
+    ('src/officer_messaging.py', '_Requests.writer'): frozenset({
+        'OwnerOperations',
+        'RequestStorageError',
+        'guard.require_neutral',
+        'guard.require_schema',
+        'guard.require_unshadowed',
+        'operations.begin_transaction',
+        'operations.commit_transaction',
+        'operations.rollback_transaction',
+        'peer_bridge.transaction',
+        'runtime.ledger.ordinary_writer',
+        'str',
+        'threading.local',
+        'views.bridge.lock._is_owned',
+        'views.host.lock._is_owned',
     }),
 }
 
