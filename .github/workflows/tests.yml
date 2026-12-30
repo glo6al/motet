@@ -577,6 +577,8 @@ jobs:
           python tests/test_split_request_writer.py
           python tests/test_split_antigravity_activation.py
           python tests/test_antigravity_setup_split.py
+          python tests/test_split_antigravity_settlement.py
+          python tests/test_split_reply_worker_settlement.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
       - name: Check delivery storage read boundary (part 1 of 2)
