@@ -5,13 +5,25 @@ the chat directory's live snapshot (which Codex chats can be reached directly, a
 service's chat facts (where each enrolled Claude chat is working now). Native records are the evidence, as ruled:
 a root header or transcript proves the parent, and the latest record that states a folder proves the folder.
 
-Evidence is complete or it is not known. A failed inventory, a short read, an unterminated or malformed record at
-the tail, or a file that changed between its checks gives "not known", never an earlier answer: a Codex chat is
-then not offered for direct reach, and a Claude chat has no folder, which refuses.
+Only complete records count, as the host reads them: a record still being written (an unterminated last line)
+and a malformed terminated line are skipped for the last complete record before them, which can make a chat look
+older, never fresher. A file is read through one descriptor up to the size seen when it was opened, so appended bytes
+are simply not read this time; the file is then checked to be the same file (device and inode) before anything read
+from it is published. A short read (the file shrank), a read or seek error, JSON too deep to decode, or a file
+replaced during the read is "not known": a Codex chat is not started and a Claude chat has no folder, which refuses.
 
-refresh() does all the reading, off any bridge lock or transaction, within one byte budget and one time limit;
-what it could not reach resumes first at the next refresh. snapshot() and agents() only copy what the last refresh
-published, so a send or a claim never waits on a file, a process check or a scan.
+A chat keeps the answer of its last complete observation while its file is still the same file, opened afresh with
+no content read, and inside the ruled clocks: through a refresh that did not reach it, or an inventory that failed.
+A chat a refresh found missing, replaced, unreadable or (by a complete inventory) archived or a child is dropped at
+once; a chat never completely observed is never offered. Nothing uncertain creates reach.
+
+refresh() does all the reading, off any bridge lock or transaction, within one byte budget and one time limit; what
+it could not reach resumes first at the next refresh, and the two providers take turns at going first, so neither
+can starve the other. The time limit is checked before each chat: an inventory, the opens that check identity, and
+the reads within one chat (at most TAIL_BYTES plus a header) can run past it. How often refresh() runs is the
+caller's: switch-on must refresh at least every 10 seconds (a stated requirement of that cut, not something this
+module guarantees). snapshot() and agents() only copy what the last refresh published, so a send or a claim never
+waits on a file, a process check or a scan.
 """
 from datetime import datetime
 import io
@@ -62,15 +74,14 @@ class Budget:
     def out(self):
         return self.left <= 0 or self._monotonic() >= self._end
 
-    def take(self, source, n, exact=True):
-        """Read n bytes from the current position: exactly n, or None when they are not all there (a short read);
-        with exact=False, as many as the file still has."""
+    def take(self, source, n):
+        """Read n bytes from the current position: exactly n, or None when they are not all there (a short read)."""
         if n > self.left:
             raise _Stopped()
         data = source.read(n) or b''
         self.left -= len(data)
         self.spent += len(data)
-        return data if not exact or len(data) == n else None
+        return data if len(data) == n else None
 
 
 class _Stopped(Exception):
@@ -92,10 +103,12 @@ def record_time(value):
 
 
 def tail_value(source, size, key, budget, accept=lambda record: True, limit=TAIL_BYTES):
-    """(value, None) for the top-level string `key` of the file's last complete record that states one and that
-    `accept` takes, read backwards in slices that never overlap; otherwise (None, why): ABSENT when no such record
-    is within `limit` bytes, UNKNOWN when the tail cannot be trusted (an unterminated last record, a malformed or
-    torn line before the one found, a short read, a read error). A budget that runs out raises _Stopped."""
+    """(value, None) for the top-level string `key` of the last complete record within the file's first `size`
+    bytes that states one and that `accept` takes, read backwards in slices that never overlap. As the host's reader
+    (src/server.py:323-334), an unterminated last piece (a record still being written, even one that would parse)
+    and a malformed terminated line are skipped. Otherwise (None, why): ABSENT when no such record is within `limit`
+    bytes; UNKNOWN when the tail could not be read (a short read, a read or seek error, JSON too deep to decode). A
+    budget that runs out raises _Stopped."""
     data, position, chunk = b'', size, FIRST_CHUNK
     try:
         while True:
@@ -105,12 +118,10 @@ def tail_value(source, size, key, budget, accept=lambda record: True, limit=TAIL
             source.seek(position - want)
             got = budget.take(source, want)
             if got is None:
-                return None, UNKNOWN
+                return None, UNKNOWN                      # the file shrank under the read
             position -= want
             data = got + data
-            if not data.endswith(b'\n'):
-                return None, UNKNOWN                      # the last record is still being written
-            lines = data.split(b'\n')[:-1]
+            lines = data.split(b'\n')[:-1]               # the last piece is unterminated (or empty): skipped
             if position > 0:
                 lines = lines[1:]                         # the first piece may end a longer record: next slice
             for raw in reversed(lines):
@@ -118,8 +129,10 @@ def tail_value(source, size, key, budget, accept=lambda record: True, limit=TAIL
                     continue
                 try:
                     record = json.loads(raw)
-                except (ValueError, RecursionError):
-                    return None, UNKNOWN                  # a torn or malformed line is never skipped for an older one
+                except ValueError:
+                    continue                              # malformed or torn: skipped, as the host does
+                except RecursionError:
+                    return None, UNKNOWN
                 if not isinstance(record, dict) or not accept(record):
                     continue
                 value = record.get(key)
@@ -133,18 +146,27 @@ def tail_value(source, size, key, budget, accept=lambda record: True, limit=TAIL
 
 
 def _first_line(source, size, budget):
-    """A Codex header: the first line, read in bounded slices never past the file's size, or None when it is longer
-    than the header bound."""
+    """A Codex header: the first line, read in bounded slices never past the size seen at open. None (not known)
+    when it is longer than the header bound, not terminated within that size, or a read comes back short: a short
+    read is never taken for the end of the file."""
     line = b''
     while len(line) <= codex_transcript.MAX_HEADER and len(line) < size:
-        got = budget.take(source, min(HEADER_CHUNK, size - len(line), codex_transcript.MAX_HEADER + 1 - len(line)),
-                          exact=False)
+        got = budget.take(source, min(HEADER_CHUNK, size - len(line), codex_transcript.MAX_HEADER + 1 - len(line)))
+        if got is None:
+            return None
         line += got
         if b'\n' in line:
             return line[:line.index(b'\n') + 1]
-        if not got:
-            return None
     return None
+
+
+def _same(path, st):
+    """Whether `path` still names the file of `st` (device and inode): it was not replaced while it was read."""
+    try:
+        now = os.lstat(path)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
 def claude_folder(record):
@@ -183,9 +205,10 @@ class ProviderFacts:
         self._antigravity_ready = antigravity_ready
         self.window = int(window_minutes) * 60
         self._now, self._monotonic = now, monotonic
-        self._follow = {}                                 # Codex native id -> (st_dev, st_ino) of its rollout
-        self._codex_known = False                         # the last inventory was read in full
+        self._follow = {}                                 # Codex native id -> (rollout path, st_dev, st_ino)
+        self._seen = {}                                   # Claude native id -> (path, st_dev, st_ino, folder)
         self._codex_after = self._claude_after = None     # where the last refresh stopped
+        self._claude_first = True                         # the providers take turns at going first
         self._sampled, self._desktop = None, False
         self._lock = threading.Lock()                     # guards only the published copies
         self._view, self._agents = {}, {}
@@ -202,15 +225,19 @@ class ProviderFacts:
 
     def following(self):
         with self._lock:
-            return frozenset(self._follow) if self._codex_known else frozenset()
+            return frozenset(self._follow)
 
     # One refresh: every read, off any bridge lock --------------------------------------------------------------
     def refresh(self, claude_ids=()):
         """Read the native records once, within SCAN_BUDGET bytes and SCAN_SECONDS, and publish the result. True
         when every part was read in full; what was not reached is read first at the next refresh."""
-        now, budget = self._now(), Budget(SCAN_BUDGET, SCAN_SECONDS, self._monotonic)
-        codex_complete = self._refresh_codex(now, budget)
-        agents, claude_complete = self._read_claude(claude_ids, budget)
+        budget = Budget(SCAN_BUDGET, SCAN_SECONDS, self._monotonic)
+        self._claude_first = first = not self._claude_first
+        if first:
+            agents, claude_complete = self._read_claude(claude_ids, budget)
+        codex_complete = self._refresh_codex(budget)
+        if not first:
+            agents, claude_complete = self._read_claude(claude_ids, budget)
         view = self._view_of(self._sample())
         with self._lock:
             self._view, self._agents = view, agents
@@ -245,70 +272,88 @@ class ProviderFacts:
                         found[codex_transcript.filename_id(item.name)] = (item.path, None)
         return found
 
-    def _refresh_codex(self, now, budget):
+    @staticmethod
+    def _held(root, path, dev, ino):
+        """The file's stat through a fresh open, reading no content, while `path` is still that plain regular file
+        (device and inode) and can be opened for reading; None when it is missing, replaced, linked or unreadable."""
+        try:
+            source, st = codex_transcript.open_regular(root, path)
+        except (OSError, codex_transcript.Unavailable):
+            return None
+        source.close()
+        return st if (st.st_dev, st.st_ino) == (dev, ino) else None
+
+    def _refresh_codex(self, budget):
+        """Each file age is taken against the wall clock read after that file's stat, so an app writing during the
+        refresh never dates its file ahead; only a clock that stepped back does, and that vetoes, as ruled."""
         try:
             rollouts = self._rollouts()
         except (OSError, codex_transcript.Unavailable):
-            with self._lock:
-                self._codex_known = False                 # not known: no Codex chat is offered for direct reach
-            return False
-        follow, ages, starts = {}, {}, []
-        for ident, (path, project) in rollouts.items():
+            rollouts = None                               # not known: only what complete evidence gave is kept
+        follow, ages = {}, {}
+        for ident, (path, dev, ino) in self._follow.items():
+            if rollouts is not None:
+                if ident not in rollouts:
+                    continue                              # archived, a child or removed: let go at once
+                path = rollouts[ident][0]
+            st = self._held(self._sessions, path, dev, ino)
+            age = None if st is None else self._now() - st.st_mtime
+            if age is not None and 0 <= age <= self.window * RETAIN:
+                follow[ident], ages[ident] = (path, dev, ino), age
+        complete = rollouts is not None
+        starts = []
+        for ident, (path, project) in (rollouts or {}).items():
+            if ident in self._follow:
+                continue                                  # kept or let go above; a let-go chat may start afresh later
             try:
                 st = os.lstat(path)
             except OSError:
-                continue                                  # removed: no longer followed
-            age = now - st.st_mtime
-            ages[ident] = age
-            if ident in self._follow:                     # kept by the file clock alone, the same file, either
-                if 0 <= age <= self.window * RETAIN and self._follow[ident] == (st.st_dev, st.st_ino):
-                    follow[ident] = self._follow[ident]   # clock able to veto (a backward step dates it ahead)
-            elif 0 <= age < self.window:
+                continue
+            if 0 <= self._now() - st.st_mtime < self.window:   # a candidate: the open's own stat decides
                 starts.append(ident)
-        complete = True
         for ident in _rotated(starts, self._codex_after):
             if budget.out():
                 complete = False
                 break
             try:
-                started = self._starts(*rollouts[ident], ident, now, budget)
+                started = self._starts(*rollouts[ident], ident, budget)
             except _Stopped:
                 complete = False
                 break
             self._codex_after = ident
             if started is not None:
-                follow[ident] = started
+                follow[ident], ages[ident] = started
         if complete:
             self._codex_after = None
         if len(follow) > FOLLOW_MAX:
             follow = dict(sorted(follow.items(), key=lambda item: ages[item[0]])[:FOLLOW_MAX])
         with self._lock:
-            self._follow, self._codex_known = follow, True
+            self._follow = follow
         return complete
 
-    def _starts(self, path, project, ident, now, budget):
-        """The rollout's identity when it is a verified root whose last complete timestamped record is inside the
-        window, read through one open whose file is the one the clock was taken from; otherwise None."""
+    def _starts(self, path, project, ident, budget):
+        """((path, device, inode), file age) when the rollout is a verified root whose file clock and last complete
+        timestamped record are both inside the window, all read through one open, up to the size seen at that open,
+        and the path still names that file afterwards; otherwise None."""
         try:
             source, st = codex_transcript.open_regular(self._sessions, path)
         except (OSError, codex_transcript.Unavailable):
             return None
         with source:
-            try:
-                now_st = os.lstat(path)
-            except OSError:
+            age = self._now() - st.st_mtime               # the clock of the very file this open reads
+            if not 0 <= age < self.window:
                 return None
-            if (now_st.st_dev, now_st.st_ino, now_st.st_mtime) != (st.st_dev, st.st_ino, st.st_mtime):
-                return None                               # changed between the clock and the open: not known
             raw = source.raw
             try:
                 line = _first_line(raw, st.st_size, budget)
                 codex_transcript.header(io.BytesIO(line or b''), ident, project)
-            except (OSError, codex_transcript.Unavailable):
+            except (OSError, codex_transcript.Unavailable, RecursionError):
                 return None
             stamp, _ = tail_value(raw, st.st_size, 'timestamp', budget)
         last = record_time(stamp)
-        return (st.st_dev, st.st_ino) if last is not None and 0 <= now - last < self.window else None
+        if last is None or not 0 <= self._now() - last < self.window or not _same(path, st):
+            return None
+        return (path, st.st_dev, st.st_ino), age
 
     def _sample(self):
         """The desktop process check, at most once in PROBE_INTERVAL seconds; never run by a reader."""
@@ -343,46 +388,63 @@ class ProviderFacts:
         return found
 
     def _read_claude(self, claude_ids, budget):
-        """{'c:' + id: the chat's native facts} for enrolled chats. A chat whose folder is not known (an inventory
-        or read that failed, a tail that cannot be trusted, two files claiming it, or a refresh that ran out before
-        reaching it) is present without a folder, which refuses, as a stage row without one does today. A chat
+        """{'c:' + id: the chat's native facts} for enrolled chats. A chat read in full has its latest folder; a
+        chat read and found without one, or not known (a tail that could not be read, a file replaced during the
+        read, two files claiming it), is present without a folder, which refuses, as a stage row without one does
+        today. A chat this refresh did not reach, or every chat when the inventory failed, keeps the folder of its
+        last complete observation while its transcript is the same file; a chat never observed has none. A chat
         with no transcript is absent, as from the stage."""
         ids = list(dict.fromkeys(claude_ids))[:CLAUDE_MAX]
         agents = {'c:' + ident: {'runtime': 'Claude'} for ident in ids}
-        if not ids:
-            return agents, True
+        seen = {ident: self._seen[ident] for ident in ids if ident in self._seen}
         try:
-            paths = self._claude_paths()
+            paths = self._claude_paths() if ids else {}
         except OSError:
-            return agents, False                          # not known: every enrolled chat refuses this time
-        for ident in ids:
+            paths = None                                  # not known: only carried answers for the same file
+        reached, complete = set(), paths is not None
+        for ident in ids if paths is not None else ():
             if ident not in paths:
                 agents.pop('c:' + ident)                  # no transcript: absent, as from the stage
-        complete = True
-        for ident in _rotated([i for i in ids if paths.get(i)], self._claude_after):
+            if not paths.get(ident):
+                seen.pop(ident, None)
+        for ident in _rotated([i for i in ids if (paths or {}).get(i)], self._claude_after):
             if budget.out():
                 complete = False
                 break
             try:
-                folder = self._folder(paths[ident], budget)
+                found = self._folder(paths[ident], budget)
             except _Stopped:
                 complete = False
                 break
             self._claude_after = ident
-            if folder:                                    # two files claiming it never reach here: no folder
-                agents['c:' + ident]['cwd'] = folder[:FOLDER_CAP]
+            reached.add(ident)
+            if found is None:
+                seen.pop(ident, None)                     # read and refused: nothing is carried past it
+            else:
+                seen[ident] = found
         if complete:
             self._claude_after = None
+        for ident, (path, dev, ino, folder) in list(seen.items()):
+            if ident in reached or ((paths is None or paths[ident] == path)
+                                    and self._held(self._claude_root, path, dev, ino) is not None):
+                agents['c:' + ident]['cwd'] = folder
+            else:
+                seen.pop(ident)                           # missing, moved, replaced or unreadable: dropped at once
+        self._seen = seen
         return agents, complete
 
     def _folder(self, path, budget):
+        """(path, device, inode, folder) from the last complete record within the size seen at open, when the path
+        still names that file afterwards; None when there is none or it is not known."""
         try:
             source, st = codex_transcript.open_regular(self._claude_root, path)
         except (OSError, codex_transcript.Unavailable):
             return None
         with source:
             folder, _ = tail_value(source.raw, st.st_size, 'cwd', budget, accept=claude_folder)
-        return folder
+        if not folder or not _same(path, st):
+            return None
+        return path, st.st_dev, st.st_ino, folder[:FOLDER_CAP]
 
     def _view_of(self, desktop):
         ready = bool(self._transport_ready())
@@ -390,7 +452,7 @@ class ProviderFacts:
         view = {'__codex_transport__': dict(capability='unverified', reason=quiet_reason(self.window),
                                             outside_room=True) if direct else
                 dict(capability='unavailable', reason=TRANSPORT_REQUIRED)}
-        for ident in (self._follow if self._codex_known else ()):
+        for ident in self._follow:
             view['x:' + ident] = dict(capability='reachable', reason='') if direct else \
                 dict(capability='unavailable', reason=TRANSPORT_DOWN)
         receiving = bool(self._antigravity_ready())

@@ -1,6 +1,6 @@
 """D1.1: discovery facts from the providers' own records, dormant. Fixture files only, in a throwaway home: no
 provider folder of the owner is read and no provider program is started."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 import io
 import json
@@ -10,13 +10,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import uuid
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / 'src'))
-from duplum import chat_directory, claude_delivery, native_discovery as nd  # noqa: E402
+from duplum import chat_directory, claude_delivery, native_discovery as nd, peer_bridge  # noqa: E402
 
 NOW = 1_800_000_000
 TITLE = 'Fictional Orchard'
@@ -126,6 +129,31 @@ class CodexFollowTests(unittest.TestCase):
         os.utime(path, (self.n.wall - 7201,) * 2)
         self.assertFalse(self.followed(facts, ident), 'past it: let go')
 
+    def test_a_followed_chat_is_kept_at_an_age_of_exactly_zero(self):
+        ident, path = self.n.rollout(file_age=10, record_age=10)
+        facts = self.n.facts()
+        self.assertTrue(self.followed(facts, ident))
+        self.n.wall += 5000                                # the record clock is stale; the file was just written
+        os.utime(path, (self.n.wall,) * 2)
+        self.assertTrue(self.followed(facts, ident), 'a file age of zero keeps it')
+
+    def test_a_torn_line_appended_later_changes_nothing_and_an_unreadable_file_drops_it(self):
+        ident, path = self.n.rollout(file_age=10, record_age=10)
+        facts = self.n.facts()
+        self.assertTrue(self.followed(facts, ident))
+        with path.open('ab') as target:
+            target.write(b'{"timestamp": "torn\n{"timestamp": "still being wri')
+        os.utime(path, (self.n.wall - 5,) * 2)
+        self.assertTrue(self.followed(facts, ident), 'skipped, as the host does: the complete answer stands')
+        opened = nd.codex_transcript.open_regular
+
+        def unreadable(root, target):
+            if str(target) == str(path):
+                raise PermissionError(13, 'fictional: not readable')
+            return opened(root, target)
+        with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=unreadable):
+            self.assertFalse(self.followed(facts, ident), 'unreadable: dropped at once')
+
     def test_a_backward_clock_step_lets_a_followed_chat_go(self):
         ident, path = self.n.rollout(file_age=10, record_age=10)
         facts = self.n.facts()
@@ -147,12 +175,17 @@ class CodexFollowTests(unittest.TestCase):
         facts = self.n.facts()
         facts.refresh()
         self.assertEqual(facts.following(), {gone, replaced})
+        later, _ = self.n.rollout()
+        facts.refresh()
+        self.assertIn(later, facts.following())
+        with closing(sqlite3.connect(self.n.codex_root / 'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET archived=1 WHERE id=?', (later,))   # archived while followed
         gone_path.unlink()
         data = replaced_path.read_bytes()
         replaced_path.unlink()
         self.n.write(replaced_path, data, 3600)            # a new file in its place, quiet
         facts.refresh()
-        self.assertEqual(facts.following(), set(), 'removed and replaced: let go')
+        self.assertEqual(facts.following(), set(), 'removed, replaced and archived: let go')
         self.assertNotIn(archived, facts.following())
         self.assertNotIn(child, facts.following())
 
@@ -163,20 +196,31 @@ class CodexFollowTests(unittest.TestCase):
         facts.refresh()
         self.assertEqual(facts.following(), {root})
 
-    def test_an_unreadable_index_offers_no_chat_until_it_reads_again(self):
+    def test_a_failed_inventory_keeps_a_followed_chat_only_while_it_is_the_same_file(self):
         ident, path = self.n.rollout()
+        aged, aged_path = self.n.rollout()
         facts = self.n.facts()
-        self.assertTrue(self.followed(facts, ident))
+        facts.refresh()
+        self.assertEqual(facts.following(), {ident, aged})
+        never, _ = self.n.rollout()                       # never completely observed
         index = self.n.codex_root / 'state_5.sqlite'
         kept = index.read_bytes()
         index.write_bytes(b'not a database')
         self.assertFalse(facts.refresh(), 'not read in full')
-        self.assertEqual(facts.following(), frozenset(), 'not known: no chat offered')
-        self.assertNotIn('x:' + ident, facts.snapshot(), 'and none published as reachable')
+        self.assertEqual(facts.following(), {ident, aged}, 'the last complete answer, the same files')
+        self.assertEqual(facts.snapshot()['x:' + ident]['capability'], 'reachable')
+        self.assertNotIn('x:' + never, facts.snapshot(), 'nothing uncertain creates reach')
+        os.utime(aged_path, (self.n.wall - 7201,) * 2)    # past the keep-following clock
+        data = path.read_bytes()
+        path.unlink()
+        self.n.write(path, data, 30)                      # replaced in place
+        self.assertFalse(facts.refresh())
+        self.assertEqual(facts.following(), frozenset(), 'replaced, or past its clock: dropped at once')
         index.write_bytes(kept)
-        self.assertTrue(self.followed(facts, ident), 'read again in full: the same file, inside its clock')
+        facts.refresh()
+        self.assertEqual(facts.following(), {ident, never}, 'read in full again: started afresh')
 
-    def test_a_file_changed_between_its_clock_and_its_open_is_not_followed(self):
+    def test_a_file_replaced_while_it_is_read_is_not_followed(self):
         ident, path = self.n.rollout()
         opened = nd.codex_transcript.open_regular
 
@@ -185,12 +229,77 @@ class CodexFollowTests(unittest.TestCase):
             if str(target) == str(path):
                 data = path.read_bytes()
                 path.unlink()
-                self.n.write(path, data, 30)              # a new file in its place, after the clock was read
+                self.n.write(path, data, 30)              # a new file in its place, after the open
             return source
         with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=replaced):
             facts = self.n.facts()
             facts.refresh()
         self.assertEqual(facts.following(), frozenset())
+
+    def test_the_clock_of_the_file_the_open_reads_decides(self):
+        for age, why in ((3600, 'quiet an hour'), (-5, 'dated ahead')):
+            with self.subTest(why):
+                n = Native(self)
+                ident, path = n.rollout(file_age=10, record_age=10)
+                opened = nd.codex_transcript.open_regular
+
+                def changed(root, target, n=n, path=path, age=age):
+                    if str(target) == str(path):          # after the inventory's stat, before the open
+                        data = path.read_bytes()
+                        path.unlink()
+                        n.write(path, data, age)
+                    return opened(root, target)
+                with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=changed):
+                    facts = n.facts()
+                    facts.refresh()
+                self.assertEqual(facts.following(), frozenset(), 'the file it reads is ' + why)
+
+    def test_a_file_appended_during_its_read_is_read_to_its_size_at_open_and_still_followed(self):
+        ident, path = self.n.rollout(file_age=10, record_age=10)
+        size, opened = path.stat().st_size, nd.codex_transcript.open_regular
+
+        def appended(root, target):
+            source = opened(root, target)
+            if str(target) == str(path):
+                with path.open('ab') as more:             # the app writes on: the file grows, its clock moves
+                    more.write(lines(dict(timestamp=stamp(self.n.wall), text='y' * 50_000)))
+            return source
+        with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=appended):
+            facts = self.n.facts()
+            facts.refresh()
+        self.assertEqual(facts.following(), {ident}, 'a file that grew is fine')
+        self.assertLessEqual(facts.last_spent, 2 * size, 'its header and its tail, each within the size seen at open: '
+                                                         'none of the 50 KB written after it')
+
+    def test_a_record_still_being_written_never_makes_a_chat_fresher(self):
+        busy, _ = self.n.rollout(file_age=5, record_age=30, tail=b'{"timestamp": "%s"}' % stamp(NOW).encode())
+        stale, _ = self.n.rollout(file_age=5, record_age=5000, tail=b'{"timestamp": "%s"}' % stamp(NOW).encode())
+        facts = self.n.facts()
+        facts.refresh()
+        self.assertEqual(facts.following(), {busy}, 'mid-write: its previous record counts; never the unfinished '
+                                                    'one, which would have started the stale chat')
+
+    def test_a_short_or_too_deep_header_is_not_known(self):
+        head = lines(dict(type='session_meta', payload=dict(id='x'))) + lines(dict(timestamp=stamp(NOW)))
+
+        class Short(io.BytesIO):
+            def read(self, n=-1):
+                return super().read(n)[:-1]               # one byte short: the whole first line is still there
+        budget = nd.Budget(nd.SCAN_BUDGET, 60, lambda: 0)
+        self.assertIsNone(nd._first_line(Short(head), len(head), budget), 'a short read is never the end')
+        self.assertEqual(nd._first_line(io.BytesIO(head), len(head), budget), head.split(b'\n')[0] + b'\n')
+        ident, _ = self.n.rollout()
+        loads = json.loads
+
+        def deep(raw, *args, **kwargs):
+            if b'session_meta' in (raw if isinstance(raw, bytes) else raw.encode()):
+                raise RecursionError('fictional depth')
+            return loads(raw, *args, **kwargs)
+        facts = self.n.facts()
+        with mock.patch.object(nd.codex_transcript.json, 'loads', side_effect=deep):
+            facts.refresh()                               # never raised out of the refresh
+        self.assertEqual(facts.following(), frozenset(), 'not known: not followed')
+        self.assertIn('__codex_transport__', facts.snapshot(), 'and the refresh still published')
 
     def test_the_follow_set_is_bounded_newest_first(self):
         idents = [self.n.rollout(file_age=age, record_age=age)[0] for age in (30, 10, 20)]
@@ -216,11 +325,16 @@ class CodexFollowTests(unittest.TestCase):
         self.assertEqual((value, why), (None, nd.ABSENT))
         self.assertLessEqual(spent, 1_000_000, 'never past the bound')
 
-    def test_an_untrustworthy_tail_is_not_known(self):
+    def test_a_record_being_written_and_a_malformed_line_are_skipped_as_the_host_does(self):
         dated = lines(dict(timestamp=stamp(NOW - 60)))
-        self.assertEqual(self.tail(dated + b'{"timestamp": "%s"}' % stamp(NOW).encode())[:2], (None, nd.UNKNOWN),
-                         'an unterminated last record')
-        self.assertEqual(self.tail(dated + b'{"timest\n')[:2], (None, nd.UNKNOWN), 'a torn line after the dated one')
+        self.assertEqual(self.tail(dated + b'{"timestamp": "%s"}' % stamp(NOW).encode())[:2],
+                         (stamp(NOW - 60), None), 'an unterminated last piece, even one that parses, is skipped')
+        self.assertEqual(self.tail(dated + b'{"timest\n' + b'\xff\xfe\n')[:2], (stamp(NOW - 60), None),
+                         'torn and undecodable terminated lines are skipped')
+        self.assertEqual(self.tail(b'{"timest\n')[:2], (None, nd.ABSENT), 'nothing complete: no record')
+
+    def test_a_tail_that_cannot_be_read_is_not_known(self):
+        dated = lines(dict(timestamp=stamp(NOW - 60)))
         with mock.patch.object(nd.json, 'loads', side_effect=RecursionError('fictional depth')):
             self.assertEqual(self.tail(dated + lines(dict(nested=[[1]])))[:2], (None, nd.UNKNOWN),
                              'JSON too deep to decode')
@@ -233,6 +347,11 @@ class CodexFollowTests(unittest.TestCase):
         budget = nd.Budget(nd.SCAN_BUDGET, 60, lambda: 0)
         self.assertEqual(nd.tail_value(Short(older + dated), len(older + dated), 'timestamp', budget),
                          (None, nd.UNKNOWN), 'a short read')
+
+        class Failing(io.BytesIO):
+            def read(self, n=-1):
+                raise OSError(5, 'fictional read error')
+        self.assertEqual(nd.tail_value(Failing(dated), len(dated), 'timestamp', budget), (None, nd.UNKNOWN))
 
     def test_one_refresh_never_reads_past_its_budget_and_resumes_where_it_stopped(self):
         first, _ = self.n.rollout(file_age=10, record_age=10)
@@ -250,6 +369,21 @@ class CodexFollowTests(unittest.TestCase):
         with mock.patch.object(nd, 'SCAN_SECONDS', 0):
             self.assertFalse(self.n.facts().refresh(), 'no time: nothing read, read next time')
 
+
+    def test_the_providers_take_turns_so_neither_starves_the_other(self):
+        for name in (str(uuid.UUID(int=1)), str(uuid.UUID(int=2))):
+            self.n.rollout(name, file_age=10, record_age=5000)    # read every refresh, never started
+        ident, path = self.n.transcript(NATIVE_ID)
+        rollout = max(p.stat().st_size for p in self.n.sessions.rglob('rollout-*.jsonl'))
+        budget = max(rollout, path.stat().st_size) + 8    # one chat's reads per refresh, never two
+        self.assertLess(budget, rollout + path.stat().st_size)
+        facts = self.n.facts()
+        found = []
+        with mock.patch.object(nd, 'SCAN_BUDGET', budget):
+            for _ in range(4):
+                facts.refresh(claude_ids=[ident])
+                found.append('cwd' in facts.agents()['c:' + ident])
+        self.assertTrue(any(found), 'sustained Codex work never keeps Claude unread')
 
     def test_a_chat_read_but_not_started_never_starves_a_later_one(self):
         stale = str(uuid.UUID(int=1))                      # first in sorted order: read, its record too old
@@ -353,24 +487,56 @@ class ClaudeFolderTests(unittest.TestCase):
         return not claude_delivery.local_parent('c:' + NATIVE_ID, item) or not claude_delivery.within_project(
             item.get('cwd'), str(self.n.project))
 
-    def test_the_latest_native_folder_decides_and_a_return_clears_it(self):
+    def listing(self, ident, facts):
+        """The directory's real Claude rows: the delivery service's own readiness rule, an active connection that
+        receives, and the native facts."""
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        peer_bridge.schema(db)
+        peer_bridge.shared_schema(db)
+        attachments = SimpleNamespace(busy=lambda agent: False, bind=lambda value: None, mount=lambda: None)
+        host = SimpleNamespace(db=db, lock=threading.RLock(), worker_failed=False, attachments=attachments,
+                               requests=SimpleNamespace(rows=lambda: [], put=lambda row: None),
+                               owner_pin=SimpleNamespace(prepare=lambda row: True, check=lambda agent, revision: None),
+                               reservation=SimpleNamespace(reserved=lambda request_id: False, host_scope=nullcontext),
+                               _peer_progress_clock=None)
+        mod = claude_delivery.ClaudeMod(host)
+        db.execute('INSERT INTO claude_mod_grants (id,token_hash,created,active,peer_receive) VALUES (?,?,?,1,1)',
+                   ('fictional-grant', 'a' * 64, time.time()))
+        entry = dict(agent='c:' + ident, id='fictional-enrollment', project=str(self.n.project), active=True,
+                     grant_id='fictional-grant', receipt_only=0, peer_protocol=1, generation='fictional-generation',
+                     last_seen=time.time())
+        return nd.claude_rows(mod.readiness_cause, [entry], facts.agents())['c:' + ident]
+
+    def test_the_latest_native_folder_decides_the_real_listing_and_a_return_clears_it(self):
         ident, path = self.n.transcript(NATIVE_ID)
-        self.assertEqual(self.agents(ident)['c:' + ident], {'runtime': 'Claude', 'cwd': str(self.n.project)})
-        self.assertFalse(self.veto(self.agents(ident)['c:' + ident]))
-        elsewhere = self.n.home / 'elsewhere'
-        self.n.folder(path, elsewhere)
-        item = self.agents(ident)['c:' + ident]
-        self.assertEqual(item['cwd'], str(elsewhere))
-        self.assertTrue(self.veto(item), 'outside its project: refused at listing (C03)')
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude', 'cwd': str(self.n.project)})
+        self.assertEqual(self.listing(ident, facts)['capability'], 'reachable')
+        self.n.folder(path, self.n.home / 'elsewhere')
+        facts.refresh(claude_ids=[ident])
+        row = self.listing(ident, facts)
+        self.assertEqual((row['capability'], row['readiness_cause']), ('unavailable', 'room_mismatch'),
+                         'outside its project: refused at listing (C03)')
         self.n.folder(path, self.n.project)
-        self.assertFalse(self.veto(self.agents(ident)['c:' + ident]), 'back in its project: cleared (B3)')
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(self.listing(ident, facts)['capability'], 'reachable', 'back in its project: cleared (B3)')
 
     def test_an_older_plugin_may_claim_only_at_the_project_root(self):
+        """The poll's own claim gate for a plugin that reports no folder (claude_delivery.py, poll)."""
         ident, path = self.n.transcript(NATIVE_ID)
-        root = lambda: self.agents(ident)['c:' + ident].get('cwd') == str(self.n.project)
-        self.assertTrue(root())
+        entry = dict(project=str(self.n.project))
+        facts = self.n.facts()
+
+        def claims():
+            facts.refresh(claude_ids=[ident])
+            item = facts.agents()['c:' + ident]
+            return bool(claude_delivery.local_parent('c:' + ident, item)
+                        and claude_delivery.ClaudeMod._claim_folder(entry, item, None, None))
+        self.assertTrue(claims())
         self.n.folder(path, self.n.project / 'notes')
-        self.assertFalse(root(), 'inside, not at the root: no claim, as today')
+        self.assertFalse(claims(), 'inside, not at the root: no claim, as today')
 
     def test_no_folder_a_sub_agent_a_duplicate_and_an_unenrolled_chat(self):
         bare, bare_path = self.n.transcript()
@@ -393,14 +559,66 @@ class ClaudeFolderTests(unittest.TestCase):
         self.assertNotIn('c:' + other, agents, 'only enrolled chats are read')
         self.assertEqual(sorted(opened), [bare + '.jsonl'], 'only an enrolled root with one transcript is opened')
 
-    def test_a_failed_inventory_refuses_every_enrolled_chat(self):
-        ident, _ = self.n.transcript(NATIVE_ID)
+    def test_a_failed_inventory_keeps_a_folder_only_for_the_same_file(self):
+        ident, path = self.n.transcript(NATIVE_ID)
+        never, _ = self.n.transcript()
         facts = self.n.facts()
         facts.refresh(claude_ids=[ident])
-        self.assertIn('cwd', facts.agents()['c:' + ident])
-        with mock.patch.object(nd.os, 'scandir', side_effect=OSError('fictional unreadable folder')):
-            self.assertFalse(facts.refresh(claude_ids=[ident]))
-        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'not known: refused, never the old folder')
+        unreadable = mock.patch.object(nd.os, 'scandir', side_effect=OSError('fictional unreadable folder'))
+        with unreadable:
+            self.assertFalse(facts.refresh(claude_ids=[ident, never]))
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'its last complete answer')
+        self.assertEqual(facts.agents()['c:' + never], {'runtime': 'Claude'}, 'never observed: refused')
+        data = path.read_bytes()
+        path.unlink()
+        self.n.write(path, data, 0)                       # replaced in place
+        with unreadable:
+            facts.refresh(claude_ids=[ident, never])
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'replaced: dropped at once')
+
+    def test_a_chat_the_budget_did_not_reach_keeps_its_last_complete_folder(self):
+        first, first_path = self.n.transcript(str(uuid.UUID(int=1)))
+        second, _ = self.n.transcript(str(uuid.UUID(int=2)))
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[first])
+        with mock.patch.object(nd, 'SCAN_BUDGET', first_path.stat().st_size + 8):   # one chat a refresh
+            for _ in range(3):
+                self.assertFalse(facts.refresh(claude_ids=[first, second]))
+                agents = facts.agents()
+                self.assertEqual(agents['c:' + first].get('cwd'), str(self.n.project), 'never dropped in turn')
+            self.assertEqual(agents['c:' + second].get('cwd'), str(self.n.project), 'reached in its turn')
+        third, _ = self.n.transcript(str(uuid.UUID(int=3)))
+        with mock.patch.object(nd, 'SCAN_SECONDS', 0):
+            facts.refresh(claude_ids=[first, second, third])
+        agents = facts.agents()
+        self.assertEqual(agents['c:' + third], {'runtime': 'Claude'}, 'never observed: refused')
+        self.assertEqual(agents['c:' + first]['cwd'], str(self.n.project), 'unreached, the same file: carried')
+
+    def test_a_transcript_appended_or_replaced_during_its_read(self):
+        ident, path = self.n.transcript(NATIVE_ID)
+        opened, change = nd.codex_transcript.open_regular, []
+
+        def during(root, target):
+            source = opened(root, target)
+            if change and str(target) == str(path):
+                change.pop()()
+            return source
+        facts = self.n.facts()
+        with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=during):
+            change.append(lambda: self.n.folder(path, self.n.home / 'elsewhere'))
+            facts.refresh(claude_ids=[ident])
+            self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project),
+                             'grew while read: the size seen at open; never refused')
+            facts.refresh(claude_ids=[ident])
+            self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.home / 'elsewhere'), 'read next time')
+
+            def replace():
+                data = path.read_bytes()
+                path.unlink()
+                self.n.write(path, data, 0)
+            change.append(replace)
+            facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'replaced while read: not known')
 
     def test_the_hosts_folder_filter_skips_a_launch_link_and_an_empty_folder(self):
         ident, path = self.n.transcript(NATIVE_ID)
@@ -417,9 +635,68 @@ class ClaudeFolderTests(unittest.TestCase):
         facts.refresh(claude_ids=[ident])
         self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'no folder within the bound: refused')
         self.assertLessEqual(facts.last_spent, nd.TAIL_BYTES)
-        self.n.folder(path, self.n.project)                # the chat's next record states its folder
         facts.refresh(claude_ids=[ident])
-        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'cleared at the next refresh')
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'the same bytes again: still refused')
+        self.n.folder(path, self.n.project)                # the chat's next record that states a folder
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'cleared once one is in the window')
+
+
+class BusyChatTests(unittest.TestCase):
+    def test_a_busy_chat_never_drops_out_of_reach_and_never_shows_an_incomplete_record(self):
+        """Bound: two threads (one writer, one refresher), no child process; 1,000 refreshes and 1,000 appends of
+        three writes each, sleeps of 1 ms at most, both joined within a hard 30-second limit."""
+        n = Native(self)
+        n.wall = time.time()
+        ident, rollout = n.rollout(file_age=0, record_age=0)
+        native, transcript = n.transcript(NATIVE_ID)
+        facts = nd.ProviderFacts(str(n.codex_root), str(n.sessions), str(n.claude_root),
+                                 transport_ready=lambda: True, desktop_running=lambda: True,
+                                 antigravity_ready=lambda: True)
+        facts.refresh(claude_ids=[native])
+        self.assertEqual(facts.following(), {ident})
+        poison, good = str(n.home / 'never-complete'), str(n.project)
+        deadline, stop, seen, failures = time.monotonic() + 30, threading.Event(), set(), []
+
+        def write():
+            try:
+                with rollout.open('ab', buffering=0) as codex, transcript.open('ab', buffering=0) as claude:
+                    for _ in range(1000):
+                        if stop.is_set() or time.monotonic() > deadline:
+                            return
+                        codex.write(b'{"timestamp": "%s"}' % stamp(time.time() + 86400).encode())
+                        claude.write(json.dumps(dict(type='user', cwd=poison)).encode())   # parses, unterminated
+                        time.sleep(0.001)
+                        codex.write(b', "torn": 1}\n')                                    # now a malformed line
+                        claude.write(b', "torn": 1}\n')
+                        codex.write(lines(dict(timestamp=stamp(time.time()), type='event_msg')))
+                        claude.write(lines(dict(type='user', cwd=good)))
+            except BaseException as error:
+                failures.append(error)
+
+        def refresh():
+            try:
+                for _ in range(1000):
+                    if stop.is_set() or time.monotonic() > deadline:
+                        return
+                    facts.refresh(claude_ids=[native])
+                    if ident not in facts.following():
+                        failures.append('the busy Codex chat dropped out of reach')
+                    seen.add(facts.agents()['c:' + native].get('cwd'))
+            except BaseException as error:
+                failures.append(error)
+        threads = [threading.Thread(target=write), threading.Thread(target=refresh)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        stop.set()
+        for thread in threads:
+            thread.join(1)
+        self.assertFalse(any(thread.is_alive() for thread in threads), 'both finished within 30 seconds')
+        self.assertLess(time.monotonic(), deadline + 2)
+        self.assertEqual(failures, [])
+        self.assertEqual(seen, {good}, 'never a folder from an incomplete record, never none')
 
 
 NATIVE_ID = str(uuid.UUID(int=1))
@@ -441,6 +718,26 @@ class DormancyTests(unittest.TestCase):
                                    timeout=60, env={'PATH': os.environ.get('PATH', ''), 'HOME': home})
         self.assertEqual(child.returncode, 0, child.stderr[-2000:])
         self.assertEqual(child.stdout.split(), [str(len(names)), 'False'], 'every module imported; this one not')
+
+    def test_every_deferred_import_names_a_module_the_child_imports(self):
+        """A deferred import inside a function only reaches a module the child above already imports, so calling it
+        could import nothing new. A name built at run time from variables is outside what either test can see."""
+        import ast
+        modules = {p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')} - {'native_discovery'}
+        deferred = set()
+        for path in (PACKAGE / 'src' / 'duplum').glob('*.py'):
+            for function in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(function):
+                    if isinstance(node, ast.ImportFrom) and node.module == 'duplum':
+                        deferred.update(alias.name for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and (node.module or '').startswith('duplum.'):
+                        deferred.add(node.module.split('.')[1])
+                    elif isinstance(node, ast.Import):
+                        deferred.update(a.name.split('.')[1] for a in node.names if a.name.startswith('duplum.'))
+        self.assertGreater(len(deferred), 10)
+        self.assertLessEqual(deferred, modules, sorted(deferred - modules))
 
 
 if __name__ == '__main__':
