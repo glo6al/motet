@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+from threading import Lock
 
 from duplum import move_journals, private_storage as private, storage
 from duplum.move_records import MoveBridgeOperations
@@ -13,8 +15,13 @@ from duplum.move_records import MoveBridgeOperations
 
 _TEMPORARY = {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL}
 _FINAL = {storage.DATABASE, storage.ORIGIN_FILE}
+_SERVICE_FOLDERS = {'runtime', 'service'}
+_SERVICE_FILES = {'owner-credential.json', 'credential-repoint.json', 'credential-repoint.lock'}
+_SERVICE_TEMP = re.compile(r'(?:\.owner-credential-|\.repoint-)[0-9a-f]{24}\Z')
 _EMPTY_TABLES = (storage.BORN_TABLE_SQL.keys() | {'sqlite_sequence'}) - {storage.META_TABLE}
 _LAYOUT_REFUSAL = 'Duplum move records do not match the expected layout.'
+_ACTIVE_HOSTS = set()
+_ACTIVE_HOSTS_LOCK = Lock()
 
 
 class MoveOperations:
@@ -25,6 +32,9 @@ class MoveOperations:
 
     def partner_user_version(self):
         return self.db.execute('PRAGMA duplum.user_version')
+
+    def partner_integrity(self):
+        return self.db.execute('PRAGMA duplum.integrity_check')
 
     def prepared_entry(self, table):
         if table not in _EMPTY_TABLES:
@@ -80,9 +90,8 @@ class _MoveScope:
                 return
             self.host.mkdir('duplum')
             folder = self.host.folder('duplum', private=True, listing=True, writable=True)
-            self.host.sync()
         self._stack.enter_context(folder)
-        names = folder.names()
+        names = _partner_inventory(folder)
         if not names and not create:
             folder.close()
             return
@@ -135,18 +144,40 @@ def _check_paths(pins):
 
 
 @contextmanager
+def _one_host_scope(host):
+    identity = host.identity()[:2]
+    with _ACTIVE_HOSTS_LOCK:
+        if identity in _ACTIVE_HOSTS:
+            raise storage.StorageError('move_scope', 'Duplum move records are already in use.')
+        _ACTIVE_HOSTS.add(identity)
+    try:
+        yield
+    finally:
+        with _ACTIVE_HOSTS_LOCK:
+            _ACTIVE_HOSTS.remove(identity)
+
+
+@contextmanager
 def hold_move_locks(host_state_dir, *, host_lock_fd=None):
     """Take H then D, or borrow the caller's verified lifetime H lock."""
     directory = storage._canonical(host_state_dir)
     with ExitStack() as stack:
         host = stack.enter_context(private.open_folder(directory, private=True, listing=True,
                                                        writable=True, alone=True))
+        # Closing even a second descriptor can drop this process's SQLite locks on H.
+        stack.enter_context(_one_host_scope(host))
         if host_lock_fd is None:
-            host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
+            try:
+                host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
+            except FileNotFoundError as error:
+                raise storage.StorageError('host_missing', 'The host records lock file is missing.') from error
             stack.callback(private.close_lock, host_lock_fd)
         else:
             storage._host_lock_proof(host, directory, host_lock_fd)
-        host_database_fd = host.open(storage.HOST_DATABASE, private=True, single_link=True)
+        try:
+            host_database_fd = host.open(storage.HOST_DATABASE, private=True, single_link=True)
+        except FileNotFoundError as error:
+            raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
         scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
         scope._hold_partner()
@@ -209,6 +240,8 @@ def _connection(scope, partner_name=None, *, origin=None, write_partner=False):
 
 
 def _check_delete_header(fd):
+    if os.fstat(fd).st_size == 0:
+        return  # Today's host opener initializes a private empty file in place.
     if storage._host_header(fd) is None:
         raise storage.StorageError('host_header', _LAYOUT_REFUSAL)
     os.lseek(fd, 18, os.SEEK_SET)
@@ -216,14 +249,42 @@ def _check_delete_header(fd):
         raise storage.StorageError('journal_mode', _LAYOUT_REFUSAL)
 
 
-def _partner_names(scope):
-    if scope.partner is None:
-        return set()
-    names = set(scope.partner.names()) - {storage.LOCK_FILE}
-    companions = {name for name in names if name.startswith(storage.DATABASE + '-')}
-    if names - (_TEMPORARY | _FINAL | companions) or (companions and storage.DATABASE not in names):
-        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
+def _move_names(folder):
+    """List move files and unknown entries, leaving checked service artifacts in place."""
+    names = set()
+    for name in folder.names():
+        if private.ordinary_clutter_name(name) and stat.S_ISREG(folder.child_stat(name).st_mode):
+            continue
+        try:
+            if name in _SERVICE_FOLDERS:
+                with folder.folder(name, private=True):
+                    continue
+            if name in _SERVICE_FILES or _SERVICE_TEMP.fullmatch(name):
+                os.close(folder.open(name, private=True, single_link=True))
+                continue
+        except OSError as error:
+            raise _unexpected_partner_entry(name) from error
+        names.add(name)
+    return names
+
+
+def _unexpected_partner_entry(name):
+    return storage.StorageError('preparation_entries', 'Unexpected file in Duplum move records: ' + repr(name))
+
+
+def _partner_inventory(folder):
+    names = _move_names(folder)
+    companions = set(move_journals.companion_names(folder, storage.DATABASE, names=names))
+    unknown = names - (_TEMPORARY | _FINAL | companions | {storage.LOCK_FILE})
+    if companions and storage.DATABASE not in names:
+        unknown |= companions
+    if unknown:
+        raise _unexpected_partner_entry(min(unknown))
     return names - companions
+
+
+def _partner_names(scope):
+    return set() if scope.partner is None else _partner_inventory(scope.partner) - {storage.LOCK_FILE}
 
 
 def _origin(scope):
@@ -256,6 +317,12 @@ def _require_empty(db, marker, origin, schema):
                       state='prepared', origin=origin):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     operations = MoveOperations(db)
+    try:
+        integrity = operations.partner_integrity().fetchall()
+    except sqlite3.Error as error:
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL) from error
+    if integrity != [('ok',)]:
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     if (storage.StorageOperations(db).schema_rows('duplum').fetchall() != schema
             or operations.partner_user_version().fetchone() != (0,)
             or any(operations.prepared_entry(name).fetchone() is not None for name in _EMPTY_TABLES)):
@@ -276,7 +343,11 @@ def _recover_locked(scope, reader):
     databases = [(scope.host, storage.HOST_DATABASE)]
     if paired:
         databases.append((scope.partner, storage.DATABASE))
-    move_journals.check_before_open(databases, scope.host, paired)
+    def host_is_split():
+        marker = storage.read_host_header(scope.host_database_fd, reader)
+        return marker is not None and marker['state'] == 'split'
+
+    move_journals.check_before_open(databases, scope.host, paired, host_is_split=host_is_split)
     schemas = ('main', 'duplum') if paired else ('main',)
     with _connection(scope, storage.DATABASE if paired else None, origin=origin, write_partner=True) as db:
         storage._delete_mode(db, schemas)
@@ -313,7 +384,7 @@ def _recover_locked(scope, reader):
 def _staged_state(scope, names, reader):
     if storage.ORIGIN_FILE not in names:
         if scope.partner is not None:
-            storage._preparation_entries(scope.partner)
+            storage._preparation_entries(scope.partner, names=_move_names(scope.partner))
         return MoveRecovery('prepare')
     if names != {storage.ORIGIN_FILE, storage.PREPARING_DATABASE}:
         raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
@@ -356,14 +427,15 @@ def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
         if state.action == 'already_moved':
             raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
         _verify_backup(scope, backup)
-        if state.action == 'reuse':
-            scope.partner.sync()
-            return state
         scope._hold_partner(create=True)
+        scope.host.sync()
         folder = scope.partner
+        if state.action == 'reuse':
+            folder.sync()
+            return state
         if state.action == 'prepare':
             with storage._private_creation_mask():
-                prepared = storage._prepare_locked(folder)
+                prepared = storage._prepare_locked(folder, names=_move_names(folder))
             private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
             origin = prepared['origin']
         else:
@@ -382,7 +454,7 @@ def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
         if _partner_names(scope) != _FINAL:
             raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
         for folder, name in ((scope.host, storage.HOST_DATABASE), (scope.partner, storage.DATABASE)):
-            if any(entry.startswith(name + '-') for entry in folder.names()):
+            if any(move_journals.companion_names(folder, name)):
                 raise storage.StorageError('recovery', _LAYOUT_REFUSAL)
         origin = _origin(scope)
         expected = _prepared_schema()

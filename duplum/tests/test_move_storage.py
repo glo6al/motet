@@ -132,6 +132,145 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(self.origin.read_bytes(), before[self.origin.relative_to(self.host)])
         self.assertEqual(self.h.read_bytes(), before[self.h.relative_to(self.host)])
 
+    def test_ordinary_clutter_is_ignored_without_removing_or_opening_it(self):
+        private.make_private_folder(str(self.partner))
+        noise = {'.DS_Store': b'fictional finder data', '._document': b'fictional resource fork'}
+        for name, body in noise.items():
+            private_bytes(self.partner / name, body)
+        self.assertEqual(self.recover().action, 'prepare')
+        self.assertEqual(self.prepare().action, 'reuse')
+        self.assertEqual(self.recover().action, 'reuse')
+        self.assertEqual({name: (self.partner / name).read_bytes() for name in noise}, noise)
+
+        self.host = self.root / 'finished-with-clutter'
+        pair = build_split_pair(self.host)
+        partner = self.host / 'duplum'
+        private_bytes(partner / '.DS_Store', noise['.DS_Store'])
+        before = snapshot(self.host)
+        self.assertEqual(self.recover(), move.MoveRecovery('already_moved', pair['origin']))
+        self.assertEqual(snapshot(self.host), before)
+
+    def test_unrelated_and_nonregular_clutter_are_named_and_left_alone(self):
+        for name, is_folder in (('fictional-unrelated', False), ('.DS_Store', True), ('._folder', True)):
+            with self.subTest(name=name):
+                self.fresh()
+                private.make_private_folder(str(self.partner))
+                stray = self.partner / name
+                if is_folder:
+                    private.make_private_folder(str(stray))
+                else:
+                    private_bytes(stray, b'fictional other data')
+                before = snapshot(self.host)
+                with patch.object(storage, '_connect') as connect, self.assertRaises(storage.StorageError) as refused:
+                    self.recover()
+                self.assertEqual(refused.exception.kind, 'preparation_entries')
+                self.assertIn(name, str(refused.exception))
+                connect.assert_not_called()
+                self.assertEqual(snapshot(self.host), before)
+                self.assertEqual(stray.is_dir(), is_folder)
+
+    def test_service_and_repoint_writers_do_not_add_unrecognized_bridge_entries(self):
+        from duplum.credential_repoint_files import RepointFiles
+        from duplum.service_config import launcher_files
+        from duplum.service_managers import Windows
+        from duplum.service_owner import owner_credential
+        from duplum.services import ServiceFiles
+
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                if finished:
+                    self.host = self.root / 'finished-with-service'
+                    build_split_pair(self.host)
+                    self.partner = self.host / 'duplum'
+                else:
+                    private.make_private_folder(str(self.partner))
+                create_temp = private.create_temp
+                temporary = set()
+
+                def record_temp(parent, prefix):
+                    fd, name = create_temp(parent, prefix)
+                    if parent.path == str(self.partner):
+                        temporary.add(name)
+                    return fd, name
+
+                with patch.object(private, 'create_temp', record_temp), private.open_folder(
+                        str(self.partner), private=True, writable=True) as folder:
+                    owner_credential(folder, create=True)
+                    with RepointFiles(self.root, self.partner).locked() as repoint:
+                        repoint.save_journal(None, b'{}')
+                for name in temporary:
+                    private_bytes(self.partner / name, b'fictional interrupted file')
+                files = ServiceFiles(self.host)
+                for platform in ('macos', 'windows'):
+                    for path, body in launcher_files(self.partner, self.root / 'pythonw.exe', platform).items():
+                        files.add(path, body, executable=True)
+
+                def do_not_run_manager(_):
+                    self.fail('The service manager must never run in this fixture.')
+
+                manager = Windows(do_not_run_manager, self.root, self.partner,
+                                  (str(self.root / 'pythonw.exe'),), account='S-1-5-21-1000')
+                files.add(manager.path, manager.render())
+                entries = {path.name for path in self.partner.iterdir()} - {
+                    storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE,
+                }
+                self.assertEqual(len(temporary), 2)
+                self.assertEqual(entries, move._SERVICE_FOLDERS | move._SERVICE_FILES | temporary)
+                before = snapshot(self.host)
+                self.assertEqual(self.recover().action, 'already_moved' if finished else 'prepare')
+                self.assertEqual(snapshot(self.host), before)
+
+    def test_missing_host_database_or_lock_is_a_typed_refusal(self):
+        for name in (storage.HOST_DATABASE, storage.HOST_LOCK):
+            with self.subTest(name=name):
+                self.fresh()
+                (self.host / name).unlink()
+                before = snapshot(self.host)
+                with self.assertRaises(storage.StorageError) as refused:
+                    self.recover()
+                self.assertEqual(refused.exception.kind, 'host_missing')
+                self.assertEqual(snapshot(self.host), before)
+                self.assertFalse(self.partner.exists())
+
+    def test_damaged_table_in_empty_preparation_is_refused_without_rebuilding(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.fresh()
+                if published:
+                    self.prepare()
+                    path = self.d
+                else:
+                    self.staging()
+                    self.staged_origin.rename(self.origin)
+                    path = self.staged_db
+                with edit(path) as db:
+                    size, = db.execute('PRAGMA page_size').fetchone()
+                    page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='owner_record_identity'").fetchone()
+                with path.open('r+b') as stream:
+                    stream.seek((page - 1) * size)
+                    stream.write(bytes(size))
+                self.refuse_preserving_files('partner_prepared')
+
+    def test_preparation_flushes_existing_host_directory_entry_before_publication_or_reuse(self):
+        sync, publish = private.NoLinkFolder.sync, private.publish_no_replace
+        events = []
+
+        def syncing(folder):
+            events.append(('sync', folder.path))
+            return sync(folder)
+
+        def publishing(source, old, target, new):
+            events.append(('publish', new))
+            return publish(source, old, target, new)
+
+        private.make_private_folder(str(self.partner))
+        with patch.object(private.NoLinkFolder, 'sync', syncing), patch.object(private, 'publish_no_replace', publishing):
+            self.assertEqual(self.prepare().action, 'reuse')
+            self.assertLess(events.index(('sync', str(self.host))), events.index(('publish', storage.ORIGIN_FILE)))
+            events.clear()
+            self.assertEqual(self.prepare().action, 'reuse')
+            self.assertEqual(events, [('sync', str(self.host)), ('sync', str(self.partner))])
+
     def test_partial_publication_with_different_origin_or_bad_schema_refuses(self):
         self.staging()
         self.staged_origin.rename(self.origin)
@@ -327,6 +466,40 @@ class MoveStorageTests(unittest.TestCase):
             self.refuse_preserving_files('recovery')
         connect.assert_not_called()
 
+    def test_missing_superjournal_needs_a_raw_split_host_marker_before_sqlite_opens(self):
+        original, master = self.hot_pair()
+        with self.h.open('r+b') as stream:
+            stream.write(original[self.h.relative_to(self.host)][:100])
+        self.d.write_bytes(original[self.d.relative_to(self.host)])
+        master.unlink()
+        with patch.object(storage, '_connect') as connect:
+            self.refuse_preserving_files('recovery')
+        connect.assert_not_called()
+
+    def test_case_alias_for_hot_journal_refuses_before_sqlite_can_use_it(self):
+        original = self.h.read_bytes()
+        with edit(self.h) as db:
+            db.execute("UPDATE notes SET message='Fictional uncommitted body'")
+        outside = self.root / 'fictional-master'
+        private_bytes(outside, b'fictional out-of-cohort super-journal')
+        canonical = self.journal(self.h)
+        write_hot_journal(self.h, original, changed_pages(original, self.h.read_bytes()), super_journal=outside)
+        intermediary = self.host / 'fictional-intermediary'
+        alias = self.host / (self.h.name.upper() + '-journal')
+        canonical.rename(intermediary)
+        intermediary.rename(alias)
+        self.assertIn(alias.name, {path.name for path in self.host.iterdir()})
+        if not canonical.exists() or not canonical.samefile(alias):
+            self.skipTest('The fixture volume uses case-sensitive paths.')
+        before = snapshot(self.host)
+        with patch.object(storage, '_connect') as connect, self.assertRaises(storage.StorageError) as refused:
+            self.recover()
+        self.assertEqual(refused.exception.kind, 'companions')
+        self.assertIn(alias.name, str(refused.exception))
+        connect.assert_not_called()
+        self.assertEqual(snapshot(self.host), before)
+        self.assertEqual(outside.read_bytes(), b'fictional out-of-cohort super-journal')
+
     def test_empty_zero_headed_and_orphan_superjournals_are_removed_in_order(self):
         self.prepare()
         original = snapshot(self.host)
@@ -414,6 +587,27 @@ class MoveStorageTests(unittest.TestCase):
                     self.assertEqual(probe.returncode, 23, probe.stderr.decode(errors='replace'))
                 db.execute("UPDATE notes SET message='Fictional rolled back body'")
         self.assertEqual(backup_for(self.h), proof)
+
+    def test_refused_host_reentry_leaves_writer_lock_in_place(self):
+        proof = backup_for(self.h)
+        with self.scope() as held:
+            move.prepare_move(held, proof)
+            with move.open_move_writer(held, proof):
+                open_file = private.NoLinkFolder.open
+
+                def reject_another_database_open(folder, name, *args, **kwargs):
+                    self.assertFalse(folder.path == str(self.host) and name == storage.HOST_DATABASE)
+                    return open_file(folder, name, *args, **kwargs)
+
+                with patch.object(private.NoLinkFolder, 'open', reject_another_database_open):
+                    with self.assertRaises(storage.StorageError) as refused:
+                        self.recover(host_lock_fd=held.host_lock_fd)
+                self.assertEqual(refused.exception.kind, 'move_scope')
+                probe = subprocess.run([sys.executable, '-B', '-c', LOCK_PROBE, str(self.h)],
+                                       capture_output=True, timeout=15)
+                self.assertEqual(probe.returncode, 23, probe.stderr.decode(errors='replace'))
+        self.assertEqual(backup_for(self.h), proof)
+        self.assertEqual(self.recover().action, 'reuse')
 
     def test_process_stop_after_each_publication_step(self):
         for step, expected in (('origin', 'finish'), ('database', 'reuse'), ('folder', 'reuse')):

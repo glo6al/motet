@@ -3487,6 +3487,7 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.partner_user_version'),
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.partner_integrity'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.prepared_entry'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.secure_delete'),
     ('src/attachments_owner_guards.py', '_request_namespace_guards'),

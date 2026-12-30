@@ -5,9 +5,30 @@ import stat
 from duplum import private_storage as private, storage
 
 
-def check_before_open(databases, host, paired):
+def companion_names(folder, database, *, names=None):
+    """Refuse names SQLite could open by case alias rather than their listed spelling."""
+    prefix = database + '-'
+    folded_prefix = prefix.casefold()
+    for name in folder.names() if names is None else names:
+        if name.startswith(prefix):
+            yield name
+            continue
+        folded = name.casefold()
+        if not folded.startswith(folded_prefix):
+            continue
+        canonical = prefix + folded[len(folded_prefix):]
+        try:
+            alias = os.path.samestat(folder.child_stat(name), folder.child_stat(canonical))
+        except FileNotFoundError:
+            continue
+        if alias:
+            raise storage.StorageError('companions', 'Duplum found a misnamed SQLite companion: ' + repr(name))
+
+
+def check_before_open(databases, host, paired, *, host_is_split):
     for folder, database in databases:
-        hot = storage._companions(folder, database, allow_journals=True, state_folder=host)
+        hot = storage._companions(folder, database, allow_journals=True, state_folder=host,
+                                  names=companion_names(folder, database))
         for name in hot:
             fd = storage._private_companion(folder, name)
             try:
@@ -17,10 +38,10 @@ def check_before_open(databases, host, paired):
             if master is not None:
                 if not paired:
                     raise storage.StorageError('recovery', storage.SUPERJOURNAL_REFUSAL)
-                _check_superjournal(host, master, databases)
+                _check_superjournal(host, master, databases, host_is_split)
 
 
-def _check_superjournal(host, master, databases):
+def _check_superjournal(host, master, databases, host_is_split):
     # SQLite reads the names stored in a super-journal as paths. The move
     # creates it with precisely these two names.
     allowed = {os.fsencode(os.path.join(folder.path, name + '-journal')) for folder, name in databases}
@@ -30,7 +51,9 @@ def _check_superjournal(host, master, databases):
     except storage.StorageError:
         if os.path.lexists(master):
             raise
-        return  # A missing super-journal at the original path is the commit point.
+        if not host_is_split():
+            raise storage.StorageError('recovery', storage.SUPERJOURNAL_REFUSAL) from None
+        return  # The split header also records the commit.
     try:
         fields = os.read(fd, limit + 1).split(b'\0')
     finally:
@@ -43,10 +66,9 @@ def checked_leftovers(databases):
     """Capture only inert companions under the lifetime locks."""
     journals, supers = [], []
     for folder, database in databases:
-        storage._companions(folder, database, allow_journals=False)
-        for name in folder.names():
-            if not name.startswith(database + '-'):
-                continue
+        names = tuple(companion_names(folder, database))
+        storage._companions(folder, database, allow_journals=False, names=names)
+        for name in names:
             fd = storage._private_companion(folder, name)
             try:
                 identity = private.file_identity(fd)
@@ -67,13 +89,13 @@ def remove_after_recovery(databases, leftovers):
     journals, supers = leftovers
     checked = {(folder, name) for folder, name, _ in journals + supers}
     for folder, database in databases:
-        if any(entry.startswith(database + '-') and (folder, entry) not in checked for entry in folder.names()):
+        if any((folder, entry) not in checked for entry in companion_names(folder, database)):
             raise storage.StorageError('changed', 'Duplum journals changed during recovery.')
     changed = []
     try:
         for folder, name, identity in journals + supers:
             journal = name.endswith('-journal')
-            if not journal and any(base + '-journal' in parent.names() for parent, base in databases):
+            if not journal and any(base + '-journal' in companion_names(parent, base) for parent, base in databases):
                 raise storage.StorageError('recovery', 'Duplum storage still has a live journal.')
             result = folder.remove(name, lambda fd: _matches(fd, identity, journal))
             if result not in ('removed', 'absent'):

@@ -364,10 +364,10 @@ def _private_companion(folder, name):
         raise
 
 
-def _companions(folder, database, *, allow_journals, proof=False, state_folder=None):
+def _companions(folder, database, *, allow_journals, proof=False, state_folder=None, names=None):
     state_folder = state_folder if state_folder is not None else folder
     journals = []
-    for name in folder.names():
+    for name in folder.names() if names is None else names:
         if not name.startswith(database + '-'):
             continue
         if (name != database + '-journal' and not (proof and name in (database + '-wal', database + '-shm'))
@@ -786,9 +786,9 @@ def _host_lock_proof(folder, directory, host_lock_fd):
         raise StorageError('host_lock', 'Host lifetime lock is required for preparation.') from None
 
 
-def _preparation_entries(folder):
+def _preparation_entries(folder, *, names=None):
     allowed = {LOCK_FILE, PREPARING_DATABASE, PREPARING_ORIGIN, PREPARING_JOURNAL}
-    names = set(folder.names())
+    names = set(folder.names() if names is None else names)
     if names - allowed:
         raise StorageError('preparation_entries', 'Duplum preparation has unrelated files.')
     identities = {}
@@ -813,8 +813,8 @@ def _same_windows_preparation_journal(fd, identity):
     return True
 
 
-def _discard_preparation(folder):
-    identities = _preparation_entries(folder)
+def _discard_preparation(folder, *, names=None):
+    identities = _preparation_entries(folder, names=names)
     removed = False
     # A crash after the database unlink can leave only its journal. Remove that
     # exact checked name last; none of these untrusted temporary files is opened
@@ -885,11 +885,11 @@ def prepare_production(host_state_dir, *, host_lock_fd):
         return _prepare_locked(folder)
 
 
-def _prepare_locked(folder):
+def _prepare_locked(folder, *, names=None):
     """Build the staging layout under the held D lock and private creation mask."""
     import secrets
     from duplum.peer_bridge import transaction
-    _discard_preparation(folder)
+    _discard_preparation(folder, names=names)
     created = folder.create(PREPARING_DATABASE)
     try:
         identity = private_storage.file_identity(created)[:2]

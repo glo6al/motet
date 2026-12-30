@@ -1317,6 +1317,11 @@ def _posix_kind(info, directory, subject, single_link=False, private=False):
         raise _refuse('links', subject)
 
 
+def ordinary_clutter_name(name):
+    """Names whose regular files may be ignored by checked record inventories."""
+    return name == '.DS_Store' or name.startswith('._')
+
+
 class NoLinkFolder:
     """A folder opened with no link followed on the way, held open until ``close()``; use it with ``with``.
 

@@ -92,6 +92,38 @@ def preparation_references(source, path):
 
 
 class DormantPreparationTests(unittest.TestCase):
+    def test_empty_host_before_recovery_still_opens_in_todays_host(self):
+        from duplum.move_storage import recover_move_records
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            state, sessions = root / 'state', root / 'sessions'
+            for path in (state, sessions):
+                private_storage.make_private_folder(str(path))
+            for name in (storage.HOST_LOCK, storage.HOST_DATABASE):
+                os.close(private_storage.create_private_file(str(state / name)))
+            host = state / storage.HOST_DATABASE
+            self.assertEqual(recover_move_records(str(state)).action, 'prepare')
+            self.assertEqual(host.read_bytes(), b'')
+            self.assertFalse((state / 'duplum').exists())
+            store = messaging.MessagingStore(str(state), str(sessions))
+            try:
+                self.assertGreater(host.stat().st_size, 0)
+            finally:
+                store.close()
+
+    def test_move_recovery_still_refuses_a_nonempty_short_host_file(self):
+        from duplum.move_storage import recover_move_records
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary).resolve()
+            os.close(private_storage.create_private_file(str(state / storage.HOST_LOCK)))
+            with os.fdopen(private_storage.create_private_file(str(state / storage.HOST_DATABASE)), 'wb') as file:
+                file.write(b'fictional truncated records')
+            with self.assertRaises(storage.StorageError) as refused:
+                recover_move_records(str(state))
+            self.assertEqual(refused.exception.kind, 'host_header')
+
     def test_no_product_caller_or_test_fixture_import(self):
         found = []
         for folder in ('src', 'scripts', 'duplum/src'):
