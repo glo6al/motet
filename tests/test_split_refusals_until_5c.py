@@ -163,41 +163,34 @@ class SplitRefusalsTests(unittest.TestCase):
             self.assertEqual(entered, [], 'Split capacity reservation admitted an actual host write.')
             self.unchanged(f, before)
 
-    def test_submit_control_refuses_before_the_real_control_lookup(self):
+    def test_submit_control_reserves_before_the_real_control_lookup(self):
         with refusal_fixture() as f:
-            before = state(f)
-            with statements(f) as seen:
-                self.refused(lambda: f.store.submit_control('interrupt', f.row['agent'], '',
-                    new_id(), f.agents, author='owner'), messaging.MessagingError)
-            self.assertEqual(seen, [], 'submit_control reached its actual retained-control lookup.')
-            self.unchanged(f, before)
+            ident = new_id()
+            with patch.object(f.store, '_control_target', side_effect=messaging.MessagingError(409, 'Fictional target unavailable.')):
+                result = f.store.submit_control('interrupt', f.row['agent'], '', ident, f.agents, author='owner')
+            self.assertEqual(result['state'], 'failed')
+            self.assertIsNotNone(f.store.db.execute('SELECT 1 FROM controls WHERE id=?', (ident,)).fetchone())
+            self.assertEqual(f.db.execute('SELECT class FROM foreign_ids WHERE id=?', (ident,)).fetchone(), ('control',))
+            self.assertFalse(f.store.db.in_transaction); self.assertFalse(f.db.in_transaction)
 
-    def test_existing_control_keeps_replay_but_refuses_the_absence_check(self):
-        def prepare(f):
-            f.replay = f.store._existing_control('interrupt', f.row['agent'], '', f.control_id, 'owner')
-        with refusal_fixture(region='U6-rows', prepare=prepare) as f:
-            before = state(f)
-            replay = f.store._existing_control('interrupt', f.row['agent'], '', f.control_id, 'owner')
-            self.assertEqual(replay, f.replay, 'A retained control stopped replaying in split mode.')
-            self.unchanged(f, before)
-            with statements(f) as seen:
-                self.refused(lambda: f.store._existing_control('interrupt', f.row['agent'], '', new_id(), 'owner'))
-            self.assertTrue(any('SELECT data FROM controls WHERE id=' in sql for _, sql in seen),
-                            'The actual retained-control lookup did not run.')
-            self.assertFalse(any(sql.startswith('SELECT 1 FROM requests WHERE id=') for _, sql in seen),
-                             'The unqualified request-absence read ran in split mode.')
-            self.unchanged(f, before)
-
-    def test_reconcile_keeps_its_real_reads_but_refuses_the_fulfilment_insert(self):
+    def test_existing_control_keeps_replay_and_reserves_the_absence_check(self):
         with refusal_fixture(region='U6-rows') as f:
-            self.assertEqual(f.store.db.execute('SELECT * FROM request_fulfillments').fetchall(), [])
-            before = state(f)
-            with f.h, f.d, statements(f) as seen:
-                self.refused(f.store._reconcile_fulfillments)
-            self.assertTrue(any('SELECT data FROM controls WHERE' in sql for _, sql in seen),
-                            'The fulfilment read side was accidentally disabled.')
-            self.assertFalse(any(sql.startswith('INSERT OR IGNORE INTO request_fulfillments') for _, sql in seen))
-            self.unchanged(f, before)
+            with f.h:
+                replay = f.store._existing_control('interrupt', f.row['agent'], '', f.control_id, 'owner')
+                self.assertEqual(replay['request_id'], f.control_id)
+                before_h = state(f)[0]
+                ident = new_id()
+                self.assertIsNone(f.store._existing_control('interrupt', f.row['agent'], '', ident, 'owner'))
+            self.assertEqual(state(f)[0], before_h)
+            self.assertEqual(f.db.execute('SELECT class FROM foreign_ids WHERE id=?', (ident,)).fetchone(), ('control',))
+
+    def test_reconcile_keeps_its_real_reads_and_inserts_the_fulfilment(self):
+        with refusal_fixture(region='U6-rows') as f:
+            before_d = state(f)[1]
+            with f.h, f.d, f.store.db:
+                f.store._reconcile_fulfillments()
+            self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?', (f.ident,)).fetchall(), [(f.control_id,)])
+            self.assertEqual(state(f)[1], before_d)
 
     def managed_post(self, path, body):
         raw = json.dumps(body).encode('utf-8')
@@ -239,15 +232,15 @@ class SplitRefusalsTests(unittest.TestCase):
             f.store.decide_ask(f.retry_id, f.retry_decision)
             self.assertEqual(server.officer_last_unsent(exclude=f.retry_id)['request_id'], f.unsent_id)
 
-    def test_record_unsent_refuses_before_the_real_ask_read_and_write(self):
+    def test_record_unsent_reads_authority_before_the_real_ask_write(self):
         with refusal_fixture(prepare=lambda f: self.prepare_unsent(f, record=False)) as f:
-            before = state(f)
-            with statements(f) as seen:
-                self.refused(lambda: server.officer_record_unsent(f.unsent_id, f.unsent_decision,
-                    messaging.MessageNotSubmitted(503, 'Another fictional not-submitted outcome.')),
-                    messaging.MessagingError)
-            self.assertEqual(seen, [], 'record_unsent reached the actual persisted ask.')
-            self.unchanged(f, before)
+            before_d = state(f)[1]
+            server.officer_record_unsent(f.unsent_id, f.unsent_decision,
+                messaging.MessageNotSubmitted(503, 'Another fictional not-submitted outcome.'))
+            saved = json.loads(f.store.db.execute('SELECT decision FROM asks WHERE id=?', (f.unsent_id,)).fetchone()[0])
+            self.assertEqual(saved['unsent']['state'], 'unsent')
+            self.assertEqual(saved['refusal']['delivery'], 'not_submitted')
+            self.assertEqual(state(f)[1], before_d)
 
     def test_retry_refuses_before_its_real_writer_or_source_consumption(self):
         with refusal_fixture(prepare=lambda f: self.prepare_unsent(f, record=True)) as f:

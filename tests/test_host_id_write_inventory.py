@@ -37,6 +37,8 @@ REGISTRY = {
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'DELETE request_fulfillments', 1): 'retention exact',
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup', 'DELETE requests', 1): 'retention exact',
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'INSERT request_fulfillments', 1): '5c1 existing delivery',
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'INSERT request_fulfillments', 2): '5c1 existing delivery',
+    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'INSERT request_fulfillments', 3): '5c1 existing delivery',
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'CALL DeliveryRecords._borrowed().replace_changed_request', 1): 'shared delivery only',
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'CALL DeliveryRecords._borrowed().replace_request', 1): 'shared delivery only',
     ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'DELETE asks', 1): 'qualified: 5c1 non-reserving ask; retained replay first',
@@ -60,7 +62,7 @@ REGISTRY = {
     ('src/server.py', 'officer_record_unsent', 'UPDATE asks', 2): '5c1 non-reserving ask',
     ('src/server.py', 'officer_retry_admission', 'UPDATE asks', 1): 'later: 5c3',
 }
-SIGNATURE = 'f20e54206f07276e65237a027d4bda2b55b7c702cab0bb8a4d6be1b7a44543af'
+SIGNATURE = '930c291f058fe924f732071043a44d5a066aa596f2201e4cf94540d41a6ffea7'
 
 
 def scan(sources):
@@ -105,9 +107,9 @@ def validate(found, expected=REGISTRY):
 class HostIdWriteInventoryTests(unittest.TestCase):
     def test_exact_writer_inventory_and_reviewed_assignments(self):
         validate(current())
-        self.assertEqual(len(REGISTRY), 38)
+        self.assertEqual(len(REGISTRY), 40)
         self.assertEqual(hashlib.sha256(repr(sorted(REGISTRY.items())).encode()).hexdigest(), SIGNATURE)
-        self.assertEqual(sum(not k[2].startswith('CALL ') for k in REGISTRY), 32)
+        self.assertEqual(sum(not k[2].startswith('CALL ') for k in REGISTRY), 34)
 
     def test_an_unlisted_ask_writer_fails_by_original_owner(self):
         extra = {}

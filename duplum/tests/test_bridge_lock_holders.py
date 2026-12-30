@@ -877,7 +877,7 @@ def deferred_holder_failures(expected, required=None):
 
 
 HOST_ID_ENDPOINT_HOLDER = ('src/officer_messaging.py', 'BridgeHost._host_id_scope', 'lock', 'self.__store._storage_views.bridge.lock', 1)
-HOLDERS[HOST_ID_ENDPOINT_HOLDER] = ('ordered in 5c1', 'Dormant owner-client ID operation holds H then D before namespace authority; no H transaction and no writer routing enabled.')
+HOLDERS[HOST_ID_ENDPOINT_HOLDER] = ('ordered in 5c1', 'Owner-client ID operation holds H then D before namespace authority; 5c1 host writers call it before any H transaction.')
 ORDERED_PHASES[HOST_ID_ENDPOINT_HOLDER] = 'ordered in 5c1'
 
 

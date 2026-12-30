@@ -5210,6 +5210,7 @@ def officer_last_unsent(exclude=None):
             saved = decision.get('unsent', {})
             if (not isinstance(saved, dict) or decision.get('ordinary_send') is not True or decision.get('then_to') or decision.get('loop')
                     or saved.get('state') != 'unsent' or saved.get('agent') != decision.get('agent')
+                    or MESSAGING._storage_views.mode == 'split' and not MESSAGING._host_id(ident, 'absence')
                     or MESSAGING.db.execute('SELECT 1 FROM main.requests WHERE id=?', (ident,)).fetchone()
                     or saved.get('question') != decision.get('question')
                     or type(saved.get('time')) not in (int, float) or not math.isfinite(saved['time'])
@@ -5224,29 +5225,39 @@ def officer_last_unsent(exclude=None):
 def officer_record_unsent(request_id, decision, error):
     if MESSAGING is None or not hasattr(MESSAGING, 'db') or decision.get('ordinary_send') is not True:
         return
-    if MESSAGING._storage_views.mode == 'split':
-        raise MessagingError(503, str(SplitNotReady()))
-    with MESSAGING.lock, MESSAGING.db:
-        MESSAGING._reject_attachment_reservation(request_id)
-        current = MESSAGING.db.execute('SELECT decision FROM main.asks WHERE id=?', (request_id,)).fetchone()
-        if not current or current[0] is None:
-            return
-        if MESSAGING.db.execute('SELECT 1 FROM main.requests WHERE id=?', (request_id,)).fetchone():
-            return  # A retained reservation is uncertain even if a caller mislabels its exception.
-        persisted = json.loads(current[0])
-        refusal = dict(error=str(error), delivery='not_submitted', request_id=request_id, agent=decision['agent'])
-        if decision.get('retry_from'):
-            saved = officer_last_unsent(exclude=request_id)
-            if saved and saved['request_id'] == decision['retry_from']:
-                source = saved['decision']
-                source['unsent'].update(time=time.time(), reason=str(error)[:500])
-                MESSAGING.db.execute('UPDATE main.asks SET decision=? WHERE id=? AND decision=?',
-                    (json.dumps(source, sort_keys=True), saved['request_id'], saved['raw']))
-        else:
-            persisted['unsent'] = dict(agent=decision['agent'], name=decision['name'], question=decision['question'],
-                                      time=time.time(), state='unsent', reason=str(error)[:500])
-        persisted['refusal'] = refusal
-        MESSAGING.db.execute('UPDATE main.asks SET decision=? WHERE id=?', (json.dumps(persisted, sort_keys=True), request_id))
+    with MESSAGING.lock:
+        split = MESSAGING._storage_views.mode == 'split'
+        prepared_source = None
+        if split:
+            MESSAGING._reject_attachment_reservation(request_id)
+            if not MESSAGING._host_id(request_id, 'ask'):
+                raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
+            if not MESSAGING._host_id(request_id, 'absence'):
+                return  # A bridge delivery is uncertain, just as a retained H row is.
+            if decision.get('retry_from'):
+                prepared_source = officer_last_unsent(exclude=request_id)
+        with MESSAGING.db:
+            if not split:
+                MESSAGING._reject_attachment_reservation(request_id)
+            current = MESSAGING.db.execute('SELECT decision FROM main.asks WHERE id=?', (request_id,)).fetchone()
+            if not current or current[0] is None:
+                return
+            if MESSAGING.db.execute('SELECT 1 FROM main.requests WHERE id=?', (request_id,)).fetchone():
+                return  # A retained reservation is uncertain even if a caller mislabels its exception.
+            persisted = json.loads(current[0])
+            refusal = dict(error=str(error), delivery='not_submitted', request_id=request_id, agent=decision['agent'])
+            if decision.get('retry_from'):
+                saved = prepared_source if split else officer_last_unsent(exclude=request_id)
+                if saved and saved['request_id'] == decision['retry_from']:
+                    source = saved['decision']
+                    source['unsent'].update(time=time.time(), reason=str(error)[:500])
+                    MESSAGING.db.execute('UPDATE main.asks SET decision=? WHERE id=? AND decision=?',
+                        (json.dumps(source, sort_keys=True), saved['request_id'], saved['raw']))
+            else:
+                persisted['unsent'] = dict(agent=decision['agent'], name=decision['name'], question=decision['question'],
+                                          time=time.time(), state='unsent', reason=str(error)[:500])
+            persisted['refusal'] = refusal
+            MESSAGING.db.execute('UPDATE main.asks SET decision=? WHERE id=?', (json.dumps(persisted, sort_keys=True), request_id))
 
 
 @contextmanager

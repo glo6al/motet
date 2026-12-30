@@ -540,7 +540,7 @@ class MessagingStore:
         views = self._storage_views
         if views.mode != 'split':
             return True
-        if kind not in ('control', 'managed', 'ask'):
+        if kind not in ('control', 'managed', 'ask', 'absence', 'fulfilment'):
             raise ValueError('Unknown host ID rule.')
         if not views.host.lock._is_owned():
             raise MessagingError(503, str(self._split_unavailable()))
@@ -555,6 +555,10 @@ class MessagingStore:
         if (type(result) is not HostIdStatus
                 or result.state not in (HostIdState.FREE, HostIdState.DELIVERY, HostIdState.RESERVED)):
             raise MessagingError(503, str(self._split_unavailable()))
+        if kind == 'absence':
+            return result.state is HostIdState.FREE
+        if kind == 'fulfilment':
+            return result.state is HostIdState.DELIVERY
         return result.state in (HostIdState.FREE, HostIdState.DELIVERY)
 
     @property
@@ -1773,15 +1777,13 @@ class MessagingStore:
                     or message_author(old) not in ('unknown', author)):
                 raise MessagingError(409, 'That request identifier belongs to a different control.')
             return self._public_control(old)
-        if self._storage_views.mode == 'split':
-            raise SplitNotReady()
+        if self._storage_views.mode == 'split' and not self._host_id(request_id, 'control'):
+            raise MessagingError(409, 'That request identifier already belongs to a queued message.')
         if self.db.execute('SELECT 1 FROM requests WHERE id=?', (request_id,)).fetchone():
             raise MessagingError(409, 'That request identifier already belongs to a queued message.')
         return None
 
     def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None, admission=None):
-        if self._storage_views.mode == 'split':
-            raise MessagingError(503, str(SplitNotReady()))
         if action not in ('steer', 'interrupt') or not valid_uuid(request_id) or not isinstance(agent, str) or author not in AUTHORS:
             raise MessagingError(400, 'Invalid control request.')
         if action == 'steer':
@@ -1866,11 +1868,21 @@ class MessagingStore:
             row.update(state='unknown', error='Desktop control status is unknown. It will not be retried.')
         with self.lock:
             self._reject_attachment_reservation(request_id)
-            with self.db:
+            split = self._storage_views.mode == 'split'
+            prepared = None
+            if split:
                 row['completed_at'] = time.time()
+                if row['action'] == 'interrupt' and row['state'] == 'interrupted':
+                    prepared = self._reconcile_fulfillments(_prepare=True, _control=row)
+            with self.db:
+                if not split:
+                    row['completed_at'] = time.time()
                 self.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(row), request_id))
                 if row['action'] == 'interrupt' and row['state'] == 'interrupted':
-                    self._reconcile_fulfillments()
+                    if split:
+                        self._reconcile_fulfillments(_prepared=prepared)
+                    else:
+                        self._reconcile_fulfillments()
         self._history_outcome(row, 'control')
         return self._public_control(row)
 
@@ -2020,16 +2032,26 @@ class MessagingStore:
             return None
         return None
 
-    def _reconcile_fulfillments(self):
+    def _reconcile_fulfillments(self, *, _prepare=False, _control=None, _prepared=None):
         """Annotate historical pause satisfaction, without changing delivery.
 
         Caller owns the store lock (or startup ownership) and transaction. The
         separate table cannot be overwritten by tick's in-flight request copy.
         Unknown routing anywhere inside the authority interval fails closed.
         """
+        split = self._storage_views.mode == 'split'
+        if split and _prepared is not None:
+            for binding in _prepared:
+                self.db.execute('INSERT OR IGNORE INTO request_fulfillments VALUES (?,?,?)', binding)
+            return
+        if split and self.db.in_transaction:
+            raise self._split_unavailable()
+        pending = []
         with self._worker_delivery_scope():
             requests = self._rows()
         controls = self._controls()
+        if split and _control is not None:
+            controls = [_control if item.get('request_id') == _control['request_id'] else item for item in controls]
         asks = {rid: (text, created, decision) for rid, text, created, decision in self.db.execute(
             f'SELECT id, user_text, created, decision FROM asks WHERE {self._unreserved("asks.id")}')}
         # Includes protected collisions as occupied keys only. Their evidence
@@ -2135,10 +2157,18 @@ class MessagingStore:
                        and (not self._timestamp(other.get('created')) or source[1] <= other['created'] <= ended)
                        for other in requests + controls):
                     continue
-                if self._storage_views.mode == 'split':
-                    raise SplitNotReady()
-                self.db.execute('INSERT OR IGNORE INTO request_fulfillments VALUES (?,?,?)', (rid, cid, ended))
+                if split:
+                    if not self._host_id(rid, 'fulfilment'):
+                        raise self._split_unavailable()
+                    pending.append((rid, cid, ended))
+                else:
+                    self.db.execute('INSERT OR IGNORE INTO request_fulfillments VALUES (?,?,?)', (rid, cid, ended))
                 break
+        if split:
+            if _prepare:
+                return tuple(pending)
+            for binding in pending:
+                self.db.execute('INSERT OR IGNORE INTO request_fulfillments VALUES (?,?,?)', binding)
 
     def _prune(self, rows, now, *, ordinary_only=False):
         if self._storage_views.mode == 'split':
@@ -2183,7 +2213,7 @@ class MessagingStore:
             namespace = Namespace(views.bridge.db, views.bridge.lock)
             candidates = {row['request_id'] for row in retained}
             candidates.update(ident for item in fulfillments for ident in item[:2])
-            protected = {ident for ident in candidates if namespace.foreign_class(ident) is not None}
+            protected = {ident for ident in candidates if namespace.foreign_class(ident) == 'attachment'}
             return self._prune_split_host(retained, now, expired, fulfillments, present, protected)
 
     def _prune_split_host(self, rows, now, expired, fulfillments, present, protected):

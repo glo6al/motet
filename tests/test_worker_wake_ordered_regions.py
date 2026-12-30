@@ -559,7 +559,7 @@ class WorkerOrderTests(unittest.TestCase):
         for split in (False, True):
             for region in WORKER_REGIONS:
                 with self.subTest(split=split, region=region), worker_fixture(split, region) as f:
-                    if split and region in ('U2', 'U6-rows', 'U6-launches'):
+                    if split and region == 'U2':
                         self.assert_split_refused_until_5c(f)
                         self.clean(f)
                         continue
@@ -575,7 +575,7 @@ class WorkerOrderTests(unittest.TestCase):
             with self.subTest(region=region), worker_fixture(True, region) as f:
                 for iteration in range(20):
                     with self.subTest(iteration=iteration):
-                        if region in ('U2', 'U6-rows', 'U6-launches'):
+                        if region == 'U2':
                             f.restore(); self.assert_split_refused_until_5c(f)
                         else:
                             f.restore(); self.host_first(f)
@@ -888,17 +888,10 @@ class WorkerOrderTests(unittest.TestCase):
                     seen.append((f.h.depth > 0, f.d.depth))
                     return original(*args, **kwargs)
                 with patch.object(f.store, '_legacy_control_completion', completion), worker_probe(f, lambda: self.locked(f)):
-                    if split:
-                        self.assert_split_refused_until_5c(f)
-                    else:
-                        f.action()
+                    f.action()
                 self.assertEqual(seen, [(True, 0)] if split else [(True, 1)])
-                if split:
-                    self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
-                                                       (f.ident,)).fetchall(), [])
-                else:
-                    self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
-                                                       (f.ident,)).fetchall(), [(f.control_id,)])
+                self.assertEqual(f.store.db.execute('SELECT control_request_id FROM request_fulfillments WHERE request_id=?',
+                                                   (f.ident,)).fetchall(), [(f.control_id,)])
                 self.clean(f)
 
 

@@ -94,7 +94,8 @@ FAMILIES = {'27c': ('5c', 'src/officer_messaging.py', ('MessagingStore._host_id'
  '25': ('5c',
         'src/officer_messaging.py',
         ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
- '26': ('5c', 'src/server.py', ('officer_record_unsent', 'officer_retry_admission')),
+ '26': ('5c', 'src/server.py', ('officer_retry_admission',)),
+ '26u': ('5c', 'src/server.py', ('officer_record_unsent',)),
  '27a': ('5c',
          'src/attachments_owner_transport.py',
          ('OwnerAttachmentLedger._write',
@@ -144,12 +145,9 @@ FAMILIES = {'27c': ('5c', 'src/officer_messaging.py', ('MessagingStore._host_id'
  '3q': ('done: 5b3', 'duplum/src/duplum/owner_records.py', ('OwnerOperations.delete_historical_binding',)),
  '3s': ('done: 5b3', 'src/officer_messaging.py', ('MessagingStore._prune_split', 'MessagingStore._prune_split_host', 'MessagingStore._prune_split_host.cleanup'))}
 
-# Exact writer entries refused in split until 5c; shared H statements remain.
+# Only retry remains refused, for 5c3. The 5c1 host writers are now gated.
 REFUSAL_FAMILIES = {
- '25': ('refuses_until_5c', 'src/officer_messaging.py',
-        ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
- '26': ('refuses_until_5c', 'src/server.py',
-        ('officer_record_unsent', 'officer_retry_admission')),
+ '26': ('refuses_until_5c', 'src/server.py', ('officer_retry_admission',)),
 }
 
 WRITERS = {
@@ -383,7 +381,7 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = '35a7ad8f4902ee4b357d3c0743e5c2827aa2dd2ebc07fbb2c4b1ce7cde0297a7'
+FAMILY_SIGNATURE = '07a54b1e70443659ab52fe2b04d6113aa34f3f2ec9ae107821a3fe6483d8cc41'
 WRITER_SIGNATURE = '8ae18d6434637aab84bafbc6603ba16aae94e6f9183f0735f76085c85c205ac9'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
@@ -687,7 +685,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(signature(WRITERS),WRITER_SIGNATURE)
   self.assertEqual(signature(PAIRS),PAIR_SIGNATURE)
   self.assertEqual(set(FAMILIES),{'1','2','3','3o','3p','3q','3s','4','5','5w','6','7','8','9','10a','10b','11','12',
-      '13','14','15','16','17','18','19','20','21','22','23','24','25','26','27a','27b','28','29',
+      '13','14','15','16','17','18','19','20','21','22','23','24','25','26','26u','27a','27b','28','29',
       '27c','30a','30b','31a','31b','31c','31d','31e','32','33','34','35','6b'})
   _,parsed,_=current_facts()
   for key,(category,path,owners) in FAMILIES.items():
@@ -696,12 +694,9 @@ class SplitPersistenceCensusTests(unittest.TestCase):
     self.assertTrue(owners)
     for owner in owners:self.assertIn(owner,parsed[path][0],(path,owner))
 
- def test_control_and_retry_families_are_split_refusals_until_5c(self):
+ def test_only_the_retry_family_remains_a_split_refusal_until_5c3(self):
   self.assertEqual(REFUSAL_FAMILIES, {
-   '25': ('refuses_until_5c', 'src/officer_messaging.py',
-          ('MessagingStore.submit_control', 'MessagingStore._reconcile_fulfillments')),
-   '26': ('refuses_until_5c', 'src/server.py',
-          ('officer_record_unsent', 'officer_retry_admission')),
+   '26': ('refuses_until_5c', 'src/server.py', ('officer_retry_admission',)),
   })
   for key, (status, path, owners) in REFUSAL_FAMILIES.items():
    self.assertEqual(status, 'refuses_until_5c')

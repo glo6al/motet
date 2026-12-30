@@ -585,6 +585,9 @@ jobs:
           python tests/test_host_id_endpoint.py
           python tests/test_host_id_managed.py
           python tests/test_host_id_asks.py
+          python tests/test_host_id_controls.py
+          python tests/test_host_id_unsent.py
+          python tests/test_host_id_retention.py
           python tests/test_split_antigravity_activation.py
           python tests/test_antigravity_setup_split.py
           python tests/test_split_antigravity_settlement.py
