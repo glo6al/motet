@@ -190,6 +190,8 @@ _HALTED = False
 
 
 class Case:
+    child_script = Path(__file__).resolve()
+
     def __init__(self):
         if threading.active_count() != 1:
             raise AssertionError('Expected exactly one controller Python thread')
@@ -234,7 +236,7 @@ class Case:
         started = time.time_ns()
         with os.fdopen(fd, 'w') as stream:
             try:
-                self.child = subprocess.Popen([sys.executable, '-I', '-S', '-B', str(Path(__file__).resolve()),
+                self.child = subprocess.Popen([sys.executable, '-I', '-S', '-B', str(self.child_script),
                     '--restore-case-child', str(specification)], env=dict(os.environ), stdout=stream,
                     stderr=subprocess.STDOUT)
                 _CHILDREN_STARTED += 1
