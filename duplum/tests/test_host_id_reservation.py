@@ -191,6 +191,151 @@ class HostIdTests(unittest.TestCase):
             'INSERT INTO "foreign_ids" VALUES(\'%s\',\'attachment\');' % OTHER,
             'INSERT INTO "foreign_ids" VALUES(\'%s\',\'attachment\');' % THIRD])
 
+    def connected(self, folder, timeout=0):
+        db = sqlite3.connect(Path(folder) / 'fictional-bridge.sqlite3', timeout=timeout, check_same_thread=False)
+        self.addCleanup(db.close)
+        return db
+
+    def test_both_facts_are_read_in_one_snapshot(self):
+        with tempfile.TemporaryDirectory(prefix='fictional-5c0-') as folder:
+            first = self.connected(folder)
+            tables(first)
+            first.execute('INSERT INTO requests VALUES (?, ?)', (FREE, 'fictional payload'))
+            first.commit()
+            other = self.connected(folder)
+            existing, outcome = namespace.NamespaceOperations.existing_class, []
+
+            class Read:
+                def __init__(self, row):
+                    self.row = row
+
+                def fetchone(self):
+                    return self.row
+
+            def between(operations, ident):                # after the first read, before the second
+                row = existing(operations, ident).fetchone()
+                try:                                       # in one commit: reserve the ID and drop its request row
+                    other.execute('BEGIN IMMEDIATE')
+                    other.execute("INSERT INTO foreign_ids VALUES (?, 'attachment')", (FREE,))
+                    other.execute('DELETE FROM requests WHERE id=?', (FREE,))
+                    other.commit()
+                    outcome.append('committed')
+                except sqlite3.OperationalError:
+                    other.rollback()
+                    outcome.append('held off')
+                return Read(row)
+            ns = namespace.Namespace(first, threading.RLock())
+            with mock.patch.object(namespace.NamespaceOperations, 'existing_class', autospec=True, side_effect=between):
+                status = ns.host_id_status(FREE)
+            self.assertNotEqual(status, 'free', 'occupied throughout: never free')
+            self.assertEqual((status, outcome), ('delivery', ['held off']), 'one snapshot: no commit between the reads')
+            self.assertFalse(first.in_transaction, 'the read transaction is ended')
+
+    def test_two_connections_reserving_one_host_id_have_exactly_one_winner(self):
+        for first_class, second_class, expected in (('control', 'control', [False, True]),
+                                                    ('control', 'managed', ['class_conflict', True])):
+            with self.subTest(first=first_class, second=second_class), \
+                    tempfile.TemporaryDirectory(prefix='fictional-5c0-') as folder:
+                tables(self.connected(folder))
+                one = namespace.Namespace(self.connected(folder, timeout=10), threading.RLock())
+                two = namespace.Namespace(self.connected(folder, timeout=10), threading.RLock())
+                insert, inside, go, results = namespace.NamespaceOperations.insert_foreign, threading.Event(), \
+                    threading.Event(), []
+                begin, lookup, trying = (namespace.NamespaceOperations.begin_reservation,
+                                         namespace.NamespaceOperations.existing_class, threading.Event())
+
+                def begins(operations):                    # the other connection is about to take its writer
+                    if threading.current_thread().name == 'second':
+                        trying.set()
+                    return begin(operations)
+
+                def looks(operations, ident):              # or, with no writer of its own, has read already
+                    found = lookup(operations, ident)
+                    if threading.current_thread().name == 'second':
+                        trying.set()
+                    return found
+
+                def held(operations, ident, category):
+                    found = insert(operations, ident, category)
+                    if threading.current_thread().name == 'first':
+                        inside.set()
+                        go.wait(10)                        # the winner holds its writer while the other tries
+                    return found
+
+                def reserve(ns, category):
+                    try:
+                        results.append(ns.reserve(FREE, category))
+                    except namespace.NamespaceError as error:
+                        results.append(error.code)
+                with mock.patch.object(namespace.NamespaceOperations, 'insert_foreign', autospec=True, side_effect=held), \
+                        mock.patch.object(namespace.NamespaceOperations, 'begin_reservation', autospec=True,
+                                          side_effect=begins), \
+                        mock.patch.object(namespace.NamespaceOperations, 'existing_class', autospec=True,
+                                          side_effect=looks):
+                    winner = threading.Thread(target=reserve, args=(one, first_class), name='first')
+                    winner.start()
+                    self.assertTrue(inside.wait(10))
+                    loser = threading.Thread(target=reserve, args=(two, second_class), name='second')
+                    loser.start()
+                    self.assertTrue(trying.wait(10), 'the other connection is inside its reservation')
+                    go.set()
+                    winner.join(10)
+                    loser.join(20)
+                self.assertEqual(sorted(results, key=str), sorted(expected, key=str))
+                self.assertEqual(self.rows(self.connected(folder)), [(FREE, first_class)])
+
+    def test_the_attachment_statements_are_the_bases_exactly(self):
+        """The statements a new, a repeated and a conflicting attachment reservation run, as traced at 7cf18b6.
+        Bound values are written as ?, so the comparison holds however a SQLite version prints them."""
+        db, ns = self.fresh()
+        db.execute('INSERT INTO requests VALUES (?, ?)', (OTHER, 'fictional payload'))
+        db.commit()
+        seen = []
+        db.set_trace_callback(lambda sql: seen.append(re.sub(r"'(?:[^']|'')*'", '?', re.sub(r'\s+', ' ', sql)).strip()))
+        conflict = ("SELECT 1 FROM main.requests WHERE id=? UNION ALL SELECT 1 FROM main.peer_requests WHERE "
+                    "transport_id=? UNION ALL SELECT 1 FROM main.shared_bridge_requests WHERE transport_id=? UNION ALL "
+                    "SELECT 1 FROM main.peer_execution WHERE request_id=? UNION ALL SELECT 1 FROM "
+                    "main.peer_execution_events WHERE request_id=? UNION ALL SELECT 1 FROM main.peer_reply_admissions "
+                    "WHERE request_id=? LIMIT 1")
+        lookup, tables_read = 'SELECT class FROM main.foreign_ids WHERE id=?', "SELECT name FROM main.sqlite_master WHERE type=?"
+        for call, result, statements in (
+                (lambda: ns.reserve(FREE), True, ['BEGIN IMMEDIATE', lookup, tables_read, conflict,
+                                                  'INSERT INTO main.foreign_ids VALUES (?,?)', 'COMMIT']),
+                (lambda: ns.reserve(FREE), False, ['BEGIN IMMEDIATE', lookup, 'COMMIT']),
+                (lambda: ns.reserve(OTHER), 'namespace_conflict', ['BEGIN IMMEDIATE', lookup, tables_read, conflict,
+                                                                   'ROLLBACK'])):
+            seen.clear()
+            try:
+                got = call()
+            except namespace.NamespaceError as error:
+                got = error.code
+            self.assertEqual((got, seen), (result, statements))
+
+    def test_an_owner_admission_reads_as_delivery_as_a_reservation_refuses_it(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE owner_admissions (id TEXT PRIMARY KEY)')
+        tables(db)
+        db.execute('INSERT INTO owner_admissions VALUES (?)', (FREE,))   # an owner send, accepted or refused
+        db.commit()
+        ns = namespace.Namespace(db, threading.RLock())
+        self.assertEqual(ns.host_id_status(FREE), 'delivery')
+        with self.assertRaises(namespace.NamespaceError) as refused:
+            ns.reserve(FREE, 'control')
+        self.assertEqual(refused.exception.code, 'namespace_conflict', 'the status agrees with the reservation')
+        db.execute('INSERT INTO requests VALUES (?, ?)', (FREE, 'fictional payload'))   # not reserved: the triggers
+        db.rollback()                                                                    # do not refuse it
+
+    def test_ids_are_compared_exactly_as_stored_whatever_their_length(self):
+        db, ns = self.fresh()
+        ns.reserve(FREE, 'control')
+        self.assertEqual(ns.host_id_status(FREE.upper()), 'free', 'no case folding: the host passes IDs as stored')
+        for ident in ('x', 'y' * 301, FREE + ' '):
+            with self.subTest(length=len(ident)):
+                self.assertEqual(ns.host_id_status(ident), 'free')
+                self.assertTrue(ns.reserve(ident, 'managed'))
+                self.assertEqual(ns.host_id_status(ident), 'reserved:managed')
+
     def test_nothing_outside_this_test_calls_the_host_operations(self):
         callers = []
         for folder in (ROOT / 'src', PACKAGE / 'src' / 'duplum'):
