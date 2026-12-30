@@ -1,5 +1,6 @@
 """Backup CLI preserves approved sentences and never prints exception content."""
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stdout, redirect_stderr
+import argparse
 import io
 import json
 import os
@@ -23,6 +24,18 @@ def expected_list_command(to=None):
     if to is not None:
         words.extend(['--to', to])
     return subprocess.list2cmdline(words) if os.name == 'nt' else shlex.join(words)
+
+
+@contextmanager
+def no_argparse_objects():
+    parser_type, formatter_type = argparse.ArgumentParser, argparse.HelpFormatter
+    with ExitStack() as stack:
+        # Patch original constructors too: previously imported subclasses must not evade the guard.
+        stack.enter_context(patch.object(parser_type, '__init__', side_effect=AssertionError('Backup constructed ArgumentParser')))
+        stack.enter_context(patch.object(formatter_type, '__init__', side_effect=AssertionError('Backup constructed HelpFormatter')))
+        stack.enter_context(patch.object(argparse, 'ArgumentParser', side_effect=AssertionError('Backup called ArgumentParser')))
+        stack.enter_context(patch.object(argparse, 'HelpFormatter', side_effect=AssertionError('Backup called HelpFormatter')))
+        yield
 
 
 class BackupCliTests(unittest.TestCase):
@@ -539,6 +552,84 @@ class BackupCliTests(unittest.TestCase):
         self.assertFalse(destination.exists())
         for name, raw in before.items():
             self.assertEqual((fixture.root / name).read_bytes(), raw)
+
+    def test_backup_path_constructs_no_argparse_objects_for_any_output_stream(self):
+        class NonTerminal(io.StringIO):
+            def isatty(self):
+                raise AssertionError('Backup inspected terminal capabilities')
+            def fileno(self):
+                raise AssertionError('Backup inspected a terminal descriptor')
+        for kind in ('open', 'closed', 'non-terminal', 'both-closed'):
+            with self.subTest(kind=kind), no_argparse_objects():
+                out = NonTerminal() if kind == 'non-terminal' else io.StringIO()
+                err = io.StringIO()
+                if kind in ('closed', 'both-closed'):
+                    out.close()
+                if kind == 'both-closed':
+                    err.close()
+                with redirect_stdout(out), redirect_stderr(err), patch.object(backup, 'make_backup',
+                        return_value='/fictional-copy') as made:
+                    result = command.main(['storage', 'backup', '--state-dir', STATE])
+                made.assert_called_once()
+                self.assertEqual(result, 1 if kind in ('closed', 'both-closed') else 0)
+                if kind in ('open', 'non-terminal'):
+                    self.assertEqual((out.getvalue(), err.getvalue()), (wording.I1 + '\n/fictional-copy\n', ''))
+                elif kind == 'closed':
+                    self.assertEqual(err.getvalue(), wording.I1 + '\n/fictional-copy\n')
+
+    def test_backup_help_and_argument_errors_construct_no_argparse_objects(self):
+        for flag in ('--help', '-h'):
+            with self.subTest(flag=flag), no_argparse_objects(), redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as stopped:
+                    command.main(['storage', 'backup', flag])
+                self.assertEqual(stopped.exception.code, 0)
+                for sentence in (wording.I33, wording.I33_TO, wording.I33_LIST, wording.I33_REMOVE,
+                                 wording.I33_JSON, wording.I33_STATE):
+                    self.assertIn(sentence, out.getvalue())
+                self.assertNotIn('\x1b[', out.getvalue())
+        with no_argparse_objects(), redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as stopped:
+                command.main(['storage', 'backup', '--state-dir', STATE, '--unknown'])
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn('error:', err.getvalue())
+            self.assertIn('--unknown', err.getvalue())
+
+    def test_small_backup_parser_preserves_flag_values_order_and_defaults(self):
+        cases = (
+            (['--state-dir', STATE], dict(state_dir=STATE, to=None, remove=None, list=False, json=False)),
+            (['--json', '--to=/fictional copies', '--state-dir=/fictional state', '--list'],
+             dict(state_dir='/fictional state', to='/fictional copies', remove=None, list=True, json=True)),
+            (['--state-dir', STATE, '--remove=' + NAME, '--json'],
+             dict(state_dir=STATE, to=None, remove=NAME, list=False, json=True)),
+            (['--state-dir', '/first', '--state-dir=/last', '--to', '/first-copies', '--to=/last-copies',
+              '--json', '--json', '--list', '--list'],
+             dict(state_dir='/last', to='/last-copies', remove=None, list=True, json=True)),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments), no_argparse_objects():
+                parsed = storage_backup.parse_args(arguments)
+                self.assertEqual({key: getattr(parsed, key) for key in expected}, expected)
+
+    def test_small_backup_parser_rejects_missing_unknown_and_conflicting_flags(self):
+        cases = (
+            ([], '--state-dir'),
+            (['--state-dir'], '--state-dir'),
+            (['--state-dir', STATE, '--to'], '--to'),
+            (['--state-dir', STATE, '--remove'], '--remove'),
+            (['--state-dir', STATE, '--sta', '/other'], '--sta'),
+            (['--state-dir', STATE, 'unexpected'], 'unexpected'),
+            (['--state-dir', STATE, '--json=yes'], '--json'),
+            (['--state-dir', STATE, '--list=yes'], '--list'),
+            (['--state-dir', STATE, '--list', '--remove', NAME], '--remove'),
+            (['--state-dir', STATE, '--remove', NAME, '--list'], '--list'),
+        )
+        for arguments, named in cases:
+            with self.subTest(arguments=arguments), no_argparse_objects(), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as stopped:
+                    storage_backup.parse_args(arguments)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn('error:', err.getvalue())
+                self.assertIn(named, err.getvalue())
 
 
 if __name__ == '__main__':

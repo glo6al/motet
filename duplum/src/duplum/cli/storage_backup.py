@@ -7,19 +7,84 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from duplum.cli import backup_wording as wording
 
 
-def add_parser(actions):
-    parser = actions.add_parser('backup', description=wording.I33, allow_abbrev=False)
-    parser.add_argument('--state-dir', required=True, metavar='FOLDER', help=wording.I33_STATE)
-    parser.add_argument('--to', metavar='FOLDER', help=wording.I33_TO)
-    choices = parser.add_mutually_exclusive_group()
-    choices.add_argument('--remove', metavar='NAME', help=wording.I33_REMOVE)
-    choices.add_argument('--list', action='store_true', help=wording.I33_LIST)
-    parser.add_argument('--json', action='store_true', help=wording.I33_JSON)
-    return parser
+_USAGE = ('usage: duplum storage backup [-h] --state-dir FOLDER [--to FOLDER]\n'
+          '                             [--remove NAME | --list] [--json]')
+
+
+def _write_parser_text(text, error=False):
+    streams = (sys.stderr, sys.stdout) if error else (sys.stdout, sys.stderr)
+    for stream in streams:
+        try:
+            print(text, file=stream, flush=True)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _argument_error(message):
+    _write_parser_text(_USAGE + '\nduplum storage backup: error: ' + message, error=True)
+    raise SystemExit(2)
+
+
+def parse_args(argv):
+    """Parse this fixed command without constructing a library parser."""
+    args = SimpleNamespace(state_dir=None, to=None, remove=None, list=False, json=False)
+    values = {'--state-dir': 'state_dir', '--to': 'to', '--remove': 'remove'}
+    flags = {'--list': 'list', '--json': 'json'}
+    arguments = list(argv)
+    action = None
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        index += 1
+        option, separator, supplied = token.partition('=')
+        if token in ('-h', '--help'):
+            lines = [_USAGE, '', wording.I33, '', 'options:',
+                     '  -h, --help          show this help message and exit',
+                     '  --state-dir FOLDER  ' + wording.I33_STATE,
+                     '  --to FOLDER         ' + wording.I33_TO,
+                     '  --remove NAME       ' + wording.I33_REMOVE,
+                     '  --list              ' + wording.I33_LIST,
+                     '  --json              ' + wording.I33_JSON]
+            raise SystemExit(0 if _write_parser_text('\n'.join(lines)) else 1)
+        if token == '--' and index == len(arguments):
+            break
+        if option in values:
+            if separator:
+                value = supplied
+            else:
+                if index == len(arguments):
+                    _argument_error('argument ' + option + ': expected one argument')
+                value = arguments[index]
+                if value != '-' and value.startswith('-') and not re.fullmatch(r'-(?:[0-9]+|[0-9]*\.[0-9]+)', value):
+                    _argument_error('argument ' + option + ': expected one argument')
+                index += 1
+            if option == '--remove':
+                if action is not None and action != option:
+                    _argument_error('argument ' + option + ': not allowed with argument ' + action)
+                action = option
+            setattr(args, values[option], value)
+        elif option in flags and not separator:
+            if option == '--list':
+                if action is not None and action != option:
+                    _argument_error('argument ' + option + ': not allowed with argument ' + action)
+                action = option
+            setattr(args, flags[option], True)
+        else:
+            _argument_error('unrecognized arguments: ' + token)
+    if args.state_dir is None:
+        _argument_error('the following arguments are required: --state-dir')
+    return args
+
+
+def entrypoint(argv):
+    return run(parse_args(argv))
 
 
 def _amount(value, up, megabytes=False):
