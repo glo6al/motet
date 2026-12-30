@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import officer_move_preflight
+from duplum.owner_protocol import Identity
 from duplum.protection import HostProtectionOperation
 
 
@@ -26,6 +27,14 @@ spec.loader.exec_module(cases)
 move = cases.move
 records, uid, prepared = cases.records, cases.uid, cases.prepared
 
+INTENTS = 'CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT,hash TEXT,identity TEXT)'
+
+
+def seed_intent(db, ident, phase, source=None):
+    identity = Identity(prepared(request_id=ident))
+    db.execute('INSERT INTO owner_intents VALUES (?,?,?,?,?)',
+               (ident, source, phase, identity.digest, json.dumps(identity.dump())))
+
 
 class HostFactsTests(cases.QuietTests):
     def reader(self, db):
@@ -36,14 +45,17 @@ class HostFactsTests(cases.QuietTests):
 
     def test_pending_intent_and_admitting_copy_are_independent_reasons(self):
         with records() as (db, lock):
-            db.execute('CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT)')
+            db.execute(INTENTS)
             db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
             db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
             db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
-            db.execute("INSERT INTO owner_intents VALUES (?,NULL,'pending')", (uid(),))
+            pending = uid()
+            seed_intent(db, pending, 'pending')
             db.execute('INSERT INTO owner_copies VALUES (?,?)', (uid(), '{"state":"admitting"}'))
             db.commit()
             self.assertEqual(self.check(db, lock), dict(owner_intent_pending=1, owner_copy_admitting=1))
+            facts = officer_move_preflight.read_host_facts(db, ())
+            self.assertEqual(facts.record_reasons[pending], ('owner_intent_pending',))
 
 
     def test_report_table_is_part_of_the_complete_dormant_mirror_group(self):
@@ -86,11 +98,11 @@ class HostFactsTests(cases.QuietTests):
             db.execute('INSERT INTO expired_controls VALUES (?)', (ended,))
             db.execute('INSERT INTO asks VALUES (?,?,?,NULL)', (row['request_id'], 'Fictional', 1))
             db.execute('INSERT INTO request_fulfillments VALUES (?,?,?)', (row['request_id'], other, 1))
-            db.execute('CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT)')
+            db.execute(INTENTS)
             db.execute('CREATE TABLE owner_copies (id TEXT,data TEXT)')
             db.execute('CREATE TABLE owner_mirror_cursor (cursor INTEGER)')
             db.execute('CREATE TABLE owner_mirror_reports (id TEXT)')
-            db.execute('INSERT INTO owner_intents VALUES (?,?,?)', (intent, source, 'accepted'))
+            seed_intent(db, intent, 'accepted', source)
             db.execute('INSERT INTO owner_copies VALUES (?,?)', (copy_id, '{"state":"answered"}'))
             db.commit()
             with move.inspection_window(db, lock, nullcontext()) as token:
@@ -205,9 +217,9 @@ class HostReaderChecks(unittest.TestCase):
     def test_pending_copy_and_retry_counts_are_independent_of_retained_memberships(self):
         with records() as (db, _):
             self.mirror(db)
-            db.execute('CREATE TABLE owner_intents (id TEXT,source_id TEXT,phase TEXT)')
+            db.execute(INTENTS)
             for phase in ('pending', 'accepted', 'refused', 'admitted_but_pruned'):
-                db.execute('INSERT INTO owner_intents VALUES (?,NULL,?)', (uid(), phase))
+                seed_intent(db, uid(), phase)
             for state in ('admitting', 'answered', 'unknown'):
                 db.execute('INSERT INTO owner_copies VALUES (?,?)', (uid(), json.dumps(dict(state=state))))
             for state in ('retrying', 'ready', 'retried'):

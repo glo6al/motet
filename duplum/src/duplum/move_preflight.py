@@ -16,8 +16,9 @@ from duplum.move_records import MoveInspectionOperations
 
 QuietResult = namedtuple('QuietResult', 'quiet reasons')
 HostFacts = namedtuple('HostFacts',
-    'memberships pending_intents admitting_copies retry_reservations protected_ids unreadable_intents stranded_retries',
-    defaults=(0, 0))
+    'memberships pending_intents admitting_copies retry_reservations protected_ids '
+    'unreadable_intents stranded_retries record_reasons',
+    defaults=(0, 0, None))
 SourceRow = namedtuple('SourceRow', 'id kind row admission text verdict reason')
 _issued = {}
 _store_locks = {}
@@ -37,7 +38,11 @@ class PreflightUnavailable(ValueError):
     """Required facts are unavailable; no content is included in the error."""
 
 
-class _Unestablished(PreflightUnavailable):
+class PreflightDamaged(PreflightUnavailable):
+    """A read returned contents the inspection cannot accept."""
+
+
+class _Unestablished(PreflightDamaged):
     """A retained state has no recognized completion interpretation."""
 
 
@@ -106,17 +111,20 @@ def _tables(db):
     names = {row[0] for row in MoveInspectionOperations(db).tables()}
     required = storage.BRIDGE_TABLES | {'requests'}
     if not required <= names:
-        raise PreflightUnavailable('Required records are unavailable.')
+        raise PreflightDamaged('Required records are unavailable.')
     for group in (_OPTIONAL_BRIDGE,):
         if names & group and not group <= names:
-            raise PreflightUnavailable('A record group is incomplete.')
+            raise PreflightDamaged('A record group is incomplete.')
     return names
 
 
 def _json(raw):
-    value = json.loads(raw)
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise PreflightDamaged('A record could not be read.') from None
     if type(value) is not dict:
-        raise PreflightUnavailable('A record could not be read.')
+        raise PreflightDamaged('A record could not be read.')
     return value
 
 
@@ -141,16 +149,18 @@ def _host_facts(host_reader, rows):
         raise PreflightUnavailable('Host facts could not be read.')
     try:
         facts = host_reader(tuple((source.id, source.kind) for source in rows))
+    except PreflightDamaged:
+        raise
     except BaseException:
         raise PreflightUnavailable('Host facts could not be read.') from None
     if (type(facts) is not HostFacts or type(facts.memberships) is not dict
-            or any(type(number) is not int or number < 0 for number in (*facts[1:4], *facts[5:]))
+            or any(type(number) is not int or number < 0 for number in (*facts[1:4], *facts[5:7]))
             or type(facts.protected_ids) is not frozenset
             or any(type(ident) is not str or not ident for ident in facts.protected_ids)
             or any(type(ident) is not str or not ident or type(sources) is not frozenset
                    or not sources or any(type(source) is not str or not source for source in sources)
                    for ident, sources in facts.memberships.items())):
-        raise PreflightUnavailable('Host facts could not be read.')
+        raise PreflightDamaged('Host facts could not be read.')
     return facts
 
 
@@ -197,9 +207,12 @@ with a new class or infer it from foreign_ids.
 
 
 def _record(db, ident):
-    record = peer_lifecycle.get(db, ident)
+    try:
+        record = peer_lifecycle.get(db, ident)
+    except (json.JSONDecodeError, UnicodeError) as error:
+        raise PreflightDamaged('Lifecycle facts could not be read.') from error
     if record and type(record['evidence']) is not dict:
-        raise PreflightUnavailable('Lifecycle facts could not be read.')
+        raise PreflightDamaged('Lifecycle facts could not be read.')
     if record and (record['execution'] not in (*peer_lifecycle.TERMINAL, *peer_lifecycle.OPEN, 'reserved')
                    or record['capture'] not in ('pending', 'captured', 'withheld', 'unusable')):
         raise _Unestablished('Lifecycle state could not be established.')
@@ -244,6 +257,8 @@ def _notice_retention_can_repair(state, record, stored, attempted):
 
 def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=False):
     counts, names = Counter(), _tables(db)
+    if collect_all and 'foreign_ids' not in names:
+        raise PreflightDamaged('Required records are unavailable.')
     MoveInspectionOperations(db).require_foreign_ids()
     inbox_open, orphaned = MoveInspectionOperations(db).inbox_open_counts().fetchone()
     rows = _rows(db, payload_sql)
@@ -259,8 +274,22 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
         counts['cross_column_quarantine'] = len(cross)
         if not collect_all:
             return QuietResult(False, tuple(sorted((code, n) for code, n in counts.items() if n)))
+    excluded = set()
+    if collect_all:
+        # Admission conflicts are damage in their own right, even with no payload.
+        conflicts = {ident for ident, in MoveInspectionOperations(db).admission_conflict_ids()}
+        counts['admission_conflict'] = len(conflicts)
+        excluded = cross | conflicts | {source.id for source in rows if source.kind == 'refuse'}
+        if excluded:
+            inbox_open = counts['inbox_orphaned'] = 0
+            for ident, missing in MoveInspectionOperations(db).put_back_inbox_entries():
+                if ident not in excluded:
+                    inbox_open += not missing
+                    counts['inbox_orphaned'] += missing
     unknown_lifecycle = set()
     for source in rows:
+        if source.id in excluded:
+            continue
         kind, row, meta = source.kind, source.row, source.admission
         if kind == 'refuse':
             counts['classification_refused'] += 1
@@ -271,7 +300,7 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
                 if not collect_all:
                     raise
                 unknown_lifecycle.add(source.id)
-                counts['could_not_establish'] += 1
+                counts['damaged'] += 1
                 continue
             if not finished:
                 if collect_all and row['state'] in _PUT_BACK_RETENTION_STATES:
@@ -285,14 +314,14 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
     # Independent authorities remain significant after payload retention.
     retained = {source.id: source.row for source in rows if source.kind in _MOVED}
     for ident, in MoveInspectionOperations(db).execution_ids():
-        if ident in unknown_lifecycle:
+        if ident in excluded or ident in unknown_lifecycle:
             continue  # This execution was already counted alongside its request.
         try:
             record = _record(db, ident)
         except _Unestablished:
             if not collect_all:
                 raise
-            counts['could_not_establish'] += 1
+            counts['damaged'] += 1
             continue
         terminal = peer_lifecycle.is_terminal(db, ident)
         # A completed turn's pruned candidate has no remaining capture caller.
@@ -302,11 +331,15 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
         if not terminal and record['evidence'].get('release', {}).get('receipt_wait_until'):
             counts['receipt_owed'] += 1
     for ident in peer_lifecycle.metadata(db):
+        if ident in excluded:
+            continue
         if peer_lifecycle.exact_admission(db, ident) is None or peer_lifecycle.get(db, ident) is None:
             counts['lifecycle_open'] += 1
     counts['inbox_open'] += inbox_open
     native_rows = {ident for ident, row in retained.items() if row.get('transport') == 'antigravity_messages'}
     for ident, result in MoveInspectionOperations(db).native_claim_results():
+        if ident in excluded:
+            continue
         if result is None:
             # report() requires a retained row in this adapter's own row view.
             if ident in native_rows:
@@ -314,23 +347,25 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
         elif result not in ('accepted', 'failed', 'unknown'):
             if not collect_all:
                 raise _Unestablished('Delivery result could not be established.')
-            counts['could_not_establish'] += 1
+            counts['damaged'] += 1
     operations = MoveInspectionOperations(db)
     notices = operations.put_back_notices() if collect_all else operations.notice_payloads()
     for state, raw, *stored in notices:
+        if stored and stored[0] in excluded:
+            continue
         record = _json(raw)
         attempted = record.get('attempted_at')
         if state not in _NOTICE_STATES or 'state' in record and record['state'] != state:
             if not collect_all:
                 raise _Unestablished('Notice state could not be established.')
             reason = ('delivery_retained' if _notice_retention_can_repair(state, record, stored, attempted)
-                      else 'could_not_establish')
+                      else 'damaged')
             counts[reason] += 1
             continue
         if attempted is not None and not peer_reply_delivery.stamp(attempted):
             if not collect_all:
                 raise _Unestablished('Notice attempt could not be established.')
-            counts['could_not_establish'] += 1
+            counts['damaged'] += 1
             continue
         can_acknowledge = bool(record.get('mod_enrollment') and record.get('attempt_id'))
         # queued is the acknowledgement itself, before retention's ack_binding.
@@ -339,6 +374,9 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
     counts['owner_intent_pending'] += facts.pending_intents
     counts['owner_copy_admitting'] += facts.admitting_copies
     counts['retry_reserved'] += facts.retry_reservations
+    if excluded and facts.record_reasons:
+        for ident in excluded:
+            counts.subtract(facts.record_reasons.get(ident, ()))
     return QuietResult(not any(counts.values()), tuple(sorted((code, n) for code, n in counts.items() if n)))
 
 
@@ -359,28 +397,38 @@ reservation alone is not unfinished work in the issued exclusion window.
 The caller must have no SQL transaction; no caller work is committed.
 """
     if not _valid(db, evidence):
-        return QuietResult(False, (('could_not_establish', 1),))
+        reason = 'check_failed' if _collect_all else 'could_not_establish'
+        return QuietResult(False, ((reason, 1),))
     started = False
     try:
         MoveInspectionOperations(db).begin_snapshot()  # Deferred read snapshot; no writer reservation.
         started = True
         result = _scan(db, evidence, payload_sql, host_reader, collect_all=_collect_all)
     except _Unestablished:
-        result = QuietResult(False, (('could_not_establish', 1),))
+        reason = 'damaged' if _collect_all else 'could_not_establish'
+        result = QuietResult(False, ((reason, 1),))
+    except PreflightDamaged:
+        reason = 'damaged' if _collect_all else 'could_not_read'
+        result = QuietResult(False, ((reason, 1),))
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
-        result = QuietResult(False, (('could_not_read', 1),))
+        reason = 'check_failed' if _collect_all else 'could_not_read'
+        result = QuietResult(False, ((reason, 1),))
     finally:
         if started:
             try:
                 MoveInspectionOperations(db).rollback_snapshot()
             except sqlite3.Error:
-                result = QuietResult(False, (('could_not_read', 1),))
+                reason = 'check_failed' if _collect_all else 'could_not_read'
+                result = QuietResult(False, ((reason, 1),))
     return result
 
 
 
 def put_back_quiet_check(db, evidence=None, *, payload_sql, host_reader=None):
     """Count other live work even when a row will be carried back unchanged."""
-    result = quiet_check(db, evidence, payload_sql=payload_sql, host_reader=host_reader, _collect_all=True)
+    try:
+        result = quiet_check(db, evidence, payload_sql=payload_sql, host_reader=host_reader, _collect_all=True)
+    except Exception:
+        return QuietResult(False, (('check_failed', 1),))
     reasons = tuple((code, count) for code, count in result.reasons if code not in _PUT_BACK_CARRIED)
     return QuietResult(not reasons, reasons)

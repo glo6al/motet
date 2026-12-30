@@ -362,6 +362,12 @@ def current_repeats(data, ident, agent, question):
 
 class PutBackParityTests(ContractHarness):
     def test_carried_rows_match_never_moved_control_in_both_one_file_readers(self):
+        self._carried_parity(linked_unfinished=False)
+
+    def test_unfinished_linked_row_matches_never_moved_control_in_both_one_file_readers(self):
+        self._carried_parity(linked_unfinished=True)
+
+    def _carried_parity(self, *, linked_unfinished):
         import officer_actions
         import officer_conversation
         import officer_move_preflight
@@ -387,6 +393,12 @@ class PutBackParityTests(ContractHarness):
         host_row = dict(body, request_id=host_kept,
                         question='A fictional host request.', created=config['now'] + 2)
         original_text = json.dumps(body, ensure_ascii=False, indent=1)
+        unfinished_id = str(uuid.UUID(int=915))
+        unfinished = dict(body, request_id=unfinished_id, question='Was the fictional request delivered?',
+            state='unknown', launched=True, reply='', created=25.0, runtime='codex',
+            path=str(Path(config['sessions_dir']) / 'fictional.jsonl'), device=1, inode=2,
+            cursor=0, envelope='A fictional ordinary request.')
+        unfinished_text = json.dumps(unfinished, ensure_ascii=False, indent=1) if linked_unfinished else None
         guard_store = fixtures.intents.messaging.MessagingStore(config['state_dir'], config['sessions_dir'])
         try:
             ledger = fixtures.native.OwnerAttachmentLedger(guard_store.db, guard_store.lock,
@@ -396,6 +408,12 @@ class PutBackParityTests(ContractHarness):
                 'f' * 64, hashlib.sha256(envelope.encode()).hexdigest(), 'codex', 'fictional-profile',
                 'v1', 'd' * 64, target, 'Read the fictional attachment.', envelope, 'Fictional chat')
             ledger.admit(attachment, now_ms=int(config['now'] * 1000))
+            if linked_unfinished:
+                linked = fixtures.native.Admission(unfinished_id, 'fictional-linked-attachment',
+                    'fictional-linked-claim', '1' * 64, '2' * 64, hashlib.sha256(envelope.encode()).hexdigest(),
+                    'codex', 'fictional-profile', 'v1', 'd' * 64, target, 'Read the other fictional attachment.',
+                    envelope, 'Fictional chat')
+                self.assertTrue(ledger.admit(linked, now_ms=int(config['now'] * 1000))['new_admission'])
             with guard_store.lock, guard_store.db as db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT 1 FROM requests WHERE id=?', (cross,)).fetchone():
@@ -408,6 +426,10 @@ class PutBackParityTests(ContractHarness):
                 db.executemany('INSERT INTO requests VALUES (?,?)',
                                ((host_row['request_id'], json.dumps(host_row)), (refused, original_text),
                                 (ordinary, json.dumps(retained))))
+                if linked_unfinished:
+                    # Preserve the real attachment link but replace its marker with
+                    # the contradictory ordinary row from the review's scenario.
+                    guard_store._attachment_guard.write_payload('U', unfinished_id, unfinished_text)
                 # A retired control retains its own protection in the shared file.
                 db.execute('INSERT INTO expired_controls VALUES (?)', (control_id,))
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_historical_bindings'").fetchone():
@@ -416,7 +438,7 @@ class PutBackParityTests(ContractHarness):
                 options = dict(payload_sql=guard_store.host_protection,
                                host_reader=lambda kinds: officer_move_preflight.read_host_facts(db, kinds))
                 forward = move_preflight.quiet_check(db, evidence, **options)
-                self.assertEqual(forward.reasons, (('cross_column_quarantine', 1),))
+                self.assertEqual(forward.reasons, (('cross_column_quarantine', 2 if linked_unfinished else 1),))
                 self.assertEqual(move_preflight.put_back_quiet_check(db, evidence, **options),
                                  move_preflight.QuietResult(True, ()))
             self.assertTrue(guard_store._attachment_reserved(cross))
@@ -433,6 +455,9 @@ class PutBackParityTests(ContractHarness):
         config['repeat_rows'][cross] = {'agent': target, 'question': 'Fictional protected request.'}
         config['repeat_rows'][host_kept] = {'agent': target, 'question': host_row['question']}
         config['repeat_rows'][control_id] = {'agent': target, 'question': 'Fictional retired control.'}
+        if linked_unfinished:
+            config['ids'].append(unfinished_id)
+            config['repeat_rows'][unfinished_id] = {'agent': target, 'question': unfinished['question']}
 
         # Build the candidate archive using the pure implementation. The release
         # oracle owns the probe on the untouched control and verifies the result.
@@ -471,8 +496,9 @@ class PutBackParityTests(ContractHarness):
 
             original = tuple(RequestRow(*row) for row in db.execute(
                 'SELECT rowid,id,data FROM requests ORDER BY rowid'))
-            host = tuple(row for row in original if row.request_id not in (refused, ordinary))
-            bridge = tuple(row for row in original if row.request_id in (refused, ordinary))
+            moved = {refused, ordinary, unfinished_id}
+            host = tuple(row for row in original if row.request_id not in moved)
+            bridge = tuple(row for row in original if row.request_id in moved)
             rebuilt = request_order(host, bridge, owner_changes_frontier=0, frontier_verified=True,
                                     latest_owner_writes={})
             self.assertNotEqual([row.original.request_id for row in rebuilt.rows],
@@ -504,14 +530,42 @@ class PutBackParityTests(ContractHarness):
                             server, MESSAGING=None, HISTORY=None, AGENTS={}):
                         return probe.put_back_parity(env, config)
                 expected = current(never_moved)
-                self.assertEqual(current(returned), expected)
+                actual = current(returned)
+                self.assertEqual(actual, expected)
                 self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text, split_only)
+                if linked_unfinished:
+                    for observed in (expected, actual):
+                        self._assert_unfinished_linked_outcomes(observed, unfinished_id, unfinished_text)
             with self.subTest(reader='0.6.8', observation=observation):
                 database.write_bytes(approved_archive)
                 expected = self.child('put_back_parity', config, timeout=30)
                 database.write_bytes(returned)
-                self.assertEqual(self.child('put_back_parity', config, timeout=30), expected)
+                actual = self.child('put_back_parity', config, timeout=30)
+                self.assertEqual(actual, expected)
                 self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text, split_only)
+                if linked_unfinished:
+                    for observed in (expected, actual):
+                        self._assert_unfinished_linked_outcomes(observed, unfinished_id, unfinished_text)
+
+    def _assert_unfinished_linked_outcomes(self, observed, ident, original_text):
+        if 'retention' in observed:
+            for snapshot in observed['retention']:
+                retained = snapshot['requests'][ident]
+                self.assertEqual(retained.encode('utf-8'), original_text.encode('utf-8'))
+                row = json.loads(retained)
+                self.assertEqual((row['state'], row['launched']), ('unknown', True))
+                self.assertNotIn(ident, {row['request_id'] for row in snapshot['snapshot']['requests']})
+                self.assertEqual(sum(row[0] == ident for row in snapshot['protection']), 1)
+            return
+        repeats = {row['route']: row for row in observed['repeats'] if row['request_id'] == ident}
+        self.assertEqual(set(repeats), {*ROUTES, 'changed_words'})
+        for row in repeats.values():
+            self.assertEqual(row['result']['body']['error'], PROTECTED)
+            self.assertEqual(row['rows_with_id']['requests'], 1)
+            self.assertEqual(row['rows_with_id']['owner_attachment_links'], 1)
+            self.assertTrue({'requests', 'owner_attachment_links', 'owner_attachment_outcomes'}.isdisjoint(row['changed']))
+        self.assertTrue(repeats['retry']['retry_source'])
+        self.assertEqual(repeats['retry']['retry_offered_after'], repeats['retry']['retry_source'])
 
     def test_tied_owner_writes_list_in_the_same_order_in_both_readers(self):
         from duplum.fold_back import RequestRow, request_order

@@ -1,7 +1,9 @@
 """Read-only move decisions on fabricated authority, without host imports."""
 from contextlib import contextmanager, nullcontext
 import json
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 import uuid
@@ -34,8 +36,8 @@ def uid():
 
 
 @contextmanager
-def records():
-    db = sqlite3.connect(':memory:', check_same_thread=False)
+def records(path=':memory:'):
+    db = sqlite3.connect(path, check_same_thread=False)
     try:
         peer_bridge.shared_schema(db)
         peer_inbox.schema(db)
@@ -140,13 +142,81 @@ class QuietTests(unittest.TestCase):
             self.assertEqual(self.put_back(db, lock),
                              (False, (('delivery_open', 1), ('delivery_retained', 2))))
 
-    def test_put_back_keeps_unreadable_facts_and_unestablished_states_refused(self):
-        with records() as (db, lock):
-            result = move.put_back_quiet_check(db, payload_sql=FixtureProtection())
-            self.assertEqual(result, (False, (('could_not_establish', 1),)))
-            db.execute('DROP TABLE requests')
+    def test_put_back_separates_failed_reads_from_damaged_contents(self):
+        with TemporaryDirectory() as directory, records(Path(directory) / 'records.db') as (db, lock):
+            path = Path(directory) / 'records.db'
+            failed = (False, (('check_failed', 1),))
+            damaged = (False, (('damaged', 1),))
+            self.assertEqual(move.put_back_quiet_check(db, payload_sql=FixtureProtection()), failed)
+            before = path.read_bytes()
+            for fault in ('database is busy', 'database is locked', 'disk I/O error'):
+                with self.subTest(fault=fault), patch.object(move.MoveInspectionOperations,
+                        'execution_ids', side_effect=sqlite3.OperationalError(fault)):
+                    self.assertEqual(self.put_back(db, lock), failed)
+                    self.assertEqual(self.check(db, lock), {'could_not_read': 1})
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(path.read_bytes(), before)
+            with move.inspection_window(db, lock, nullcontext()) as token:
+                def failed_reader(kinds):
+                    raise OSError('fictional read fault')
+                self.assertEqual(move.put_back_quiet_check(db, token,
+                    payload_sql=FixtureProtection(), host_reader=failed_reader), failed)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(quiet_refusal_lines(move.QuietResult(*failed)), (
+                "Can't put the records back yet: Duplum's records could not be checked just now. "
+                "Nothing was changed. Run this again.",
+                "If it keeps happening, running it again will not fix it. The way back is then to restore "
+                "a backup made before the records moved. To see your backups:",
+                'duplum storage backup --list'))
+            self.notice(db, 'queued')
+            db.execute("UPDATE peer_reply_deliveries SET data='fictional malformed JSON'")
             db.commit()
-            self.assertEqual(self.put_back(db, lock), (False, (('could_not_read', 1),)))
+            before = path.read_bytes()
+            result = self.put_back(db, lock)
+            self.assertEqual(result, damaged)
+            self.assertEqual(quiet_wait_class(result), 'N')
+            self.assertEqual(self.check(db, lock), {'could_not_read': 1})
+            self.assertFalse(db.in_transaction)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_put_back_names_a_duplicate_admission_even_without_a_payload(self):
+        with records() as (db, lock):
+            row = self.peer(db, state='answered')
+            db.execute('INSERT INTO peer_requests VALUES (?,?,?,?,?,?,?)',
+                       ('fictional', uid(), row['agent'], 'hash', row['request_id'], 1000, 1000))
+            db.commit()
+            before = tuple(db.iterdump())
+            self.assertIn('lifecycle_open', self.check(db, lock))
+            result = self.put_back(db, lock)
+            self.assertEqual(result, (False, (('admission_conflict', 1),)))
+            self.assertEqual(quiet_wait_class(result), 'N')
+            self.assertEqual(tuple(db.iterdump()), before)
+
+    def test_put_back_ignores_every_counter_for_a_carried_id(self):
+        for carried in ('cross', 'refused'):
+            with self.subTest(carried=carried), records() as (db, lock):
+                row = self.peer(db, state='unknown')
+                ident = row['request_id']
+                protected = frozenset()
+                if carried == 'cross':
+                    self.seed(db, row)
+                    protected = frozenset({ident})
+                else:
+                    db.execute('INSERT INTO requests VALUES (?,?)', (ident, 'fictional invalid body'))
+                db.execute("UPDATE peer_execution SET execution='unknown fixture state'")
+                db.execute('INSERT INTO antigravity_message_claims VALUES (?,?,?)',
+                           (ident, 'fictional', 'unknown fixture result'))
+                db.execute('INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                           (ident, uid(), 'revision', 'hash', uid(), 1, 2, 'queued', None, None, None))
+                self.notice(db, 'waiting_reply', request_id=ident)
+                other = uid()
+                reasons = ('owner_intent_pending', 'owner_copy_admitting', 'retry_reserved',
+                           'intent_unreadable', 'retry_stranded')
+                self.supplied_facts = move.HostFacts({}, 2, 1, 1, protected, 1, 1,
+                    {ident: reasons, other: ('owner_intent_pending',)})
+                before = tuple(db.iterdump())
+                self.assertEqual(self.put_back(db, lock), (False, (('owner_intent_pending', 1),)))
+                self.assertEqual(tuple(db.iterdump()), before)
 
     def test_missing_or_invalid_host_facts_refuse(self):
         with records() as (db, lock), move.inspection_window(db, lock, nullcontext()) as token:
@@ -388,7 +458,7 @@ class QuietTests(unittest.TestCase):
                 self.assertEqual(self.check(db, lock), {'could_not_establish': 1})
                 result = self.put_back(db, lock)
                 self.assertEqual(dict(result.reasons), {
-                    'could_not_establish': int(field is not None) + int(native),
+                    'damaged': int(field is not None) + int(native),
                     'delivery_open': 1,
                     'owner_copy_admitting': 1,
                     'owner_intent_pending': 1,
@@ -531,9 +601,9 @@ class QuietTests(unittest.TestCase):
     def test_put_back_routes_unestablished_notice_by_what_retention_can_change(self):
         for edit, expected, after in (
             ({'state': 'failed'}, 'delivery_retained', {}),
-            ({'state': 'Fictional unsupported state'}, 'could_not_establish', {'could_not_establish': 1}),
-            ({'attempted_at': 'Fictional invalid time'}, 'could_not_establish', {'could_not_establish': 1}),
-            ({'pruned': True, 'state': 'failed'}, 'could_not_establish', {'could_not_establish': 1}),
+            ({'state': 'Fictional unsupported state'}, 'damaged', {'damaged': 1}),
+            ({'attempted_at': 'Fictional invalid time'}, 'damaged', {'damaged': 1}),
+            ({'pruned': True, 'state': 'failed'}, 'damaged', {'damaged': 1}),
         ):
             with self.subTest(edit=edit), records() as (db, lock):
                 row = self.notice(db, 'unknown')
@@ -594,7 +664,7 @@ class QuietTests(unittest.TestCase):
         first = ("Can't put the records back: part of Duplum's records can't be read or checked. "
                  "Nothing was changed, and trying again later will not help.")
         backup = VerifiedBackup('fictional-backup', 'duplum storage restore fictional-backup')
-        for cause in ('could_not_read', 'could_not_establish', 'intent_unreadable',
+        for cause in ('could_not_read', 'could_not_establish', 'damaged', 'admission_conflict', 'intent_unreadable',
                       'retry_stranded', 'inbox_orphaned'):
             with self.subTest(cause=cause):
                 result = move.QuietResult(False, ((cause, 1), ('delivery_retained', 1)))
@@ -604,8 +674,7 @@ class QuietTests(unittest.TestCase):
                     'To restore it:', backup.restore_command))
                 # The move-date file does not exist in 7a, so this is the complete fallback.
                 self.assertEqual(quiet_refusal_lines(result), (
-                    first, "To have the records with Motet's again, restore a backup made before they moved. "
-                    "The one made for the move is not on this computer, so use the newest you have from before it. "
+                    first, "To have the records with Motet's again, restore the newest backup you have from before they moved. "
                     "Anything since that backup is not in it.", 'To see your backups:',
                     'duplum storage backup --list'))
         self.assertEqual(quiet_refusal_lines(move.QuietResult(True, ())), ())

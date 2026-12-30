@@ -10,7 +10,7 @@ import sqlite3
 from contextlib import contextmanager
 
 import _duplum_path
-from duplum.move_preflight import HostFacts, PreflightUnavailable
+from duplum.move_preflight import HostFacts, PreflightDamaged, PreflightUnavailable
 from duplum import move_preflight, owner_protocol
 
 
@@ -37,9 +37,12 @@ _GUARD_TABLES = frozenset(('owner_attachment_links', 'owner_attachment_outcomes'
 
 
 def _object(raw):
-    value = json.loads(raw)
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise PreflightDamaged('Host records could not be read.') from None
     if type(value) is not dict:
-        raise PreflightUnavailable('Host records could not be read.')
+        raise PreflightDamaged('Host records could not be read.')
     return value
 
 
@@ -65,16 +68,20 @@ Any incomplete group or unreadable fact refuses the move with no content.
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for group in (_MIRROR_TABLES, _GUARD_TABLES):
             if names & group and not group <= names:
-                raise PreflightUnavailable('Host records could not be read.')
+                raise PreflightDamaged('Host records could not be read.')
         if 'owner_intents' in names and not _MIRROR_TABLES <= names:
-            raise PreflightUnavailable('Host records could not be read.')
+            raise PreflightDamaged('Host records could not be read.')
 
         memberships = {}
+        record_reasons = {}
 
         def add(ident, source):
             if not isinstance(ident, str) or not ident:
-                raise PreflightUnavailable('Host records could not be read.')
+                raise PreflightDamaged('Host records could not be read.')
             memberships.setdefault(ident, set()).add(source)
+
+        def note(ident, reason):
+            record_reasons.setdefault(ident, []).append(reason)
 
         for ident, kind in request_kinds:
             if kind in _HOST_REQUEST_KINDS:
@@ -99,8 +106,10 @@ Any incomplete group or unreadable fact refuses the move with no content.
                     text_encoding = encoding if identity_type == 'text' else None
                     if _readable_intent(ident, digest, raw, text_encoding):
                         pending_intents += 1
+                        note(ident, 'owner_intent_pending')
                     else:
                         unreadable_intents += 1
+                        note(ident, 'intent_unreadable')
                 elif phase == 'refused':
                     refused_intents.add(ident)
 
@@ -108,27 +117,34 @@ Any incomplete group or unreadable fact refuses the move with no content.
         if 'owner_copies' in names:
             for ident, raw in db.execute('SELECT id,data FROM owner_copies'):
                 add(ident, 'owner_copies.id')
-                admitting_copies += _object(raw).get('state') == 'admitting'
+                if _object(raw).get('state') == 'admitting':
+                    admitting_copies += 1
+                    note(ident, 'owner_copy_admitting')
 
         retry_reservations = stranded_retries = 0
-        for raw, in db.execute('SELECT decision FROM asks WHERE decision IS NOT NULL'):
+        for ident, raw in db.execute('SELECT id,decision FROM asks WHERE decision IS NOT NULL'):
             unsent = _object(raw).get('unsent')
             if isinstance(unsent, dict) and unsent.get('state') == 'retrying':
                 retry_id = unsent.get('retrying_by')
                 if type(retry_id) is str and retry_id in refused_intents:
                     stranded_retries += 1
+                    note(ident, 'retry_stranded')
                 else:
                     retry_reservations += 1
+                    note(ident, 'retry_reserved')
 
         protected = set()
         if _GUARD_TABLES <= names:
             for table in ('owner_attachment_links', 'owner_attachment_outcomes'):
                 for ident, in db.execute('SELECT owner_request_id FROM ' + table):
                     if not isinstance(ident, str) or not ident:
-                        raise PreflightUnavailable('Host records could not be read.')
+                        raise PreflightDamaged('Host records could not be read.')
                     protected.add(ident)
         return HostFacts({ident: frozenset(sources) for ident, sources in memberships.items()},
                          pending_intents, admitting_copies, retry_reservations, frozenset(protected),
-                         unreadable_intents, stranded_retries)
+                         unreadable_intents, stranded_retries,
+                         {ident: tuple(reasons) for ident, reasons in record_reasons.items()})
+    except PreflightDamaged:
+        raise
     except (sqlite3.Error, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         raise PreflightUnavailable('Host records could not be read.') from None

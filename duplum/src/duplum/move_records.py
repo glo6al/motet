@@ -52,6 +52,15 @@ class MoveInspectionOperations:
             "SELECT COUNT(p.request_id), COUNT(*) - COUNT(p.request_id) FROM peer_inbox_requests r "
             "LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')")
 
+    def put_back_inbox_entries(self):
+        return self.db.execute(
+            "SELECT r.request_id,p.request_id IS NULL FROM peer_inbox_requests r "
+            "LEFT JOIN peer_inbox_payloads p ON p.request_id=r.request_id WHERE r.state IN ('queued','claimed')")
+
+    def admission_conflict_ids(self):
+        return self.db.execute('SELECT transport_id FROM peer_requests '
+                               'INTERSECT SELECT transport_id FROM shared_bridge_requests')
+
     def native_claim_results(self):
         return self.db.execute('SELECT id,result FROM antigravity_message_claims')
 
