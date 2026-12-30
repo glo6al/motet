@@ -126,6 +126,8 @@ def _sentences(kind, details, args):
         return _space_lines(details)
     if kind in ('missing', 'origin', 'marker', 'reader'):
         return [{'missing': wording.E14, 'origin': wording.E15, 'marker': wording.E15, 'reader': wording.E31}[kind], wording.I9]
+    if kind == 'attachments_incomplete':
+        return [wording.I36]
     if kind == 'only_backup':
         return [wording.I14]
     if kind == 'newest_pre_move':
@@ -174,7 +176,12 @@ def _listing(backup, folder, manifests):
             damaged = wording.I19_DAMAGED
         date = datetime.fromisoformat(record['created'].replace('Z', '+00:00')).astimezone()
         when = '{} {} {} at {:02d}:{:02d}'.format(date.day, months[date.month - 1], date.year, date.hour, date.minute)
-        lines.append(wording.I19_LINE.format(when=when, kind=wording.I19_PRE_MOVE if record['kind'] == 'pre-move' else wording.I19_MANUAL, damaged=damaged, name=record['name']))
+        if record.get('version') == 1:
+            damaged = ''
+        line = wording.I19_LINE.format(when=when, kind=wording.I19_PRE_MOVE if record['kind'] == 'pre-move' else wording.I19_MANUAL, damaged=damaged, name=record['name'])
+        if record.get('version') == 1:
+            line += ', ' + wording.I35_SUFFIX
+        lines.append(line)
     return lines + [wording.I19_LOCATION_ONE if len(manifests) == 1 else wording.I19_LOCATION_MANY, folder]
 
 
