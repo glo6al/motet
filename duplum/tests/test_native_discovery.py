@@ -108,6 +108,13 @@ class Native:
                                     timestamp=stamp(self.wall)), *records), 0)
         return ident, path
 
+    def replace(self, path, data, age):
+        """A new file put in place of the old as a writer does: written beside it, then renamed over it. The old
+        file exists until the rename, so the new one has a different inode number on every system."""
+        beside = path.with_name(path.name + '.new')
+        self.write(beside, data, age)
+        os.replace(beside, path)
+
     def folder(self, path, cwd):
         with path.open('ab') as target:
             target.write(lines(dict(type='user', cwd=str(cwd), timestamp=stamp(self.wall))))
@@ -192,9 +199,7 @@ class CodexFollowTests(unittest.TestCase):
         with closing(sqlite3.connect(self.n.codex_root / 'state_5.sqlite')) as db, db:
             db.execute('UPDATE threads SET archived=1 WHERE id=?', (later,))   # archived while followed
         gone_path.unlink()
-        data = replaced_path.read_bytes()
-        replaced_path.unlink()
-        self.n.write(replaced_path, data, 3600)            # a new file in its place, quiet
+        self.n.replace(replaced_path, replaced_path.read_bytes(), 3600)   # a new file in its place, quiet
         facts.refresh()
         self.assertEqual(facts.following(), set(), 'removed, replaced and archived: let go')
         self.assertNotIn(archived, facts.following())
@@ -222,14 +227,30 @@ class CodexFollowTests(unittest.TestCase):
         self.assertEqual(facts.snapshot()['x:' + ident]['capability'], 'reachable')
         self.assertNotIn('x:' + never, facts.snapshot(), 'nothing uncertain creates reach')
         os.utime(aged_path, (self.n.wall - 7201,) * 2)    # past the keep-following clock
-        data = path.read_bytes()
-        path.unlink()
-        self.n.write(path, data, 30)                      # replaced in place
+        self.n.replace(path, path.read_bytes(), 30)       # replaced in place
         self.assertFalse(facts.refresh())
         self.assertEqual(facts.following(), frozenset(), 'replaced, or past its clock: dropped at once')
         index.write_bytes(kept)
         facts.refresh()
         self.assertEqual(facts.following(), {ident, never}, 'read in full again: started afresh')
+
+    def test_a_followed_file_cut_shorter_in_place_is_dropped(self):
+        """As the host's tail does (server.py, Tail.poll: a file shorter than what was read is a different file),
+        a carried follow needs the file no shorter than at its last complete read, the same inode or not."""
+        ident, path = self.n.rollout()
+        kept, _ = self.n.rollout()
+        facts = self.n.facts()
+        facts.refresh()
+        self.assertEqual(facts.following(), {ident, kept})
+        index = self.n.codex_root / 'state_5.sqlite'
+        index.write_bytes(b'not a database')               # no inventory: only carried answers remain
+        before = path.stat().st_ino
+        with path.open('r+b') as cut:
+            cut.truncate(path.stat().st_size - 1)
+        os.utime(path, (self.n.wall - 30,) * 2)
+        self.assertEqual(path.stat().st_ino, before, 'the same file, cut short in place')
+        self.assertFalse(facts.refresh())
+        self.assertEqual(facts.following(), {kept}, 'cut shorter: dropped; the other is kept')
 
     def test_a_file_replaced_while_it_is_read_is_not_followed(self):
         ident, path = self.n.rollout()
@@ -238,14 +259,32 @@ class CodexFollowTests(unittest.TestCase):
         def replaced(root, target):
             source = opened(root, target)
             if str(target) == str(path):
-                data = path.read_bytes()
-                path.unlink()
-                self.n.write(path, data, 30)              # a new file in its place, after the open
+                self.n.replace(path, path.read_bytes(), 30)   # a new file in its place, after the open
             return source
         with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=replaced):
             facts = self.n.facts()
             facts.refresh()
         self.assertEqual(facts.following(), frozenset())
+
+    def test_one_tick_of_the_wall_clock_ahead_counts_as_now_and_more_vetoes(self):
+        """A coarse wall clock can read something written in its current tick as slightly ahead. Up to the clock's
+        stated resolution, injected here so both sides are proved on every system, that counts as now; further
+        ahead still vetoes, on the file clock and the record clock alike."""
+        for tick in (0.016, 0.5):
+            with self.subTest(tick=tick):
+                n = Native(self)
+                kept, kept_path = n.rollout(file_age=10, record_age=10)
+                facts = n.facts(clock_tick=tick)
+                self.assertTrue(self.followed(facts, kept))
+                os.utime(kept_path, (n.wall + 0.75 * tick,) * 2)
+                self.assertTrue(self.followed(facts, kept), 'a followed file under one tick ahead: kept')
+                fresh, _ = n.rollout(file_age=-0.75 * tick, record_age=-0.75 * tick)
+                self.assertTrue(self.followed(facts, fresh), 'file and record under one tick ahead: started')
+                os.utime(kept_path, (n.wall + 1.5 * tick,) * 2)
+                late, _ = n.rollout(file_age=-1.5 * tick, record_age=10)
+                early, _ = n.rollout(file_age=10, record_age=-1.5 * tick)
+                facts.refresh()
+                self.assertEqual(facts.following(), {fresh}, 'over one tick ahead on either clock: a veto')
 
     def test_the_clock_of_the_file_the_open_reads_decides(self):
         for age, why in ((3600, 'quiet an hour'), (-5, 'dated ahead')):
@@ -256,9 +295,7 @@ class CodexFollowTests(unittest.TestCase):
 
                 def changed(root, target, n=n, path=path, age=age):
                     if str(target) == str(path):          # after the inventory's stat, before the open
-                        data = path.read_bytes()
-                        path.unlink()
-                        n.write(path, data, age)
+                        n.replace(path, path.read_bytes(), age)
                     return opened(root, target)
                 with mock.patch.object(nd.codex_transcript, 'open_regular', side_effect=changed):
                     facts = n.facts()
@@ -581,12 +618,42 @@ class ClaudeFolderTests(unittest.TestCase):
             self.assertFalse(facts.refresh(claude_ids=[ident, never]))
         self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'its last complete answer')
         self.assertEqual(facts.agents()['c:' + never], {'runtime': 'Claude'}, 'never observed: refused')
-        data = path.read_bytes()
-        path.unlink()
-        self.n.write(path, data, 0)                       # replaced in place
+        self.n.replace(path, path.read_bytes(), 0)        # replaced in place
         with unreadable:
             facts.refresh(claude_ids=[ident, never])
         self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'replaced: dropped at once')
+
+    def test_a_transcript_cut_shorter_in_place_drops_its_folder(self):
+        ident, path = self.n.transcript(NATIVE_ID)
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project))
+        with path.open('r+b') as cut:
+            cut.truncate(path.stat().st_size - 1)
+        with mock.patch.object(nd.os, 'scandir', side_effect=OSError('fictional unreadable folder')):
+            facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'cut shorter: dropped at once')
+
+    def test_a_reused_inode_number_keeps_the_old_folder_until_the_next_complete_read(self):
+        """The named limit, the same as the host's today (server.py, Tail.poll compares the inode and the size
+        read): a file deleted and written again where the system hands it the old number, and at least as long,
+        is not seen as replaced. Its carried folder lasts until the next complete read of that chat."""
+        ident, path = self.n.transcript(NATIVE_ID)
+        facts = self.n.facts()
+        facts.refresh(claude_ids=[ident])
+        old = path.stat()
+        data = path.read_bytes().replace(str(self.n.project).encode(), str(self.n.home / 'fictional-other').encode())
+        path.unlink()
+        self.n.write(path, data, 0)
+        if path.stat().st_ino != old.st_ino:
+            self.skipTest('this system gave the new file a new inode number, so the limit does not arise here')
+        self.assertGreaterEqual(path.stat().st_size, old.st_size)
+        with mock.patch.object(nd.os, 'scandir', side_effect=OSError('fictional unreadable folder')):
+            facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.project), 'the limit: the old answer')
+        facts.refresh(claude_ids=[ident])
+        self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.home / 'fictional-other'),
+                         'the next complete read replaces it')
 
     def test_a_chat_the_budget_did_not_reach_keeps_its_last_complete_folder(self):
         first, first_path = self.n.transcript(str(uuid.UUID(int=1)))
@@ -625,9 +692,7 @@ class ClaudeFolderTests(unittest.TestCase):
             self.assertEqual(facts.agents()['c:' + ident]['cwd'], str(self.n.home / 'elsewhere'), 'read next time')
 
             def replace():
-                data = path.read_bytes()
-                path.unlink()
-                self.n.write(path, data, 0)
+                self.n.replace(path, path.read_bytes(), 0)
             change.append(replace)
             facts.refresh(claude_ids=[ident])
         self.assertEqual(facts.agents()['c:' + ident], {'runtime': 'Claude'}, 'replaced while read: not known')
