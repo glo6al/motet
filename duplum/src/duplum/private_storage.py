@@ -2395,7 +2395,7 @@ class _WinRenameInfoEx(ctypes.Structure):
                 ('FileNameLength', ctypes.c_uint32), ('FileName', ctypes.c_uint16 * 1)]
 
 
-def _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace):
+def _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace, sqlite_companion=False):
     """NtSetInformationFile renames the opened source into the held target parent."""
     handle = _win_child(source_parent._handles[-1], temporary_name,
                         _DELETE | _READ_CONTROL | _FILE_READ_ATTRIBUTES,
@@ -2404,7 +2404,11 @@ def _win_rename_at(source_parent, temporary_name, target_parent, final_name, rep
         facts = _win_facts(handle)
         directory = bool(facts[0] & DIRECTORY)
         _win_kind(facts, directory, 'folder' if directory else 'file', single_link=not directory)
-        _win_private(handle, directory, 'folder' if directory else 'file')
+        if sqlite_companion:
+            if directory:raise _refuse('not_regular', 'file')
+            _win_companion_check(handle)
+        else:
+            _win_private(handle, directory, 'folder' if directory else 'file')
         if replace and directory:
             raise _refuse('not_regular')
         raw = final_name.encode('utf-16-le')
@@ -2431,7 +2435,7 @@ def _win_rename_at(source_parent, temporary_name, target_parent, final_name, rep
         _win_close(handle)
 
 
-def _publish(source_parent, temporary_name, target_parent, final_name, replace):
+def _publish(source_parent, temporary_name, target_parent, final_name, replace, sqlite_companion=False):
     for parent, name in ((source_parent, temporary_name), (target_parent, final_name)):
         if not isinstance(parent, NoLinkFolder):
             raise _refuse('unavailable', 'folder')
@@ -2446,7 +2450,7 @@ def _publish(source_parent, temporary_name, target_parent, final_name, replace):
         else:
             os.close(fd)
     if source_parent._windows:
-        return _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace)
+        return _win_rename_at(source_parent, temporary_name, target_parent, final_name, replace, sqlite_companion)
     info = source_parent.child_stat(temporary_name)
     directory = stat.S_ISDIR(info.st_mode)
     posix_verdict(info, directory, single_link=not directory, subject='folder' if directory else 'file')
@@ -2455,14 +2459,15 @@ def _publish(source_parent, temporary_name, target_parent, final_name, replace):
     return _posix_rename_at(source_parent, temporary_name, target_parent, final_name, replace)
 
 
-def publish_no_replace(source_parent, temporary_name, target_parent, final_name):
+def publish_no_replace(source_parent, temporary_name, target_parent, final_name, *, sqlite_companion=False):
     """Publish by one no-replace rename; an existing destination raises FileExistsError.
 
     Both parents must be held writable folders. Close the temporary descriptor
     and every handle into a staged tree before publishing. This performs no sync;
     the caller flushes records and the containing folders in the required order.
+    SQLite companions use their existing owner/access-list check on Windows.
     """
-    return _publish(source_parent, temporary_name, target_parent, final_name, False)
+    return _publish(source_parent, temporary_name, target_parent, final_name, False, sqlite_companion)
 
 
 def replace_child(source_parent, temporary_name, target_parent, final_name):

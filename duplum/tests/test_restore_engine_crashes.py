@@ -176,7 +176,7 @@ def instrument(root, cut):
         emit('file-fsync', 'after')
         return answer
     stack.enter_context(patch.object(os, 'fsync', fsync))
-    wrap(private, 'publish_no_replace', 'rename', lambda source, temporary, target, final: final)
+    wrap(private, 'publish_no_replace', 'rename', lambda source, temporary, target, final, **kwargs: final)
     wrap(private.NoLinkFolder, 'sync', 'folder-sync', lambda folder: os.path.relpath(folder.path, root))
     wrap(private.NoLinkFolder, 'mkdir', 'mkdir', lambda folder, name, *a, **k: name)
     wrap(private.NoLinkFolder, 'create', 'create', lambda folder, name, *a, **k: name)
@@ -340,7 +340,10 @@ def case_child(specification):
         if threading.active_count() != 1:
             raise AssertionError('Expected exactly one child thread')
         action = request['action']
-        if action == 'retry':
+        if request.get('fixture') == 'split':
+            split = runpy.run_path(str(Path(__file__).with_name('test_restore_split_crashes.py')))
+            split['split_child'](request, case)
+        elif action == 'retry':
             tests = CrashTests()
             if request['kind'] == 'ancestor': tests._retry_ancestor_case()
             else: tests._retry_both_case(request['kind'])

@@ -60,6 +60,11 @@ def _file(fd):
     return result
 
 
+def _sqlite_companion(relative):
+    names = tuple(base+suffix for base in DATABASES for suffix in ('-journal', '-wal', '-shm')) + ('duplum/'+storage.PREPARING_JOURNAL,)
+    return any(relative == name or relative.endswith('/'+name) for name in names)
+
+
 def _measure(root, relative, destination=None, name=None):
     with ExitStack() as stack:
         try:
@@ -68,7 +73,7 @@ def _measure(root, relative, destination=None, name=None):
         except FileNotFoundError:
             return None
         if not stat.S_ISDIR(info.st_mode):
-            fd = parent.open(leaf, private=True, single_link=True)
+            fd = files.open_source(parent, leaf, 'sqlite_companion' if _sqlite_companion(relative) else 'private')
             try:
                 result = _file(fd)
                 if destination is not None:
@@ -248,7 +253,7 @@ def _move(held, session, operation, relative, metadata):
                 parent = stack.enter_context(child)
             if _same(actual_source, expected) and actual_target is None:
                 held.verify()
-                private.publish_no_replace(parent, source.split('/')[-1], destination, leaf)
+                private.publish_no_replace(parent, source.split('/')[-1], destination, leaf, **({'sqlite_companion': True} if _sqlite_companion(relative) else {}))
             elif actual_source is not None or not _same(actual_target, expected):
                 raise RestoreError('changed')
             parent.sync()
