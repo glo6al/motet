@@ -225,6 +225,7 @@ class FamilyStorageContractTests(unittest.TestCase):
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.save'),
             ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.prune'),
             ('src/officer_messaging.py', 'MessagingStore._split_requests'),
+            ('src/officer_messaging.py', '_Requests.writer'),
         })
         self.assertFalse(owners & remaining)
         self.assertTrue(owners <= set(access.CLOSED_CALLS))

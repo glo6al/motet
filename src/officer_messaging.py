@@ -4,13 +4,14 @@ Queue acceptance is not delivery. Only the exact outgoing user envelope followed
 by a matching completed turn can produce an answer. Uncertain sends are never retried.
 """
 import _duplum_path
-from duplum.host import HOST_MEMBERS, RequestStorageError
+from duplum.host import HOST_MEMBERS, RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 from duplum import owner_admission, codex_delivery, storage as duplum_storage
 from duplum.codex_delivery import (MessagingError, valid_uuid, INVALID_TURN, TTL, CODEX_REPLY_EXPIRED,
                                    CODEX_PREVIOUS_SOURCE_UNAVAILABLE, CODEX_NEEDS_MAC)
 
 from duplum.joint_records import JointRecords
 from duplum.delivery_records import DeliveryRecords
+from duplum.owner_records import OwnerOperations
 from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
 from duplum.split_requests import SplitNotReady
 
@@ -402,6 +403,36 @@ class _Requests:
     def writer(self):
         store = self.__store
         try:
+            views = store._storage_views
+            if views.mode == 'split':
+                if views.bridge.lock._is_owned() and not views.host.lock._is_owned():
+                    raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+                with views.host.lock:
+                    if views.host.db.in_transaction:
+                        raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+                    guard = store._attachment_guard
+                    if guard is not None:
+                        guard.require_unshadowed(); guard.require_schema(); guard.require_neutral()
+                    with views.bridge.lock:
+                        # Refuse before this writer's rollback handler: neither
+                        # an existing H writer nor a foreign D writer is ours.
+                        if views.host.db.in_transaction or views.bridge.db.in_transaction:
+                            raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+                        active = store._split_request_writer
+                        if active is None:
+                            active = store._split_request_writer = threading.local()
+                        operations = OwnerOperations(views.bridge.db)
+                        try:
+                            operations.begin_transaction(True)
+                            active.active = True
+                            yield None
+                            operations.commit_transaction()
+                        except BaseException:
+                            operations.rollback_transaction()
+                            raise
+                        finally:
+                            active.active = False
+                return
             with store.lock:
                 runtime = store._native_owner_runtime
                 if runtime is not None:
@@ -560,6 +591,7 @@ class MessagingStore:
         self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
         self._owner_release_clock = peer_admin.ReleaseClock()
         self._split_requests_entry = None
+        self._split_request_writer = None
         self._split_request_counts = {}
         self.bridge_host = BridgeHost(self)
         self.codex = codex_delivery.CodexDelivery(self.bridge_host)
@@ -987,7 +1019,17 @@ class MessagingStore:
 
     def _save(self, row, *, commit=True, ordinary_proof=None, observations=(), hold_observed=False, admission=None):
         if not commit and self._storage_views.mode == 'split':
-            raise SplitNotReady()
+            if not getattr(self._split_request_writer, 'active', False) or admission is not None:
+                raise SplitNotReady()
+            try:
+                result = self._split_requests.write_in(row, observations=observations,
+                                                       hold_observed=hold_observed)
+            except SplitNotReady:
+                raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE) from None
+            if result != 'saved':
+                raise RequestStorageError(REQUEST_LAYOUT_UNAVAILABLE)
+            self._count_split_result(result)
+            return result
         if self._storage_views.mode == 'split':
             try:
                 if admission is not None:

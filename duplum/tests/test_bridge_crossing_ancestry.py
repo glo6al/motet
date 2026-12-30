@@ -104,14 +104,15 @@ OPEN_PARENTS = {
 }
 
 HOST_CLOSED_PARENTS = {
-    ('officer_messaging.py', '_Requests.save'): '5a lifetime request service; 5b2 split save owns one D commit after the host writer is idle; shared saves keep their original path.',
-    ('officer_messaging.py', 'MessagingStore._save'): '5a lifetime request service; 5b2 split D save and counted outcome precede history; shared commits are unchanged.',
+    ('officer_messaging.py', '_Requests.save'): '5a lifetime request service; 5b2 committed split save owns D, while the preparing 5b4 participant joins only its current-thread H-before-D writer; AG guards remain and shared saves are unchanged.',
+    ('officer_messaging.py', 'MessagingStore._save'): '5a lifetime request service; 5b2 committed D save still precedes history; preparing 5b4 commit=False requires the exact active thread/store writer and saved result; shared commits are unchanged.',
     ('officer_messaging.py', 'MessagingStore._write_request'): '5a host service boundary; 5b2 shared/native host writer only, with every split delivery save bypassing this path.',
     ('peer_admin_host.py', 'open_waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'held'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'waiting'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'release_overdue'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
     ('peer_admin_host.py', 'handle_http'): '4d1 component; 5a1 routes the exact named core calls and Open through the lifetime endpoint; native verification remains explicitly H-owned and persistence stays 5b.',
+    ('officer_messaging.py', '_Requests.writer'): '5a declared request writer; preparing 5b4 adds the exact H guard then nested D owned boundary, while the shared suffix and AG refusal gates remain unchanged.',
 }
 
 
@@ -193,6 +194,12 @@ RETENTION_D_CALLERS = {
     '_retention_holds': Counter({'SplitRequestStore.prune_in': 1}),
 }
 
+# This is a qualified participant capability, not AG activation or a new route.
+PREPARING_SAVE_PARTICIPANTS = {
+    ('officer_messaging.py', 'MessagingStore._save', 'self._split_requests.write_in'): 1,
+}
+
+
 def functions(tree):
     result = {}
     def visit(node, owner=''):
@@ -248,6 +255,20 @@ class CrossingAncestryTests(unittest.TestCase):
         cls.host_scopes = ({path: functions(ast.parse((host / path).read_text(encoding='utf-8')))
                             for path in sorted({path for path, _ in HOST_OPEN_PARENTS} | {path for path, _ in HOST_CLOSED_PARENTS} | {path for path, _ in HOST_4D2_PARENTS} | {path for path, _ in HOST_WORKER_PARENTS} | {path for path, _, _ in HOST_ENTRANCES})}
                            if host.is_dir() else None)
+
+    def test_preparing_save_participant_has_its_exact_guarded_host_parent(self):
+        self.assertEqual(PREPARING_SAVE_PARTICIPANTS, {
+            ('officer_messaging.py', 'MessagingStore._save', 'self._split_requests.write_in'): 1})
+        if self.host_scopes is None: return
+        scopes = self.host_scopes['officer_messaging.py']
+        found = Counter({owner: calls(node).count('self._split_requests.write_in')
+                         for owner, node in scopes.items()})
+        self.assertEqual(+found, Counter({'MessagingStore._save': 1}))
+        node = scopes['MessagingStore._save']
+        expected = ast.parse("not commit and self._storage_views.mode == 'split'", mode='eval').body
+        self.assertIsInstance(node.body[0], ast.If)
+        self.assertEqual(ast.dump(node.body[0].test), ast.dump(expected))
+        self.assertEqual(calls(node.body[0]).count('self._split_requests.write_in'), 1)
 
     def test_retention_helpers_inherit_only_their_exact_owned_parents(self):
         self.assertEqual(set(RETENTION_HOST_PARENTS), {
