@@ -718,6 +718,7 @@ class GeneratorTests(unittest.TestCase):
     # recorder follows it to its new function. A new function that only reads
     # one of these tables (a named read operation, say) must be added.
     READ_SITES = frozenset({
+        ('duplum/src/duplum/fold_back_tables.py', '<module>'),   # excludes binding rows from the pure table plan
         ('duplum/src/duplum/owner_protocol.py', '<module>'),      # table declarations
         ('duplum/src/duplum/owner_records.py', '<module>'),       # table declarations and lookup queries
         ('duplum/src/duplum/owner_records.py', 'binding'),        # SELECT from owner_admissions
