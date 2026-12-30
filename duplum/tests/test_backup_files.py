@@ -74,6 +74,44 @@ class BackupFileTests(unittest.TestCase):
             with root.folder('objects',private=True,writable=True) as child:files.write(child,'blob',b'fictional')
             with ExitStack() as one,self.assertRaises(OSError):files.open_ref(refs['objects/blob'],one)
 
+    def test_companion_reference_uses_held_companion_check_and_rejects_replacement(self):
+        from duplum import storage
+        with private.open_folder(self.path,private=True,writable=True,listing=True) as root:
+            files.write(root,'ledger.sqlite3-journal',b'fictional rollback bytes')
+            with ExitStack() as stack:
+                _,refs=files.inventory(root,stack,pin=True)
+            reference=refs['ledger.sqlite3-journal']._replace(policy='sqlite_companion')
+            with patch.object(storage,'_private_companion',wraps=storage._private_companion) as checked:
+                with ExitStack() as opened:
+                    fd=files.open_ref(reference,opened)
+                    self.assertEqual(os.read(fd,100),b'fictional rollback bytes')
+                checked.assert_called_once_with(root,'ledger.sqlite3-journal')
+            (self.path/'ledger.sqlite3-journal').rename(self.path/'kept')
+            files.write(root,'ledger.sqlite3-journal',b'fictional rollback bytes')
+            with ExitStack() as opened,self.assertRaises(files.BackupError) as caught:
+                files.open_ref(reference,opened)
+            self.assertEqual(caught.exception.kind,'changed')
+
+    def test_unknown_reference_policy_refuses_before_opening(self):
+        with private.open_folder(self.path,private=True,writable=True,listing=True) as root:
+            files.write(root,'source',b'fictional')
+            with ExitStack() as stack:_,refs=files.inventory(root,stack,pin=True)
+            with ExitStack() as opened,self.assertRaises(OSError) as caught:
+                files.open_ref(refs['source']._replace(policy='unknown'),opened)
+            self.assertEqual(caught.exception.kind,'changed')
+
+    def test_directory_reference_checks_replacement_and_borrows_existing_pin(self):
+        with private.open_folder(self.path,private=True,writable=True,listing=True) as root:
+            with files.open_directory(root) as borrowed:self.assertIs(borrowed,root)
+            root.mkdir('run')
+            with root.folder('run',private=True,listing=True) as folder:facts=folder.identity()
+            reference=files.DirectoryRef(root,'run',facts)
+            with files.open_directory(reference) as folder:self.assertEqual(folder.identity(),facts)
+            (self.path/'run').rename(self.path/'kept-run');root.mkdir('run')
+            with self.assertRaises(files.BackupError) as caught,files.open_directory(reference):
+                self.fail('replaced folder was adopted')
+            self.assertEqual(caught.exception.kind,'changed')
+
     def test_noise_filter_is_source_only_and_rejects_noise_directories(self):
         with private.open_folder(self.path,private=True,writable=True,listing=True) as root:
             for name in ('.DS_Store','._blob','a'*32):files.write(root,name,b'fictional')
