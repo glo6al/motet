@@ -1,0 +1,404 @@
+"""Dormant file lifecycle for the offline records move."""
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import sqlite3
+
+from duplum import move_journals, private_storage as private, storage
+from duplum.move_records import MoveBridgeOperations
+
+
+_TEMPORARY = {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL}
+_FINAL = {storage.DATABASE, storage.ORIGIN_FILE}
+_EMPTY_TABLES = (storage.BORN_TABLE_SQL.keys() | {'sqlite_sequence'}) - {storage.META_TABLE}
+_LAYOUT_REFUSAL = 'Duplum move records do not match the expected layout.'
+
+
+class MoveOperations:
+    """Fixed statements for a recovered or prepared move connection."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def partner_user_version(self):
+        return self.db.execute('PRAGMA duplum.user_version')
+
+    def prepared_entry(self, table):
+        if table not in _EMPTY_TABLES:
+            raise ValueError('Unsupported prepared table.')
+        return self.db.execute('SELECT 1 FROM duplum.' + table + ' LIMIT 1')
+
+    def secure_delete(self, schema):
+        if schema not in ('main', 'duplum'):
+            raise ValueError('Unsupported move schema.')
+        return self.db.execute('PRAGMA ' + schema + '.secure_delete')
+
+    def begin_move(self):
+        return self.db.execute('BEGIN IMMEDIATE')
+
+    def abort_move(self):
+        return self.db.rollback()
+
+
+@dataclass(frozen=True)
+class VerifiedBackup:
+    """H's size and digest from the caller's already verified pre-move backup."""
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class MoveRecovery:
+    action: str
+    origin: int = None
+
+
+class _MoveScope:
+    def __init__(self, stack, host, host_lock_fd, host_database_fd):
+        self._stack = stack
+        self.host = host
+        self.host_lock_fd = host_lock_fd
+        self.host_database_fd = host_database_fd
+        self.partner = self.partner_lock_fd = None
+        self._phase = None
+        self._paths = [
+            (host.path, host.identity()[:2]),
+            (os.path.join(host.path, storage.HOST_LOCK), private.file_identity(host_lock_fd)[:2]),
+            (os.path.join(host.path, storage.HOST_DATABASE), private.file_identity(host_database_fd)[:2]),
+        ]
+
+    def _hold_partner(self, create=False):
+        if self.partner is not None:
+            return
+        try:
+            folder = self.host.folder('duplum', private=True, listing=True, writable=True)
+        except FileNotFoundError:
+            if not create:
+                return
+            self.host.mkdir('duplum')
+            folder = self.host.folder('duplum', private=True, listing=True, writable=True)
+            self.host.sync()
+        self._stack.enter_context(folder)
+        names = folder.names()
+        if not names and not create:
+            folder.close()
+            return
+        if not names:
+            fd = folder.open_or_create(storage.LOCK_FILE)
+            try:
+                if not private.try_lock(fd, record_ownership=True):
+                    raise storage.StorageError('locked', 'Duplum storage is already in use.')
+            except BaseException:
+                private.close_lock(fd)
+                raise
+        else:
+            fd = storage._lock(folder, folder.path, storage.LOCK_FILE, record_ownership=True)
+        self._stack.callback(private.close_lock, fd)
+        if create:
+            folder.sync()
+        self._paths.extend(((folder.path, folder.identity()[:2]),
+                            (os.path.join(folder.path, storage.LOCK_FILE), private.file_identity(fd)[:2])))
+        self.partner, self.partner_lock_fd = folder, fd
+
+    def check_paths(self):
+        """Revalidate names without opening a SQLite data file."""
+        if self._stack is None:
+            raise storage.StorageError('move_scope', 'Duplum move locks are unavailable.')
+        _check_paths(self._paths)
+
+    @contextmanager
+    def _use(self, phase):
+        if self._phase is not None:
+            raise storage.StorageError('move_scope', 'Duplum move records are already in use.')
+        self.check_paths()
+        self._phase = phase
+        try:
+            yield
+        finally:
+            self._phase = None
+
+    @contextmanager
+    def backup_holds(self):
+        """Lend the checked H and D holds while the backup owns A."""
+        with self._use('backup'):
+            yield self
+            self.check_paths()
+
+
+def _check_paths(pins):
+    for path, _ in pins:
+        storage._canonical(path)
+    storage._require_paths(pins)
+
+
+@contextmanager
+def hold_move_locks(host_state_dir, *, host_lock_fd=None):
+    """Take H then D, or borrow the caller's verified lifetime H lock."""
+    directory = storage._canonical(host_state_dir)
+    with ExitStack() as stack:
+        host = stack.enter_context(private.open_folder(directory, private=True, listing=True,
+                                                       writable=True, alone=True))
+        if host_lock_fd is None:
+            host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
+            stack.callback(private.close_lock, host_lock_fd)
+        else:
+            storage._host_lock_proof(host, directory, host_lock_fd)
+        host_database_fd = host.open(storage.HOST_DATABASE, private=True, single_link=True)
+        stack.callback(os.close, host_database_fd)
+        scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
+        scope._hold_partner()
+        try:
+            yield scope
+        finally:
+            scope._stack = None
+
+
+def _require_scope(scope):
+    if type(scope) is not _MoveScope:
+        raise storage.StorageError('move_scope', 'Duplum move locks are unavailable.')
+    return scope
+
+
+def _verify_backup(scope, backup):
+    if (type(backup) is not VerifiedBackup or type(backup.size) is not int or backup.size < 0
+            or not isinstance(backup.sha256, str) or not re.fullmatch('[0-9a-f]{64}', backup.sha256)):
+        raise storage.StorageError('backup', 'Duplum move needs a verified backup.')
+    scope.check_paths()
+    fd = scope.host_database_fd
+    before = private.file_identity(fd)
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: os.read(fd, 1024 * 1024), b''):
+        digest.update(chunk)
+    scope.check_paths()
+    if before != private.file_identity(fd) or before[2] != backup.size or digest.hexdigest() != backup.sha256:
+        raise storage.StorageError('backup', 'Duplum move records differ from the verified backup.')
+
+
+@contextmanager
+def _connection(scope, partner_name=None, *, origin=None, write_partner=False):
+    """Keep every data pin until SQLite has closed, even on an attach refusal."""
+    with ExitStack() as stack:
+        pins = []
+        if partner_name is not None:
+            folder = scope.partner
+            fd = folder.open(partner_name, private=True, single_link=True)
+            stack.callback(os.close, fd)
+            storage._header_origin(fd, origin)
+            path = os.path.join(folder.path, partner_name)
+            pins.append((path, private.file_identity(fd)[:2]))
+        else:
+            path = None
+        scope.check_paths()
+        _check_paths(pins)
+        old_mask = os.umask(0o077)
+        stack.callback(os.umask, old_mask)
+        host_path = os.path.join(scope.host.path, storage.HOST_DATABASE)
+        db = stack.enter_context(closing(storage._connect(host_path, isolation_level=None)))
+        operations = storage.StorageOperations(db)
+        if path is not None:
+            operations.attach_partner(Path(path).as_uri() + ('?mode=rw' if write_partner else '?mode=ro'))
+        scope.check_paths()
+        _check_paths(pins)
+        yield db
+        scope.check_paths()
+        _check_paths(pins)
+
+
+def _check_delete_header(fd):
+    if storage._host_header(fd) is None:
+        raise storage.StorageError('host_header', _LAYOUT_REFUSAL)
+    os.lseek(fd, 18, os.SEEK_SET)
+    if os.read(fd, 2) != b'\x01\x01':
+        raise storage.StorageError('journal_mode', _LAYOUT_REFUSAL)
+
+
+def _partner_names(scope):
+    if scope.partner is None:
+        return set()
+    names = set(scope.partner.names()) - {storage.LOCK_FILE}
+    companions = {name for name in names if name.startswith(storage.DATABASE + '-')}
+    if names - (_TEMPORARY | _FINAL | companions) or (companions and storage.DATABASE not in names):
+        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
+    return names - companions
+
+
+def _origin(scope):
+    return storage._origin(scope.partner)
+
+
+def _host_marker(db, reader):
+    marker = storage.read_host_marker(db, reader)
+    if marker is None:
+        operations = storage.StorageOperations(db)
+        if (operations.host_application_id().fetchone() != (0,)
+                or operations.host_user_version().fetchone() != (0,)):
+            raise storage.StorageError('host_header', _LAYOUT_REFUSAL)
+    elif marker['state'] != 'split':
+        raise storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
+    return marker
+
+
+def _require_empty(db, marker, origin):
+    if marker != dict(id=1, version=storage.FORMAT_VERSION, min_reader=storage.CURRENT_READER,
+                      state='prepared', origin=origin):
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+    with closing(sqlite3.connect(':memory:')) as reference:
+        expected = storage.StorageOperations(reference)
+        for name in storage.BORN_TABLE_SQL:
+            expected.create_born_table(name)
+        expected.install_binding_triggers()
+        schema = expected.schema_rows().fetchall()
+    operations = MoveOperations(db)
+    if (storage.StorageOperations(db).schema_rows('duplum').fetchall() != schema
+            or operations.partner_user_version().fetchone() != (0,)
+            or any(operations.prepared_entry(name).fetchone() is not None for name in _EMPTY_TABLES)):
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+
+
+def _recover_locked(scope, reader):
+    scope._hold_partner()
+    names = _partner_names(scope)
+    paired = storage.DATABASE in names
+    if paired and names != _FINAL:
+        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
+    _check_delete_header(scope.host_database_fd)
+    raw = storage._attachment_marker(scope.host_database_fd)
+    origin = _origin(scope) if paired else None
+    if raw is not None and (not paired or raw['origin'] != origin):
+        raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+    databases = [(scope.host, storage.HOST_DATABASE)]
+    if paired:
+        databases.append((scope.partner, storage.DATABASE))
+    move_journals.check_before_open(databases, scope.host, paired)
+    schemas = ('main', 'duplum') if paired else ('main',)
+    with _connection(scope, storage.DATABASE if paired else None, origin=origin, write_partner=True) as db:
+        storage._delete_mode(db, schemas)
+        storage._full_sync(db, schemas)
+        storage._fullfsync(db)
+        host = _host_marker(db, reader)
+        partner = storage._read_meta(db, reader, 'duplum') if paired else None
+        if paired and (partner['origin'] != origin
+                       or storage.StorageOperations(db).partner_application_id().fetchone() != (origin,)):
+            raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+        if host is not None:
+            storage._same_markers(host, partner)
+            if storage.check_split_schema(db, 'duplum') is not None:
+                raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
+            result = MoveRecovery('already_moved', origin)
+        elif paired:
+            _require_empty(db, partner, origin)
+            result = MoveRecovery('reuse', origin)
+        else:
+            result = None
+        # A remaining zero-headed journal can still belong to a live writer.
+        # Check the real SQLite writer lock on every database before touching it.
+        leftovers = move_journals.checked_leftovers(databases)
+        operations = MoveOperations(db)
+        operations.begin_move()
+        operations.abort_move()
+    scope.check_paths()
+    if result is None:
+        result = _staged_state(scope, names, reader)
+    move_journals.remove_after_recovery(databases, leftovers)
+    return result
+
+
+def _staged_state(scope, names, reader):
+    if storage.ORIGIN_FILE not in names:
+        if scope.partner is not None:
+            storage._preparation_entries(scope.partner)
+        return MoveRecovery('prepare')
+    if names != {storage.ORIGIN_FILE, storage.PREPARING_DATABASE}:
+        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
+    origin = _origin(scope)
+    with _connection(scope, storage.PREPARING_DATABASE, origin=origin) as db:
+        partner = storage._read_meta(db, reader, 'duplum')
+        if storage.StorageOperations(db).partner_application_id().fetchone() != (origin,):
+            raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+        _require_empty(db, partner, origin)
+    return MoveRecovery('finish', origin)
+
+
+def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reader=storage.CURRENT_READER):
+    """Call before a raw header check or native fence. Ordinary recovery is separate."""
+    if scope is None:
+        with hold_move_locks(host_state_dir, host_lock_fd=host_lock_fd) as held:
+            return _recover_for_move(held, reader)
+    held = _require_scope(scope)
+    if storage._canonical(host_state_dir) != held.host.path or host_lock_fd is not None:
+        raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
+    return _recover_for_move(held, reader)
+
+
+def _recover_for_move(scope, reader):
+    with scope._use('recovery'):
+        return _checked_recovery(scope, reader)
+
+
+def _checked_recovery(scope, reader):
+    try:
+        return _recover_locked(scope, reader)
+    except sqlite3.Error as error:
+        raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
+
+
+def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
+    """Prepare or finish publishing D under the same lifetime locks."""
+    with _require_scope(scope)._use('preparation'):
+        state = _checked_recovery(scope, reader)
+        if state.action == 'already_moved':
+            raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
+        _verify_backup(scope, backup)
+        if state.action == 'reuse':
+            scope.partner.sync()
+            return state
+        scope._hold_partner(create=True)
+        folder = scope.partner
+        if state.action == 'prepare':
+            prepared = storage._prepare_locked(folder)
+            private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
+            origin = prepared['origin']
+        else:
+            origin = state.origin
+        scope.check_paths()
+        private.publish_no_replace(folder, storage.PREPARING_DATABASE, folder, storage.DATABASE)
+        folder.sync()
+        return MoveRecovery('reuse', origin)
+
+
+@contextmanager
+def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
+    """Borrow the checked attached writer. The later coordinator owns commit."""
+    with _require_scope(scope)._use('writer'):
+        _verify_backup(scope, backup)
+        if _partner_names(scope) != _FINAL:
+            raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+        for folder, name in ((scope.host, storage.HOST_DATABASE), (scope.partner, storage.DATABASE)):
+            if any(entry.startswith(name + '-') for entry in folder.names()):
+                raise storage.StorageError('recovery', _LAYOUT_REFUSAL)
+        origin = _origin(scope)
+        with _connection(scope, storage.DATABASE, origin=origin, write_partner=True) as db:
+            schemas = ('main', 'duplum')
+            storage._delete_mode(db, schemas)
+            storage._full_sync(db, schemas)
+            storage._fullfsync(db)
+            backend = storage.StorageOperations(db)
+            backend.secure_delete_on()
+            operations = MoveOperations(db)
+            if any(operations.secure_delete(schema).fetchone() != (1,) for schema in schemas):
+                raise storage.StorageError('secure_delete', _LAYOUT_REFUSAL)
+            operations.begin_move()
+            try:
+                if _host_marker(db, reader) is not None:
+                    raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
+                if backend.partner_application_id().fetchone() != (origin,):
+                    raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+                _require_empty(db, storage._read_meta(db, reader, 'duplum'), origin)
+                yield db
+            finally:
+                if MoveBridgeOperations(db).transaction_active():
+                    operations.abort_move()

@@ -202,7 +202,7 @@ def holder_sites(tree, path):
 # Each value is (status, reason).
 # The reasons describe current authority, not permission to activate split mode.
 HOLDERS = {
-    ('duplum/src/duplum/storage.py', 'prepare_production', 'context', 'transaction', 1):
+    ('duplum/src/duplum/storage.py', '_prepare_locked', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Offline preparation; host file untouched.'),
     # Dormant C2a relay. The callback is outside these D-only regions.
     ('duplum/src/duplum/claude_attachment_relay.py', 'Relay._writer', 'context', 'transaction', 1):
@@ -701,6 +701,8 @@ BEGIN_SITES = {
         ('open: 6', 'Build 6 integrates offline recovery under lifetime exclusion before migration; build 7 qualifies inverse recovery, without live enrollment authority.'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'):
         ('open: 6', 'Build 6 consumes the dormant store-issued quiet snapshot for offline migration; no daily caller or activation is added.'),
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.begin_move'):
+        ('open: 6', 'Only the dormant checked recovery and attached writer under the move lifetime locks.'),
 }
 UNHELD_BEGIN_CALLERS = {
     ('duplum/src/duplum/owner_protocol.py', 'initialize', 'begin_initialization'),
@@ -1538,6 +1540,7 @@ class BridgeLockHolderTests(unittest.TestCase):
             ('duplum/src/duplum/owner_records.py', 'OwnerOperations.begin_initialization'): 'open: 6',
             ('duplum/src/duplum/offline_records.py', 'OfflineOperations.begin_apply'): 'open: 6',
             ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.begin_snapshot'): 'open: 6',
+            ('duplum/src/duplum/move_storage.py', 'MoveOperations.begin_move'): 'open: 6',
         })
         callers = set()
         def visit(node, path, owner=''):

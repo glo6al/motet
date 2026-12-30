@@ -3356,6 +3356,7 @@ TRANSACTION_STATE_CLOSED_OWNERS = frozenset({
 # Checked-file gates and coordinator authority; these are not delivery data permissions.
 # Even a query here may trigger SQLite's existing journal recovery on this exact connection.
 STORAGE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/storage.py', 'StorageOperations.fullfsync'),
     # Offline preparation and validator: fixed statements only.
     ('duplum/src/duplum/storage.py', 'StorageOperations.schema_rows'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.application_id_schema'),
@@ -3372,6 +3373,7 @@ STORAGE_IMPLEMENTATION_READERS = frozenset({
 })
 
 STORAGE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/storage.py', 'StorageOperations.enable_fullfsync'),
     # Offline preparation: no host or attached database writes.
     ('duplum/src/duplum/storage.py', 'StorageOperations.create_born_table'),
     ('duplum/src/duplum/storage.py', 'StorageOperations.install_binding_triggers'),
@@ -3484,6 +3486,9 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.partner_user_version'),
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.prepared_entry'),
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.secure_delete'),
     ('src/attachments_owner_guards.py', '_request_namespace_guards'),
     ('duplum/src/duplum/attachment_marker.py', 'AttachmentMarkerOperations.classify_sample'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.admissions'),
@@ -3518,6 +3523,8 @@ MOVE_IMPLEMENTATION_WRITERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_BOUNDARIES = frozenset({
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.begin_move'),
+    ('duplum/src/duplum/move_storage.py', 'MoveOperations.abort_move'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.hold_writes'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.keep_writes'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.undo_writes'),

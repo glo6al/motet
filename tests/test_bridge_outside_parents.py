@@ -3427,9 +3427,11 @@ def dormant_split_imports(trees):
                 names = [node.attr]
             else:
                 continue
-            forbidden = {'split_requests', 'split_fixture_support', 'move_import'}
-            if path != 'duplum/src/duplum/move_import.py':
+            forbidden = {'split_requests', 'split_fixture_support', 'move_import', 'move_storage'}
+            if path not in ('duplum/src/duplum/move_import.py', 'duplum/src/duplum/move_storage.py'):
                 forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot'}
+            if path != 'duplum/src/duplum/move_storage.py':
+                forbidden.add('move_journals')
             if any(type(value) is str and forbidden & set(value.split('.')) for value in names):
                 found.append(path)
     return found

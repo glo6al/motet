@@ -24,7 +24,9 @@ class Worker:
 def preparation_references(source, path):
     forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture',
                  'check_split_schema', 'production_schema', 'move_import', 'split_guards',
-                 'bridge_trigger_definitions', 'drop_shared_request_namespace_guards', 'probe_split'}
+                 'bridge_trigger_definitions', 'drop_shared_request_namespace_guards', 'probe_split',
+                 'move_storage', 'move_journals', 'hold_move_locks', 'recover_move_records',
+                 'prepare_move', 'open_move_writer', '_prepare_locked'}
     if path != 'duplum/src/duplum/move_import.py':
         forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot',
                       'plan_import', 'apply_import', 'verify_import'}
@@ -47,11 +49,29 @@ def preparation_references(source, path):
         elif isinstance(node, ast.Call):
             names = [node.func.attr] if isinstance(node.func, ast.Attribute) else (
                 [node.func.id] if isinstance(node.func, ast.Name) else [])
+            if (names and names[0] in ('__import__', 'import_module') and node.args
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+                names = [node.args[0].value]
         else:
             continue
         if not any(name.rsplit('.', 1)[-1] in forbidden for name in names):
             continue
         owner = parents.get(node)
+        while owner is not None and not isinstance(owner, ast.FunctionDef):
+            owner = parents.get(owner)
+        if path == 'duplum/src/duplum/move_storage.py':
+            if isinstance(node, ast.ImportFrom):
+                if names in (['duplum', 'move_journals', 'private_storage', 'storage'],
+                             ['duplum.move_records', 'MoveBridgeOperations']):
+                    continue
+            if isinstance(node, ast.Call) and owner is not None and (owner.name, names[0]) in {
+                    ('recover_move_records', 'hold_move_locks'), ('prepare_move', '_prepare_locked'),
+                    ('_recover_locked', 'check_split_schema'),
+                    ('open_move_writer', 'MoveBridgeOperations')}:
+                continue
+        if (path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.Call)
+                and owner is not None and owner.name == 'prepare_production' and names == ['_prepare_locked']):
+            continue
         if path == 'duplum/src/duplum/production_schema.py':
             if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
                     and names == ['duplum', 'namespace', 'split_guards']):
@@ -101,6 +121,17 @@ class DormantPreparationTests(unittest.TestCase):
                 with self.subTest(source=source, path=path):
                     self.assertEqual(preparation_references(source, path), [path])
 
+    def test_move_recovery_cannot_be_wired_into_startup_worker_or_command(self):
+        for path, source in (
+            ('src/officer_messaging.py', 'from duplum import move_storage'),
+            ('duplum/src/duplum/worker.py', 'move.recover_move_records(folder)'),
+            ('duplum/src/duplum/__main__.py', 'move.open_move_writer(scope, backup)'),
+            ('duplum/src/duplum/storage.py', 'move._prepare_locked(folder)'),
+            ('duplum/src/duplum/__main__.py', 'importlib.import_module("duplum.move_storage")'),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(preparation_references(source, path), [path])
+
     def test_real_start_never_touches_partner_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -118,6 +149,7 @@ class DormantPreparationTests(unittest.TestCase):
                     return original(path, *args, **kwargs)
                 return call
             with ExitStack() as stack:
+                stack.enter_context(patch.dict(sys.modules, {'duplum.move_storage': None, 'duplum.move_journals': None}))
                 for name in ('open', 'stat', 'lstat', 'listdir', 'scandir', 'mkdir'):
                     stack.enter_context(patch.object(os, name, guarded(getattr(os, name))))
                 stack.enter_context(patch.object(sqlite3, 'connect', guarded(sqlite3.connect)))

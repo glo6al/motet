@@ -21,13 +21,15 @@ checker = _checker()
 PATH = 'duplum/src/duplum/storage.py'
 READ_NAMES = frozenset({'synchronous', 'journal_mode', 'host_application_id', 'host_user_version',
     'metadata', 'tables', 'application_id', 'host_schema_count', 'partner_schema_count', 'partner_application_id',
-    'schema_rows', 'application_id_schema'})
+    'schema_rows', 'application_id_schema', 'fullfsync'})
 CONTROL_NAMES = frozenset({'set_full_sync', 'secure_delete_on', 'set_proof_origin', 'attach_recovery_scope', 'attach_partner',
-    'create_born_table', 'install_binding_triggers', 'set_application_id', 'insert_meta'})
+    'create_born_table', 'install_binding_triggers', 'set_application_id', 'insert_meta', 'enable_fullfsync'})
 GATES = frozenset({'_delete_mode', '_read_meta', 'read_host_marker'})
 # Existing authority/lifetime boundaries: no new transaction or commit owner.
 BOUNDARIES = frozenset({'_full_sync', 'open_checked', 'initialize_proof', 'recover'})
 EXPRESSIONS = {
+    'fullfsync': "self.db.execute('PRAGMA fullfsync')",
+    'enable_fullfsync': "self.db.execute('PRAGMA fullfsync=ON')",
     'set_full_sync': "self.db.execute('PRAGMA ' + schema + '.synchronous=FULL')",
     'synchronous': "self.db.execute('PRAGMA ' + schema + '.synchronous')",
     'journal_mode': "self.db.execute('PRAGMA ' + schema + '.journal_mode')",
@@ -78,7 +80,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)
         self.assertEqual(access.STORAGE_IMPLEMENTATION_WRITERS, controls)
-        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (12, 9, 3, 4))
+        self.assertEqual((len(reads), len(controls), len(GATES), len(BOUNDARIES)), (13, 10, 3, 4))
         self.assertTrue({(PATH, name) for name in GATES} <= access.CLOSED_READERS)
         self.assertTrue({(PATH, name) for name in BOUNDARIES} <= access.CLOSED_BOUNDARIES)
         self.assertFalse({(PATH, name) for name in GATES | BOUNDARIES} & remaining)
@@ -103,7 +105,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
         marker = object()
         self.assertIs(storage.StorageOperations(marker).db, marker)
 
-    def test_fifteen_cursor_operations_keep_exact_expressions_and_original_formatting(self):
+    def test_cursor_operations_keep_exact_expressions_and_original_formatting(self):
         source = Path(storage.__file__).read_text(encoding='utf-8')
         methods = {node.name: node for node in _class(source).body if isinstance(node, ast.FunctionDef)}
         for name, expression in EXPRESSIONS.items():
