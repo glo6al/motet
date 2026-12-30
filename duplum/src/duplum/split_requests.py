@@ -417,8 +417,11 @@ class SplitRequestStore:
             raise SplitNotReady()
         return owner, row
 
-    def _retention_shared_one(self, ident, now):
-        """An old immutable shared admission can outlive its readable body.
+    def _retention_shared_one(self, ident, now, *, legacy=False):
+        """An admitted body can outlive the strict reader's accepted shape.
+
+        Version1 follows shared enumeration and the body's age. Version2
+        additionally has its existing admission-age cleanup.
 
         None as its payload is internal missing/skipped-body evidence, never
         a new row class or permission to recreate content. Protected bodies
@@ -428,6 +431,13 @@ class SplitRequestStore:
         if (OwnerOperations(db).binding(ident).fetchone() is not None
                 or OwnerOperations(db).historical_binding(ident).fetchone() is not None):
             raise SplitNotReady()
+        host, bridge, bodies = self._snapshot_one(ident)
+        if self._reserved(ident):
+            return None
+        if host:
+            raise SplitNotReady()
+        if bridge and bodies[ident][1] != 0:
+            return None
         admission = peer_lifecycle.exact_admission(db, ident)
         if admission is None:
             raise SplitNotReady()
@@ -436,19 +446,12 @@ class SplitRequestStore:
                 or target[:2] not in ('x:', 'c:', 'a:') or not owner_protocol._uuid(target[2:])
                 or not owner_protocol._timestamp(created)
                 or launched is not None and not owner_protocol._timestamp(launched)
-                or type(version) is not int or version != 2
-                or now - created <= owner_protocol.RETENTION):
-            raise SplitNotReady()
-        host, bridge, bodies = self._snapshot_one(ident)
-        if self._reserved(ident):
-            return None
-        if host:
+                or type(version) is not int or version != (1 if legacy else 2)
+                or not legacy and now - created <= owner_protocol.RETENTION):
             raise SplitNotReady()
         if not bridge:
-            return 'bridge-peer', None
+            return None if legacy else ('bridge-peer', None)
         body, verdict = bodies[ident]
-        if verdict != 0:
-            return None
         try:
             if type(body) is not str:
                 raise ValueError()
@@ -457,14 +460,14 @@ class SplitRequestStore:
             # row it enumerates still reconciles before its ledger-age delete,
             # even when mutable fields disagree with the admission.
             if (not isinstance(row, dict) or row.get('request_id') != ident
-                    or row.get('origin') != 'peer' or row.get('bridge_version') != 2
+                    or row.get('origin') != 'peer' or not legacy and row.get('bridge_version') != 2
                     or not owner_protocol._timestamp(row.get('created'))
                     or row.get('state') not in row_classifier.STATES
                     or not isinstance(row.get('agent'), str) or row['agent'][:2] not in ('x:', 'c:', 'a:')
                     or not owner_protocol._uuid(row['agent'][2:]) or type(row.get('launched')) is not bool):
                 raise ValueError()
         except (ValueError, TypeError, UnicodeError, RecursionError):
-            return 'bridge-peer', None
+            return None if legacy else ('bridge-peer', None)
         return 'bridge-peer', row
 
     def _retention_after_delete(self, ident, row, newly_pruned):
@@ -525,19 +528,20 @@ class SplitRequestStore:
             try:
                 shared = [] if ordinary_only else [item[0] for item in operations.retention_shared_before(
                     now - owner_protocol.RETENTION).fetchall()]
-                shared_ids = set(shared)
+                legacy = [] if ordinary_only else [item[0] for item in operations.retention_legacy_ids().fetchall()]
+                shared_ids, legacy_ids = set(shared), set(legacy)
                 for row in rows:
                     ident = row.get('request_id') if type(row) is dict else None
                     if type(ident) is not str or not ident or ident in originals:
                         raise SplitNotReady()
                     originals[ident] = row
-                    prepared[ident] = (self._retention_shared_one(ident, now) if ident in shared_ids
-                                       else self._retention_one(ident))
-                for ident in shared:
+                    prepared[ident] = (self._retention_shared_one(ident, now, legacy=ident in legacy_ids)
+                                       if ident in shared_ids | legacy_ids else self._retention_one(ident))
+                for ident in shared + legacy:
                     if type(ident) is not str or not ident:
                         raise SplitNotReady()
                     if ident not in prepared:
-                        prepared[ident] = self._retention_shared_one(ident, now)
+                        prepared[ident] = self._retention_shared_one(ident, now, legacy=ident in legacy_ids)
             except Exception as error:
                 _unavailable(error)
             # No lifecycle call or SQL write is made until current ownership
@@ -598,19 +602,20 @@ class SplitRequestStore:
             raise SplitNotReady()
         try:
             ids, seen = [], set()
-            shared = []
+            shared, legacy = [], []
             if not ordinary_only:
                 operations = DeliveryRecords(self.views.bridge.db, self.views.bridge.lock)
                 shared = [item[0] for item in operations.retention_shared_before(
                     now - owner_protocol.RETENTION).fetchall()]
-            shared_ids = set(shared)
+                legacy = [item[0] for item in operations.retention_legacy_ids().fetchall()]
+            shared_ids, legacy_ids = set(shared), set(legacy)
             for row in rows:
                 ident = row.get('request_id') if type(row) is dict else None
                 if type(ident) is not str or not ident or ident in seen:
                     raise SplitNotReady()
                 ids.append(ident)
                 seen.add(ident)
-            for ident in shared:
+            for ident in shared + legacy:
                 if type(ident) is not str or not ident:
                     raise SplitNotReady()
                 if ident not in seen:
@@ -618,8 +623,8 @@ class SplitRequestStore:
                     seen.add(ident)
             expired = set()
             for ident in ids:
-                value = (self._retention_shared_one(ident, now) if ident in shared_ids
-                         else self._retention_one(ident))
+                value = (self._retention_shared_one(ident, now, legacy=ident in legacy_ids)
+                         if ident in shared_ids | legacy_ids else self._retention_one(ident))
                 if ident in shared_ids:
                     if (value is not None and OwnerOperations(self.views.bridge.db).request_exists(ident).fetchone()
                             is not None):

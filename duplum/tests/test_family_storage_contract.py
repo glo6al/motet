@@ -139,6 +139,7 @@ PRIVILEGED = frozenset({
     'shared_service_policy',
     'shared_service_present',
     'retention_shared_before',
+    'retention_legacy_ids',
     'retention_request_ids',
     'retention_codex_missing',
 })
@@ -234,7 +235,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         self.assertEqual(access.IMPLEMENTATION_BOUNDARIES, keys(BOUNDARY_METHODS))
         self.assertTrue(keys(WRITES) <= access.IMPLEMENTATION_WRITERS)
         self.assertEqual((len(access.PRIVILEGED_IMPLEMENTATION_READERS), len(access.IMPLEMENTATION_WRITERS),
-                          len(access.IMPLEMENTATION_BOUNDARIES)), (104, 113, 11))
+                          len(access.IMPLEMENTATION_BOUNDARIES)), (105, 113, 11))
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_WRITERS)
         self.assertFalse(access.IMPLEMENTATION_READERS & access.IMPLEMENTATION_BOUNDARIES)
         self.assertFalse(access.IMPLEMENTATION_WRITERS & access.IMPLEMENTATION_BOUNDARIES)
