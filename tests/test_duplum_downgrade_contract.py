@@ -6,7 +6,7 @@ those fixture folders. The contract itself is docs/DUPLUM_DOWNGRADE_CONTRACT.md
 and tests/fixtures/duplum_downgrade_contract.json; each of its rules names one
 direct test below.
 """
-from contextlib import closing
+from contextlib import closing, nullcontext
 import ast
 import copy
 import hashlib
@@ -103,7 +103,7 @@ class ContractHarness(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.release, self.release_manifest, _ = released_tree()
 
-    def child(self, command, config, *, failure=False, raw=False):
+    def child(self, command, config, *, failure=False, raw=False, timeout=300):
         value = copy.deepcopy(config)
         value['archive_helper'] = str(HELPER)
         env = os.environ.copy()
@@ -115,7 +115,7 @@ class ContractHarness(unittest.TestCase):
         before = every_row(config['database']) if failure else None
         completed = subprocess.run([sys.executable, '-I', '-S', '-B',
             str(ROOT / 'tests' / 'released_downgrade_child.py'), command],
-            input=json.dumps(value), text=True, capture_output=True, env=env, timeout=300)
+            input=json.dumps(value), text=True, capture_output=True, env=env, timeout=timeout)
         if raw:
             return completed
         if failure:
@@ -358,6 +358,189 @@ def current_repeats(data, ident, agent, question):
     finally:
         store.close()
     return results
+
+
+class PutBackParityTests(ContractHarness):
+    def test_carried_rows_match_never_moved_control_in_both_one_file_readers(self):
+        import officer_actions
+        import officer_conversation
+        import officer_move_preflight
+        import released_downgrade_child as probe
+        import server
+        from duplum import move_preflight, namespace, storage
+        from duplum.downgrade_archive import ARCHIVE_SQL, seal_archive
+        from duplum.fold_back import RequestRow, request_order
+        from duplum.fold_back_tables import RETURNED_ROW_TABLES, table_back_plan
+
+        config = self.fixture('accepted_retained', guarded=True)
+        database = Path(config['database'])
+        cross = str(uuid.UUID(int=909))
+        refused = str(uuid.UUID(int=910))
+        ordinary = str(uuid.UUID(int=911))
+        target = fixtures.intents.AGENT
+        body = dict(request_id=refused, agent=target, author='owner', name='Fictional chat',
+                    question='Fictional retained question.', state='answered', launched=True,
+                    reply='Fictional retained answer.', error='', created=True)
+        retained = dict(body, request_id=ordinary, question='A distinct fictional request.', created=100.0)
+        host_row = dict(body, request_id=str(uuid.UUID(int=912)),
+                        question='A fictional host request.', created=config['now'] + 2)
+        original_text = json.dumps(body, ensure_ascii=False, indent=1)
+        guard_store = fixtures.intents.messaging.MessagingStore(config['state_dir'], config['sessions_dir'])
+        try:
+            ledger = fixtures.native.OwnerAttachmentLedger(guard_store.db, guard_store.lock,
+                                                           guard=guard_store._attachment_guard)
+            envelope = 'Fictional attachment envelope.'
+            attachment = fixtures.native.Admission(cross, 'fictional-attachment', 'fictional-claim', 'e' * 64,
+                'f' * 64, hashlib.sha256(envelope.encode()).hexdigest(), 'codex', 'fictional-profile',
+                'v1', 'd' * 64, target, 'Read the fictional attachment.', envelope, 'Fictional chat')
+            ledger.admit(attachment, now_ms=int(config['now'] * 1000))
+            with guard_store.lock, guard_store.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM requests WHERE id=?', (cross,)).fetchone():
+                    # This conflict survives without an attachment payload marker.
+                    guard_store._attachment_guard.write_payload('D', cross)
+                peer_inserts = self._take_triggers(db, 'peer_reply_admissions', insert_only=True)
+                db.execute('INSERT INTO peer_reply_admissions VALUES (?,?)', (cross, 'a' * 64))
+                for sql in peer_inserts:
+                    db.execute(sql)
+                db.executemany('INSERT INTO requests VALUES (?,?)',
+                               ((host_row['request_id'], json.dumps(host_row)), (refused, original_text),
+                                (ordinary, json.dumps(retained))))
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_historical_bindings'").fetchone():
+                    db.execute(namespace.HISTORICAL_SQL)
+            with officer_move_preflight.inspection_window(guard_store, nullcontext()) as evidence:
+                options = dict(payload_sql=guard_store.host_protection,
+                               host_reader=lambda kinds: officer_move_preflight.read_host_facts(db, kinds))
+                forward = move_preflight.quiet_check(db, evidence, **options)
+                self.assertEqual(forward.reasons, (('cross_column_quarantine', 1),))
+                self.assertEqual(move_preflight.put_back_quiet_check(db, evidence, **options),
+                                 move_preflight.QuietResult(True, ()))
+            self.assertTrue(guard_store._attachment_reserved(cross))
+        finally:
+            guard_store.close()
+
+        never_moved = database.read_bytes()
+        manifest = self.child('prepare', config, timeout=30)['manifest']
+        config['expected_anchor'] = manifest['anchor']
+        approved_archive = database.read_bytes()
+        config.update(ids=[refused, cross], compare_put_back=True,
+                      now=config['now'] + 10, retention_times=[1 + 86400, 2 + 86400, 100 + 86400, 101 + 86400])
+        config['repeat_rows'][refused] = {'agent': target, 'question': body['question']}
+        config['repeat_rows'][cross] = {'agent': target, 'question': 'Fictional protected request.'}
+
+        # Build the candidate archive using the pure implementation. The release
+        # oracle owns the probe on the untouched control and verifies the result.
+        routes = {ident: route for field, route in zip(archive.ROUTES, ('insert', 'preexisting', 'insert', 'native'))
+                  for ident in manifest[field]}
+        planned = seal_archive(manifest['data'], config['cohort'], routes,
+            expiry_ids=set(manifest['preexisting_expiry_ids']), native_ids=set(manifest['native_exempt_ids']),
+            live_control_ids=set(manifest['release_held_expiry_ids']))
+        self.assertEqual(planned.seal, manifest['anchor'])
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('DROP TABLE duplum_downgrade_archive')
+            db.execute(ARCHIVE_SQL)
+            db.execute('INSERT INTO duplum_downgrade_archive VALUES (1,?,?)', (planned.body, planned.seal))
+            schema = storage.StorageOperations(db).schema_rows()
+            contents = {table: tuple(db.execute('SELECT rowid,* FROM ' + table + ' ORDER BY rowid'))
+                        for table in RETURNED_ROW_TABLES}
+            plan = table_back_plan(schema, contents,
+                                   db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'"))
+            peer_rows = next(table for table in plan.tables if table.name == 'peer_reply_admissions')
+            triggers = self._take_triggers(db, 'peer_reply_admissions')
+            db.execute('DROP TABLE peer_reply_admissions')
+            db.execute(peer_rows.declaration)
+            db.executemany('INSERT INTO peer_reply_admissions (rowid,request_id,args_sha256) VALUES (?,?,?)',
+                           peer_rows.rows)
+            for _, statement in peer_rows.indexes:
+                db.execute(statement)
+            for statement in triggers:
+                db.execute(statement)
+
+            original = tuple(RequestRow(*row) for row in db.execute(
+                'SELECT rowid,id,data FROM requests ORDER BY rowid'))
+            host = tuple(row for row in original if row.request_id not in (refused, ordinary))
+            bridge = tuple(row for row in original if row.request_id in (refused, ordinary))
+            rebuilt = request_order(host, bridge)
+            self.assertNotEqual([row.original.request_id for row in rebuilt.rows],
+                                [row.request_id for row in original])
+            self.assertEqual(rebuilt.tied_groups, 0)
+            triggers = self._take_triggers(db, 'requests')
+            db.execute('DELETE FROM requests')
+            db.executemany('INSERT INTO requests (rowid,id,data) VALUES (?,?,?)',
+                           ((row.rowid, row.original.request_id, row.original.data) for row in rebuilt.rows))
+            for statement in triggers:
+                db.execute(statement)
+            self.assertEqual(dict(db.execute('SELECT id,data FROM requests')),
+                             {row.request_id: row.data for row in original})
+            self.assertEqual(db.execute('SELECT * FROM peer_reply_admissions WHERE request_id=?', (cross,)).fetchall(),
+                             [(cross, 'a' * 64)])
+
+        returned = database.read_bytes()
+        env = SimpleNamespace(m=fixtures.intents.messaging, server=server, actions=officer_actions,
+            conversation=officer_conversation, owner=fixtures.native, guards=fixtures.guards)
+
+        verified = self.child('inspect', config, timeout=30)['manifest']
+        self.assertEqual(verified, manifest)
+        for observation in ('retention', 'routes'):
+            config['observation'] = observation
+            with self.subTest(reader='current', observation=observation):
+                def current(image):
+                    database.write_bytes(image)
+                    with patch('time.time', return_value=config['now']), patch.multiple(
+                            server, MESSAGING=None, HISTORY=None, AGENTS={}):
+                        return probe.put_back_parity(env, config)
+                expected = current(never_moved)
+                self.assertEqual(current(returned), expected)
+                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text)
+            with self.subTest(reader='0.6.8', observation=observation):
+                database.write_bytes(approved_archive)
+                expected = self.child('put_back_parity', config, timeout=30)
+                database.write_bytes(returned)
+                self.assertEqual(self.child('put_back_parity', config, timeout=30), expected)
+                self._assert_carried_outcomes(expected, refused, cross, ordinary, original_text)
+
+    @staticmethod
+    def _take_triggers(db, table, *, insert_only=False):
+        selected = []
+        for name, sql in db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+                                    (table,)).fetchall():
+            if not insert_only or 'BEFORE INSERT' in sql.upper():
+                # Keep the fixture's exact guard declarations for the returned file.
+                db.execute('DROP TRIGGER "' + name.replace('"', '""') + '"')
+                selected.append(sql)
+        return selected
+
+    def _assert_carried_outcomes(self, observed, refused, cross, ordinary, original_text):
+        if 'retention' in observed:
+            snapshots = observed['retention']
+            self.assertEqual(snapshots[0]['requests'][refused], original_text)
+            self.assertIn(refused, {row['request_id'] for row in snapshots[0]['snapshot']['requests']})
+            self.assertNotIn(refused, snapshots[1]['requests'])
+            self.assertIn(ordinary, snapshots[2]['requests'])
+            self.assertNotIn(ordinary, snapshots[3]['requests'])
+            for snapshot in snapshots:
+                self.assertNotIn(cross, snapshot['requests'])
+                self.assertTrue(any(row[0] == cross for row in snapshot['conflicts']))
+                self.assertTrue(any(row[0] == cross for row in snapshot['protection']))
+            return
+        repeated = observed['repeats']
+        self.assertEqual(observed['launches'], 0)
+        self.assertTrue(all(row['launches'] == 0 for row in repeated))
+        by_case = {(row['request_id'], row['route']): row for row in repeated}
+        self.assertEqual(by_case[refused, 'direct']['result']['body']['request_id'], refused)
+        self.assertFalse(by_case[refused, 'direct']['changed'])
+        self.assertEqual(by_case[refused, 'changed_words']['result']['status'], 409)
+        self.assertTrue(all(by_case[cross, route]['result']['body']['error'] == PROTECTED
+                            for route in (*ROUTES, 'changed_words')))
+        for ident in (refused, cross):
+            for route in (*ROUTES, 'changed_words'):
+                self.assertNotIn('requests', by_case[ident, route]['changed'])
+        protected_retry = by_case[cross, 'retry']
+        self.assertEqual(protected_retry['retry_offered_after'], protected_retry['retry_source'])
+        control = observed['retry_control']
+        self.assertEqual(control['source_state'], 'retried', control)
+        self.assertEqual(control['delivered']['request_id'], control['request_id'])
+        self.assertEqual((control['fresh']['status'], control['fresh']['body']['state']), (200, 'sending'))
 
 
 class PlainContractTests(ContractHarness):
