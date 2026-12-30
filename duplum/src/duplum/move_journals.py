@@ -25,10 +25,26 @@ def companion_names(folder, database, *, names=None):
             raise storage.StorageError('companions', 'Duplum found a misnamed SQLite companion: ' + repr(name))
 
 
-def check_before_open(databases, host, paired, *, host_is_split):
+def _check_empty_host_journal(folder, name):
+    fd = storage._private_companion(folder, name)
+    try:
+        # The first journal header records the original database page count.
+        original_pages = int.from_bytes(os.read(fd, 20)[16:20], 'big')
+    except OSError as error:
+        raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
+    finally:
+        os.close(fd)
+    if original_pages:
+        raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.')
+
+
+def check_before_open(databases, host, paired, *, host_is_split, empty_host=False):
     for folder, database in databases:
-        hot = storage._companions(folder, database, allow_journals=True, state_folder=host,
-                                  names=companion_names(folder, database))
+        names = tuple(companion_names(folder, database))
+        journal = database + '-journal'
+        if empty_host and folder is host and journal in names:
+            _check_empty_host_journal(folder, journal)
+        hot = storage._companions(folder, database, allow_journals=True, state_folder=host, names=names)
         for name in hot:
             fd = storage._private_companion(folder, name)
             try:

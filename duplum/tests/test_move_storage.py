@@ -468,6 +468,25 @@ class MoveStorageTests(unittest.TestCase):
     def journal(self, database, kind='-journal'):
         return database.with_name(database.name + kind)
 
+    def test_empty_host_preserves_journal_for_an_original_nonempty_database(self):
+        original = self.h.read_bytes()
+        write_hot_journal(self.h, original, (1, 2))
+        self.h.write_bytes(b'')
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            self.refuse_preserving_files('recovery')
+        connect.assert_not_called()
+
+    def test_empty_host_can_recover_a_journal_from_a_zero_page_database(self):
+        journal = write_hot_journal(self.h, self.h.read_bytes(), ())
+        with journal.open('r+b') as stream:
+            stream.seek(16)  # Before first use, the database has zero original pages.
+            stream.write(bytes(4))
+        self.h.write_bytes(b'')
+
+        self.assertEqual(self.recover().action, 'prepare')
+        self.assertEqual(self.h.read_bytes(), b'')
+        self.assertFalse(self.partner.exists())
+
     def hot_pair(self):
         origin = self.prepare().origin
         before = snapshot(self.host)

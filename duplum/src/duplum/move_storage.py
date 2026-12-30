@@ -242,12 +242,13 @@ def _connection(scope, partner_name=None, *, origin=None, write_partner=False):
 
 def _check_delete_header(fd):
     if os.fstat(fd).st_size == 0:
-        return  # Today's host opener initializes a private empty file in place.
+        return True  # First start may initialize it after journal qualification.
     if storage._host_header(fd) is None:
         raise storage.StorageError('host_header', _LAYOUT_REFUSAL)
     os.lseek(fd, 18, os.SEEK_SET)
     if os.read(fd, 2) != b'\x01\x01':
         raise storage.StorageError('journal_mode', _LAYOUT_REFUSAL)
+    return False
 
 
 def _move_names(folder):
@@ -336,7 +337,7 @@ def _recover_locked(scope, reader):
     paired = storage.DATABASE in names
     if paired and names != _FINAL:
         raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
-    _check_delete_header(scope.host_database_fd)
+    empty_host = _check_delete_header(scope.host_database_fd)
     raw = storage._attachment_marker(scope.host_database_fd)
     origin = _origin(scope) if paired else None
     if raw is not None and (not paired or raw['origin'] != origin):
@@ -348,7 +349,8 @@ def _recover_locked(scope, reader):
         marker = storage.read_host_header(scope.host_database_fd, reader)
         return marker is not None and marker['state'] == 'split'
 
-    move_journals.check_before_open(databases, scope.host, paired, host_is_split=host_is_split)
+    move_journals.check_before_open(databases, scope.host, paired,
+                                   host_is_split=host_is_split, empty_host=empty_host)
     schemas = ('main', 'duplum') if paired else ('main',)
     with _connection(scope, storage.DATABASE if paired else None, origin=origin, write_partner=True) as db:
         storage._delete_mode(db, schemas)
