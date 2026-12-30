@@ -75,7 +75,7 @@ class StorageAuthorityContractTests(unittest.TestCase):
     def test_complete_opener_family_closes_without_delivery_permissions(self):
         self.assertNotIn('opener_gates_and_recovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
         reads = {(PATH, 'StorageOperations.' + name) for name in READ_NAMES}
         controls = {(PATH, 'StorageOperations.' + name) for name in CONTROL_NAMES}
         self.assertEqual(access.STORAGE_IMPLEMENTATION_READERS, reads)

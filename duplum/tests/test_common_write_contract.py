@@ -129,6 +129,9 @@ WRITERS = frozenset({
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_set_launched'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.shared_update_policy'),
     ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.update_delivery_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_clear_shared_preview'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_delete_request'),
+    ('duplum/src/duplum/delivery_records.py', 'DeliveryRecords.retention_hold_codex'),
 })
 CLOSED = frozenset({
     ('src/officer_messaging.py', '_Requests.write_in'),
@@ -183,6 +186,9 @@ CLOSED = frozenset({
     ('duplum/src/duplum/owner_protocol.py', 'prune_in'),
     ('duplum/src/duplum/owner_protocol.py', '_prune_record_in'),
     ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.write_in'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._retention_holds'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore._retention_after_delete'),
+    ('duplum/src/duplum/split_requests.py', 'SplitRequestStore.prune_in'),
 })
 
 

@@ -64,7 +64,7 @@ class ClaudeFinalStorageContractTests(unittest.TestCase):
         self.assertNotIn('claude_startup', access.REMAINING_FAMILIES)
         self.assertNotIn('claude_claims_and_receipts', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 88))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
         self.assertFalse({(ADAPTER, 'ClaudeMod.' + name) for name in CLOSED} & remaining)
         self.assertIn((ADAPTER, 'ClaudeMod.__init__'), access.CLOSED_BOUNDARIES)
         for name in CLOSED - {'__init__'}:

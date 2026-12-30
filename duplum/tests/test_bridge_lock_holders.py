@@ -18,7 +18,7 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent
-STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'one-side, needs no H',
+STATUSES = frozenset({'ordered in 4c1', 'ordered in 4c2', 'ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'one-side, needs no H',
                       'open: 4d', 'open: 5b', 'open: 6', 'open: 8', 'ordered: 5b1, dormant'})
 LOCKS = frozenset({'self.store.lock', 'store.lock', 'service.store.lock', 'ledger.lock',
                    'self.ledger.lock', 'self.lock', 'lock', 'views.bridge.lock', 'views.host.lock'})
@@ -635,6 +635,21 @@ for _key in SPLIT_REQUEST_HOLDERS:
     HOLDERS[_key] = (SPLIT_REQUEST_PHASE,
         'Dormant explicit H-before-D entry, or its exact nonblocking H/D helper; no product importer or split activation.')
 
+# 5b3 qualifies the new owned D retention and its existing H-first caller.
+# The host cleanup owns only H SQL, after this parent captured every D fact.
+RETENTION_PUBLIC_OWNERS = frozenset({'SplitRequestStore.prune_in', 'SplitRequestStore.prune'})
+RETENTION_HOLDERS = {
+    **{(SPLIT_REQUEST_PATH, owner, 'lock', expression, 1):
+          ('ordered in 5b3', 'Exact H-before-D retention entrance; prune owns D while prune_in joins only an already-open D writer.')
+       for owner in RETENTION_PUBLIC_OWNERS
+       for expression in ('self.views.host.lock', 'self.views.bridge.lock')},
+    ('src/officer_messaging.py', 'MessagingStore._prune_split', 'lock', 'self._storage_views.bridge.lock', 1):
+        ('ordered in 5b3', 'Sole split prune parent takes H then D, captures D absence and namespace facts before H cleanup.'),
+}
+HOLDERS.update(RETENTION_HOLDERS)
+for _key, (_status, _) in RETENTION_HOLDERS.items():
+    ORDERED_PHASES[_key] = _status
+
 C2_HOST_HOLDERS = {
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.__init__', 'implicit-request-read', 'self.rows', 1):
         ('ordered in 5b2', 'Only the routed request snapshot takes H then D transitively; constructor startup writes and progress stay open for build 8, whose split start must enter with both locks free.'),
@@ -1037,9 +1052,10 @@ def ordered_entrance_failures(trees, expected=HOLDERS, *, nested_host=True):
             if key == OP01_ENTRANCE:
                 ordered = tuple(ast.unparse(item.context_expr) for item in statement.items) == (
                     '_crossing_scope(store._storage_views)', 'store.lock')
-            if (path, owner) == ('src/officer_messaging.py', 'MessagingStore._split_requests'):
+            if (path, owner) in {('src/officer_messaging.py', 'MessagingStore._split_requests'),
+                                 ('src/officer_messaging.py', 'MessagingStore._prune_split')}:
                 ordered = items == ['views.host.lock', 'views.bridge.lock']
-            if path == SPLIT_REQUEST_PATH and owner in SPLIT_PUBLIC_OWNERS:
+            if path == SPLIT_REQUEST_PATH and owner in SPLIT_PUBLIC_OWNERS | RETENTION_PUBLIC_OWNERS:
                 ordered = items == ['self.views.host.lock', 'self.views.bridge.lock']
             if path == 'duplum/src/duplum/storage_views.py':
                 if owner == '_host_scope':
@@ -1130,7 +1146,7 @@ def split_request_order_failures(trees):
             visit(child, owner)
     visit(tree)
     failures = []
-    for owner in SPLIT_PUBLIC_OWNERS:
+    for owner in SPLIT_PUBLIC_OWNERS | RETENTION_PUBLIC_OWNERS:
         function = functions.get(owner)
         held = [node for node in ast.walk(function) if isinstance(node, ast.With)
                 and tuple(name(item.context_expr) for item in node.items) ==
@@ -1186,33 +1202,39 @@ def split_request_order_failures(trees):
 NAMED_BEGIN_AUTHORITIES = {
     (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'OwnerOperations.begin_transaction'):
         (SPLIT_REQUEST_PHASE, 'D BEGIN IMMEDIATE under the exact dormant H-then-D entrance; physical SQL stays in owner_records.py.'),
+    (SPLIT_REQUEST_PATH, 'SplitRequestStore.prune', 'OwnerOperations.begin_transaction'):
+        ('ordered in 5b3', 'Owned retention D BEGIN IMMEDIATE after both connections are idle under H then D; physical SQL stays in owner_records.py.'),
 }
 
 
 def split_request_begin_failures(trees):
     tree = trees.get(SPLIT_REQUEST_PATH)
     if tree is None:
-        return [(SPLIT_REQUEST_PATH, 'dormant split entry source missing')]
-    sites = []; function = None
+        return [(SPLIT_REQUEST_PATH, 'split entry source missing')]
+    scopes = {}
+    sites = []
     def visit(node, owner=''):
-        nonlocal function
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             owner = owner + '.' + node.name if owner else node.name
-            if owner == 'SplitRequestStore.save': function = node
+            scopes[owner] = node
         if isinstance(node, ast.Call) and name(node.func).rsplit('.', 1)[-1] == 'begin_transaction':
             sites.append((owner, node))
         for child in ast.iter_child_nodes(node): visit(child, owner)
     visit(tree)
     failures = []
-    expected = ('SplitRequestStore.save', ast.parse('operations.begin_transaction(True)').body[0].value)
-    if (len(sites) != 1 or sites[0][0] != expected[0]
-            or ast.dump(sites[0][1], include_attributes=False) != ast.dump(expected[1], include_attributes=False)):
+    expected = {'SplitRequestStore.save', 'SplitRequestStore.prune'}
+    wanted_call = ast.parse('operations.begin_transaction(True)').body[0].value
+    if (Counter(owner for owner, _ in sites) != Counter({owner: 1 for owner in expected})
+            or any(ast.dump(node, include_attributes=False) != ast.dump(wanted_call, include_attributes=False)
+                   for _, node in sites)):
         failures.append((SPLIT_REQUEST_PATH, 'named D begin caller changed'))
     wanted = ast.parse('operations = OwnerOperations(self.views.bridge.db)').body[0]
-    assignments = [node for node in ast.walk(function) if isinstance(node, ast.Assign)
-                   and any(name(target) == 'operations' for target in node.targets)] if function else []
-    if len(assignments) != 1 or ast.dump(assignments[0], include_attributes=False) != ast.dump(wanted, include_attributes=False):
-        failures.append((SPLIT_REQUEST_PATH, 'named begin is not bound to the bridge connection'))
+    for owner in expected:
+        function = scopes.get(owner)
+        assignments = [node for node in ast.walk(function) if isinstance(node, ast.Assign)
+                       and any(name(target) == 'operations' for target in node.targets)] if function else []
+        if len(assignments) != 1 or ast.dump(assignments[0], include_attributes=False) != ast.dump(wanted, include_attributes=False):
+            failures.append((owner, 'named begin is not bound to the bridge connection'))
     if raw_begin_sites({SPLIT_REQUEST_PATH: tree}):
         failures.append((SPLIT_REQUEST_PATH, 'raw begin bypasses the named operation'))
     return failures
@@ -1540,6 +1562,8 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertEqual(NAMED_BEGIN_AUTHORITIES, {
             (SPLIT_REQUEST_PATH, 'SplitRequestStore.save', 'OwnerOperations.begin_transaction'):
                 (SPLIT_REQUEST_PHASE, 'D BEGIN IMMEDIATE under the exact dormant H-then-D entrance; physical SQL stays in owner_records.py.'),
+            (SPLIT_REQUEST_PATH, 'SplitRequestStore.prune', 'OwnerOperations.begin_transaction'):
+                ('ordered in 5b3', 'Owned retention D BEGIN IMMEDIATE after both connections are idle under H then D; physical SQL stays in owner_records.py.'),
         })
         self.assertEqual(split_request_begin_failures(self.trees), [])
         self.assertEqual(raw_begin_sites({SPLIT_REQUEST_PATH: self.trees[SPLIT_REQUEST_PATH]}), [])
@@ -1555,6 +1579,36 @@ class BridgeLockHolderTests(unittest.TestCase):
                        and any(name(target) == 'operations' for target in node.targets))
         binding.args[0] = ast.parse('self.views.host.db').body[0].value
         self.assertTrue(split_request_begin_failures({SPLIT_REQUEST_PATH: changed}))
+
+    def test_retention_entrances_and_owned_prune_begin_are_exact(self):
+        self.assertEqual(len(RETENTION_HOLDERS), 5)
+        self.assertEqual({key: HOLDERS[key] for key in RETENTION_HOLDERS}, RETENTION_HOLDERS)
+        self.assertEqual(split_request_order_failures(self.trees), [])
+        self.assertEqual(split_request_begin_failures(self.trees), [])
+        for owner in sorted(RETENTION_PUBLIC_OWNERS):
+            changed = copy.deepcopy(self.trees[SPLIT_REQUEST_PATH])
+            function = next(node for node in ast.walk(changed) if isinstance(node, ast.FunctionDef)
+                            and node.name == owner.rsplit('.', 1)[-1])
+            statement = next(node for node in ast.walk(function) if isinstance(node, ast.With)
+                             and [name(item.context_expr) for item in node.items] ==
+                                 ['self.views.host.lock', 'self.views.bridge.lock'])
+            statement.items.reverse()
+            with self.subTest(owner=owner):
+                self.assertTrue(split_request_order_failures({SPLIT_REQUEST_PATH: changed}))
+        changed = copy.deepcopy(self.trees[SPLIT_REQUEST_PATH])
+        function = next(node for node in ast.walk(changed) if isinstance(node, ast.FunctionDef) and node.name == 'prune')
+        begin = next(node for node in ast.walk(function) if isinstance(node, ast.Call)
+                     and name(node.func) == 'operations.begin_transaction')
+        begin.args = [ast.Constant(value=False)]
+        self.assertTrue(split_request_begin_failures({SPLIT_REQUEST_PATH: changed}))
+        path = 'src/officer_messaging.py'
+        if path in self.trees:
+            changed = copy.deepcopy(self.trees[path])
+            function = next(node for node in ast.walk(changed) if isinstance(node, ast.FunctionDef)
+                            and node.name == '_prune_split')
+            statement = next(node for node in ast.walk(function) if isinstance(node, ast.With))
+            statement.items.reverse()
+            self.assertTrue(ordered_entrance_failures(dict(self.trees, **{path: changed})))
 
     def test_product_code_cannot_construct_or_capture_split_views(self):
         self.assertEqual([(path, line) for path, tree in self.trees.items()
@@ -1788,9 +1842,9 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 51)
-        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3})
-        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2'):
+        self.assertEqual(len(ORDERED_PHASES), 56)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3, 'ordered in 5b3': 5})
+        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3'):
             self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
                              {key for key, (status, _) in HOLDERS.items() if status == phase})
         for owner in ('record', 'held_acceptance', 'release_eligible'):

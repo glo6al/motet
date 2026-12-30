@@ -623,6 +623,22 @@ class GeneratorTests(unittest.TestCase):
         binding = row_import.HistoricalBinding(str(uuid.UUID(int=5)), '{"fictional": true}').dump()
         self.assertTrue(archive._historical([binding['request_id'], json.dumps(binding)]))
 
+    def test_split_retention_historical_delete_is_walked_and_has_nothing_to_archive(self):
+        built = self.built['historical_split_pruned']
+        removed, companion = fixtures.intents.ident(870), fixtures.intents.ident(871)
+        self.assertNotIn(removed, built['ids'])
+        self.assertNotIn(removed, built['payload_ids'])
+        self.assertEqual(built['expected_data']['historical'], [])
+        self.assertIn(companion, built['ids'])
+        self.assertIn(companion, built['payload_ids'])
+        writer = ('duplum/src/duplum/owner_records.py', 'delete_historical_binding')
+        self.assertNotIn(writer, self.READ_SITES)
+        self.assertTrue(any(tuple(site[:2]) == ('delete', 'owner_historical_bindings')
+                            and tuple(site[3:5]) == writer
+                            and tuple(site[6:8]) == ('duplum/src/duplum/split_requests.py', 'prune_in')
+                            for site in self.walk['writes']),
+                        'The real historical binding delete must be reached by a prepared-file path.')
+
 
 class HarnessSanityTests(ContractHarness):
     def test_export_holds_the_committed_bytes_whatever_the_line_ending_setting(self):

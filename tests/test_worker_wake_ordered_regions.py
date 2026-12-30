@@ -278,7 +278,11 @@ def worker_probe(f, callback):
     elif f.region == 'W08':
         target, name = f.store.peers, 'reconcile'
     elif f.region == 'W12':
-        target, name = f.store, '_hold_pruned_codex'
+        if f.store._storage_views.mode == 'split':
+            target, name = f.store._split_requests_entry, '_retention_holds'
+            assert target is not None, 'Split retention fixture has no lifetime participant.'
+        else:
+            target, name = f.store, '_hold_pruned_codex'
     elif f.region == 'W13':
         target, name = f.store, '_peer_capture_safe'
     elif f.region == 'U2':
@@ -551,34 +555,10 @@ class WorkerOrderTests(unittest.TestCase):
         self.assertEqual(str(refusal.exception), str(messaging.SplitNotReady()))
         self.assertEqual([(tuple(db.iterdump()), db.total_changes, db.in_transaction) for db in connections], before)
 
-    def assert_split_prune_is_deferred_until_5b3(self, f):
-        original = f.store._prune
-        visited = []
-        def skipped(rows, now, **kwargs):
-            self.locked(f)
-            before = tuple((tuple(db.iterdump()), db.total_changes, db.in_transaction)
-                           for db in (f.store.db, f.db))
-            count = f.store._split_request_counts.get('prune_skipped', 0)
-            result = original(rows, now, **kwargs)
-            self.assertIs(result, rows)
-            self.assertEqual(f.store._split_request_counts.get('prune_skipped', 0), count + 1)
-            self.assertEqual(tuple((tuple(db.iterdump()), db.total_changes, db.in_transaction)
-                                  for db in (f.store.db, f.db)), before)
-            visited.append(True)
-            return result
-        with patch.object(f.store, '_prune', skipped), \
-                patch.object(f.store, '_hold_pruned_codex', side_effect=AssertionError('Split pruning ran before 5b3.')):
-            f.action()
-        self.assertEqual(visited, [True])
-
     def test_each_real_worker_region_keeps_the_declared_order(self):
         for split in (False, True):
             for region in WORKER_REGIONS:
                 with self.subTest(split=split, region=region), worker_fixture(split, region) as f:
-                    if split and region == 'W12':
-                        self.assert_split_prune_is_deferred_until_5b3(f)
-                        self.clean(f)
-                        continue
                     if split and region in ('U2', 'U6-rows', 'U6-launches'):
                         self.assert_split_refused_until_5c(f)
                         self.clean(f)
@@ -595,9 +575,7 @@ class WorkerOrderTests(unittest.TestCase):
             with self.subTest(region=region), worker_fixture(True, region) as f:
                 for iteration in range(20):
                     with self.subTest(iteration=iteration):
-                        if region == 'W12':
-                            f.restore(); self.assert_split_prune_is_deferred_until_5b3(f)
-                        elif region in ('U2', 'U6-rows', 'U6-launches'):
+                        if region in ('U2', 'U6-rows', 'U6-launches'):
                             f.restore(); self.assert_split_refused_until_5c(f)
                         else:
                             f.restore(); self.host_first(f)

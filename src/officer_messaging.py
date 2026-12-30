@@ -2017,8 +2017,10 @@ class MessagingStore:
 
     def _prune(self, rows, now, *, ordinary_only=False):
         if self._storage_views.mode == 'split':
-            self._count_split_result('prune_skipped')
-            return rows
+            try:
+                return self._prune_split(rows, now, ordinary_only=ordinary_only)
+            except SplitNotReady:
+                raise self._split_unavailable() from None
         runtime = self._native_owner_runtime
         if runtime is not None and not self.db.in_transaction:
             with runtime.ledger.ordinary_writer() as proof:
@@ -2027,6 +2029,97 @@ class MessagingStore:
             if self._attachment_guard is not None and not self.db.in_transaction:
                 self.db.execute('BEGIN IMMEDIATE')
             retained = self._prune_rows(rows, now, None, ordinary_only=ordinary_only)
+            self.db.commit()
+            return retained
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def _prune_split(self, rows, now, *, ordinary_only=False):
+        views = self._storage_views
+        if views.bridge.lock._is_owned() and not views.host.lock._is_owned():
+            raise SplitNotReady()
+        with views.host.lock, views.bridge.lock:
+            if self.db.in_transaction or views.bridge.db.in_transaction:
+                raise SplitNotReady()
+            guard = self._attachment_guard
+            if guard is not None:
+                guard.require_unshadowed()
+                guard.require_schema()
+                guard.require_neutral()
+            retained, expired = self._split_requests.prune(rows, now, ordinary_only=ordinary_only)
+            # This receipt is deliberately not durable. After a lost D answer,
+            # the confirmation-age sweep below is the conservative repair.
+            fulfillments = self.db.execute(
+                'SELECT request_id,control_request_id,confirmed_at FROM request_fulfillments').fetchall()
+            ids = tuple(dict.fromkeys(ident for ident, _, _ in fulfillments))
+            present = DeliveryRecords(views.bridge.db, views.bridge.lock).retention_request_ids(ids)
+            from duplum.namespace import Namespace
+            namespace = Namespace(views.bridge.db, views.bridge.lock)
+            candidates = {row['request_id'] for row in retained}
+            candidates.update(ident for item in fulfillments for ident in item[:2])
+            protected = {ident for ident in candidates if namespace.foreign_class(ident) is not None}
+            return self._prune_split_host(retained, now, expired, fulfillments, present, protected)
+
+    def _prune_split_host(self, rows, now, expired, fulfillments, present, protected):
+        """Own only H's writer, consuming D observations captured before it.
+
+        Both locks stay held by the sole caller. No D query or callback runs
+        inside this writer, and no D cursor enters its ordinary-change proof.
+        """
+        if self.db.in_transaction:
+            raise SplitNotReady()
+        host_ids = {ident for ident, in self.db.execute('SELECT id FROM requests')}
+
+        def cleanup(proof):
+            from duplum import row_classifier
+            removed, hidden = set(), set()
+            for value in rows:
+                ident = value['request_id']
+                if ident not in host_ids:
+                    continue
+                if ident in protected:
+                    hidden.add(ident)
+                    continue
+                clear = self._unreserved('requests.id')
+                kept = self.db.execute(f'SELECT data FROM requests WHERE id=? AND {clear}', (ident,)).fetchone()
+                if kept is None:
+                    hidden.add(ident)
+                    continue
+                classification = row_classifier.classify_row(ident, kept[0], payload_state=CLEAR)
+                if classification.kind not in ('legacy', 'unsent'):
+                    raise SplitNotReady()
+                current = json.loads(kept[0])
+                if now - current['created'] <= RETENTION:
+                    continue
+                deleted = self.db.execute(f'DELETE FROM requests WHERE id=? AND data=? AND {clear}', (ident, kept[0]))
+                if proof is not None:
+                    proof.record(deleted)
+                if deleted.rowcount:
+                    removed.add(ident)
+            request = self._unreserved('request_fulfillments.request_id')
+            control = self._unreserved('request_fulfillments.control_request_id')
+            for ident, control_id, confirmed in fulfillments:
+                if ident in present or ident in protected or control_id in protected:
+                    continue
+                if (ident not in expired and ident not in removed
+                        and (not self._timestamp(confirmed) or confirmed >= now - RETENTION)):
+                    continue
+                deleted = self.db.execute(f'''DELETE FROM request_fulfillments
+                    WHERE request_id=? AND control_request_id=? AND confirmed_at=? AND {request} AND {control}
+                    AND NOT EXISTS (SELECT 1 FROM requests WHERE id=request_fulfillments.request_id)''',
+                    (ident, control_id, confirmed))
+                if proof is not None:
+                    proof.record(deleted)
+            return [row for row in rows if row['request_id'] not in removed | hidden]
+
+        runtime = self._native_owner_runtime
+        if runtime is not None:
+            with runtime.ledger.ordinary_writer() as proof:
+                return cleanup(proof)
+        try:
+            self.db.execute('BEGIN IMMEDIATE')
+            retained = cleanup(None)
             self.db.commit()
             return retained
         except BaseException:
