@@ -63,3 +63,6 @@ SPACE_FILLED = 'The disk filled up while it was being made. It needs about {need
 I35 = 'This backup was made by an earlier Duplum and this version cannot restore it, so nothing was restored.'
 I35_SUFFIX = 'cannot be restored by this version'
 I36 = "Motet's record of the files you sent to agents is incomplete, so no backup was made. Nothing was changed."
+
+I17B = "Something that does not belong is among Motet's records of the chats it runs, so no backup was made. Move it out, then run this again:"
+I37 = "Motet's records of the chats it runs hold more than a backup can carry, so no backup was made. Nothing was changed."

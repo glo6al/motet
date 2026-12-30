@@ -92,7 +92,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(self.decoded(value), value)
         for path in ('managed-claude/not-a-run/token', layout.MANAGED + '/' + RUN + '/ledger.sqlite3-wal',
                      layout.MANAGED + '/' + RUN + '/ledger.sqlite3-shm', 'new-chat/other',
-                     'managed-claude/registry.sqlite3-journal', 'attachments/objects/not-hex', '../foreign'):
+                     'managed-claude/registry.sqlite3-wal', 'attachments/objects/not-hex', '../foreign'):
             changed = copy.deepcopy(value)
             changed['files'][path] = copy.deepcopy(value['files'][manifest.HOST])
             self.refused(changed)

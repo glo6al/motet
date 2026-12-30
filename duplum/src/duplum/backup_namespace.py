@@ -7,6 +7,9 @@ import stat
 from duplum import backup_files as io, backup_layout as layout, private_storage as private
 
 
+_WINDOWS_CONTROL = private.WIN
+
+
 class CaptureError(OSError):
     def __init__(self, kind, **details):
         super().__init__(kind)
@@ -90,6 +93,7 @@ class Capture:
         self.references, self.skipped, self._fixed = {}, [], {}
         self._absent, self._folders = [], []
         self.managed = self.new_chat = None
+        self._locked, self._state = {}, None
 
     def _exists(self, parent, name):
         try:return parent.child_stat(name)
@@ -105,14 +109,21 @@ class Capture:
 
     def _fixed_file(self, parent, name, relative, marker=False):
         if self._exists(parent, name) is None:return None
-        try:fd = self.pin(parent, name, relative)
+        try:
+            borrowed = self._locked.get((parent.identity()[:2], name))
+            if borrowed is None and name == layout.REGISTRY + '-journal':
+                borrowed = io.open_source(parent, name, 'sqlite_companion')
+                self.stack.callback(os.close, borrowed)
+            fd = self.pin(parent, name, relative, borrowed=borrowed) if borrowed is not None else self.pin(parent, name, relative)
         except OSError:raise CaptureError('attachments_incomplete' if marker else 'changed') from None
         self._fixed[relative] = fd
         return fd
 
     def _lock(self, parent, name):
         if self._exists(parent, name) is None:return None
-        return self.hold_lock(parent, name, 'Motet')
+        fd = self.hold_lock(parent, name, 'Motet')
+        self._locked[(parent.identity()[:2], name)] = fd
+        return fd
 
     @staticmethod
     def _probe(run):
@@ -124,7 +135,8 @@ class Capture:
 
     def _file(self, folder, name, relative, snapshot, initial, run_name=None):
         policy = 'sqlite_companion' if name.endswith('sqlite3-journal') else 'private'
-        fd = io.open_source(folder, name, policy)
+        borrowed = self._locked.get((folder.identity()[:2], name))
+        fd = io.open_source(folder, name, policy) if borrowed is None else borrowed
         try:
             facts = private.file_identity(fd)
             snapshot[relative] = ('file', facts, io.digest(fd))
@@ -132,35 +144,48 @@ class Capture:
             if initial and run_name is not None:
                 self.references[relative] = io.FileRef(self.managed, (run_name, name), facts,
                     (self.managed.identity()[:2], folder.identity()[:2]), policy)
-        finally:os.close(fd)
+        finally:
+            if borrowed is None:os.close(fd)
+
+    @staticmethod
+    def _names(folder):
+        return tuple(name for name in sorted(folder.names())
+                     if not (io._clutter(name) and stat.S_ISREG(folder.child_stat(name).st_mode)))
 
     def _scan(self, initial=False):
         snapshot, skipped = {}, []
         if self.managed is not None:
-            names = tuple(sorted(self.managed.names()))
-            snapshot[layout.MANAGED] = ('directory', self.managed.identity(), names)
+            names = self._names(self.managed)
+            snapshot[layout.MANAGED] = ('directory', self.managed.identity()[:2], names)
             fixed = {layout.REGISTRY, layout.REGISTRY_LOCK, layout.REGISTRY_EXPECTED}
             companions = {layout.REGISTRY + suffix for suffix in ('-journal', '-wal', '-shm')}
             count = 1
             for name in names:
                 relative = layout.MANAGED + '/' + name
                 if name in companions:
+                    if self._state == 'creating' and name == layout.REGISTRY + '-journal':
+                        self._file(self.managed, name, relative, snapshot, initial)
+                        count += 1
+                        continue
                     raise CaptureError('journal', program='Motet')
                 if name in fixed:
                     if not stat.S_ISREG(self.managed.child_stat(name).st_mode):
-                        raise CaptureError('stray', paths=(relative,))
+                        raise CaptureError('managed_stray', paths=(relative,))
                     self._file(self.managed, name, relative, snapshot, initial)
                     count += 1
                     continue
                 if not layout.RUN_ID.fullmatch(name) or not stat.S_ISDIR(self.managed.child_stat(name).st_mode):
-                    raise CaptureError('stray', paths=(relative,))
+                    raise CaptureError('managed_stray', paths=(relative,))
                 with self.managed.folder(name, private=True, listing=True, writable=True) as run:
-                    leaves = tuple(sorted(run.names()))
-                    if 'control.sock' in leaves and 'control.json' in leaves:
-                        raise CaptureError('stray', paths=(relative + '/control.sock',))
-                    snapshot[relative] = ('directory', run.identity(), leaves)
-                    if initial:self.directories[relative] = io.DirectoryRef(self.managed, name, run.identity())
+                    leaves = self._names(run)
                     self._probe(run)
+                    if 'control.sock' in leaves and 'control.json' in leaves:
+                        # claude_managed_runner.serve binds control.sock on POSIX;
+                        # its _record_endpoint writes CONTROL_FILE (control.json) on Windows.
+                        foreign = 'control.sock' if _WINDOWS_CONTROL else 'control.json'
+                        raise CaptureError('managed_stray', paths=(relative + '/' + foreign,))
+                    snapshot[relative] = ('directory', run.identity()[:2], leaves)
+                    if initial:self.directories[relative] = io.DirectoryRef(self.managed, name, run.identity())
                     for leaf in leaves:
                         path = relative + '/' + leaf
                         info = run.child_stat(leaf)
@@ -168,16 +193,16 @@ class Capture:
                             snapshot[path] = ('socket', info.st_dev, info.st_ino, info.st_mode)
                             skipped.append(path)
                         elif leaf not in layout.RUN_FILES or not stat.S_ISREG(info.st_mode):
-                            raise CaptureError('stray', paths=(path,))
+                            raise CaptureError('managed_stray', paths=(path,))
                         else:self._file(run, leaf, path, snapshot, initial, name)
                     count += 1 + len(leaves)
                 if count > layout.MAX_MANAGED_INVENTORY:
-                    raise CaptureError('stray', paths=(relative,))
+                    raise CaptureError('managed_limit')
             if count > layout.MAX_MANAGED_INVENTORY:
-                raise CaptureError('stray', paths=(layout.MANAGED,))
+                raise CaptureError('managed_limit')
         if self.new_chat is not None:
-            names = tuple(sorted(self.new_chat.names()))
-            snapshot[layout.NEW_CHAT] = ('directory', self.new_chat.identity(), names)
+            names = self._names(self.new_chat)
+            snapshot[layout.NEW_CHAT] = ('directory', self.new_chat.identity()[:2], names)
             allowed = {layout.NEW_CHAT_DATABASE, layout.NEW_CHAT_LOCK}
             companions = {layout.NEW_CHAT_DATABASE + suffix for suffix in ('-journal', '-wal', '-shm')}
             for name in names:
@@ -186,9 +211,9 @@ class Capture:
                     journal = self._fixed.get(layout.NEW_CHAT + '/' + layout.NEW_CHAT_DATABASE)
                     if journal is not None and os.fstat(journal).st_size:
                         raise CaptureError('journal', program='Motet')
-                    raise CaptureError('stray', paths=(path,))
+                    raise CaptureError('managed_stray', paths=(path,))
                 if name not in allowed or not stat.S_ISREG(self.new_chat.child_stat(name).st_mode):
-                    raise CaptureError('stray', paths=(path,))
+                    raise CaptureError('managed_stray', paths=(path,))
                 self._file(self.new_chat, name, path, snapshot, initial)
         if initial:self.skipped = sorted(skipped)
         return snapshot
@@ -204,9 +229,12 @@ class Capture:
             self._lock(self.new_chat, layout.NEW_CHAT_LOCK)
         for name in (layout.ANCHOR, layout.AUTHORITY, layout.MANAGED_EXPECTED, layout.READINESS):
             self._fixed_file(self.root, name, name, name in (layout.ANCHOR, layout.AUTHORITY))
+        self._state = authority_state(self._fixed[layout.AUTHORITY]) if layout.AUTHORITY in self._fixed else None
         if self.managed is not None:
             for name in (layout.REGISTRY, layout.REGISTRY_LOCK, layout.REGISTRY_EXPECTED):
                 self._fixed_file(self.managed, name, layout.MANAGED + '/' + name)
+            if self._state == 'creating':
+                self._fixed_file(self.managed, layout.REGISTRY + '-journal', layout.MANAGED + '/' + layout.REGISTRY + '-journal')
         if self.new_chat is not None:
             for name in (layout.NEW_CHAT_DATABASE, layout.NEW_CHAT_LOCK):
                 self._fixed_file(self.new_chat, name, layout.NEW_CHAT + '/' + name)

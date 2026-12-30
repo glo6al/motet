@@ -139,6 +139,22 @@ class BackupV2Tests(unittest.TestCase):
         self.write(self.root / layout.AUTHORITY,
                    (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode())
 
+    def test_creating_registry_and_journal_are_plain_verified_bytes(self):
+        self.witnesses()
+        authority = (self.root / layout.AUTHORITY).read_bytes()
+        authority += (json.dumps(dict(state='creating', nonce='b'*64), sort_keys=True,
+                                separators=(',', ':'))+'\n').encode()
+        self.write(self.root / layout.AUTHORITY, authority)
+        self.mkdir(self.root / layout.MANAGED)
+        for name in (layout.REGISTRY, layout.REGISTRY+'-journal'):
+            self.write(self.root / layout.MANAGED / name, b'fictional interrupted setup')
+        path = self.make()
+        manifest = backup.verify_backup(path)
+        for name in (layout.REGISTRY, layout.REGISTRY+'-journal'):
+            relative = layout.MANAGED+'/'+name
+            self.assertEqual((path / relative).read_bytes(), b'fictional interrupted setup')
+            self.assertNotIn(relative, manifest['formats'])
+
     def test_witness_replaced_during_real_copy_refuses_changed_and_keeps_no_backup(self):
         self.witnesses()
         copy = files.copy
@@ -164,7 +180,7 @@ class BackupV2Tests(unittest.TestCase):
         rc, output, errors = self.invoke()
         self.assertEqual(rc, 1)
         self.assertEqual(output, '')
-        self.assertEqual(errors, wording.I17 + '\n' + str(stray) + '\n')
+        self.assertEqual(errors, wording.I17B + '\n' + str(stray) + '\n')
         after = {str(path.relative_to(self.root)) for path in self.root.rglob('*')}
         self.assertEqual(after - before, {backup.COMMAND_LOCK})
         self.assertFalse((self.root / 'backups').exists())

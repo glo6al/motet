@@ -517,7 +517,8 @@ def _destination_preflight(state, destination):
     try:
         with private.open_folder(state, private=True) as root, ExitStack() as stack:
             protected = []
-            for parts in (('attachments',), ('attachments', 'objects'), ('duplum',)):
+            for parts in (('attachments',), ('attachments', 'objects'), ('duplum',),
+                          ('managed-claude',), ('new-chat',)):
                 try:
                     child = files.subfolder(root, parts, stack)
                 except FileNotFoundError:
@@ -526,7 +527,7 @@ def _destination_preflight(state, destination):
             path = destination
             while True:
                 parent = os.path.dirname(path)
-                if os.path.basename(path).casefold() in ('attachments', 'duplum'):
+                if os.path.basename(path).casefold() in ('attachments', 'duplum', 'managed-claude', 'new-chat'):
                     try:
                         with private.open_folder(parent) as ancestor:
                             if ancestor.identity()[:2] == root.identity()[:2]:

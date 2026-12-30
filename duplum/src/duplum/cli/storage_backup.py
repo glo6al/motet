@@ -143,6 +143,11 @@ def _sentences(kind, details, args):
             return [line]
         ending = 'so nothing was removed.' if args.remove is not None else 'so it was not read.' if args.list else 'so no backup was made.'
         return [line.replace('so no backup was made.', ending)]
+    if kind == 'managed_limit':
+        return [wording.I37]
+    if kind == 'managed_stray':
+        paths = details.get('paths', ())
+        return [wording.I17B] + [os.path.normpath(os.path.join(args.state_dir, *path.split('/'))) for path in paths[:1]]
     if kind == 'stray':
         paths = details.get('paths', ())
         return [wording.I17 if len(paths) == 1 else wording.I17_MANY] + [os.path.normpath(os.path.join(args.state_dir, *path.split('/'))) for path in paths]
