@@ -362,7 +362,8 @@ def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
         scope._hold_partner(create=True)
         folder = scope.partner
         if state.action == 'prepare':
-            prepared = storage._prepare_locked(folder)
+            with storage._private_creation_mask():
+                prepared = storage._prepare_locked(folder)
             private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
             origin = prepared['origin']
         else:

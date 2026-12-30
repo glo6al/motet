@@ -5,7 +5,7 @@ before attaching the second database. SQLite creates superjournals with that
 mask; recovery refuses companions that were not created privately.
 """
 from collections import namedtuple
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import errno
 import json
 import os
@@ -836,7 +836,6 @@ def _discard_preparation(folder):
 
 def _preparation_scope(host_state_dir, host_lock_fd, create):
     """Acquire only the prepared file's lock, while holding the caller's host lock proof."""
-    from contextlib import contextmanager
     @contextmanager
     def scope():
         directory = _canonical(host_state_dir)
@@ -871,55 +870,60 @@ def discard_stale_preparation(host_state_dir, *, host_lock_fd):
         return _discard_preparation(folder) if folder is not None else False
 
 
+@contextmanager
+def _private_creation_mask():
+    old_mask = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(old_mask)
+
+
 def prepare_production(host_state_dir, *, host_lock_fd):
     """Prepare D-born records only; never open, attach or mark the host database."""
-    with _preparation_scope(host_state_dir, host_lock_fd, True) as folder:
+    with _private_creation_mask(), _preparation_scope(host_state_dir, host_lock_fd, True) as folder:
         return _prepare_locked(folder)
 
 
 def _prepare_locked(folder):
-    """Build the exact 6a staging layout under the caller's held D lock."""
+    """Build the staging layout under the held D lock and private creation mask."""
     import secrets
     from duplum.peer_bridge import transaction
-    old_mask = os.umask(0o077)
+    _discard_preparation(folder)
+    created = folder.create(PREPARING_DATABASE)
     try:
-        _discard_preparation(folder)
-        created = folder.create(PREPARING_DATABASE)
-        try:
-            identity = private_storage.file_identity(created)[:2]
-        finally:
-            os.close(created)
-        path = os.path.join(folder.path, PREPARING_DATABASE)
-        fd = private_storage.open_private_rw(path)
-        try:
-            if private_storage.file_identity(fd)[:2] != identity:
-                raise StorageError('changed', 'Duplum preparation changed while opening.')
-            with closing(_connect(path)) as db:
-                if private_storage.path_identity(path) != identity:
-                    raise StorageError('changed', 'Duplum preparation changed while opening.')
-                StorageOperations(db).secure_delete_on()
-                _delete_mode(db)
-                _full_sync(db)
-                _fullfsync(db)
-                origin = secrets.randbelow(2 ** 31 - 1) + 1
-                with transaction(db):
-                    operations = StorageOperations(db)
-                    operations.set_application_id(origin)
-                    for name in BORN_TABLE_SQL:
-                        operations.create_born_table(name)
-                    operations.install_binding_triggers()
-                    operations.insert_meta(origin)
-                if private_storage.path_identity(path) != identity:
-                    raise StorageError('changed', 'Duplum preparation changed while writing.')
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        raw = (json.dumps(dict(version=FORMAT_VERSION, origin=origin), sort_keys=True) + '\n').encode('utf-8')
-        with os.fdopen(folder.create(PREPARING_ORIGIN), 'wb') as marker:
-            marker.write(raw)
-            marker.flush()
-            os.fsync(marker.fileno())
-        folder.sync()
-        return dict(origin=origin, database=PREPARING_DATABASE, origin_file=PREPARING_ORIGIN)
+        identity = private_storage.file_identity(created)[:2]
     finally:
-        os.umask(old_mask)
+        os.close(created)
+    path = os.path.join(folder.path, PREPARING_DATABASE)
+    fd = private_storage.open_private_rw(path)
+    try:
+        if private_storage.file_identity(fd)[:2] != identity:
+            raise StorageError('changed', 'Duplum preparation changed while opening.')
+        with closing(_connect(path)) as db:
+            if private_storage.path_identity(path) != identity:
+                raise StorageError('changed', 'Duplum preparation changed while opening.')
+            StorageOperations(db).secure_delete_on()
+            _delete_mode(db)
+            _full_sync(db)
+            _fullfsync(db)
+            origin = secrets.randbelow(2 ** 31 - 1) + 1
+            with transaction(db):
+                operations = StorageOperations(db)
+                operations.set_application_id(origin)
+                for name in BORN_TABLE_SQL:
+                    operations.create_born_table(name)
+                operations.install_binding_triggers()
+                operations.insert_meta(origin)
+            if private_storage.path_identity(path) != identity:
+                raise StorageError('changed', 'Duplum preparation changed while writing.')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    raw = (json.dumps(dict(version=FORMAT_VERSION, origin=origin), sort_keys=True) + '\n').encode('utf-8')
+    with os.fdopen(folder.create(PREPARING_ORIGIN), 'wb') as marker:
+        marker.write(raw)
+        marker.flush()
+        os.fsync(marker.fileno())
+    folder.sync()
+    return dict(origin=origin, database=PREPARING_DATABASE, origin_file=PREPARING_ORIGIN)
