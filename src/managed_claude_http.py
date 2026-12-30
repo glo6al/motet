@@ -13,7 +13,6 @@ from new_chat_types import NewChatError
 from new_chat_inventory import canonical_uuid
 import _duplum_path
 from duplum.codex_delivery import MessagingError
-from duplum.split_requests import SplitNotReady
 
 
 def _status(manager, run_id):
@@ -129,8 +128,11 @@ def handle_http(handler, service, owner_key, port, owner_store=None):
                 raise NewChatError('invalid_request', 'Expected requestId and an allow or deny decision.', 400)
             with owner_store.lock if owner_store is not None else nullcontext():
                 if owner_store is not None and owner_store._storage_views.mode == 'split':
-                    refusal = MessagingError(503, str(SplitNotReady()))
-                    return error(refusal.status, 'unavailable', str(refusal))
+                    try:
+                        if not owner_store._host_id(data['requestId'], 'managed'):
+                            raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)
+                    except MessagingError as refusal:
+                        return error(refusal.status, 'unavailable', str(refusal))
                 if owner_store is not None and any(owner_store.db.execute(query, (data['requestId'],)).fetchone() for query in (
                         'SELECT 1 FROM requests WHERE id=?', 'SELECT 1 FROM controls WHERE id=?',
                         'SELECT 1 FROM expired_controls WHERE id=?')):
@@ -150,8 +152,11 @@ def handle_http(handler, service, owner_key, port, owner_store=None):
                 raise NewChatError('not_managed', 'Motet did not start this chat, so it cannot stop it.', 404)
             with owner_store.lock if owner_store is not None else nullcontext():
                 if owner_store is not None and owner_store._storage_views.mode == 'split':
-                    refusal = MessagingError(503, str(SplitNotReady()))
-                    return error(refusal.status, 'unavailable', str(refusal))
+                    try:
+                        if not owner_store._host_id(data['requestId'], 'managed'):
+                            raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)
+                    except MessagingError as refusal:
+                        return error(refusal.status, 'unavailable', str(refusal))
                 if owner_store is not None and any(owner_store.db.execute(query, (data['requestId'],)).fetchone() for query in (
                         'SELECT 1 FROM requests WHERE id=?', 'SELECT 1 FROM controls WHERE id=?',
                         'SELECT 1 FROM expired_controls WHERE id=?')):

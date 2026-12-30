@@ -71,7 +71,7 @@ def capture_sites(sources):
 
 
 # Error-only imports do not select or construct the dormant ownership unit.
-SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py'})
 SPLIT_ERROR_CONSTRUCTORS = {
     ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
     ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
@@ -85,7 +85,6 @@ SPLIT_ERROR_CONSTRUCTORS = {
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
     ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
     ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
-    ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
     ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
     ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None),
     ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None),
@@ -457,9 +456,9 @@ class SplitRequestContractTests(unittest.TestCase):
                          ['return self.requests._reserved(ident)'])
 
     def test_error_only_imports_and_values_have_exact_callers_counts_and_arity(self):
-        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
-        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None), ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None), ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None), ('src/officer_messaging.py', '_Requests.write_in'): (1, None), ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'), ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'), ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'), ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'), ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None)})
-        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 21)
+        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py'})
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None), ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None), ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None), ('src/officer_messaging.py', '_Requests.write_in'): (1, None), ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'), ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'), ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'), ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'), ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None)})
+        self.assertEqual(sum(value[0] for value in SPLIT_ERROR_CONSTRUCTORS.values()), 19)
         self.assertEqual(activation_sites(self.product_sources), set())
         path = 'src/officer_messaging.py'
         original = self.product_sources[path]

@@ -39,8 +39,8 @@ REGISTRY = {
     ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 'INSERT request_fulfillments', 1): '5c1 existing delivery',
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'CALL DeliveryRecords._borrowed().replace_changed_request', 1): 'shared delivery only',
     ('src/officer_messaging.py', 'MessagingStore._write_request', 'CALL DeliveryRecords._borrowed().replace_request', 1): 'shared delivery only',
-    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'DELETE asks', 1): 'open: 5c1 ask ruling',
-    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'INSERT asks', 1): 'open: 5c1 ask ruling',
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'DELETE asks', 1): 'qualified: 5c1 non-reserving ask; retained replay first',
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'INSERT asks', 1): 'qualified: 5c1 non-reserving ask; retained replay first',
     ('src/officer_messaging.py', 'MessagingStore.decide_ask', 'UPDATE asks', 1): 'retained ask decision',
     ('src/officer_messaging.py', 'MessagingStore.end_chain', 'UPDATE asks', 1): 'later: 5c3',
     ('src/officer_messaging.py', 'MessagingStore.submit_control', 'DELETE asks', 1): 'retained control and retention',
@@ -60,7 +60,7 @@ REGISTRY = {
     ('src/server.py', 'officer_record_unsent', 'UPDATE asks', 2): '5c1 non-reserving ask',
     ('src/server.py', 'officer_retry_admission', 'UPDATE asks', 1): 'later: 5c3',
 }
-SIGNATURE = 'bdf04221fb1e5956bfbd59b593236b10feda4ca055783a493aea19379887a15f'
+SIGNATURE = 'f20e54206f07276e65237a027d4bda2b55b7c702cab0bb8a4d6be1b7a44543af'
 
 
 def scan(sources):

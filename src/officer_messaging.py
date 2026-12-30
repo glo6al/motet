@@ -530,6 +530,33 @@ class BridgeHost:
                               if isinstance(control, dict) else control for control in controls])
 
 class MessagingStore:
+    def _host_id(self, ident, kind):
+        """Apply one owner-ID policy under H, before opening its writer.
+
+        Fresh controls/managed operations burn D's reservation before H writes.
+        Asks share delivery IDs and never reserve. The caller keeps H through
+        its own write; fulfilment/absence callers remain in the next closure.
+        """
+        views = self._storage_views
+        if views.mode != 'split':
+            return True
+        if kind not in ('control', 'managed', 'ask'):
+            raise ValueError('Unknown host ID rule.')
+        if not views.host.lock._is_owned():
+            raise MessagingError(503, str(self._split_unavailable()))
+        if kind in ('control', 'managed'):
+            result = self.bridge_host.reserve_host_id(ident, kind)
+            if result is HostIdReservation.RESERVED:
+                return True
+            if result is HostIdReservation.TAKEN:
+                return False
+            raise MessagingError(503, str(self._split_unavailable()))
+        result = self.bridge_host.host_id_status(ident)
+        if (type(result) is not HostIdStatus
+                or result.state not in (HostIdState.FREE, HostIdState.DELIVERY, HostIdState.RESERVED)):
+            raise MessagingError(503, str(self._split_unavailable()))
+        return result.state in (HostIdState.FREE, HostIdState.DELIVERY)
+
     @property
     def _storage_views(self):
         """Bind after open, borrowing live values rather than caching replacements."""
@@ -836,6 +863,8 @@ class MessagingStore:
                 if old[1] is None:
                     raise MessagingError(409, 'Request interpretation already started; check status. It will not be resent.')
                 return json.loads(old[1])
+            if self._storage_views.mode == 'split' and not self._host_id(request_id, 'ask'):
+                raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
             now = time.time()
             with self.db:
                 unreserved = self._unreserved('asks.id')

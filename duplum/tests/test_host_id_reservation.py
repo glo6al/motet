@@ -403,14 +403,15 @@ class HostIdTests(unittest.TestCase):
                 self.assertTrue(ns.reserve(ident, 'managed'))
                 self.assertEqual(ns.host_id_status(ident), 'reserved:managed')
 
-    def test_nothing_outside_this_test_calls_the_host_operations(self):
+    def test_host_operations_have_only_the_declared_production_callers(self):
         callers = []
         for folder in (ROOT / 'src', PACKAGE / 'src' / 'duplum'):
             for path in sorted(folder.rglob('*.py')):
                 text = path.read_text(encoding='utf-8')
                 if 'host_id_status' in text or re.search(r"reserve\([^)]*'(control|managed|unsent)'", text):
                     callers.append(path.relative_to(ROOT).as_posix())
-        self.assertEqual(callers, ['duplum/src/duplum/namespace.py'], 'dormant: defined, never called')
+        self.assertEqual(callers, ['src/officer_messaging.py', 'duplum/src/duplum/namespace.py'],
+                         'only the declared host endpoint and namespace implementation')
 
 
 if __name__ == '__main__':

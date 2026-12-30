@@ -3344,77 +3344,87 @@ DORMANT_VALIDATION_SITES = frozenset({
     ('src/officer_owner_admission.py', 'validate_receipt', 'call', 'owner_protocol.Refusal', 1),
 })
 
-SPLIT_REFUSAL_VALUE_SITES = frozenset({('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 1),
- ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 2),
- ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 1),
- ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 2),
- ('src/officer_messaging.py',
-  'MessagingStore._existing_control',
-  'appearance',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py',
-  'MessagingStore._existing_control',
-  'call',
-  'package.split_requests.SplitNotReady',
-  1),
- ('src/officer_messaging.py',
-  'MessagingStore._reconcile_fulfillments',
-  'appearance',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py',
-  'MessagingStore._reconcile_fulfillments',
-  'call',
-  'package.split_requests.SplitNotReady',
-  1),
- ('src/officer_messaging.py',
-  'MessagingStore._save',
-  'appearance',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py', 'MessagingStore._save', 'call', 'package.split_requests.SplitNotReady', 1),
- ('src/officer_messaging.py',
-  'MessagingStore.submit',
-  'argument',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'package.split_requests.SplitNotReady', 1),
- ('src/officer_messaging.py',
-  'MessagingStore.submit_control',
-  'argument',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py',
-  'MessagingStore.submit_control',
-  'call',
-  'package.split_requests.SplitNotReady',
-  1),
- ('src/officer_messaging.py',
-  '_Reservation.owner_slots',
-  'appearance',
-  'package.split_requests.SplitNotReady()',
-  1),
- ('src/officer_messaging.py', '_Reservation.owner_slots', 'call', 'package.split_requests.SplitNotReady', 1),
- ('src/server.py', 'officer_record_unsent', 'argument', 'package.split_requests.SplitNotReady()', 1),
- ('src/server.py', 'officer_record_unsent', 'call', 'package.split_requests.SplitNotReady', 1),
- ('src/server.py', 'officer_retry_admission', 'argument', 'package.split_requests.SplitNotReady()', 1),
- ('src/server.py', 'officer_retry_admission', 'call', 'package.split_requests.SplitNotReady', 1)})
+SPLIT_REFUSAL_VALUE_SITES = frozenset({('src/officer_messaging.py',
+            'MessagingStore._existing_control',
+            'appearance',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore._existing_control',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore._reconcile_fulfillments',
+            'appearance',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore._reconcile_fulfillments',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore._save',
+            'appearance',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore._save',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit',
+            'argument',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit_control',
+            'argument',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit_control',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/officer_messaging.py',
+            '_Reservation.owner_slots',
+            'appearance',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/officer_messaging.py',
+            '_Reservation.owner_slots',
+            'call',
+            'package.split_requests.SplitNotReady',
+            1),
+           ('src/server.py',
+            'officer_record_unsent',
+            'argument',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/server.py', 'officer_record_unsent', 'call', 'package.split_requests.SplitNotReady', 1),
+           ('src/server.py',
+            'officer_retry_admission',
+            'argument',
+            'package.split_requests.SplitNotReady()',
+            1),
+           ('src/server.py', 'officer_retry_admission', 'call', 'package.split_requests.SplitNotReady', 1)})
 
-SPLIT_ERROR_WRAPPER_SITES = frozenset({('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1),
- ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2),
- ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1),
- ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2),
- ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1),
- ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2),
- ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1),
- ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2),
- ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1),
- ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
- ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 6),
- ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
+SPLIT_ERROR_WRAPPER_SITES = frozenset({('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit_control',
+            'appearance',
+            'codex.MessagingError()',
+            6),
+           ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
 
 # Reachable H authority that the ordinary object-call census cannot fully name.
 # These are finite source facts, not permission to inspect their internals.
@@ -3546,20 +3556,20 @@ QUALIFIED_5B2_PERSISTENCE_KEYS = frozenset({('src/officer_messaging.py', 'Messag
 
 
 # Exact deferrals, not completed storage owners. No other key changes phase.
-DEFERRED_5C_REFUSAL_KEYS = frozenset({('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1),
- ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2),
- ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1),
- ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2),
- ('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1),
- ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1),
- ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1),
- ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1),
- ('src/server.py', 'officer_record_unsent', 'relay', 'MessagingStore._reject_attachment_reservation', 1),
- ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1)})
+DEFERRED_5C_REFUSAL_KEYS = frozenset({('src/officer_messaging.py', 'MessagingStore._existing_control', 'sql', 'requests', 1),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'owner_admission.admit', 1),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 1),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._queue_row', 2),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._rows', 1),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'relay', 'MessagingStore._save', 1),
+           ('src/officer_messaging.py', '_Reservation.owner_slots', 'relay', 'MessagingStore._rows', 1),
+           ('src/server.py', 'officer_last_unsent', 'sql', 'requests', 1),
+           ('src/server.py',
+            'officer_record_unsent',
+            'relay',
+            'MessagingStore._reject_attachment_reservation',
+            1),
+           ('src/server.py', 'officer_record_unsent', 'sql', 'requests', 1)})
 DEFERRED_5D_PROJECTION_KEYS = frozenset({('src/officer_messaging.py',
   'MessagingStore._public_request',
   'relay',
@@ -4147,32 +4157,89 @@ EVIDENCE_ROUTES['host.ids'] = ('host.ids',)
 EVIDENCE_SCOPES += (('host.ids', 'src/officer_messaging.py', 'BridgeHost._host_id_scope', ('views.host.lock', 'views.bridge.lock'), 1),)
 EVIDENCE_BODIES += (('host.ids', 'src/officer_messaging.py', 'BridgeHost._host_id_scope', "'Owner-facing operations borrow H then D, before either writer starts.\\n\\n        These are owner-client methods, not additional callbacks the bridge may\\n        make on its host; the fourteen-name host dependency contract stays put.\\n        '\nfrom duplum.namespace import Namespace, NamespaceError\ntry:\n    views = self.__store._storage_views\nexcept AttributeError:\n    raise NamespaceError('unavailable') from None\nif type(views) is not StorageViews or views.mode != 'split':\n    raise NamespaceError('unavailable')\nif views.bridge.lock._is_owned() and (not views.host.lock._is_owned()):\n    raise NamespaceError('unavailable')\nwith views.host.lock, views.bridge.lock:\n    if views.host.db.in_transaction or views.bridge.db.in_transaction:\n        raise NamespaceError('unavailable')\n    yield Namespace(views.bridge.db, views.bridge.lock)"), ('host.ids', 'src/officer_messaging.py', 'BridgeHost.reserve_host_id', "'Reserve a fresh control/managed ID before H writes; a failure stays burned.'\nfrom duplum.namespace import NamespaceError\nif category not in ('control', 'managed'):\n    return HostIdReservation.UNAVAILABLE\ntry:\n    with self._host_id_scope() as namespace:\n        namespace.reserve(ident, category)\nexcept NamespaceError as error:\n    if str(error) in ('class_conflict', 'namespace_conflict'):\n        return HostIdReservation.TAKEN\n    return HostIdReservation.UNAVAILABLE\nexcept sqlite3.Error:\n    return HostIdReservation.UNAVAILABLE\nreturn HostIdReservation.RESERVED"), ('host.ids', 'src/officer_messaging.py', 'BridgeHost.host_id_status', '"Read D authority in one snapshot, without reserving an ask\'s future ID."\nfrom duplum.namespace import NamespaceError\ntry:\n    with self._host_id_scope() as namespace:\n        value = namespace.host_id_status(ident)\nexcept (NamespaceError, sqlite3.Error):\n    return HostIdStatus(HostIdState.UNAVAILABLE)\nif value == \'free\':\n    return HostIdStatus(HostIdState.FREE)\nif value == \'delivery\':\n    return HostIdStatus(HostIdState.DELIVERY)\nif isinstance(value, str) and value.startswith(\'reserved:\'):\n    return HostIdStatus(HostIdState.RESERVED, value[len(\'reserved:\'):])\nreturn HostIdStatus(HostIdState.UNAVAILABLE)'))
 
+# 5c1 managed/ask closure: finite changed sites, not inferred permissions.
+HOST_ID_WRITER_REMOVED_SITES = frozenset({
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'argument', 'package.split_requests.SplitNotReady()', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'call', 'package.split_requests.SplitNotReady', 2),
+    ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1),
+    ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2),
+    ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1),
+    ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1),
+})
+for _key in HOST_ID_WRITER_REMOVED_SITES:
+    OUTSIDE_PARENTS.pop(_key)
+HOST_ID_WRITER_SITES = {
+    ('src/managed_claude_http.py', 'handle_http', 'appearance', 'codex.MessagingError', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'appearance', 'codex.MessagingError', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 1): ('ordered: 5c1', 'Managed host lookup remains under H, after durable D reservation, before service decision; exact caller body pinned.'),
+    ('src/managed_claude_http.py', 'handle_http', 'sql', 'requests', 2): ('ordered: 5c1', 'Managed host lookup remains under H, after durable D reservation, before service decision; exact caller body pinned.'),
+    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 1): ('ordered: 5c1', 'Managed host lookup remains under H, after durable D reservation, before service decision; exact caller body pinned.'),
+    ('src/managed_claude_http.py', 'handle_http', 'sql_definition', 'requests', 2): ('ordered: 5c1', 'Managed host lookup remains under H, after durable D reservation, before service decision; exact caller body pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'bridge_host.host_id_status().state', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'bridge_host.host_id_status().state', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'codex.MessagingError()', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'codex.MessagingError()', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'codex.MessagingError()', 3): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'appearance', 'package.host_ids.HostIdStatus', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'call', 'bridge_host.host_id_status', 1): ('ordered: 5c1', 'Known host ID policy under H, before H writer; exact typed endpoint route and caller bodies pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'call', 'bridge_host.reserve_host_id', 1): ('ordered: 5c1', 'Known host ID policy under H, before H writer; exact typed endpoint route and caller bodies pinned.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'call', 'codex.MessagingError', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'call', 'codex.MessagingError', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'call', 'codex.MessagingError', 3): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'bridge_host.host_id_status().state', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'bridge_host.host_id_status().state', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdReservation.RESERVED', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdReservation.TAKEN', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdState.DELIVERY', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdState.DELIVERY', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdState.FREE', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdState.FREE', 2): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore._host_id', 'reference', 'package.host_ids.HostIdState.RESERVED', 1): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'appearance', 'codex.MessagingError()', 7): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.claim_ask', 'call', 'codex.MessagingError', 7): ('one-side', 'Fixed typed policy/error value only; no SQL or callback authority.'),
+}
+OUTSIDE_PARENTS.update(HOST_ID_WRITER_SITES)
+ORDERED_EVIDENCE.update({key: ('ordered: 5c1', 'host.ids.writers')
+                         for key, (status, _) in HOST_ID_WRITER_SITES.items() if status == 'ordered: 5c1'})
+EVIDENCE_ROUTES['host.ids.writers'] = ('host.ids', 'host.ids.writers')
+EVIDENCE_BODIES += (
+    ('host.ids.writers', 'src/officer_messaging.py', 'MessagingStore._host_id', '"Apply one owner-ID policy under H, before opening its writer.\\n\\n        Fresh controls/managed operations burn D\'s reservation before H writes.\\n        Asks share delivery IDs and never reserve. The caller keeps H through\\n        its own write; fulfilment/absence callers remain in the next closure.\\n        "\nviews = self._storage_views\nif views.mode != \'split\':\n    return True\nif kind not in (\'control\', \'managed\', \'ask\'):\n    raise ValueError(\'Unknown host ID rule.\')\nif not views.host.lock._is_owned():\n    raise MessagingError(503, str(self._split_unavailable()))\nif kind in (\'control\', \'managed\'):\n    result = self.bridge_host.reserve_host_id(ident, kind)\n    if result is HostIdReservation.RESERVED:\n        return True\n    if result is HostIdReservation.TAKEN:\n        return False\n    raise MessagingError(503, str(self._split_unavailable()))\nresult = self.bridge_host.host_id_status(ident)\nif type(result) is not HostIdStatus or result.state not in (HostIdState.FREE, HostIdState.DELIVERY, HostIdState.RESERVED):\n    raise MessagingError(503, str(self._split_unavailable()))\nreturn result.state in (HostIdState.FREE, HostIdState.DELIVERY)'),
+    ('host.ids.writers', 'src/officer_messaging.py', 'MessagingStore.claim_ask', "'Claim interpretation once. A crash while planning never reruns a model.'\nif not valid_uuid(request_id):\n    raise MessagingError(400, 'A valid request identifier is required.')\nif not isinstance(user_text, str) or not user_text.strip() or len(user_text) > 4000 or ('\\x00' in user_text):\n    raise MessagingError(400, 'The latest request must contain between one and four thousand characters.')\ntry:\n    user_text.encode('utf-8')\nexcept UnicodeError:\n    raise MessagingError(400, 'The request contains invalid text.')\nwith self.lock:\n    self._reject_attachment_reservation(request_id)\n    self._reject_expired_control(request_id)\n    old = self.db.execute('SELECT user_text, decision FROM asks WHERE id=?', (request_id,)).fetchone()\n    if old:\n        if old[0] != user_text:\n            raise MessagingError(409, 'That request identifier belongs to different text.')\n        if old[1] is None:\n            raise MessagingError(409, 'Request interpretation already started; check status. It will not be resent.')\n        return json.loads(old[1])\n    if self._storage_views.mode == 'split' and (not self._host_id(request_id, 'ask')):\n        raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')\n    now = time.time()\n    with self.db:\n        unreserved = self._unreserved('asks.id')\n        self.db.execute(f'DELETE FROM asks WHERE created < ? AND {unreserved}', (now - RETENTION,))\n        count, recent = self.db.execute(f'SELECT COUNT(*), COALESCE(SUM(created > ?),0) FROM asks WHERE {unreserved}', (now - 60,)).fetchone()\n        if count >= MAX_RECORDS or recent >= 20:\n            raise MessagingError(429, 'Too many Motet requests are being kept. Try again later.')\n        self.db.execute('INSERT INTO asks VALUES (?,?,?,NULL)', (request_id, user_text, now))\n    return None"),
+    ('host.ids.writers', 'src/managed_claude_http.py', 'handle_http', "handler.close_connection = True\nhandler.request_body_limit = MAX_BODY\ndef reply(status, value):\n    handler.connection.settimeout(2)\n    try:\n        return handler.send(status, json.dumps(value, allow_nan=False).encode(), 'application/json; charset=utf-8')\n    except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):\n        return None\ndef error(status, code, message):\n    return reply(status, {'schemaVersion': 1, 'error': {'code': code, 'message': message}})\ndef headers(name):\n    return handler.headers.get_all(name, [])\nhosts, origins = (headers('Host'), headers('Origin'))\nlocal = ['127.0.0.1:%d' % port, 'localhost:%d' % port]\nif len(hosts) != 1 or hosts[0] not in local or len(origins) > 1 or (origins and origins[0] not in ['http://' + x for x in local]) or (not header_key(handler.headers, owner_key)):\n    return error(403, 'forbidden', 'Owner authentication is required.')\ntry:\n    parsed = urllib.parse.urlsplit(handler.path)\n    if parsed.query or parsed.fragment or '?' in handler.path or ('#' in handler.path) or parsed.scheme or parsed.netloc or ('%' in parsed.path) or (not parsed.path.startswith('/api/managed-claude/')):\n        raise NewChatError('invalid_request', 'Invalid Managed Claude route.', 400)\n    route = parsed.path\n    if service is None or not service.enabled or service.demo:\n        raise NewChatError('unavailable', 'Managed Claude is unavailable on this host.', 503)\n    if handler.command == 'GET':\n        if headers('Transfer-Encoding') or any((v != '0' for v in headers('Content-Length'))) or len(headers('Content-Length')) > 1:\n            raise NewChatError('invalid_request', 'GET requests cannot contain a body.', 400)\n        match = re.fullmatch('/api/managed-claude/runs/([0-9a-f-]{36})', route)\n        if match:\n            return reply(200, _status(service, match[1]))\n        raise NewChatError('unknown_route', 'Unknown Managed Claude route.', 404)\n    if handler.command != 'POST':\n        raise NewChatError('unknown_route', 'Unknown Managed Claude route.', 404)\n    lengths = headers('Content-Length')\n    if headers('Transfer-Encoding') or len(lengths) != 1 or (not re.fullmatch('[0-9]+', lengths[0])) or (len(lengths[0]) > 6) or (int(lengths[0]) < 1):\n        handler.request_body_rejected = True\n        raise NewChatError('invalid_request', 'A bounded JSON body is required.', 400)\n    if int(lengths[0]) > MAX_BODY:\n        handler.request_body_rejected = True\n        raise NewChatError('body_too_large', 'The Managed Claude request is too large.', 413)\n    content_types = headers('Content-Type')\n    if len(content_types) != 1 or content_types[0].lower().replace(' ', '') not in ('application/json', 'application/json;charset=utf-8'):\n        raise NewChatError('invalid_request', 'Use an application/json request body.', 400)\n\n    def pairs(items):\n        out = {}\n        for key, value in items:\n            if key in out:\n                raise ValueError()\n            out[key] = value\n        return out\n\n    def constant(_):\n        raise ValueError()\n\n    def finite(value):\n        number = float(value)\n        if not math.isfinite(number):\n            raise ValueError()\n        return number\n    try:\n        deadline = time.monotonic() + 2\n        raw = bytearray()\n        while len(raw) < int(lengths[0]):\n            remaining = deadline - time.monotonic()\n            if remaining <= 0:\n                raise TimeoutError()\n            handler.connection.settimeout(remaining)\n            chunk = handler.rfile.read1(int(lengths[0]) - len(raw))\n            if not chunk:\n                raise ValueError()\n            raw.extend(chunk)\n        data = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs, parse_constant=constant, parse_float=finite)\n        if type(data) is not dict:\n            raise ValueError()\n    except (ValueError, UnicodeError, OSError, RecursionError):\n        raise NewChatError('invalid_request', 'Invalid JSON request body.', 400) from None\n    match = re.fullmatch('/api/managed-claude/runs/([0-9a-f-]{36})/permissions/([0-9a-f-]{36})', route)\n    if match:\n        if set(data) != {'requestId', 'decision'} or not canonical_uuid(data['requestId']) or data['decision'] not in ('allow', 'deny'):\n            raise NewChatError('invalid_request', 'Expected requestId and an allow or deny decision.', 400)\n        with owner_store.lock if owner_store is not None else nullcontext():\n            if owner_store is not None and owner_store._storage_views.mode == 'split':\n                try:\n                    if not owner_store._host_id(data['requestId'], 'managed'):\n                        raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)\n                except MessagingError as refusal:\n                    return error(refusal.status, 'unavailable', str(refusal))\n            if owner_store is not None and any((owner_store.db.execute(query, (data['requestId'],)).fetchone() for query in ('SELECT 1 FROM requests WHERE id=?', 'SELECT 1 FROM controls WHERE id=?', 'SELECT 1 FROM expired_controls WHERE id=?'))):\n                raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)\n            value = service.decide(match[1], match[2], data['requestId'], data['decision'])\n        return reply(200, {'schemaVersion': 1, **{k: value[k] for k in ('requestId', 'permissionId', 'decision', 'state', 'decisionState', 'resolutionReason', 'resolvedAt') if k in value}})\n    match = re.fullmatch('/api/managed-claude/runs/([0-9a-f-]{36})/stop', route)\n    if match:\n        if set(data) != {'requestId', 'agent'} or not canonical_uuid(data['requestId']) or type(data['agent']) is not str or (len(data['agent']) > 80):\n            raise NewChatError('invalid_request', 'Expected requestId and the chat to stop.', 400)\n        if not data['agent'].startswith('c:'):\n            raise NewChatError('not_managed', 'Motet did not start this chat, so it cannot stop it.', 404)\n        with owner_store.lock if owner_store is not None else nullcontext():\n            if owner_store is not None and owner_store._storage_views.mode == 'split':\n                try:\n                    if not owner_store._host_id(data['requestId'], 'managed'):\n                        raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)\n                except MessagingError as refusal:\n                    return error(refusal.status, 'unavailable', str(refusal))\n            if owner_store is not None and any((owner_store.db.execute(query, (data['requestId'],)).fetchone() for query in ('SELECT 1 FROM requests WHERE id=?', 'SELECT 1 FROM controls WHERE id=?', 'SELECT 1 FROM expired_controls WHERE id=?'))):\n                raise NewChatError('request_conflict', 'That identifier belongs to another owner or peer operation.', 409)\n        value = service.stop(match[1], data['requestId'], data['agent'])\n        return reply(200, {'schemaVersion': 1, **{k: value[k] for k in ('requestId', 'runId', 'agent', 'state', 'ownerStop', 'already')}})\n    raise NewChatError('unknown_route', 'Unknown Managed Claude route.', 404)\nexcept NewChatError as exc:\n    return error(exc.status, exc.code, exc.message)\nexcept (ValueError, TypeError, OverflowError, UnicodeError):\n    return error(400, 'invalid_request', 'Invalid Managed Claude request.')\nexcept Exception:\n    return error(503, 'unavailable', 'Managed Claude is unavailable on this host.')"),
+)
+
+
 
 @lru_cache(maxsize=None)
 def _tree(source):
     return ast.parse(source)
 
-SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
+SPLIT_ERROR_IMPORT_PATHS = frozenset({'src/officer_messaging.py', 'src/server.py'})
 
-SPLIT_ERROR_CONSTRUCTORS = {
-    ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
-    ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
-    ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None),
-    ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
-    ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
-    ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'),
-    ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
-    ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
-    ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
-    ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
-    ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
-    ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'),
-    ('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
-    ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
-    ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None),
-    ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None),
-    ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None),
-}
+SPLIT_ERROR_CONSTRUCTORS = {('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._save'): (2, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore._split_requests'): (2, None),
+ ('src/officer_messaging.py', 'MessagingStore._split_unavailable'): (1, None),
+ ('src/officer_messaging.py', 'MessagingStore._worker_current'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore.submit'): (1, 'self'),
+ ('src/officer_messaging.py', 'MessagingStore.submit_control'): (1, 'self'),
+ ('src/officer_messaging.py', '_Requests.write_in'): (1, None),
+ ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
+ ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
+ ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING')}
 
 SPLIT_PRIVATE_ERROR_SHAPES = {
     '_Requests.write_in': '''def write_in(self, row, *, observations=(), hold_observed=False):
@@ -4630,13 +4697,12 @@ class OutsideParentInventoryTests(unittest.TestCase):
                          {'MessagingStore._prune', 'MessagingStore._prune_split', 'MessagingStore._prune_rows', 'MessagingStore._hold_pruned_codex'})
 
     def test_exact_ingress_and_projection_deferrals_keep_their_later_owners(self):
-        self.assertEqual(len(DEFERRED_5C_REFUSAL_KEYS), 14)
+        self.assertEqual(len(DEFERRED_5C_REFUSAL_KEYS), 10)
         self.assertEqual(len(DEFERRED_5D_PROJECTION_KEYS), 1)
         self.assertEqual(Counter(key[:2] for key in DEFERRED_5C_REFUSAL_KEYS), {
             ('src/officer_messaging.py', 'MessagingStore.submit'): 5,
             ('src/officer_messaging.py', '_Reservation.owner_slots'): 1,
             ('src/officer_messaging.py', 'MessagingStore._existing_control'): 1,
-            ('src/managed_claude_http.py', 'handle_http'): 4,
             ('src/server.py', 'officer_last_unsent'): 1,
             ('src/server.py', 'officer_record_unsent'): 2,
         })
@@ -4926,8 +4992,8 @@ class OutsideParentInventoryTests(unittest.TestCase):
                                                'admit', 'lookup', 'record', 'report', 'remove'})
 
     def test_split_guard_error_imports_and_values_have_only_exact_authorities(self):
-        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py', 'src/managed_claude_http.py'})
-        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {('src/managed_claude_http.py', 'handle_http'): (2, 'owner_store'),
+        self.assertEqual(SPLIT_ERROR_IMPORT_PATHS, {'src/officer_messaging.py', 'src/server.py'})
+        self.assertEqual(SPLIT_ERROR_CONSTRUCTORS, {
  ('src/officer_messaging.py', 'MessagingStore._count_split_result'): (1, None),
  ('src/officer_messaging.py', 'MessagingStore._existing_control'): (1, 'self'),
  ('src/officer_messaging.py', 'MessagingStore._reconcile_fulfillments'): (1, 'self'),
@@ -4941,27 +5007,21 @@ class OutsideParentInventoryTests(unittest.TestCase):
  ('src/officer_messaging.py', '_Reservation.owner_slots'): (1, 'store'),
  ('src/server.py', 'officer_record_unsent'): (1, 'MESSAGING'),
  ('src/server.py', 'officer_retry_admission'): (1, 'MESSAGING'), ('src/officer_messaging.py', 'MessagingStore._prune_split'): (2, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host'): (1, None), ('src/officer_messaging.py', 'MessagingStore._prune_split_host.cleanup'): (1, None)})
-        self.assertEqual(len(SPLIT_REFUSAL_VALUE_SITES), 20)
+        self.assertEqual(len(SPLIT_REFUSAL_VALUE_SITES), 16)
         for path in SPLIT_ERROR_IMPORT_PATHS:
             self.assertEqual(split_error_permissions(self.trees[path], path)[1], [])
         for key in SPLIT_REFUSAL_VALUE_SITES:
             self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
 
     def test_split_error_wrappers_add_only_the_exact_scalar_value_sites(self):
-        self.assertEqual(SPLIT_ERROR_WRAPPER_SITES, {('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 1),
-         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.MessagingError()', 2),
-         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 1),
-         ('src/managed_claude_http.py', 'handle_http', 'argument', 'codex.status', 2),
-         ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 1),
-         ('src/managed_claude_http.py', 'handle_http', 'call', 'codex.MessagingError', 2),
-         ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 1),
-         ('src/managed_claude_http.py', 'handle_http', 'reference', 'codex.status', 2),
-         ('src/managed_claude_http.py', 'handle_http.error', 'argument', 'codex.status', 1),
-         ('src/managed_claude_http.py', 'handle_http.reply', 'argument', 'codex.status', 1),
-         ('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
-         ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
-         ('src/officer_messaging.py', 'MessagingStore.submit_control', 'appearance', 'codex.MessagingError()', 6),
-         ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
+        self.assertEqual(SPLIT_ERROR_WRAPPER_SITES, {('src/officer_messaging.py', 'MessagingStore.submit', 'appearance', 'codex.MessagingError()', 7),
+           ('src/officer_messaging.py', 'MessagingStore.submit', 'call', 'codex.MessagingError', 7),
+           ('src/officer_messaging.py',
+            'MessagingStore.submit_control',
+            'appearance',
+            'codex.MessagingError()',
+            6),
+           ('src/officer_messaging.py', 'MessagingStore.submit_control', 'call', 'codex.MessagingError', 6)})
         for key in SPLIT_ERROR_WRAPPER_SITES:
             self.assertEqual(OUTSIDE_PARENTS[key][0], 'one-side')
 

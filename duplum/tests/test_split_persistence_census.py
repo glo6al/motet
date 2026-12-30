@@ -59,7 +59,8 @@ TARGET_TABLES = frozenset({'antigravity_message_claims',
            'shared_bridge_requests',
            'shared_bridge_service'})
 
-FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
+FAMILIES = {'27c': ('5c', 'src/officer_messaging.py', ('MessagingStore._host_id',)),
+'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._save',)),
  '10a': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._worker_maintenance_scope',)),
  '10b': ('done: 5b2', 'src/server.py', ('shared_directory_snapshot',)),
  '11': ('done: 5b2', 'duplum/src/duplum/peer_progress.py', ('_store_observation', 'ensure', 'observe')),
@@ -152,6 +153,7 @@ REFUSAL_FAMILIES = {
 }
 
 WRITERS = {
+ ('src/officer_messaging.py', 'MessagingStore._host_id'): '5c',
  ('duplum/src/duplum/move_import.py', 'apply_import_d'): '6b dormant offline',
  ('duplum/src/duplum/move_import.py', 'apply_import_h'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_request_row'): '6b dormant offline',
@@ -381,8 +383,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = 'cc49fcacb8f6bf336f7d0293446f139d9a4149afcf6de40c7242537a40f688db'
-WRITER_SIGNATURE = '164603413c68054edc9ec03c5f4d0ddf8ebdcd5644afbb4cbb7d6ba1732c2a47'
+FAMILY_SIGNATURE = '35a7ad8f4902ee4b357d3c0743e5c2827aa2dd2ebc07fbb2c4b1ce7cde0297a7'
+WRITER_SIGNATURE = '8ae18d6434637aab84bafbc6603ba16aae94e6f9183f0735f76085c85c205ac9'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'
@@ -686,7 +688,7 @@ class SplitPersistenceCensusTests(unittest.TestCase):
   self.assertEqual(signature(PAIRS),PAIR_SIGNATURE)
   self.assertEqual(set(FAMILIES),{'1','2','3','3o','3p','3q','3s','4','5','5w','6','7','8','9','10a','10b','11','12',
       '13','14','15','16','17','18','19','20','21','22','23','24','25','26','27a','27b','28','29',
-      '30a','30b','31a','31b','31c','31d','31e','32','33','34','35','6b'})
+      '27c','30a','30b','31a','31b','31c','31d','31e','32','33','34','35','6b'})
   _,parsed,_=current_facts()
   for key,(category,path,owners) in FAMILIES.items():
    with self.subTest(family=key):

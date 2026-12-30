@@ -1998,9 +1998,9 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 57)
-        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3, 'ordered in 5b3': 5, 'ordered in 5b4': 1})
-        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'ordered in 5b4'):
+        self.assertEqual(len(ORDERED_PHASES), 58)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3, 'ordered in 5b3': 5, 'ordered in 5b4': 1, 'ordered in 5c1': 1})
+        for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'ordered in 5b4', 'ordered in 5c1'):
             self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
                              {key for key, (status, _) in HOLDERS.items() if status == phase})
         for owner in ('record', 'held_acceptance', 'release_eligible'):

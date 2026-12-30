@@ -204,26 +204,25 @@ class SplitRefusalsTests(unittest.TestCase):
         return http_fixture.Handler(path, 'POST', raw,
             [('Content-Type', 'application/json'), ('Content-Length', str(len(raw)))])
 
-    def check_managed_refusal(self, path, body):
+    def check_managed_admission(self, path, body):
         with refusal_fixture() as f:
-            before = state(f)
+            before_h = state(f)[0]
             handler, manager = self.managed_post(path, body), managed_fixture.Manager()
-            with statements(f) as seen:
-                managed_claude_http.handle_http(handler, manager, 'fictional-key', 18801, f.store)
-            self.assertEqual(handler.result[0], 503)
-            self.assertEqual(handler.result[1]['error'],
-                             dict(code='unavailable', message=str(SplitNotReady())))
-            self.assertEqual(manager.calls, [])
-            self.assertEqual(seen, [], 'The HTTP refusal reached its real owner-ID scans.')
-            self.unchanged(f, before)
+            managed_claude_http.handle_http(handler, manager, 'fictional-key', 18801, f.store)
+            self.assertEqual(handler.result[0], 200)
+            self.assertEqual(len(manager.calls), 1)
+            self.assertEqual(f.db.execute('SELECT class FROM foreign_ids WHERE id=?',
+                                         (body['requestId'],)).fetchone(), ('managed',))
+            self.assertEqual(state(f)[0], before_h)
+            self.assertFalse(f.db.in_transaction)
 
-    def test_managed_permission_refuses_before_the_real_owner_id_check(self):
-        self.check_managed_refusal(managed_fixture.RUN + '/permissions/' + managed_fixture.PERMISSION,
-                                  dict(requestId=new_id(), decision='allow'))
+    def test_managed_permission_reserves_before_the_real_owner_id_check(self):
+        self.check_managed_admission(managed_fixture.RUN + '/permissions/' + managed_fixture.PERMISSION,
+                                    dict(requestId=new_id(), decision='allow'))
 
-    def test_managed_stop_refuses_before_the_real_owner_id_check(self):
-        self.check_managed_refusal(managed_fixture.RUN + '/stop',
-                                  dict(requestId=new_id(), agent='c:' + http_fixture.NATIVE))
+    def test_managed_stop_reserves_before_the_real_owner_id_check(self):
+        self.check_managed_admission(managed_fixture.RUN + '/stop',
+                                    dict(requestId=new_id(), agent='c:' + http_fixture.NATIVE))
 
     def prepare_unsent(self, f, *, record):
         f.unsent_id = new_id()
