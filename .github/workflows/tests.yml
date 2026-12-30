@@ -566,6 +566,7 @@ jobs:
           python tests/test_split_refusals_until_5c.py
           python tests/test_split_claude_delivery.py
           python tests/test_split_request_routing.py
+          python tests/test_split_request_review.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
       - name: Check delivery storage read boundary

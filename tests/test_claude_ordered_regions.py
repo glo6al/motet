@@ -113,9 +113,9 @@ class ClaudeOrderedRegionTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'claude_mod_%'")]
             for name in names:
                 self.host.db.execute('DELETE FROM ' + name)
-        with patch.object(adapter.time, 'time', return_value=NOW):
-            # Today's constructor runs before fixture-only split binding.
-            # Its unmodified no-acquisition assertion remains on that path.
+        with patch.object(self.host, 'lock', h), patch.object(adapter.time, 'time', return_value=NOW):
+            # Today's shared construction runs before fixture-only split binding,
+            # with the recording lock already installed for its no-acquisition proof.
             service = adapter.ClaudeMod(self.host.bridge_host)
         self.assertFalse(h.construction_exemption)
         self.assertFalse(d.construction_exemption)

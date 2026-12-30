@@ -12,6 +12,14 @@ from duplum.delivery_records import DeliveryRecords
 from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 
 
+class AfterBegin(sqlite3.Connection):
+    def execute(self, sql, parameters=()):
+        result = super().execute(sql, parameters)
+        if sql == 'BEGIN IMMEDIATE':
+            raise sqlite3.OperationalError('Fictional failure after SQLite reserved the writer.')
+        return result
+
+
 class SplitClaudeBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -117,6 +125,15 @@ class SplitClaudeBoundaryTests(unittest.TestCase):
             # boundary under test. All preservation assertions run first.
             self.db.rollback()
         self.assertEqual(self.observed(), [])
+
+    def test_begin_failure_after_reservation_rolls_back_the_boundary(self):
+        db = sqlite3.connect(':memory:', factory=AfterBegin)
+        self.addCleanup(db.close)
+        records = DeliveryRecords._borrowed(db)
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'after SQLite'):
+            with records.claude_connection_context('split'):
+                self.fail('A failed entry reached its participant.')
+        self.assertFalse(db.in_transaction, 'A failed BEGIN left the bridge writer reserved.')
 
     def test_unknown_mode_has_the_fixed_refusal_and_starts_no_writer(self):
         before = self.db.total_changes

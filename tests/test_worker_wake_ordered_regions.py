@@ -529,6 +529,15 @@ class WorkerOrderTests(unittest.TestCase):
                                 request.claim()
                             self.assertEqual(stale.exception.code, 'stale_connection')
                             self.assertEqual(observed()[0]['created'], before[0]['created'])
+                            if not split:
+                                # Restore the base's shared post-deadline proof;
+                                # loss of the generation must never replace its reason.
+                                with patch('time.time', return_value=f.now + messaging.claude_mod.TTL + 10):
+                                    f.store.tick()
+                                saved = committed_plugin_row(f, request.ident)
+                                self.assertEqual(saved['state'], 'unknown')
+                                self.assertEqual(saved['error'],
+                                    'The Claude mod disconnected. Delivery is unknown; nothing was resubmitted.')
                             if split:
                                 self.assertEqual(f.store._split_request_counts.get('unavailable', 0), 0)
                             self.clean(f)

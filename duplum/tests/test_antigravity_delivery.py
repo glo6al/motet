@@ -16,6 +16,7 @@ from duplum.host import RequestStorageError
 class Requests:
     def __init__(self, db, lock, proof):
         self.db, self.lock, self.proof = db, lock, proof
+        self.mode = 'shared'
         self.writer_states, self.saves = [], []
         self.fail_save = False
 

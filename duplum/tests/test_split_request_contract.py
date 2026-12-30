@@ -28,6 +28,7 @@ EXPECTED = {
         'SplitRequestStore.owner', 'SplitRequestStore.rows',
         '_ProgressReservation.__init__', '_ProgressReservation.host_scope',
         '_ProgressReservation.reserved', '_ProgressStore.__init__',
+        '_unavailable', 'SplitRequestStore._skippable_peer',
     }),
     'CLOSED_WRITERS': frozenset({'SplitRequestStore.write_in'}),
     'CLOSED_BOUNDARIES': frozenset({'SplitRequestStore._held', 'SplitRequestStore.save'}),
@@ -341,7 +342,7 @@ class SplitRequestContractTests(unittest.TestCase):
 
     def test_all_unit_methods_have_exact_disjoint_closed_roles_and_finite_calls(self):
         scopes, raw, calls = self.facts
-        methods = {name for name in scopes if '.' in name}
+        methods = {name for name in scopes if '.' in name or name == '_unavailable'}
         self.assertEqual(methods, {name for _, name in self.keys})
         seen = set()
         for role, names in EXPECTED.items():
@@ -440,7 +441,7 @@ class SplitRequestContractTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imports.append(node.module or '')
         self.assertTrue(imports)
-        self.assertTrue(all(name in {'contextlib', 'copy', 'json'} or name.startswith('duplum.')
+        self.assertTrue(all(name in {'contextlib', 'copy', 'json', 'sqlite3'} or name.startswith('duplum.')
                             or name == 'duplum' for name in imports), imports)
         self.assertEqual(activation_sites(self.product_sources), set())
         for body in ('def other(store): return store._split_requests.rows()',
