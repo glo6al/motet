@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from duplum import move_storage as move, private_storage as private, storage
+from duplum.attachment_marker import CLEAR
 
 
 build_split_pair = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))['build_split_pair']
@@ -352,6 +353,30 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(self.recover(), move.MoveRecovery('already_moved', pair['origin']))
         self.assertEqual(snapshot(self.host), before)
 
+    def test_split_recovery_closes_partner_header_cursor_before_schema_check(self):
+        self.host = self.root / 'finished-cursors'
+        pair = build_split_pair(self.host)
+        opened = []
+        partner_application_id = storage.StorageOperations.partner_application_id
+        check_split_schema = storage.check_split_schema
+
+        def keep_header_cursor(operations):
+            cursor = partner_application_id(operations)
+            opened.append(cursor)
+            return cursor
+
+        def check(db, *args, **kwargs):
+            self.assertTrue(opened)
+            for cursor in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    cursor.fetchone()
+            return check_split_schema(db, *args, **kwargs)
+
+        with patch.object(storage.StorageOperations, 'partner_application_id', keep_header_cursor):
+            with patch.object(storage, 'check_split_schema', side_effect=check) as checked:
+                self.assertEqual(self.recover(), move.MoveRecovery('already_moved', pair['origin']))
+                checked.assert_called_once()
+
     def test_prepared_host_and_each_nonzero_unmarked_header_refuse(self):
         origin = self.prepare().origin
         self.set_host_marker(origin, 'prepared')
@@ -399,6 +424,21 @@ class MoveStorageTests(unittest.TestCase):
             self.assertTrue(private.lock_is_held(fd))
         finally:
             private.close_lock(fd)
+
+    def test_attached_writer_qualifies_bridge_attachment_marker(self):
+        proof = backup_for(self.h)
+        with self.scope() as held:
+            move.prepare_move(held, proof)
+            before = snapshot(self.host)
+            with move.open_move_writer(held, proof) as db:
+                self.assertEqual(db.execute('SELECT duplum_bridge_attachment_state(?)', (b'{}',)).fetchone(),
+                                 (CLEAR,))
+            with patch.object(move, 'bind_bridge_marker', return_value=False):
+                with self.assertRaises(storage.StorageError) as refused:
+                    with move.open_move_writer(held, proof):
+                        self.fail('Writer accepted an unavailable marker.')
+                self.assertEqual(refused.exception.kind, 'schema_marker_unavailable')
+            self.assertEqual(snapshot(self.host), before)
 
     def test_backup_digest_is_checked_before_preparation_and_writer(self):
         proof = backup_for(self.h)

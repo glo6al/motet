@@ -10,6 +10,7 @@ import stat
 from threading import Lock
 
 from duplum import move_journals, private_storage as private, storage
+from duplum.attachment_marker import bind_bridge_marker
 from duplum.move_records import MoveBridgeOperations
 
 
@@ -355,9 +356,10 @@ def _recover_locked(scope, reader):
         storage._fullfsync(db)
         host = _host_marker(db, reader)
         partner = storage._read_meta(db, reader, 'duplum') if paired else None
-        if paired and (partner['origin'] != origin
-                       or storage.StorageOperations(db).partner_application_id().fetchone() != (origin,)):
-            raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+        if paired:
+            with closing(storage.StorageOperations(db).partner_application_id()) as cursor:
+                if partner['origin'] != origin or cursor.fetchone() != (origin,):
+                    raise storage.StorageError('origin', _LAYOUT_REFUSAL)
         if host is not None:
             storage._same_markers(host, partner)
             if storage.check_split_schema(db, 'duplum') is not None:
@@ -475,6 +477,8 @@ def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
                 if backend.partner_application_id().fetchone() != (origin,):
                     raise storage.StorageError('origin', _LAYOUT_REFUSAL)
                 _require_empty(db, storage._read_meta(db, reader, 'duplum'), origin, expected)
+                if not bind_bridge_marker(db):
+                    raise storage.StorageError('schema_marker_unavailable', 'Duplum attachment checks are unavailable.')
                 yield db
             finally:
                 if MoveBridgeOperations(db).transaction_active():

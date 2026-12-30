@@ -57,17 +57,41 @@ class SplitSchemaTests(unittest.TestCase):
             ordinary = r'{"x":"✓","attachment_owner_version\u0000":null}'
             db.execute(insert, ('ordinary', ordinary))
             db.commit()
-            for sql, args in ((insert, ('marked', marked)), ('UPDATE requests SET data=?', (marked,))):
-                with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
-                    db.execute(sql, args)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                db.execute(insert, ('marked', marked))
             for broken in (b'\xc0\x80', b'\xed\xa0\x80', b'\xf4\x90\x80\x80'):
                 with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
                     db.execute('INSERT INTO requests VALUES (?,CAST(? AS TEXT))', ('broken', b'{"x":"' + broken + b'"}'))
             self.assertEqual(db.execute('SELECT id,data FROM requests').fetchall(), [('ordinary', ordinary)])
+        with closing(sqlite3.connect(pair['database'])) as db:
+            db.set_authorizer(without_json)
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'duplum_bridge_attachment_state'):
+                db.execute('UPDATE requests SET data=? WHERE id=?', ('{}', 'ordinary'))
+            self.assertEqual(db.execute('SELECT data FROM requests WHERE id=?', ('ordinary',)).fetchone(),
+                             (ordinary,))
         with storage.open_checked(str(pair['partner'])) as opened:
             opened.db.set_authorizer(without_json)
-            with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
-                opened.db.execute(insert, ('marked', marked))
+            for sql, args in ((insert, ('marked', marked)), ('UPDATE requests SET data=?', (marked,))):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+                    opened.db.execute(sql, args)
+
+    def test_split_guard_pins_nesting_limit_without_attachment_marker(self):
+        self.assertIsNone(self.check())
+        def body(depth):
+            return '{"ordinary":' + '[' * depth + 'null' + ']' * depth + '}'
+
+        self.db.execute('INSERT INTO requests VALUES (?,?)', ('deep', body(1022)))
+        self.db.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, namespace.CONFLICT):
+            self.db.execute('INSERT INTO requests VALUES (?,?)', ('too-deep', body(1023)))
+        self.assertEqual(self.db.execute('SELECT * FROM requests').fetchall(), [('deep', body(1022))])
+
+    def test_split_schema_rebinding_requires_finished_cursors(self):
+        self.assertIsNone(self.check())
+        with closing(self.db.execute('SELECT 1 UNION ALL SELECT 2')) as cursor:
+            self.assertEqual(cursor.fetchone(), (1,))
+            self.assertEqual(self.check(), 'schema_marker_unavailable')
+        self.assertIsNone(self.check())
 
     def test_fixture_has_real_tombstones_host_tables_and_empty_log_frontier(self):
         with closing(sqlite3.connect(self.pair['host'])) as host:

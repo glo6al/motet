@@ -262,6 +262,23 @@ class MoveFixture(unittest.TestCase):
         raw, = self.db.execute('SELECT data FROM duplum.requests WHERE id=?', (uid(3),)).fetchone()
         self.assertNotIn('author', json.loads(raw))
 
+    def test_unbound_apply_refuses_before_moving_any_request(self):
+        stored = self.seed(owner(1))
+        self.db.commit()
+        with closing(sqlite3.connect(self.pair['host_text'])) as db:
+            db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
+            with move_preflight._registered_store(db, self.lock, lambda: (db, self.lock)):
+                with move_preflight.inspection_window(db, self.lock, nullcontext()) as token:
+                    plan = move_import.plan_import(db, token, payload_sql=self.payload,
+                                                   host_reader=self.facts, now=1001)
+                    db.execute('BEGIN IMMEDIATE')
+                    with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
+                        move_import.apply_import(db, plan)
+                    self.assertEqual(db.execute('SELECT * FROM main.requests').fetchall(), [(uid(1), stored)])
+                    self.assertEqual(db.execute('SELECT * FROM duplum.requests').fetchall(), [])
+                    self.assertEqual(db.execute('SELECT * FROM main.owner_copies').fetchall(), [])
+                    db.rollback()
+
     def test_writer_required_rollback_leaves_both_files_exact_and_plan_cannot_reapply(self):
         self.seed(owner(1))
         self.db.commit()
