@@ -1,5 +1,5 @@
 """Two-file owner mirrors retain revisions without losing local annotations."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import copy
 import json
 import os
@@ -372,6 +372,86 @@ class OwnerMirrorTests(unittest.TestCase):
         self.assertEqual((saved['rev'], self.cursor()), (1, batch['cursor']))
         self.mirror.apply(batch, NOW)
         self.assertEqual(self.mirror.raw(identity.id), saved)
+
+    def test_upkeep_applies_one_page_per_tick_and_keeps_the_bridge_log(self):
+        identities = [self.admitted(created=NOW - (130 - index) * 61) for index in range(130)]
+        original = self.bridge.changes
+        held, events = {}, []
+        self.mirror.lock = RankedLock(self.host_lock, 1, held, events)
+        self.bridge.lock = RankedLock(self.bridge_lock, 2, held, events)
+
+        def read(cursor, limit):
+            self.assertFalse(self.host.in_transaction)
+            self.assertEqual(held, {1: 1, 2: 1})
+            return original(cursor, limit)
+
+        with patch.object(self.bridge, 'changes', side_effect=read) as read_page:
+            for target in (64, 128, 130):
+                with self.subTest(cursor=target):
+                    events.clear()
+                    self.assertEqual(self.mirror.upkeep(self.bridge, NOW), target)
+                    self.assertEqual(self.cursor(), target)
+                    self.assertEqual(events[:2], [1, 2])
+                    self.assertEqual(held, {})
+                    self.assertEqual(self.mirror.raw(identities[target - 1].id)['rev'], 1)
+                    if target < len(identities):
+                        self.assertEqual(self.mirror.raw(identities[target].id)['rev'], 0)
+        self.assertEqual([call.args for call in read_page.call_args_list], [(0, 64), (64, 64), (128, 64)])
+        self.assertEqual(self.delivery.execute('SELECT COUNT(*) FROM owner_changes').fetchone(), (130,))
+
+    def test_upkeep_resumes_after_a_failed_host_commit_while_delivery_continues(self):
+        identity = self.admitted()
+        self.host.before_commit = sqlite3.OperationalError('Fictional private database information.')
+        with self.assertLogs('officer_owner_mirror', level='WARNING') as lines:
+            self.assertIsNone(self.mirror.upkeep(self.bridge, NOW))
+        self.assertEqual(lines.output, ['WARNING:officer_owner_mirror:Owner mirror refresh failed.'])
+        self.assertFalse(self.host.in_transaction)
+        self.assertEqual(self.cursor(), 0)
+        self.assertEqual(self.mirror.raw(identity.id)['rev'], 0)
+        self.assertEqual(self.mirror.reports(NOW), [])
+
+        final = self.saved(identity, state='answered', reply='Fictional answer after a mirror failure.')
+        self.assertEqual(self.mirror.upkeep(self.bridge, NOW + 1), 2)
+        self.assertEqual(self.mirror.copy(identity.id)['reply'], final['row']['reply'])
+        self.assertEqual(self.mirror.raw(identity.id)['rev'], final['rev'])
+
+    def test_upkeep_replays_a_restored_older_host_from_its_own_cursor(self):
+        saved = self.admitted()
+        self.assertEqual(self.mirror.upkeep(self.bridge, NOW), 1)
+        path = self.root / 'fictional-restored.sqlite3'
+        with closing(sqlite3.connect(str(path), isolation_level=None)) as restored:
+            self.host.backup(restored)
+            older = HostMirror(restored, threading.RLock())
+            final = self.saved(saved, state='answered', reply='Fictional answer after the copy.')
+            another = self.admitted()
+            self.assertEqual(self.mirror.upkeep(self.bridge, NOW), 3)
+            self.assertEqual(older.copy(saved.id)['state'], 'sending')
+            self.assertIsNone(older.copy(another.id))
+
+            with patch.object(self.bridge, 'changes', wraps=self.bridge.changes) as changes:
+                with patch.object(self.bridge, 'records', wraps=self.bridge.records) as reread:
+                    self.assertEqual(older.upkeep(self.bridge, NOW + 1), 3)
+                    self.assertEqual(older.upkeep(self.bridge, NOW + 2), 3)
+            self.assertEqual([call.args for call in changes.call_args_list], [(1, 64), (3, 64)])
+            reread.assert_not_called()
+            self.assertEqual(older.copy(saved.id)['reply'], final['row']['reply'])
+            self.assertEqual(older.raw(saved.id)['rev'], final['rev'])
+            self.assertIsNone(older.copy(another.id))
+            self.assertEqual(self.delivery.execute('SELECT COUNT(*) FROM owner_changes').fetchone(), (3,))
+
+    def test_upkeep_reuses_bounds_for_a_real_retained_reread_after_a_gap(self):
+        identities = self.many_records(65)
+        head = self.delivery.execute("SELECT MAX(seq) FROM owner_changes").fetchone()[0]
+        # Emulate a bridge log someone else has shortened.
+        self.bridge.trim_changes(head)
+        with patch.object(self.bridge, 'records', wraps=self.bridge.records) as reread:
+            self.assertEqual(self.mirror.upkeep(self.bridge, NOW), head)
+        pages = [call.args[0] for call in reread.call_args_list]
+        self.assertEqual([len(page) for page in pages], [64, 1])
+        self.assertEqual({(ident, digest) for page in pages for ident, digest in page},
+                         {(item.id, item.digest) for item in identities})
+        for item in identities:
+            self.assertEqual(self.mirror.copy(item.id)['reply'], self.bridge.record(item.id, item.digest)['row']['reply'])
 
     def many_records(self, count):
         identities = []
