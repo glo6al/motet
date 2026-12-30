@@ -229,6 +229,37 @@ class IntentPreflightTests(unittest.TestCase):
             self.assertEqual(dict(result.reasons), dict(owner_intent_pending=1,
                 owner_copy_admitting=1, retry_reserved=1))
 
+    def test_invalid_utf8_intent_text_keeps_the_other_counts_in_both_scans(self):
+        with intent_fixture.fixture() as f:
+            f.seed_unsent()
+            _, identity, _ = f.prepare(retry=True)
+            f.store.close()
+            f.store = messaging.MessagingStore(str(f.state), str(f.sessions))
+            saved, = f.store.db.execute(
+                'SELECT identity FROM owner_intents WHERE id=?', (identity.id,)).fetchone()
+            alternate_encoding = saved.encode('utf-16')
+            for damaged in (b'{"identity":"\xff"}', alternate_encoding):
+                with f.store.lock, f.store.db:
+                    f.store.db.execute('UPDATE owner_intents SET identity=CAST(? AS TEXT) WHERE id=?',
+                                       (damaged, identity.id))
+
+                for put_back in (False, True):
+                    with self.subTest(put_back=put_back, alternate_encoding=damaged == alternate_encoding):
+                        self.assertEqual(inspect(f.store, put_back=put_back),
+                                         move_preflight.QuietResult(False, (
+                                             ('intent_unreadable', 1), ('owner_copy_admitting', 1),
+                                             ('retry_reserved', 1))))
+                self.assertEqual(f.store.db.execute(
+                    'SELECT typeof(identity),CAST(identity AS BLOB) FROM owner_intents WHERE id=?',
+                    (identity.id,)).fetchone(), ('text', damaged))
+
+            # A real BLOB keeps the existing JSON byte-decoding behavior.
+            with f.store.lock, f.store.db:
+                f.store.db.execute('UPDATE owner_intents SET identity=? WHERE id=?',
+                                   (alternate_encoding, identity.id))
+            self.assertEqual(inspect(f.store), move_preflight.QuietResult(False, (
+                ('owner_copy_admitting', 1), ('owner_intent_pending', 1), ('retry_reserved', 1))))
+
 
     def test_pruned_owner_copy_with_damaged_intent_survives_real_recovery(self):
         with intent_fixture.fixture() as f:

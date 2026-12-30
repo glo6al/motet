@@ -2703,9 +2703,11 @@ CLOSED_CALLS = {
         "record['evidence'].get",
         "record['evidence'].get().get",
         'row.get',
+        'set',
         'snapshot.append',
         'sorted',
         'tuple',
+        'unknown_lifecycle.add',
     }),
     ('duplum/src/duplum/move_preflight.py', '_tables'): frozenset({
         'MoveInspectionOperations',

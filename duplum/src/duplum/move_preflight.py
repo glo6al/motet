@@ -259,12 +259,20 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
         counts['cross_column_quarantine'] = len(cross)
         if not collect_all:
             return QuietResult(False, tuple(sorted((code, n) for code, n in counts.items() if n)))
+    unknown_lifecycle = set()
     for source in rows:
         kind, row, meta = source.kind, source.row, source.admission
         if kind == 'refuse':
             counts['classification_refused'] += 1
         elif kind in _MOVED:
-            finished = _finished(db, row, meta)
+            try:
+                finished = _finished(db, row, meta)
+            except _Unestablished:
+                if not collect_all:
+                    raise
+                unknown_lifecycle.add(source.id)
+                counts['could_not_establish'] += 1
+                continue
             if not finished:
                 if collect_all and row['state'] in _PUT_BACK_RETENTION_STATES:
                     counts['delivery_retained'] += 1
@@ -277,7 +285,15 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
     # Independent authorities remain significant after payload retention.
     retained = {source.id: source.row for source in rows if source.kind in _MOVED}
     for ident, in MoveInspectionOperations(db).execution_ids():
-        record = _record(db, ident)
+        if ident in unknown_lifecycle:
+            continue  # This execution was already counted alongside its request.
+        try:
+            record = _record(db, ident)
+        except _Unestablished:
+            if not collect_all:
+                raise
+            counts['could_not_establish'] += 1
+            continue
         terminal = peer_lifecycle.is_terminal(db, ident)
         # A completed turn's pruned candidate has no remaining capture caller.
         if not terminal or (ident in retained and (record['capture'] not in ('captured', 'withheld', 'unusable')
@@ -296,7 +312,9 @@ def _scan(db, evidence, payload_sql, host_reader, snapshot=None, *, collect_all=
             if ident in native_rows:
                 counts['antigravity_open'] += 1
         elif result not in ('accepted', 'failed', 'unknown'):
-            raise _Unestablished('Delivery result could not be established.')
+            if not collect_all:
+                raise _Unestablished('Delivery result could not be established.')
+            counts['could_not_establish'] += 1
     operations = MoveInspectionOperations(db)
     notices = operations.put_back_notices() if collect_all else operations.notice_payloads()
     for state, raw, *stored in notices:
