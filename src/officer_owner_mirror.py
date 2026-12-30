@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import copy
 import json
+import logging
 import math
 import re
 
@@ -9,6 +10,7 @@ import _duplum_path
 from duplum.owner_protocol import IDENTITY_FIELDS, RecordError, validate_row
 
 MAX_RETAINED, MAX_PAGE, RETENTION = 256, 64, 86400
+_LOGGER = logging.getLogger(__name__)
 REPORT_REASONS = frozenset(('invalid_record', 'identity_mismatch'))
 _JSON_ENCODINGS = {'UTF-8': 'utf-8', 'UTF-16le': 'utf-16-le', 'UTF-16be': 'utf-16-be'}
 _MAX_INT = 9223372036854775807
@@ -503,6 +505,26 @@ class HostMirror:
                 self._execute('UPDATE owner_mirror_cursor SET cursor=? WHERE singleton=1', (frontier,), proof)
             self._bad_records = bad
             return frontier
+
+    def upkeep(self, bridge, now):
+        """Refresh one page during a split-mode tick, returning its committed cursor.
+
+        The caller runs this outside its transactions. Refresh owns the lock
+        order and the gap reread. A failure returns None so delivery can
+        continue and the next tick can resume from the committed cursor.
+        """
+        try:
+            return self.refresh(bridge, now, page_size=MAX_PAGE)
+        except Exception as error:
+            # Exception text can come from a provider or a stored row.
+            _LOGGER.warning('Owner mirror refresh failed.')
+            if isinstance(error, InvalidMirrorRecord):
+                try:
+                    with self._writer() as proof:
+                        self.report(error.descriptor, now, proof)
+                except Exception:
+                    _LOGGER.warning('Owner mirror refresh report could not be saved.')
+            return None
 
     def add_warning(self, ident, digest, text):
         if type(text) is not str or not text.strip() or len(text) > 4096:

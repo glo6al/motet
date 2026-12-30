@@ -293,6 +293,35 @@ class MirrorReportTests(unittest.TestCase):
         self.assertEqual(self.mirror.reports(NOW), [])
         self.assertFalse(self.host.in_transaction)
 
+    def test_upkeep_logs_and_saves_bound_failure_evidence_in_its_own_writer(self):
+        identity = self.admitted()
+        bad = InvalidMirrorRecord(dict(request_id=identity.id, hash=identity.digest, rev=1))
+        with patch.object(self.bridge, 'changes', side_effect=bad):
+            with self.assertLogs('officer_owner_mirror', level='WARNING') as lines:
+                self.assertIsNone(self.mirror.upkeep(self.bridge, NOW))
+        self.assertEqual(lines.output, ['WARNING:officer_owner_mirror:Owner mirror refresh failed.'])
+        self.assertFalse(self.host.in_transaction)
+        self.assertEqual(self.observer('SELECT id,hash,rev,reason FROM owner_mirror_reports'),
+                         [(identity.id, identity.digest, 1, 'invalid_record')])
+        self.assertEqual(self.observer('SELECT cursor FROM owner_mirror_cursor'), [(0,)])
+
+    def test_upkeep_report_failure_is_contained_and_releases_the_writer(self):
+        identity = self.admitted()
+        bad = InvalidMirrorRecord(dict(request_id=identity.id, hash=identity.digest, rev=1))
+        self.host.fail_sql = 'INSERT OR IGNORE INTO owner_mirror_reports'
+        self.host.failure = sqlite3.OperationalError('Fictional private database information.')
+        with patch.object(self.bridge, 'changes', side_effect=bad):
+            with self.assertLogs('officer_owner_mirror', level='WARNING') as lines:
+                self.assertIsNone(self.mirror.upkeep(self.bridge, NOW))
+        self.assertEqual(lines.output, [
+            'WARNING:officer_owner_mirror:Owner mirror refresh failed.',
+            'WARNING:officer_owner_mirror:Owner mirror refresh report could not be saved.',
+        ])
+        self.assertFalse(self.host.in_transaction)
+        self.assertEqual(self.observer('SELECT cursor FROM owner_mirror_cursor'), [(0,)])
+        self.assertEqual(self.observer('SELECT id FROM owner_mirror_reports'), [])
+        self.assertEqual(self.mirror.upkeep(self.bridge, NOW + 1), 1)
+
     def test_report_requires_exact_descriptor_finite_time_and_caller_transaction(self):
         descriptor = self.descriptor()
         with self.assertRaises(MirrorError):
