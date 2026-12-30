@@ -820,7 +820,8 @@ class DormancyTests(unittest.TestCase):
     def test_no_other_bridge_module_imports_it(self):
         """Every other bridge module is imported in a fresh child process; none of them may bring this one in."""
         names = sorted(p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')
-                       if p.stem not in ('native_discovery', '__main__', '__init__'))
+                       if p.stem not in ('native_discovery', 'discovery_interest', '__main__', '__init__'))
+        # discovery_interest is dormant too and imports this module; test_discovery_interest checks it is never imported
         self.assertGreater(len(names), 40)
         code = ('import importlib, sys\n'
                 'sys.path.insert(0, %r)\n'

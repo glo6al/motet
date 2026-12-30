@@ -209,6 +209,7 @@ class ProviderFacts:
         self._follow = {}                                 # Codex native id -> (rollout path, st_dev, st_ino, size read)
         self._seen = {}                                   # Claude native id -> (path, st_dev, st_ino, size read, folder)
         self._codex_after = self._claude_after = None     # where the last refresh stopped
+        self._adopt = frozenset()                         # Codex native ids a live host feed follows (ruled B2)
         self._claude_first = True                         # the providers take turns at going first
         self._sampled, self._desktop = None, False
         self._lock = threading.Lock()                     # guards only the published copies
@@ -227,6 +228,12 @@ class ProviderFacts:
     def following(self):
         with self._lock:
             return frozenset(self._follow)
+
+    def adopt(self, idents):
+        """The Codex chats a live host feed follows, replacing the last call's (ruled B2): each refresh takes in
+        those the inventory still lists as roots whose file is inside the keep-following clock, opened with no
+        content read, so closing the host drops none of them. An empty call ends it, as when the feed is gone."""
+        self._adopt = frozenset(idents)
 
     # One refresh: every read, off any bridge lock --------------------------------------------------------------
     def refresh(self, claude_ids=()):
@@ -274,6 +281,16 @@ class ProviderFacts:
         return found
 
     @staticmethod
+    def _opened(root, path):
+        """The stat of a plain regular file through a fresh open, reading no content; None when it cannot be."""
+        try:
+            source, st = codex_transcript.open_regular(root, path)
+        except (OSError, codex_transcript.Unavailable):
+            return None
+        source.close()
+        return st
+
+    @staticmethod
     def _held(root, path, dev, ino, size):
         """The file's stat through a fresh open, reading no content, while `path` is still that plain regular file
         (device and inode), no shorter than at its last complete read, and can be opened for reading; None when it
@@ -316,9 +333,16 @@ class ProviderFacts:
             if age is not None and age <= self.window * RETAIN:
                 follow[ident], ages[ident] = (path, dev, ino, size), age
         complete = rollouts is not None
+        for ident in sorted(self._adopt) if rollouts is not None else ():
+            if ident in follow or ident not in rollouts:
+                continue                                  # already followed, or not a root the inventory lists
+            st = self._opened(self._sessions, rollouts[ident][0])
+            age = None if st is None else self._age(st.st_mtime)
+            if age is not None and age <= self.window * RETAIN:
+                follow[ident], ages[ident] = (rollouts[ident][0], st.st_dev, st.st_ino, st.st_size), age
         starts = []
         for ident, (path, project) in (rollouts or {}).items():
-            if ident in self._follow:
+            if ident in self._follow or ident in follow:
                 continue                                  # kept or let go above; a let-go chat may start afresh later
             try:
                 st = os.lstat(path)

@@ -371,10 +371,14 @@ class OwnerClientSourceTests(unittest.TestCase):
 
 
 DORMANT_HOST_MODULES = frozenset({'officer_owner_admission', 'officer_owner_mirror',
-                                  'native_discovery'})     # D1.1: the bridge's discovery from native records
+                                  'native_discovery',      # D1.1: the bridge's discovery from native records
+                                  'discovery_interest',    # D1.2: the host's frames under a lease, and the view
+                                  'discovery_observation'})  # D1.2: the host's frame
 DORMANT_ENTRIES = frozenset({'officer_owner_admission.initialize', 'officer_owner_admission.HostAdmissions',
                              'officer_owner_mirror.initialize', 'officer_owner_mirror.HostMirror',
-                             'native_discovery.ProviderFacts', 'native_discovery.claude_rows'})
+                             'native_discovery.ProviderFacts', 'native_discovery.claude_rows',
+                             'discovery_interest.Interest', 'discovery_interest.DiscoveryView',
+                             'discovery_observation.frame'})
 
 
 def dormant_name(name):
@@ -529,7 +533,8 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
                 found_imports, found_calls = dormant_host_entries(self.trees[path], relative)
                 imports.extend(found_imports)
                 calls.extend(found_calls)
-        self.assertEqual(sorted(imports), [('src/officer_owner_admission.py', '<module>', 'officer_owner_mirror')])
+        self.assertEqual(sorted(imports), [('duplum/src/duplum/discovery_interest.py', '<module>', 'native_discovery'),
+                                           ('src/officer_owner_admission.py', '<module>', 'officer_owner_mirror')])
         self.assertEqual(sorted(calls), [
             ('src/officer_owner_admission.py', 'HostAdmissions.__init__', 'officer_owner_mirror.HostMirror'),
             ('src/officer_owner_admission.py', 'initialize', 'officer_owner_mirror.initialize'),

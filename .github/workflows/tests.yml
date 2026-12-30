@@ -430,6 +430,9 @@ jobs:
       - name: Compare bridge discovery decisions
         run: python tests/test_duplum_discovery_comparison.py
         if: ${{ !cancelled() }}
+      - name: Compare bridge discovery decisions through the host's frames
+        run: python tests/test_duplum_discovery_feed.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_continued_chats.py
         if: ${{ !cancelled() }}
       - run: python tests/test_continuation_storage.py

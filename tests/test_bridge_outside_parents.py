@@ -2177,6 +2177,10 @@ OUTSIDE_PARENTS = {
         ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_cause', 1):
         ('ordered: 4d3', 'Exact worker/wake/U1/U2/U4/U6 component entrance and finite caller topology are pinned; physical persistence remains 5b and full owner-client routing remains 5a.'),
+    ('src/discovery_observation.py', 'codex_state', 'call', 'claude.recorded_parent', 1):
+        ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
+    ('src/discovery_observation.py', 'frame', 'call', 'claude.local_parent', 1):
+        ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_reason', 1):
         ('one-side', 'Pure identity/shape/limit validation or construction of an error value; no delivery SQL or host callback.'),
     ('src/server.py', 'shared_directory_snapshot', 'call', 'claude.readiness_reason', 2):
