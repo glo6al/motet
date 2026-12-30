@@ -1,18 +1,20 @@
 """Explicit maximum-shape backup proof; ordinary discovery never builds it."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
+import sqlite3
 import sys
 import time
 import unittest
 from unittest.mock import patch
 
-from duplum import backup, backup_files as files, backup_layout as layout, private_storage as private
+from duplum import backup, backup_files as files, backup_layout as layout, private_storage as private, storage
 
-_fixtures = runpy.run_path(str(Path(__file__).with_name('test_backup_cohort.py')))
+PROJECT = Path(__file__).resolve().parents[2]
+FIXTURE_BASE = PROJECT / 'archive/scratch/r1b-managed-phases'
+PHASES = ('prepare', 'make', 'verify', 'onepast')
 
 
 def run_name(index):
@@ -90,37 +92,155 @@ def phase(name, started, **counts):
           peak_rss_bytes=peak_rss_bytes(), **counts), sort_keys=True), flush=True)
 
 
-@unittest.skipUnless(os.environ.get('DUPLUM_BACKUP_FULL_MANAGED') == '1',
-                     'Explicit 4,096-run maximum-shape proof only')
-class ManagedLimitTests(unittest.TestCase):
-    def test_maximum_managed_inventory_copies_verifies_and_refuses_one_extra(self):
-        with DescriptorBudget() as budget:
-            self.prove_maximum(budget)
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':'))+'\n').encode()
 
-    def prove_maximum(self, budget):
-        started = time.monotonic()
-        phase('setup_begin', started)
-        fixture = _fixtures['CohortTests']()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        root = fixture.root
-        fixture.mkdir(root / layout.MANAGED)
-        payloads = {name: b'' if name in ('run.lock', layout.REGISTRY_LOCK) else
-                    ('fictional ' + name).encode('ascii') for name in
-                    layout.RUN_FILES | {layout.REGISTRY, layout.REGISTRY_LOCK, layout.REGISTRY_EXPECTED}}
-        expected = {}
+
+def read_json(folder, name):
+    raw = files.read(folder, name, limit=65536)
+    value = json.loads(raw)
+    if canonical(value) != raw:
+        raise AssertionError('A phase record is not canonical')
+    return value, raw
+
+
+def fixture_write(path, raw):
+    fd = private.create_private_file(str(path))
+    try:
+        files.write_all(fd, raw)
+        private.sync_file(fd)
+    finally:
+        os.close(fd)
+
+
+def fixture_database(path):
+    fixture_write(path, b'')
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE fictional(value TEXT)')
+        db.execute("INSERT INTO fictional VALUES ('fictional delivery')")
+    fd = private.open_private_rw(str(path))
+    try:
+        private.sync_file(fd)
+    finally:
+        os.close(fd)
+
+
+def payload(name):
+    return b'' if name in ('run.lock', layout.REGISTRY_LOCK) else ('fictional '+name).encode('ascii')
+
+
+@unittest.skipUnless(os.environ.get('DUPLUM_BACKUP_FULL_MANAGED') == '1',
+                     'Explicit four-child 4,096-run maximum-shape proof only')
+class ManagedLimitTests(unittest.TestCase):
+    def test_maximum_managed_inventory_phase(self):
+        selected = os.environ.get('DUPLUM_BACKUP_MANAGED_PHASE')
+        self.assertIn(selected, PHASES)
+        location = Path(os.environ.get('DUPLUM_BACKUP_MANAGED_FIXTURE', ''))
+        self.assertTrue(location.is_absolute())
+        self.assertEqual(location.parent, FIXTURE_BASE)
+        self.assertEqual(location.parent.resolve(strict=True), FIXTURE_BASE.resolve(strict=True))
+        self.assertRegex(location.name, r'run-[0-9a-f]{32}\Z')
+        self.assertEqual(location.resolve(strict=True), location)
+        with DescriptorBudget() as budget, private.open_folder(str(location), private=True, listing=True, writable=True) as folder:
+            owner, _ = read_json(folder, 'owner.json')
+            self.assertIsInstance(owner, dict)
+            self.assertEqual(set(owner), {'version', 'token', 'fixture_identity', 'project_identity', 'runtime'})
+            self.assertIs(type(owner['version']), int)
+            self.assertEqual(owner['version'], 1)
+            self.assertRegex(owner['token'], r'[0-9a-f]{32}\Z')
+            self.assertEqual(owner['token'], os.environ.get('DUPLUM_BACKUP_MANAGED_TOKEN'))
+            self.assertEqual(owner['fixture_identity'], list(folder.identity()[:2]))
+            with private.open_folder(str(PROJECT)) as project:
+                self.assertEqual(owner['project_identity'], list(project.identity()[:2]))
+            self.assertEqual(owner['runtime'], os.environ.get('DUPLUM_BACKUP_MANAGED_RUNTIME'))
+            self.assertEqual(layout.MAX_MANAGED_INVENTORY, 32772)
+            self.folder, self.owner = folder, owner
+            self.state = location / 'state'
+            index = PHASES.index(selected)
+            previous = None
+            if index:
+                previous, raw = self.receipt(PHASES[index-1])
+                previous_digest = hashlib.sha256(raw).hexdigest()
+                self.assertEqual(previous['details']['state_identity'], self.state_identity())
+            else:
+                previous_digest = None
+            self.assertNotIn('phase-'+selected+'.json', folder.names())
+            started = time.monotonic()
+            phase(selected+'_begin', started)
+            handlers = {'prepare': self.prepare, 'make': self.make,
+                        'verify': self.verify, 'onepast': self.onepast}
+            details = handlers[selected](started, previous)
+            self.assertLess(budget.metrics.get('descriptor_peak', budget.metrics.get('descriptor_bound')), 64)
+            metrics = dict(seconds=time.monotonic()-started, peak_rss_bytes=peak_rss_bytes(), **budget.metrics)
+            record = dict(version=1, token=owner['token'], fixture_identity=owner['fixture_identity'],
+                          phase=selected, previous_sha256=previous_digest, details=details, metrics=metrics)
+            files.write(folder, 'phase-'+selected+'.json', canonical(record))
+            folder.sync()
+            print('MANAGED_LIMIT_METRICS '+json.dumps(dict(phase=selected, **metrics), sort_keys=True), flush=True)
+
+    def state_identity(self):
+        with self.folder.folder('state', private=True) as held:
+            return list(held.identity()[:2])
+
+    def receipt(self, selected):
+        value, raw = read_json(self.folder, 'phase-'+selected+'.json')
+        self.assertIsInstance(value, dict)
+        self.assertEqual(set(value), {'version', 'token', 'fixture_identity', 'phase',
+                                     'previous_sha256', 'details', 'metrics'})
+        self.assertIs(type(value['version']), int)
+        self.assertEqual(value['version'], 1)
+        self.assertEqual(value['phase'], selected)
+        self.assertEqual(value['token'], self.owner['token'])
+        self.assertEqual(value['fixture_identity'], self.owner['fixture_identity'])
+        self.assertIsInstance(value['details'], dict)
+        self.assertIsInstance(value['metrics'], dict)
+        index = PHASES.index(selected)
+        if index:
+            _, prior_raw = self.receipt(PHASES[index-1])
+            self.assertEqual(value['previous_sha256'], hashlib.sha256(prior_raw).hexdigest())
+        else:
+            self.assertIsNone(value['previous_sha256'])
+        return value, raw
+
+    def backup_path(self, previous):
+        name = previous['details']['backup_name']
+        self.assertIsNotNone(backup.NAME.fullmatch(name))
+        path = self.state / 'backups' / name
+        with private.open_folder(str(path), private=True) as folder:
+            raw = files.read(folder, 'manifest.json')
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), previous['details']['manifest_sha256'])
+        return path
+
+    def prepare(self, started, previous):
+        self.assertIsNone(previous)
+        self.assertNotIn('state', self.folder.names())
+        self.folder.mkdir('state')
+        for relative in ('attachments', layout.OBJECTS_PATH, layout.MANAGED):
+            private.make_private_folder(str(self.state / relative))
+        for relative in (storage.HOST_LOCK, layout.ATTACHMENT_LOCK):
+            fixture_write(self.state / relative, b'')
+        fixture_database(self.state / storage.HOST_DATABASE)
+        fixture_database(self.state / layout.ATTACHMENT_DATABASE)
         for name in (layout.REGISTRY, layout.REGISTRY_LOCK, layout.REGISTRY_EXPECTED):
-            relative = layout.MANAGED + '/' + name
-            fixture.write(root / relative, payloads[name])
-            expected[relative] = payloads[name]
+            fixture_write(self.state / layout.MANAGED / name, payload(name))
         for index in range(4096):
-            relative = layout.MANAGED + '/' + run_name(index)
-            fixture.mkdir(root / relative)
+            run = self.state / layout.MANAGED / run_name(index)
+            private.make_private_folder(str(run))
             for name in sorted(layout.RUN_FILES):
-                fixture.write(root / relative / name, payloads[name])
-                expected[relative + '/' + name] = payloads[name]
-        prepared = time.monotonic()
+                fixture_write(run / name, payload(name))
+            with private.open_folder(str(run), private=True, writable=True) as held:
+                held.sync()
+            if (index+1) % 512 == 0:
+                phase('prepare_progress', started, runs=index+1, managed_entries=(index+1)*8+4)
+        # All fixture entries persist across normal child exit; no finalizer owns them.
+        for relative in (layout.OBJECTS_PATH, 'attachments', layout.MANAGED, ''):
+            with private.open_folder(str(self.state / relative), private=True, writable=True) as held:
+                held.sync()
         phase('prepared', started, runs=4096, managed_entries=32772)
+        return dict(state_identity=self.state_identity(), runs=4096, managed_entries=32772)
+
+    def make(self, started, previous):
+        self.assertEqual(previous['details']['managed_entries'], 32772)
         original_copy, copy_count = files.copy, 0
         def copy_file(fd, folder, name):
             nonlocal copy_count
@@ -130,40 +250,70 @@ class ManagedLimitTests(unittest.TestCase):
                 phase('first_copy' if copy_count == 1 else 'copy_progress', started,
                       copied_files=copy_count)
             return result
-        phase('make_begin', started)
+        operation_started = time.monotonic()
         with patch.object(files, 'copy', copy_file):
-            path = Path(backup.make_backup(root))
-        copied = time.monotonic()
-        phase('make_done', started, copied_files=copy_count)
-        manifest = backup.verify_backup(path)
-        verified = time.monotonic()
-        phase('verify_done', started, files=len(manifest['files']), directories=len(manifest['directories']))
+            path = Path(backup.make_backup(self.state))
+        backup_seconds = time.monotonic()-operation_started
+        self.assertEqual(path.parent, self.state / 'backups')
+        manifest = backup.read_manifest(path)
         self.assertEqual(copy_count, len(manifest['files']))
         self.assertEqual(manifest['version'], 2)
+        with private.open_folder(str(path), private=True) as folder:
+            raw = files.read(folder, 'manifest.json')
+        phase('make_done', started, copied_files=copy_count)
+        return dict(state_identity=self.state_identity(), backup_name=path.name,
+                    manifest_sha256=hashlib.sha256(raw).hexdigest(), copied_files=copy_count,
+                    backup_seconds=backup_seconds)
+
+    def verify(self, started, previous):
+        path = self.backup_path(previous)
+        manifest = backup.verify_backup(path)
+        self.assertEqual(manifest['version'], 2)
         managed_files = {name: entry for name, entry in manifest['files'].items()
-                         if name.startswith(layout.MANAGED + '/')}
+                         if name.startswith(layout.MANAGED+'/')}
         managed_directories = {name for name in manifest['directories']
-                               if name == layout.MANAGED or name.startswith(layout.MANAGED + '/')}
+                               if name == layout.MANAGED or name.startswith(layout.MANAGED+'/')}
+        expected = {layout.MANAGED+'/'+name: payload(name) for name in
+                    (layout.REGISTRY, layout.REGISTRY_LOCK, layout.REGISTRY_EXPECTED)}
+        for index in range(4096):
+            expected.update({layout.MANAGED+'/'+run_name(index)+'/'+name: payload(name)
+                             for name in layout.RUN_FILES})
         self.assertEqual(set(managed_files), set(expected))
         self.assertEqual(managed_directories, {layout.MANAGED} |
-                         {layout.MANAGED + '/' + run_name(index) for index in range(4096)})
-        self.assertEqual(len(managed_files) + len(managed_directories), 32772)
-        self.assertEqual(len(managed_files) + len(managed_directories), layout.MAX_MANAGED_INVENTORY)
+                         {layout.MANAGED+'/'+run_name(index) for index in range(4096)})
+        self.assertEqual(len(managed_files)+len(managed_directories), 32772)
         self.assertEqual(manifest['skipped'], [])
         for name, raw in expected.items():
             self.assertEqual((managed_files[name]['size'], managed_files[name]['sha256']),
                              (len(raw), hashlib.sha256(raw).hexdigest()))
+        phase('verify_done', started, files=len(managed_files), directories=len(managed_directories))
+        return dict(state_identity=self.state_identity(), backup_name=path.name,
+                    manifest_sha256=previous['details']['manifest_sha256'], managed_entries=32772)
+
+    def onepast(self, started, previous):
+        self.assertEqual(previous['details']['managed_entries'], 32772)
+        path = self.backup_path(previous)
         before = set(path.parent.iterdir())
-        fixture.mkdir(root / layout.MANAGED / run_name(4096))
-        with self.assertRaises(backup.BackupError) as caught:
-            backup.make_backup(root)
-        self.assertEqual(caught.exception.kind, 'stray')
+        with private.open_folder(str(path), private=True, listing=True) as archive:
+            with ExitStack() as observed:
+                archive_before, _ = files.inventory(archive, observed)
+            manifest_before = hashlib.sha256(files.read(archive, 'manifest.json')).hexdigest()
+            self.assertEqual(manifest_before, previous['details']['manifest_sha256'])
+            extra = self.state / layout.MANAGED / run_name(4096)
+            private.make_private_folder(str(extra))
+            with private.open_folder(str(extra.parent), private=True, writable=True) as held:
+                held.sync()
+            with self.assertRaises(backup.BackupError) as caught:
+                backup.make_backup(self.state)
+            self.assertEqual(caught.exception.kind, 'stray')
+            self.assertEqual(caught.exception.details['paths'], (layout.MANAGED,))
+            self.assertEqual(private.path_identity(str(path)), archive.identity()[:2])
+            with ExitStack() as observed:
+                archive_after, _ = files.inventory(archive, observed)
+            self.assertEqual(archive_after, archive_before)
+            self.assertEqual(hashlib.sha256(files.read(archive, 'manifest.json')).hexdigest(), manifest_before)
         self.assertEqual(set(path.parent.iterdir()), before)
         self.assertEqual([entry['name'] for entry in backup.list_backups(path.parent)], [path.name])
-        phase('one_past_done', started, runs=4097, refused_managed_entries=32773)
-        self.assertLess(budget.metrics.get('descriptor_peak', budget.metrics.get('descriptor_bound')), 64)
-        print('MANAGED_LIMIT_METRICS ' + json.dumps(dict(entries=32772, runs=4096,
-              files=len(managed_files), directories=len(managed_directories),
-              prepare_seconds=prepared-started, make_seconds=copied-prepared,
-              verify_seconds=verified-copied, total_seconds=time.monotonic()-started,
-              peak_rss_bytes=peak_rss_bytes(), **budget.metrics), sort_keys=True), flush=True)
+        phase('onepast_done', started, runs=4097, refused_managed_entries=32773)
+        return dict(state_identity=self.state_identity(), backup_name=path.name,
+                    manifest_sha256=previous['details']['manifest_sha256'], refused_entries=32773)
