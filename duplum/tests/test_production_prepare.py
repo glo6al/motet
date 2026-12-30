@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from types import SimpleNamespace
 import errno
 
@@ -82,7 +82,7 @@ class PreparationTests(unittest.TestCase):
         self.count += 1
         home = self.root / ('fictional-' + str(self.count))
         private.make_private_folder(str(home))
-        fd = private.create_private_file(str(home / storage.HOST_LOCK))
+        fd = private.open_lock_file(str(home / storage.HOST_LOCK))
         self.assertTrue(private.try_lock(fd,record_ownership=True))
         self.addCleanup(private.close_lock, fd)
         with os.fdopen(private.create_private_file(str(home / storage.HOST_DATABASE)), 'wb') as stream:
@@ -169,19 +169,26 @@ class PreparationTests(unittest.TestCase):
         self.assert_host_unchanged(self.host)
 
     def test_private_mask_is_set_before_sqlite_connect_and_restored(self):
+        umask = os.umask
         original = storage._connect
         observations = []
         def connect(*args, **kwargs):
-            current = os.umask(0o022); os.umask(current)
+            self.assertEqual(mask.call_args_list, [call(0o077)])
+            current = umask(0o022)
+            umask(current)
             observations.append(current)
             return original(*args, **kwargs)
-        previous = os.umask(0o022)
+        previous = umask(0o077)
         try:
-            with patch.object(storage, '_connect', connect): self.prepare()
-            current = os.umask(0o022)
-            self.assertEqual(current, 0o022)
-        finally: os.umask(previous)
-        self.assertEqual(observations, [0o077])
+            expected_private = umask(0o022)
+            expected_restored = umask(0o022)
+            with patch.object(os, 'umask', wraps=umask) as mask, patch.object(storage, '_connect', connect):
+                self.prepare()
+            self.assertEqual(mask.call_args_list, [call(0o077), call(expected_restored)])
+            self.assertEqual(umask(0o022), expected_restored)
+        finally:
+            umask(previous)
+        self.assertEqual(observations, [expected_private])
 
     def test_both_temporary_files_are_synced_before_the_final_folder_sync(self):
         events=[]
@@ -205,13 +212,18 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(events[-1],('folder',str(self.partner)))
 
     def test_mask_restores_after_failure(self):
-        previous = os.umask(0o022)
+        umask = os.umask
+        previous = umask(0o022)
         try:
-            with patch.object(private.NoLinkFolder, 'mkdir', side_effect=Interrupted()):
-                with self.assertRaises(Interrupted): self.prepare()
-            current = os.umask(0o022)
-            self.assertEqual(current, 0o022)
-        finally: os.umask(previous)
+            expected_restored = umask(0o022)
+            with patch.object(os, 'umask', wraps=umask) as mask, \
+                    patch.object(private.NoLinkFolder, 'mkdir', side_effect=Interrupted()):
+                with self.assertRaises(Interrupted):
+                    self.prepare()
+            self.assertEqual(mask.call_args_list, [call(0o077), call(expected_restored)])
+            self.assertEqual(umask(0o022), expected_restored)
+        finally:
+            umask(previous)
 
     def test_host_lock_missing_wrong_closed_or_unheld_refuses_before_creating_duplum(self):
         wrong = private.create_private_file(str(self.host/'unrelated-lock'))
@@ -329,6 +341,62 @@ class PreparationTests(unittest.TestCase):
         refuse_without_deleting()
         self.assertTrue(journal.is_symlink())
 
+    def test_nonprivate_journal_refuses_without_removing_preparation(self):
+        self.prepare()
+        journal = self.partner / storage.PREPARING_JOURNAL
+        journal.write_bytes(b'fictional private inherited journal')
+        if not private.WIN:
+            journal.chmod(0o600)
+        with private.open_folder(str(self.partner), private=True) as folder:
+            os.close(storage._private_companion(folder, journal.name))
+        if private.WIN:
+            subprocess.run(['icacls', str(journal), '/grant', '*S-1-1-0:(R)'],
+                           check=True, capture_output=True, timeout=30)
+        else:
+            journal.chmod(0o644)
+        before = {path.name: (path.stat().st_ino, path.read_bytes()) for path in self.partner.iterdir()}
+        for operation in (self.discard, self.prepare):
+            with self.subTest(operation=operation.__name__), self.assertRaises(OSError):
+                operation()
+            self.assertEqual({path.name: (path.stat().st_ino, path.read_bytes())
+                              for path in self.partner.iterdir()}, before)
+        self.assert_host_unchanged(self.host)
+
+    def test_windows_journal_checks_identity_links_and_acl_again_at_removal(self):
+        identity = (1, 2)
+        journal = storage.PREPARING_JOURNAL
+        removed = []
+
+        def remove(name, expect):
+            if not expect(13):
+                return 'changed'
+            removed.append(name)
+            return 'removed'
+
+        def sync():
+            raise AssertionError('Nothing should have been removed.')
+
+        folder = SimpleNamespace(remove=remove, sync=sync)
+        for fault in ('identity', 'links', 'access'):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                stack.enter_context(patch.object(private, 'WIN', True))
+                stack.enter_context(patch.object(storage, '_preparation_entries', return_value={journal: identity}))
+                stack.enter_context(patch.object(private, 'file_identity',
+                    return_value=(1, 3 if fault == 'identity' else 2, 0, 0, 0)))
+                stack.enter_context(patch.object(private, '_win_handle_of', return_value=113))
+                stack.enter_context(patch.object(private, '_win_facts',
+                    return_value=(0, 2 if fault == 'links' else 1, private._FILE_TYPE_DISK)))
+                acl = stack.enter_context(patch.object(private, '_win_companion_check',
+                    side_effect=private.PrivateStorageError('Fictional nonprivate ACL', 'access')
+                    if fault == 'access' else None))
+                with self.assertRaises(OSError):
+                    storage._discard_preparation(folder)
+                if fault == 'access':
+                    acl.assert_called_once_with(113)
+                else:
+                    acl.assert_not_called()
+                self.assertEqual(removed, [])
+
     def test_second_link_on_a_stale_file_is_refused_without_deleting_either_name(self):
         self.prepare(); path=self.partner/storage.PREPARING_DATABASE
         other=self.root/'second-name'; os.link(path,other)
@@ -385,7 +453,11 @@ storage.prepare_production(home,host_lock_fd=fd)
                 self.assertTrue((partner/storage.PREPARING_JOURNAL).exists())
                 with private.open_folder(str(partner), private=True, listing=True) as folder:
                     for name in folder.names():
-                        fd=folder.open(name,private=True,single_link=True);os.close(fd)
+                        if private.WIN and name == storage.PREPARING_JOURNAL:
+                            fd = storage._private_companion(folder, name)
+                        else:
+                            fd = folder.open(name, private=True, single_link=True)
+                        os.close(fd)
                 fd=private.open_private_rw(str(home/storage.HOST_LOCK))
                 try:
                     self.assertTrue(private.try_lock(fd,record_ownership=True))

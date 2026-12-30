@@ -775,12 +775,24 @@ def _preparation_entries(folder):
         raise StorageError('preparation_entries', 'Duplum preparation has unrelated files.')
     identities = {}
     for name in names:
-        fd = folder.open(name, private=True, single_link=True)
+        if private_storage.WIN and name == PREPARING_JOURNAL:
+            fd = _private_companion(folder, name)
+        else:
+            fd = folder.open(name, private=True, single_link=True)
         try:
             identities[name] = private_storage.file_identity(fd)[:2]
         finally:
             os.close(fd)
     return identities
+
+
+def _same_windows_preparation_journal(fd, identity):
+    if private_storage.file_identity(fd)[:2] != identity:
+        return False
+    handle = private_storage._win_handle_of(fd)
+    private_storage._win_kind(private_storage._win_facts(handle), False, 'file', single_link=True)
+    private_storage._win_companion_check(handle)
+    return True
 
 
 def _discard_preparation(folder):
@@ -792,7 +804,10 @@ def _discard_preparation(folder):
     for name in (PREPARING_DATABASE, PREPARING_ORIGIN, PREPARING_JOURNAL):
         if name not in identities:
             continue
-        outcome = folder.remove(name, lambda fd: private_storage.file_identity(fd)[:2] == identities[name])
+        if private_storage.WIN and name == PREPARING_JOURNAL:
+            outcome = folder.remove(name, lambda fd: _same_windows_preparation_journal(fd, identities[name]))
+        else:
+            outcome = folder.remove(name, lambda fd: private_storage.file_identity(fd)[:2] == identities[name])
         if outcome not in ('removed', 'absent'):
             raise StorageError('changed', 'Duplum preparation changed while discarding.')
         removed = True

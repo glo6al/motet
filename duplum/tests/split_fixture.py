@@ -88,6 +88,7 @@ def _synthetic_host(db):
 def build_split_pair(host_state_dir, *, canonical_request_policy=False):
     """Validate copied DDL before tombstoning, then return a realistic split pair."""
     host = Path(host_state_dir)
+    host = host.parent.resolve() / host.name
     private_storage.make_private_folder(str(host))
     host_lock = private_storage.open_private_rw(str(host / storage.HOST_LOCK), True)
     if not private_storage.try_lock(host_lock,record_ownership=True):
