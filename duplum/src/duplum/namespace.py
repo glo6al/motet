@@ -1,5 +1,6 @@
-"""Permanent attachment IDs beside bridge records, before storage is split."""
+"""Permanent attachment and host IDs beside bridge records, before storage is split."""
 import re
+import sqlite3
 
 from duplum.delivery_records import DeliveryRecords
 from duplum.joint_records import JointRecords
@@ -21,6 +22,8 @@ REQUEST_COLUMN = ('requests', 'id')
 FUTURE_COLUMNS = (('owner_admissions', 'id'),)
 CONFLICT = 'owner request storage protection conflict'
 LOOKUP_BATCH = 64
+HOST_CLASSES = ('control', 'managed', 'unsent')     # IDs the host reserves before writing (5c0, dormant)
+CLASSES = ('attachment',) + HOST_CLASSES
 
 
 class NamespaceError(ValueError):
@@ -154,8 +157,9 @@ class Namespace:
         return True
 
     def reserve(self, ident, category='attachment'):
-        """Commit before the host admission starts; no failed later host write can remove this ID."""
-        if category != 'attachment':
+        """Commit before the host admission starts; no failed later host write can remove this ID. An attachment
+        or a host class (control, managed, unsent): the same class again is idempotent, another class refuses."""
+        if category not in CLASSES:
             raise NamespaceError('invalid_class')
         with self.lock:
             if NamespaceOperations(self.db).transaction_active():
@@ -168,6 +172,23 @@ class Namespace:
             except BaseException:
                 NamespaceOperations(self.db).rollback_reservation()
                 raise
+
+    def host_id_status(self, ident):
+        """What the host may do with an ID, read before its own write: 'free' only where a reservation of any class
+        would succeed; 'delivery' where a request row already has it; 'reserved:<class>' where it is reserved. A
+        read that fails, or finds the file busy, raises unavailable and never answers 'free'."""
+        if type(ident) is not str or not ident:
+            raise NamespaceError('invalid_id')
+        with self.lock:
+            try:
+                old = NamespaceOperations(self.db).existing_class(ident).fetchone()
+                if old is not None:
+                    return 'reserved:' + old[0]
+                if NamespaceOperations(self.db).conflict(ident, _columns(self.db)).fetchone():
+                    return 'delivery'
+            except sqlite3.Error:
+                raise NamespaceError('unavailable') from None
+            return 'free'
 
     def backfill(self, ids):
         """Reserve proved attachment IDs in the caller's writer, allowing their existing payloads."""
