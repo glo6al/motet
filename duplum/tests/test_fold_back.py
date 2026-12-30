@@ -37,7 +37,7 @@ class RequestOrderTests(unittest.TestCase):
         self.assertEqual(tuple(item.original for item in order.rows if item.source == 'main'), host)
         self.assertEqual(tuple(item.original for item in order.rows if item.source == 'duplum'), bridge)
         self.assertEqual([item.rowid for item in order.rows], list(range(1, 9)))
-        self.assertEqual(order.ambiguous_pairs, 12)
+        self.assertEqual(order.tied_groups, 2)
 
     def test_comparable_heads_merge_and_preserve_ties_within_one_side(self):
         h = (timed(7, 'h-first', 1), timed(8, 'h-same', 1), timed(9, 'h-end', 4))
@@ -45,7 +45,19 @@ class RequestOrderTests(unittest.TestCase):
         order = request_order(h, d)
         self.assertEqual([item.original.request_id for item in order.rows],
                          ['h-first', 'h-same', 'd-first', 'd-next', 'h-end'])
-        self.assertEqual(order.ambiguous_pairs, 0)
+        self.assertEqual(order.tied_groups, 1)
+
+    def test_owner_writes_in_the_same_clock_tick_follow_latest_sequence(self):
+        h = (timed(3, 'h', 10),)
+        d = (timed(1, 'first', 10), timed(2, 'second', 10),
+             RequestRow(3, 'damaged', ' {} '), timed(4, 'different', 11),
+             timed(5, 'never_written_again', 10))
+        order = request_order(h, d, latest_owner_writes={'first': 14, 'second': 13, 'different': 1})
+        self.assertEqual([item.original.request_id for item in order.rows],
+                         ['h', 'never_written_again', 'second', 'damaged', 'different', 'first'])
+        self.assertEqual({item.original.request_id: item.original.data for item in order.rows},
+                         {row.request_id: row.data for row in h + d})
+        self.assertEqual(order.tied_groups, 1)
 
     def test_clock_reversals_do_not_reorder_a_side(self):
         h = (timed(1, 'h-written-first', 3), timed(2, 'h-written-second', 1))

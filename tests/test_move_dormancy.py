@@ -30,7 +30,10 @@ class DormancyTests(unittest.TestCase):
                     imports = {name.rsplit('.', 1)[-1] for name in names}
                     if relative == 'duplum/src/duplum/move_import.py':
                         imports -= {'move_preflight', 'row_import'}
-                    if imports & {'move_preflight', 'officer_move_preflight', 'row_import', 'move_import', 'fold_back'}:
+                    if relative == 'duplum/src/duplum/fold_back_tables.py':
+                        imports -= {'fold_back'}
+                    if imports & {'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
+                                  'fold_back', 'downgrade_archive', 'fold_back_tables'}:
                         found.append(relative)
         self.assertEqual(found, [])
 

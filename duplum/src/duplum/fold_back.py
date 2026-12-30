@@ -1,5 +1,5 @@
 """Dormant plans for returning split records without changing either file."""
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 import json
 import math
@@ -27,14 +27,14 @@ class ReturnedRequest:
 @dataclass(frozen=True)
 class RequestOrder:
     rows: tuple
-    ambiguous_pairs: int
+    tied_groups: int
 
 
 def _creation_time(data):
     try:
         row = json.loads(data)
         created = row.get('created') if isinstance(row, dict) else None
-        if type(created) in (int, float) and math.isfinite(created):
+        if type(created) in (int, float, bool) and math.isfinite(created):
             return created
     except (ValueError, TypeError, OverflowError, RecursionError):
         pass
@@ -52,23 +52,46 @@ def _partition(rows):
         previous = row.rowid
         created = _creation_time(row.data)
         if created is not None:
-            group = []
-            timed.append((created, group))
+            counts[created] += 1
+            if type(created) is not bool:
+                group = []
+                timed.append((created, group))
         group.append(row)
-        counts[created] += 1
     return leading, timed, counts
 
 
-def request_order(host_rows, bridge_rows):
-    """Assign rowids while preserving source order and every original payload.
+def _bridge_ties(groups, latest_owner_writes):
+    by_time = defaultdict(list)
+    for created, rows in groups:
+        by_time[created].append(rows)
+    for created, tied in by_time.items():
+        if len(tied) > 1:
+            # SQLite REPLACE moved each re-saved owner row behind the older
+            # rows. Attach any untimeable followers to the same predecessor.
+            def last_write(rows):
+                sequence = latest_owner_writes.get(rows[0].request_id)
+                return sequence is not None, sequence if sequence is not None else rows[0].rowid
+
+            tied.sort(key=last_write)
+        by_time[created] = iter(tied)
+    return deque((created, next(by_time[created])) for created, _ in groups)
+
+
+def request_order(host_rows, bridge_rows, *, latest_owner_writes=None):
+    """Assign new rowids without changing any original payload.
 
     A group starts at a timed row and keeps its following untimeable rows
     together. Leading untimeable rows have no predecessor and come first.
-    Between comparable group heads, H wins a tie. Each returned row carries
+    Between comparable group heads, H wins a tie. Tied D owner rows
+    re-saved since the move follow their latest owner_changes sequence.
+    The caller supplies those sequences from the checked move cohort.
+    Each returned row carries
     both positions so the caller can map a stored request cursor.
     """
     host_first, host, host_counts = _partition(host_rows)
     bridge_first, bridge, bridge_counts = _partition(bridge_rows)
+    if latest_owner_writes:
+        bridge = _bridge_ties(bridge, latest_owner_writes)
     merged, seen = [], set()
 
     def append(source, group):
@@ -89,9 +112,7 @@ def request_order(host_rows, bridge_rows):
         for _, group in pending:
             append(source, group)
 
-    host_untimed = host_counts.pop(None, 0)
-    bridge_untimed = bridge_counts.pop(None, 0)
-    ambiguous = (host_untimed * (sum(bridge_counts.values()) + bridge_untimed)
-                 + bridge_untimed * sum(host_counts.values())
-                 + sum(count * bridge_counts[time] for time, count in host_counts.items()))
-    return RequestOrder(tuple(merged), ambiguous)
+    # The one-file display sorts booleans alongside numbers, even though
+    # the move cannot use a boolean to position a row across the two sides.
+    tied = sum(count > 1 for count in (host_counts + bridge_counts).values())
+    return RequestOrder(tuple(merged), tied)
