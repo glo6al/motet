@@ -1,15 +1,16 @@
 """Explicit fixture wiring for an authenticated running service."""
+from dataclasses import dataclass
 from threading import Event, Lock
+from typing import Callable
 
 from duplum.service_config import COMMAND_DISABLED, OnlineStatusError, RELEASE_VERSION
 from duplum.service_owner import OwnerChannel, OwnerIncompatible, OwnerUnavailable, owner_credential
-from duplum.services import LiveStatus, STARTING
+from duplum.services import ALREADY_RUNNING, LiveStatus, STARTING, StopResult
 
 
 RUNNING = 'Duplum is running. Press Ctrl-C to stop it.'
 STOPPED = 'Duplum has stopped.'
 FAULT = 'Duplum stopped because of a fault. Start it again with: duplum serve'
-ALREADY_RUNNING = 'Duplum is already running.'
 
 
 def open_owner(opened, port, release, health, operations=None, *, stop=None):
@@ -87,12 +88,30 @@ class PreparedServe:
         return (1, (FAULT,)) if failed else (0, (STOPPED,))
 
 
+@dataclass(frozen=True)
+class StopLocks:
+    """Checked backup/restore probes supplied by composition. D is checked last."""
+
+    host: Callable[[], bool]
+    attachments: Callable[[], bool]
+    managed_claude: Callable[[], bool]
+    registry: Callable[[], bool]
+    runs: Callable[[], bool]
+    new_chat: Callable[[], bool]
+
+    def free(self):
+        return all(check() is True for check in (
+            self.host, self.attachments, self.managed_claude, self.registry, self.runs, self.new_chat,
+        ))
+
+
 class RunningStatus:
     """Probe the signed status without opening the running service's records."""
 
-    def __init__(self, client, holds_records, wait_for_exit=None):
+    def __init__(self, client, holds_records, wait_for_exit=None, *, stop_locks=None):
         self.client, self.holds_records = client, holds_records
         self.wait_for_exit = wait_for_exit
+        self.stop_locks = stop_locks
 
     def _snapshot(self):
         try:
@@ -124,3 +143,22 @@ class RunningStatus:
                     and self.holds_records() is False)
         except (OSError, ValueError):
             return False
+
+    def locks_free(self):
+        try:
+            return self.stop_locks is not None and self.stop_locks.free() and self.holds_records() is False
+        except (OSError, ValueError):
+            return False
+
+    def stop_for_owner(self):
+        try:
+            if self.client.request_stop() is not True:
+                return StopResult.NO_ANSWER
+        except (OSError, ValueError):
+            return StopResult.NO_ANSWER
+        try:
+            if self.wait_for_exit is not None and self.wait_for_exit() is True and self.locks_free():
+                return StopResult.STOPPED
+        except (OSError, ValueError):
+            pass
+        return StopResult.PENDING
