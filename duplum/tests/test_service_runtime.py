@@ -87,9 +87,15 @@ class ServiceRuntimeTests(unittest.TestCase):
                 references = prepared_references(candidate.read_text(encoding='utf-8'))
                 if references:
                     callers[candidate.relative_to(root).as_posix()] = references
-        self.assertEqual(callers, {'duplum/src/duplum/service_runtime.py': {'service_owner'},
-                                   'duplum/src/duplum/host_stage.py': {'service_owner'}})
+        listed = {'duplum/src/duplum/service_runtime.py': {'service_owner'},
+                  'duplum/src/duplum/host_stage.py': {'service_owner'}}
+        self.assertEqual(callers, listed)
+        # Each importer is listed by name: one more, of either module, is refused.
+        for source in ('from duplum import host_stage', 'from duplum.service_owner import owner_credential'):
+            with self.subTest(unlisted=source):
+                self.assertNotEqual(dict(callers, **{'src/fictional_reader.py': prepared_references(source)}), listed)
         for source, module in (
+                ('import duplum.host_stage as stage', 'host_stage'),
                 ('import duplum.service_health as service', 'service_health'),
                 ('from duplum import service_listener', 'service_listener'),
                 ('from .service_owner import OwnerClient', 'service_owner'),

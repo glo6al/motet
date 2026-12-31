@@ -430,6 +430,9 @@ jobs:
       - name: Compare bridge discovery decisions
         run: python tests/test_duplum_discovery_comparison.py
         if: ${{ !cancelled() }}
+      - name: Check the bridge's closed check beside Motet's listener
+        run: python tests/test_host_stage_motet.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_continued_chats.py
         if: ${{ !cancelled() }}
       - run: python tests/test_continuation_storage.py

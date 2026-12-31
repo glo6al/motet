@@ -2,15 +2,16 @@
 
 Nothing in daily use builds a ``HostStage``: today's in-process providers (``InProcessStage``, the same shape) stay
 the only ones daily code is handed. While Motet is open each read is a signed loopback call; while it is closed
-(a refused connection **and** a free presence lock) the answer is ``native`` and the site uses its own facts.
+(its presence lock free **and** its configured address free to bind) the answer is ``native`` and the site uses its
+own facts.
 Anything else is ``HostNotAnswering``: the decision is abandoned without effect and tried again at a later tick.
 Nothing is kept between calls, and one decision never mixes two Motet starts.
 """
 import http.client
 import json
 import os
-import random
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -28,7 +29,7 @@ READS = {'agents': AGENT_FIELDS, 'readiness': READINESS_FIELDS}
 PROTOCOL = 1
 ANSWER_LIMIT = 16 * 1024 * 1024
 CALL_SECONDS, DECISION_SECONDS, WRITER_SECONDS = 0.2, 1.0, 0.1
-PROBE_SECONDS, PROBE_JITTER = 1.0, 0.1
+CLOSED_REUSE, OPEN_REUSE = 0.010, 1.0
 # Wording needed before the switch-on (dormant, so it cannot show yet).
 OVER_LIMIT = "Motet's stage answer was over its size limit, so the bridge treated Motet as not answering."
 
@@ -59,44 +60,56 @@ def narrow(current, ids, fields):
     return rows
 
 
-class PresenceProbe:
-    """Whether Motet's presence lock is free: at most once a second per process (with 0-100 ms of jitter), reusing
-    the last answer in between. The lock is taken without waiting and let go at once, with nothing in between."""
+class Presence:
+    """Whether Motet is closed: its presence lock free and, while this check holds it, its configured address free
+    to bind. Proved by a bind, never by waiting for a refused connection, so it is the same on every platform.
+    "Closed" is never reused beyond 10 ms and "open" for up to 1 s, so there is at most one check every 10 ms."""
 
-    def __init__(self, state, *, clock=time.monotonic, jitter=random.random):
-        self.path, self.clock, self.jitter = os.path.join(state, PRESENCE), clock, jitter
-        self._lock, self._next, self._last = threading.Lock(), None, None
+    def __init__(self, state, port, *, clock=time.monotonic):
+        self.path, self.port, self.clock = os.path.join(state, PRESENCE), port, clock
+        self._lock, self._closed, self._at = threading.Lock(), None, None
 
-    def free(self):
+    def closed(self):
         with self._lock:
             now = self.clock()
-            if self._next is None or now >= self._next:
-                self._last = self._probe()
-                self._next = now + PROBE_SECONDS + PROBE_JITTER * self.jitter()
-            if self._last is None:
-                raise HostNotAnswering()
-            return self._last
+            if self._closed is None or now - self._at >= (CLOSED_REUSE if self._closed else OPEN_REUSE):
+                self._closed, self._at = self._check(), now
+            return self._closed
 
-    def _probe(self):
+    def _check(self):
         try:
             fd = storage.open_lock_file(self.path)      # made privately if absent; never replaces anything
         except OSError:
-            return None
+            return False                                # an ambiguous outcome is open
         try:
-            return storage.try_lock(fd)
+            return storage.try_lock(fd) and self._address_free()
         except OSError:
-            return None
+            return False
         finally:
-            storage.close_lock(fd)
+            storage.close_lock(fd)                      # after the test socket has closed
+
+    def _address_free(self):
+        test = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if storage.WIN:     # never SO_REUSEADDR there: it would let one socket share or take another's port
+                test.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:               # as Motet's own listener: a TIME_WAIT left by a closed Motet does not block it
+                test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            test.bind(('127.0.0.1', self.port))         # never listen()
+            return True
+        except OSError:
+            return False
+        finally:
+            test.close()
 
 
-_PROBES, _PROBES_LOCK = {}, threading.Lock()
+_PRESENCES, _PRESENCES_LOCK = {}, threading.Lock()
 
 
-def presence_probe(state):
-    """The one probe for this process and folder."""
-    with _PROBES_LOCK:
-        return _PROBES.setdefault(os.path.abspath(state), PresenceProbe(state))
+def presence_for(state, port):
+    """The one presence check for this process, folder and port."""
+    with _PRESENCES_LOCK:
+        return _PRESENCES.setdefault((os.path.abspath(state), port), Presence(state, port))
 
 
 class HostDecision:
@@ -144,10 +157,10 @@ class InProcessStage:
 
 
 class HostStage:
-    def __init__(self, state, port, *, protocol=PROTOCOL, probe=None, connection=None,
+    def __init__(self, state, port, *, protocol=PROTOCOL, presence=None, connection=None,
                  wall=time.time, log=None):
         self.state, self.port, self.protocol = state, port, protocol
-        self.probe = probe or presence_probe(state)
+        self.presence = presence or presence_for(state, port)
         self.connection = connection or (lambda timeout: http.client.HTTPConnection('127.0.0.1', port,
                                                                                     timeout=timeout))
         self.wall = wall
@@ -163,14 +176,11 @@ class HostStage:
         ids = list(ids)
         timeout = decision.budget(in_writer)
         deadline = decision.clock() + timeout
+        if self.presence.closed():
+            return decision.record('native', None, {})
         connection = self.connection(timeout)
         try:
-            try:
-                connection.connect()
-            except ConnectionRefusedError:
-                if self.probe.free():
-                    return decision.record('native', None, {})
-                raise HostNotAnswering() from None      # refused while the presence lock is held
+            connection.connect()                        # open: a refusal here is not answering, like any error
             boot, rows = self._exchange(connection, decision, deadline, read, ids)
             return decision.record('host', boot, rows)
         except HostNotAnswering:
