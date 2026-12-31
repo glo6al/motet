@@ -113,7 +113,7 @@ def prepare_move_mirror(conn):
     if not conn.in_transaction:
         raise MirrorError('Mirror preparation requires a writer.')
     existing = dict(conn.execute(
-        "SELECT name,sql FROM main.sqlite_schema WHERE name IN "
+        "SELECT name,sql FROM main.sqlite_master WHERE name IN "
         "('owner_copies','owner_mirror_cursor','owner_mirror_reports')"))
     if existing:
         if existing != _DDL:

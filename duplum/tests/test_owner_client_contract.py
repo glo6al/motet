@@ -612,7 +612,9 @@ class OwnerClientRoutingSourceTests(unittest.TestCase):
             ('HostMirror.report', 'self._execute', 'DELETE'),
             ('HostMirror.report', 'self._execute', 'INSERT'),
             ('HostMirror.reports', 'self.conn.execute', 'SELECT'),
+            ('prepare_move_mirror', 'conn.execute', 'SELECT'),
         ])
+        self.assertEqual(call_arguments(owners['prepare_move_mirror'], 'conn.execute').count(('declaration',)), 1)
         self.assertEqual(call_arguments(owners['HostMirror._execute'], 'self.conn.execute'), [('sql', 'parameters')])
         self.assertEqual(call_arguments(owners['HostMirror._execute'], 'proof.record'), [('cursor',)])
         self.assertEqual(call_arguments(owners['initialize'], 'conn.execute').count(('declaration',)), 1)
