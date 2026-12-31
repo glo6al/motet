@@ -32,7 +32,6 @@ from duplum.peer_bridge import digest
 from duplum.service_owner import HEADERS
 
 SRC = str(Path(stage.__file__).resolve().parents[1])
-ORIGIN = 0
 HOLDER = ('import sys; sys.path.insert(0, sys.argv[1]); from duplum import private_storage as s\n'
           'fd = s.open_lock_file(sys.argv[2]); assert s.try_lock(fd); print("held", flush=True); sys.stdin.read()')
 
@@ -81,13 +80,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 return None
             nonce = json.loads(raw)['nonce']
-            origin = ORIGIN + 1 if behaviour == 'wrong_origin' else ORIGIN
-            proof = stage.signed(key, 'server', port, nonce, motet.boot, origin, stage.PROTOCOL)
+            protocol = stage.PROTOCOL + 1 if behaviour == 'wrong_protocol' else stage.PROTOCOL
+            proof = stage.signed(key, 'server', port, nonce, motet.boot, protocol)
+            if behaviour == 'origin_in_proof':          # signed over a records origin as well
+                proof = stage.signed(key, 'server', port, nonce, motet.boot, 0, protocol)
             if behaviour == 'bad_proof':
                 proof = proof[::-1]
             self.nonce = nonce
-            return self.reply(200, stage._encode(dict(boot=motet.boot, origin=origin, protocol=stage.PROTOCOL,
-                                                      proof=proof)))
+            fields = dict(boot=motet.boot, protocol=protocol, proof=proof)
+            if behaviour == 'origin_field':
+                fields['origin'] = 0
+            return self.reply(200, stage._encode(fields))
         body = json.loads(raw)
         rows = stage.narrow(motet.rows, body['ids'], stage.READS[route])
         if behaviour == 'extra_field':
@@ -136,7 +139,7 @@ class State:
 
     def client(self, port, **kwargs):
         kwargs.setdefault('probe', stage.PresenceProbe(self.state))
-        return stage.HostStage(self.state, port, ORIGIN, log=self.logged.append, **kwargs)
+        return stage.HostStage(self.state, port, log=self.logged.append, **kwargs)
 
     def presence(self):
         return os.path.join(self.state, stage.PRESENCE)
@@ -187,7 +190,8 @@ class Classification(State, unittest.TestCase):
 
     def test_everything_else_is_not_answering(self):
         other = service_owner.Credential(str(uuid.uuid4()), secrets.token_hex(32))
-        for behaviour in ('403', '404', 'unrelated', 'wrong_origin', 'bad_proof', 'bad_signature', 'extra_field',
+        for behaviour in ('403', '404', 'unrelated', 'wrong_protocol', 'origin_in_proof', 'origin_field', 'bad_proof',
+                          'bad_signature', 'extra_field',
                           'drop_after_connect', 'changed_credential'):
             with self.subTest(behaviour=behaviour):
                 motet = self.motet(behaviour, credential=other if behaviour == 'changed_credential' else None)
