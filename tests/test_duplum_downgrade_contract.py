@@ -1427,8 +1427,14 @@ def other(db, name):
 
 
 # The hosted check runs this file in two steps, chosen by DUPLUM_CONTRACT_PART: 'generator' is the walk of every
-# product writer, the slow half; 'rest' is every other class. Unset, the whole file runs; any other value is refused.
+# product writer, the slow half; 'rest' is every other class. Unset, the whole file runs; any other value is refused
+# when the file loads, and with a part set the file runs whole or not at all: tests named one by one never pass
+# through load_tests, so setUpModule refuses them.
 PARTS = ('rest', 'generator')
+PART = os.environ.get('DUPLUM_CONTRACT_PART')
+if PART is not None and PART not in PARTS:
+    raise ValueError('DUPLUM_CONTRACT_PART must name one of ' + ', '.join(PARTS) + '.')
+_SELECTED = None
 
 
 def each_test(suite):
@@ -1448,8 +1454,16 @@ def select(tests, part):
 
 
 def load_tests(loader, tests, pattern):
-    part = os.environ.get('DUPLUM_CONTRACT_PART')
-    return tests if part is None else select(tests, part)
+    global _SELECTED
+    if PART is None:
+        return tests
+    _SELECTED = select(tests, PART)
+    return _SELECTED
+
+
+def setUpModule():
+    if PART is not None and _SELECTED is None:
+        raise ValueError('With DUPLUM_CONTRACT_PART set, run the whole file: tests named one by one skip the part.')
 
 
 class PartTests(unittest.TestCase):
@@ -1463,6 +1477,38 @@ class PartTests(unittest.TestCase):
         for part in ('', 'Generator', 'all'):
             with self.subTest(part=part), self.assertRaisesRegex(ValueError, 'must name one of'):
                 select(whole, part)
+
+    def test_a_whole_file_run_under_a_part_passes_the_module_check(self):
+        loader, module = unittest.TestLoader(), sys.modules[__name__]
+        whole = loader.loadTestsFromModule(module, pattern=None)
+        with patch.object(module, 'PART', 'generator'), patch.object(module, '_SELECTED', None):
+            with self.assertRaisesRegex(ValueError, 'run the whole file'):
+                setUpModule()
+            chosen = load_tests(loader, whole, None)
+            setUpModule()
+        self.assertEqual(sorted(test.id() for test in each_test(chosen)),
+                         sorted(test.id() for test in each_test(loader.loadTestsFromTestCase(GeneratorTests))))
+
+    def named(self, part):
+        env = dict(os.environ, DUPLUM_CONTRACT_PART=part)
+        return subprocess.run([sys.executable, __file__, 'PartTests.test_the_two_parts_run_every_test_once'], env=env,
+                              cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+
+    def test_a_part_not_on_the_list_is_refused_when_the_file_loads(self):
+        for part in ('', 'Generator', 'all'):
+            with self.subTest(part=part):
+                child = self.named(part)
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn('DUPLUM_CONTRACT_PART must name one of rest, generator.', child.stderr)
+                self.assertNotIn('Ran 1 test', child.stderr)
+
+    def test_a_test_named_alone_is_refused_while_a_part_is_set(self):
+        for part in PARTS:
+            with self.subTest(part=part):
+                child = self.named(part)
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn('run the whole file: tests named one by one skip the part.', child.stderr)
+                self.assertNotIn('\nOK', child.stderr)
 
 
 def tearDownModule():
