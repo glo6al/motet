@@ -285,12 +285,13 @@ def _pairs(pairs):
     return value
 
 
-def _origin(folder, layout=PRODUCTION_LAYOUT):
+def _origin(folder, layout=PRODUCTION_LAYOUT, *, chain_access_error=False):
     try:
         fd = folder.open(layout.origin_file, private=True, single_link=True)
-    except OSError:
+    except OSError as error:
         raise StorageError('origin', 'Duplum state has no readable ' +
-                           ('proof origin marker.' if layout.proof else 'origin marker.')) from None
+                           ('proof origin marker.' if layout.proof else 'origin marker.')) from (
+                               error if chain_access_error else None)
     try:
         raw = os.read(fd, 513)
     finally:
@@ -416,7 +417,7 @@ def _companions(folder, database, *, allow_journals, proof=False, state_folder=N
     return journals
 
 
-def _lock(folder, state_dir, filename, *, proof=False, record_ownership=False):
+def _lock(folder, state_dir, filename, *, proof=False, record_ownership=False, busy_error=None):
     checked = folder.open(filename, private=True, single_link=True)
     try:
         identity = private_storage.file_identity(checked)[:2]
@@ -427,9 +428,14 @@ def _lock(folder, state_dir, filename, *, proof=False, record_ownership=False):
     finally:
         os.close(checked)
     try:
-        if not private_storage.try_lock(fd, record_ownership=record_ownership):
-            raise BlockingIOError(errno.EWOULDBLOCK, 'Duplum proof storage is already in use.' if proof else
-                                  'Duplum storage is already in use.')
+        try:
+            if not private_storage.try_lock(fd, record_ownership=record_ownership):
+                raise BlockingIOError(errno.EWOULDBLOCK, 'Duplum proof storage is already in use.' if proof else
+                                      'Duplum storage is already in use.')
+        except BlockingIOError as error:
+            if busy_error is None:
+                raise
+            raise busy_error from error
         return fd
     except BaseException:
         private_storage.close_lock(fd)
@@ -773,7 +779,7 @@ def check_split_schema(db, schema='main', *, host_schema=None):
     return check(db, schema, host_schema=host_schema)
 
 
-def _host_lock_proof(folder, directory, host_lock_fd):
+def _host_lock_proof(folder, directory, host_lock_fd, *, missing_error=None):
     """Require both the exact host lock file and an already held lifetime lock."""
     try:
         if type(host_lock_fd) is not int or host_lock_fd < 0:
@@ -795,7 +801,9 @@ def _host_lock_proof(folder, directory, host_lock_fd):
                 raise ValueError()
         finally:
             private_storage.close_lock(probe)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as error:
+        if missing_error is not None and isinstance(error, FileNotFoundError):
+            raise missing_error from error
         raise StorageError('host_lock', 'Host lifetime lock is required for preparation.') from None
 
 
