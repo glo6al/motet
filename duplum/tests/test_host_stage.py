@@ -83,6 +83,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nonce = json.loads(raw)['nonce']
             origin = ORIGIN + 1 if behaviour == 'wrong_origin' else ORIGIN
             proof = stage.signed(key, 'server', port, nonce, motet.boot, origin, stage.PROTOCOL)
+            if behaviour == 'bad_proof':
+                proof = proof[::-1]
             self.nonce = nonce
             return self.reply(200, stage._encode(dict(boot=motet.boot, origin=origin, protocol=stage.PROTOCOL,
                                                       proof=proof)))
@@ -185,7 +187,7 @@ class Classification(State, unittest.TestCase):
 
     def test_everything_else_is_not_answering(self):
         other = service_owner.Credential(str(uuid.uuid4()), secrets.token_hex(32))
-        for behaviour in ('403', '404', 'unrelated', 'wrong_origin', 'bad_signature', 'extra_field',
+        for behaviour in ('403', '404', 'unrelated', 'wrong_origin', 'bad_proof', 'bad_signature', 'extra_field',
                           'drop_after_connect', 'changed_credential'):
             with self.subTest(behaviour=behaviour):
                 motet = self.motet(behaviour, credential=other if behaviour == 'changed_credential' else None)
