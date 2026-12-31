@@ -1070,13 +1070,13 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
     ('src/motet_stage.py', 'StageRoute.credential', 'call', 'package.service_owner.owner_credential', 1):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): reads the owner credential file through its own private folder hold, without create; no records file, SQL or delivery transaction.'),
-    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'package.service_owner._decode', 1):
+    ('src/motet_stage.py', 'StageRoute._handle', 'call', 'package.service_owner._decode', 1):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): pure strict JSON parsing of a request body; no SQL, lock, records file or delivery transaction.'),
-    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'package.service_owner._decode', 2):
+    ('src/motet_stage.py', 'StageRoute._handle', 'call', 'package.service_owner._decode', 2):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): pure strict JSON parsing of a request body; no SQL, lock, records file or delivery transaction.'),
-    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'peer.HEX.fullmatch', 1):
+    ('src/motet_stage.py', 'StageRoute._handle', 'call', 'peer.HEX.fullmatch', 1):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
-    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'peer.digest', 1):
+    ('src/motet_stage.py', 'StageRoute._handle', 'call', 'peer.digest', 1):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
     ('src/motet_stage.py', 'signed', 'call', 'peer.mac', 1):
         ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
