@@ -144,9 +144,9 @@ class InProcessStage:
 
 
 class HostStage:
-    def __init__(self, state, port, origin, *, protocol=PROTOCOL, probe=None, connection=None,
+    def __init__(self, state, port, *, protocol=PROTOCOL, probe=None, connection=None,
                  wall=time.time, log=None):
-        self.state, self.port, self.origin, self.protocol = state, port, origin, protocol
+        self.state, self.port, self.protocol = state, port, protocol
         self.probe = probe or presence_probe(state)
         self.connection = connection or (lambda timeout: http.client.HTTPConnection('127.0.0.1', port,
                                                                                     timeout=timeout))
@@ -203,11 +203,11 @@ class HostStage:
         status, raw, _ = self._post(connection, decision, deadline, PREFIX + 'challenge',
                                     _encode({'credential_id': credential.ident, 'nonce': nonce}), {}, 1024)
         proof = _decode(raw) if status == 200 else None
-        if (type(proof) is not dict or set(proof) != {'boot', 'origin', 'protocol', 'proof'}
-                or not is_uuid(proof['boot']) or (proof['origin'], proof['protocol']) != (self.origin, self.protocol)
-                or type(proof['origin']) is not int or type(proof['protocol']) is not int
+        # The server proof carries no records origin: the credential binds the installation.
+        if (type(proof) is not dict or set(proof) != {'boot', 'protocol', 'proof'} or not is_uuid(proof['boot'])
+                or type(proof['protocol']) is not int or proof['protocol'] != self.protocol
                 or type(proof['proof']) is not str or not _matches(proof['proof'], signed(
-                    credential, 'server', port, nonce, proof['boot'], proof['origin'], proof['protocol']))):
+                    credential, 'server', port, nonce, proof['boot'], proof['protocol']))):
             raise HostNotAnswering()
         boot, path, stamp, body = proof['boot'], PREFIX + read, str(int(self.wall())), _encode({'ids': ids})
         signature = signed(credential, 'request', port, path, stamp, nonce, boot, digest(body))
