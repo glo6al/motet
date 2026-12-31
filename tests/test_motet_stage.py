@@ -389,6 +389,24 @@ class Route(Home, unittest.TestCase):
         self.assertEqual(len(faults), 1)
         self.assertIs(server.H.send, real)
 
+    def test_the_route_is_dispatched_before_fault_capture_is_labelled(self):
+        labelled = []
+        with patch.object(server.FAULT_CAPTURE, 'set_request', lambda method, path: labelled.append(path)):
+            self.assertEqual(self.ok(), 200)
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            connection.request('POST', '/officer/validate', b'{}')
+            connection.getresponse().read()
+            connection.close()
+        self.assertEqual(labelled, ['/officer/validate'])
+
+    def test_the_route_contains_its_own_failures(self):
+        body = encode({'credential_id': self.credential.ident, 'nonce': secrets.token_hex(32)})
+        sent, fake = fake_handler(self.port, b'Host: 127.0.0.1:%d\r\nContent-Length: %d\r\n' % (self.port, len(body)),
+                                  body)
+        fake.send = lambda *args, **kwargs: (_ for _ in ()).throw(OSError('fictional write failure'))
+        self.assertIsNone(self.route.handle(fake))
+        self.assertTrue(fake.close_connection)
+
     # The credential (ruling 3): looked at on every call.
     def test_a_credential_removed_while_warm_gives_no_proof(self):
         self.assertEqual(self.ok(), 200)
