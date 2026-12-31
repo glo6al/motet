@@ -1101,6 +1101,45 @@ def other(db, name):
                                              'owner_historical', 'duplum_downgrade')) for _, name, _ in after))
 
 
+# The hosted check runs this file in two steps, chosen by DUPLUM_CONTRACT_PART: 'generator' is the walk of every
+# product writer, the slow half; 'rest' is every other class. Unset, the whole file runs; any other value is refused.
+PARTS = ('rest', 'generator')
+
+
+def each_test(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from each_test(item)
+        else:
+            yield item
+
+
+def select(tests, part):
+    chosen = unittest.TestSuite(test for test in each_test(tests)
+                                if isinstance(test, GeneratorTests) == (part == 'generator'))
+    if part not in PARTS or not chosen.countTestCases():
+        raise ValueError('DUPLUM_CONTRACT_PART must name one of ' + ', '.join(PARTS) + '.')
+    return chosen
+
+
+def load_tests(loader, tests, pattern):
+    part = os.environ.get('DUPLUM_CONTRACT_PART')
+    return tests if part is None else select(tests, part)
+
+
+class PartTests(unittest.TestCase):
+    def test_the_two_parts_run_every_test_once(self):
+        loader = unittest.TestLoader()
+        whole = unittest.TestSuite(loader.loadTestsFromTestCase(value) for value in globals().values()
+                                   if isinstance(value, type) and issubclass(value, unittest.TestCase))
+        ids = lambda suite: sorted(test.id() for test in each_test(suite))
+        self.assertEqual(sorted(ids(select(whole, 'rest')) + ids(select(whole, 'generator'))), ids(whole))
+        self.assertEqual(ids(select(whole, 'generator')), ids(loader.loadTestsFromTestCase(GeneratorTests)))
+        for part in ('', 'Generator', 'all'):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, 'must name one of'):
+                select(whole, part)
+
+
 def tearDownModule():
     global _RELEASE
     if _RELEASE is None:

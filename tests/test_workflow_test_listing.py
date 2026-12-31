@@ -28,6 +28,9 @@ FORMS = (
                          'flush=True); faulthandler.dump_traceback_later(60, repeat=True); runpy.run_path(\'tests/')
                + NAME + re.escape('\', run_name=\'__main__\')"')),
 )
+# A file run in parts: the line names its part first, and the file counts only when every one of its parts is run.
+PART_FORM = re.compile(r'(?P<part>[A-Z][A-Z0-9_]*=[a-z]+) python tests/(?P<file>test_[A-Za-z0-9_-]*\.py)' + COMMENT)
+PARTS = {'test_duplum_downgrade_contract.py': {'DUPLUM_CONTRACT_PART=rest', 'DUPLUM_CONTRACT_PART=generator'}}
 # A step's condition, as written, under which it runs on at least one row of the matrix.
 CONDITIONS = {
     None,
@@ -105,7 +108,7 @@ def blocks(lines, start, depth):
     return lines[start + 1:end], end
 
 
-def analyse(text):
+def analyse(text, parts=PARTS):
     """``(named, problems)``: the root test files the workflow runs, and every reason the check cannot be sure."""
     lines = text.splitlines()
     named, problems = set(), []
@@ -130,6 +133,15 @@ def analyse(text):
         body, after = blocks(jobs_lines, index, 2)
         index = after
         named |= analyse_job(job, body, problems)
+    parted = {item for item in named if ' ' in item}
+    named -= parted
+    for name in sorted({item.split(' ', 1)[0] for item in parted}):
+        run = {item.split(' ', 1)[1] for item in parted if item.split(' ', 1)[0] == name}
+        if run == parts.get(name):
+            named.add(name)
+        else:
+            problems.append('%s is run in parts %s, not in every one of %s' % (name, sorted(run),
+                                                                            sorted(parts.get(name, ()))))
     return named, problems
 
 
@@ -226,8 +238,11 @@ def analyse_step(where, lines, problems):
         depth = max(0, depth + opened - closed)
         match = None if heredoc or continued or nested else next((form.fullmatch(text) for form in FORMS
                                                                    if form.fullmatch(text)), None)
+        part = None if match or heredoc or continued or nested else PART_FORM.fullmatch(text)
         if match:
             found.add(match.group(1))
+        elif part:
+            found.add(part.group('file') + ' ' + part.group('part'))
         elif MENTION.search(text if not inline else plain(text)):
             mentions.append(text)
     for text in mentions:
@@ -313,10 +328,28 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertEqual(named, {'test_fictional_%s.py' % n for n in ('one', 'two', 'three', 'four', 'five', 'six')})
 
-    def assert_refused(self, *steps, head=HEAD, problem):
-        named, problems = analyse(sample(*steps, head=head))
+    def assert_refused(self, *steps, head=HEAD, problem, parts=PARTS):
+        named, problems = analyse(sample(*steps, head=head), parts)
         self.assertNotIn('test_fictional_x.py', named)
         self.assertTrue(any(problem in item for item in problems), problems)
+
+    def test_a_file_counts_when_every_one_of_its_parts_is_run(self):
+        parts = {'test_fictional_x.py': {'PART=one', 'PART=two'}}
+        named, problems = analyse(sample('      - run: PART=one python tests/test_fictional_x.py',
+                                         '      - run: |', '          PART=two python tests/test_fictional_x.py'), parts)
+        self.assertEqual(problems, [])
+        self.assertEqual(named, {'test_fictional_x.py'})
+        self.assert_refused('      - run: PART=one python tests/test_fictional_x.py', parts=parts,
+                            problem="test_fictional_x.py is run in parts ['PART=one'], not in every one of")
+        self.assert_refused('      - run: PART=one python tests/test_fictional_x.py',
+                            '      - run: PART=three python tests/test_fictional_x.py', parts=parts,
+                            problem='is run in parts')
+        self.assert_refused('      - run: PART=one python tests/test_fictional_x.py',
+                            '      - run: PART=two python tests/test_fictional_x.py',
+                            problem='is run in parts')       # a file with no parts of its own
+        self.assert_refused('      - run: |', '          if true; then', '          PART=two python tests/test_fictional_x.py',
+                            '          fi', '      - run: PART=one python tests/test_fictional_x.py', parts=parts,
+                            problem='outside the allowed forms')
 
     def test_a_line_in_a_here_document(self):
         self.assert_refused('      - run: |', "          python - <<'EOF'", '          python tests/test_fictional_x.py',

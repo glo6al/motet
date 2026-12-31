@@ -626,7 +626,7 @@ jobs:
           python tests/test_move_dormancy.py
           python tests/test_move_import_host_schema.py
           python tests/test_split_attachment_guards.py
-      - name: Qualify the way back to the released version
+      - name: Qualify the way back to the released version (part 1 of 2)
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         shell: bash
@@ -635,7 +635,12 @@ jobs:
         run: |
           git fetch --quiet --no-tags --depth=1 origin 86e51dd266cd477db656cff76f1ff9d74f27d730
           python tests/export_released_tree.py "$DUPLUM_RELEASED_TREE"
-          python tests/test_duplum_downgrade_contract.py
+          DUPLUM_CONTRACT_PART=rest python tests/test_duplum_downgrade_contract.py
+      - name: Qualify the way back to the released version (part 2 of 2, the walk of every writer)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: bash
+        run: DUPLUM_CONTRACT_PART=generator python tests/test_duplum_downgrade_contract.py
       - run: python tests/test_officer_documents.py
         if: ${{ !cancelled() }}
       - run: python tests/test_officer_document_ledger.py
