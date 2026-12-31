@@ -656,6 +656,22 @@ class MoveStorageTests(unittest.TestCase):
                     self.assertIs(cause, error)
                     self.assertEqual(snapshot(self.host), before)
 
+    def test_a_vanished_pinned_host_file_keeps_the_host_missing_refusal(self):
+        identify = private.path_identity
+        for name in (storage.HOST_DATABASE, storage.HOST_LOCK):
+            with self.subTest(name=name), self.scope() as held:
+                path = str(self.host / name)
+
+                def identify_existing(value):
+                    if value == path:
+                        raise FileNotFoundError('Fictional disappearance of a pinned host file.')
+                    return identify(value)
+
+                with patch.object(private, 'path_identity', identify_existing):
+                    with self.assertRaises(storage.StorageError) as refused:
+                        self.recover(scope=held)
+                self.assertEqual(refused.exception.kind, 'host_missing')
+
     def test_partner_lifetime_lock_wins_before_database_access_but_after_host_prepared(self):
         origin = self.prepare().origin
         lock = self.partner / storage.LOCK_FILE
