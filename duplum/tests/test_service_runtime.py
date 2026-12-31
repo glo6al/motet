@@ -25,9 +25,9 @@ HELD = ('A Duplum that is not answering already holds the records, so this one d
 FIXTURES = Path(__file__).resolve().parent
 FixtureManager = runpy.run_path(str(FIXTURES / 'test_services.py'))['FixtureManager']
 
-# Motet's dormant stage route (D1.2) reuses the owner credential and signatures; only the explicit
-# prepare_server(stage_route=True) imports it.
-_PREPARED_MODULES = {'service_health', 'service_listener', 'service_owner', 'service_runtime', 'motet_stage'}
+# Motet's dormant stage route (D1.2) and the bridge's dormant stage client reuse the owner credential and
+# signatures; only the explicit prepare_server(stage_route=True) imports the route, and nothing in daily use the client.
+_PREPARED_MODULES = {'service_health', 'service_listener', 'service_owner', 'service_runtime', 'motet_stage', 'host_stage'}
 
 
 def prepared_references(source):
@@ -89,7 +89,8 @@ class ServiceRuntimeTests(unittest.TestCase):
                 if references:
                     callers[candidate.relative_to(root).as_posix()] = references
         listed = {'duplum/src/duplum/service_runtime.py': {'service_owner'},
-                  'src/motet_stage.py': {'service_owner'}, 'src/server.py': {'motet_stage'}}
+                  'src/motet_stage.py': {'service_owner'}, 'src/server.py': {'motet_stage'},
+                  'duplum/src/duplum/host_stage.py': {'service_owner'}}
         self.assertEqual(callers, listed)
         # Each importer is listed by name: one more, of either module, is refused.
         for source in ('import motet_stage', 'from duplum.service_owner import owner_credential'):
