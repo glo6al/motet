@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 import private_storage as ps
@@ -25,6 +25,49 @@ EVERYONE_READ = '*S-1-1-0:(R)'      # a SID, so the test does not depend on the 
 # Keep the original test entry point while the pure cases live with Duplum.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'duplum' / 'tests'))
 from test_duplum_private_rules import (reason, AccessListRule, WriteRule, CompanionRule, Errors)
+
+
+class MoveFlush(unittest.TestCase):
+    def test_platforms_use_their_own_file_flush_primitive(self):
+        mac = SimpleNamespace(F_FULLFSYNC=51, fcntl=Mock())
+        cases = ((False, 'darwin', [('mac', 17, 51)]),
+                 (False, 'linux', [('posix', 17)]),
+                 (True, 'win32', [('handle', 17), ('windows', 29)]))
+        for windows, platform, expected in cases:
+            with self.subTest(platform=platform), patch.object(ps, 'WIN', windows), \
+                    patch.object(sys, 'platform', platform), patch.dict(sys.modules, fcntl=mac):
+                calls = []
+                mac.fcntl.side_effect = lambda fd, operation: calls.append(('mac', fd, operation))
+
+                def win_handle(fd):
+                    calls.append(('handle', fd))
+                    return 29
+
+                with patch.object(ps.os, 'fsync', side_effect=lambda fd: calls.append(('posix', fd))), \
+                        patch.object(ps, '_win_handle_of', side_effect=win_handle), \
+                        patch.object(ps, '_win_flush', side_effect=lambda handle: calls.append(('windows', handle))):
+                    ps.full_flush(17)
+                self.assertEqual(calls, expected)
+
+    def test_macos_flush_failure_refuses_without_falling_back(self):
+        mac = SimpleNamespace(F_FULLFSYNC=51, fcntl=Mock(side_effect=OSError('Fictional disk error')))
+        with patch.object(ps, 'WIN', False), patch.object(sys, 'platform', 'darwin'), \
+                patch.dict(sys.modules, fcntl=mac), patch.object(ps.os, 'fsync') as fallback:
+            reason(self, lambda: ps.full_flush(17), 'flush')
+        mac.fcntl.assert_called_once_with(17, 51)
+        fallback.assert_not_called()
+
+    def test_folder_barrier_orders_the_macos_flush_after_folder_sync(self):
+        for windows, platform in ((False, 'darwin'), (False, 'linux'), (True, 'win32')):
+            with self.subTest(platform=platform), patch.object(ps, 'WIN', windows), \
+                    patch.object(sys, 'platform', platform):
+                calls = []
+                folder = SimpleNamespace(sync=lambda: calls.append(('sync',)))
+                with patch.object(ps, 'full_flush', side_effect=lambda fd: calls.append(('flush', fd))):
+                    ps.folder_barrier(folder, 17)
+                expected = [('sync',), ('flush', 17)] if platform == 'darwin' else [('sync',)]
+                self.assertEqual(calls, expected)
+
 
 class SimulatedWindowsOpen(unittest.TestCase):
     """The Windows open's order of checks, with the Win32 calls replaced; runs on every system."""

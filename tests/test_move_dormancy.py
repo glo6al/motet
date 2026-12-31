@@ -42,6 +42,21 @@ class DormancyTests(unittest.TestCase):
                         found.append(relative)
         self.assertEqual(found, [])
 
+    def test_move_flush_helpers_are_confined_to_move_storage(self):
+        allowed = {'duplum/src/duplum/move_storage.py', 'duplum/src/duplum/private_storage.py'}
+        helpers = {'full_flush', 'folder_barrier'}
+        callers = []
+        for folder in ('src', 'scripts', 'duplum/src'):
+            for path in (ROOT / folder).rglob('*.py'):
+                relative = path.relative_to(ROOT).as_posix()
+                if relative in allowed:
+                    continue
+                for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                    if ((isinstance(node, ast.Attribute) and node.attr in helpers)
+                            or (isinstance(node, ast.alias) and node.name in helpers)):
+                        callers.append(relative)
+        self.assertEqual(callers, [])
+
 
 if __name__ == '__main__':
     unittest.main()

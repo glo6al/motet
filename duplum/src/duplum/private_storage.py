@@ -45,7 +45,8 @@ TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-227
 
 # Reasons a caller can turn into its own plain words. ``subject`` says whether the
 # file itself or the folder holding it was refused.
-REASONS = frozenset(('missing', 'link', 'not_regular', 'owner', 'access', 'links', 'changed', 'open', 'unavailable'))
+REASONS = frozenset(('missing', 'link', 'not_regular', 'owner', 'access', 'links', 'changed', 'open', 'unavailable',
+                     'flush'))
 
 
 class PrivateStorageError(OSError):
@@ -2201,6 +2202,27 @@ def sync_file(fd):
     """Flush a file's data to disk: ``os.fsync`` (``FlushFileBuffers`` on Windows, which needs a descriptor that can
     write)."""
     os.fsync(fd)
+
+
+def full_flush(fd):
+    """Use the platform's strongest file flush on the held writable descriptor."""
+    try:
+        if WIN:
+            _win_flush(_win_handle_of(fd))
+        elif sys.platform == 'darwin':
+            import fcntl
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        else:
+            os.fsync(fd)
+    except OSError:
+        raise _refuse('flush') from None
+
+
+def folder_barrier(folder, held_fd):
+    """Flush the held folder, followed on macOS by a file on that device."""
+    folder.sync()
+    if not WIN and sys.platform == 'darwin':
+        full_flush(held_fd)
 
 
 # Access that can change a file: write or append data, extended attributes, attributes, delete, access list, owner.
