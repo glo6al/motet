@@ -14,6 +14,12 @@ private_bytes = fixture['private_bytes']
 snapshot = fixture['snapshot']
 
 
+def mark_wal(path):
+    with path.open('r+b') as stream:
+        stream.seek(18)
+        stream.write(b'\x02\x02')
+
+
 class MoveOpenerGuardTests(unittest.TestCase):
     _base = fixture['MoveStorageTests']
     setUp = _base.setUp
@@ -263,3 +269,39 @@ class MoveOpenerGuardTests(unittest.TestCase):
                         opened.assert_not_called()
                         self.assertFalse(held._open_files)
                     self.assertEqual(snapshot(self.host), before)
+
+    def test_reused_partner_is_checked_again_before_opening_host_for_unpublish(self):
+        self.prepare()
+        proof = backup_for(self.h)
+        verify = move._verify_backup
+        damaged = []
+
+        def damage_after_recovery(held, backup):
+            verify(held, backup)
+            mark_wal(self.d)
+            damaged.append(snapshot(self.host))
+            opened.reset_mock()
+
+        with self.scope() as held, patch.object(storage, '_connect', wraps=storage._connect) as opened, \
+                patch.object(move, '_verify_backup', damage_after_recovery):
+            with self.assertRaises(storage.StorageError) as refused:
+                move.prepare_move(held, proof)
+            self.assertEqual(refused.exception.kind, 'layout_unplaced')
+            self.assertFalse(held._open_files)
+        opened.assert_not_called()
+        self.assertEqual(damaged, [snapshot(self.host)])
+
+    def test_builder_checks_staged_header_before_opening_either_database(self):
+        self.staging()
+        proof = backup_for(self.h)
+        mark_wal(self.staged_db)
+        damaged = snapshot(self.host)
+        with self.scope() as held:
+            held._pin_partner(storage.PREPARING_DATABASE)
+            with patch.object(storage, '_connect', wraps=storage._connect) as opened:
+                with self.assertRaises(storage.StorageError) as refused, move.open_partner_builder(held, proof):
+                    self.fail('The builder opened a partner with a WAL header.')
+            self.assertEqual(refused.exception.kind, 'journal_mode')
+            self.assertFalse(held._open_files)
+        opened.assert_not_called()
+        self.assertEqual(snapshot(self.host), damaged)
