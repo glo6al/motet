@@ -8,7 +8,9 @@ import sqlite3
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import uuid
 
 from duplum import historical_binding, move_digest, move_import, move_preflight, namespace, owner_protocol, peer_lifecycle, storage
@@ -16,6 +18,7 @@ from duplum.attachment_marker import bind_bridge_marker
 from duplum.protection import HostProtectionOperation
 
 fixture = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
+attached_oracle = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('move_import_oracle.py'))))
 build_split_pair = fixture['build_split_pair']
 
 
@@ -160,9 +163,9 @@ class MoveFixture(unittest.TestCase):
     def apply(self, token):
         plan = self.plan(token)
         self.db.execute('BEGIN IMMEDIATE')
-        move_import.apply_import(self.db, plan)
+        attached_oracle.apply_import(self.db, plan)
         self.assertTrue(self.db.in_transaction)
-        self.assertEqual(move_import.verify_import(self.db, plan), plan.summary)
+        self.assertEqual(attached_oracle.verify_import(self.db, plan), plan.summary)
         return plan
 
     def test_apply_keeps_exact_peer_and_owner_bytes_and_can_round_trip(self):
@@ -273,7 +276,7 @@ class MoveFixture(unittest.TestCase):
                                                    host_reader=self.facts, now=1001)
                     db.execute('BEGIN IMMEDIATE')
                     with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
-                        move_import.apply_import(db, plan)
+                        attached_oracle.apply_import(db, plan)
                     self.assertEqual(db.execute('SELECT * FROM main.requests').fetchall(), [(uid(1), stored)])
                     self.assertEqual(db.execute('SELECT * FROM duplum.requests').fetchall(), [])
                     self.assertEqual(db.execute('SELECT * FROM main.owner_copies').fetchall(), [])
@@ -287,11 +290,11 @@ class MoveFixture(unittest.TestCase):
         with self.window() as token:
             plan = self.plan(token)
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^writer_required$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.db.execute('BEGIN IMMEDIATE')
-            move_import.apply_import(self.db, plan)
+            attached_oracle.apply_import(self.db, plan)
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^plan_unavailable$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.db.rollback()
         self.assertEqual(tuple(path.read_bytes() for path in paths), before)
         for path in paths:
@@ -315,7 +318,7 @@ class MoveFixture(unittest.TestCase):
                         self.pending = 1
                     before = self.db.total_changes
                     with self.assertRaises(move_import.MoveImportRefused) as failed:
-                        move_import.apply_import(self.db, plan)
+                        attached_oracle.apply_import(self.db, plan)
                     self.assertEqual(failed.exception.reason, 'not_quiet' if change == 'open_work' else 'source_changed')
                     self.assertEqual(self.db.total_changes, before)
                     self.db.rollback()
@@ -354,7 +357,7 @@ class MoveFixture(unittest.TestCase):
                 plan = self.apply(token)
                 self.db.execute(change)
                 with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
-                    move_import.verify_import(self.db, plan)
+                    attached_oracle.verify_import(self.db, plan)
                 self.db.rollback()
 
     def seed_admitted(self, number):
@@ -384,7 +387,7 @@ class MoveFixture(unittest.TestCase):
                                                 (saved[0],)).fetchone(), (saved[1], saved[4]))
                 self.db.execute('UPDATE duplum.owner_admissions SET rev=6')
                 with self.assertRaisesRegex(move_import.MoveImportRefused, '^verification_failed$'):
-                    move_import.verify_import(self.db, plan)
+                    attached_oracle.verify_import(self.db, plan)
                 self.db.rollback()
                 self.db.execute('DELETE FROM main.requests')
                 self.db.execute('DELETE FROM main.owner_admissions')
@@ -402,7 +405,7 @@ class MoveFixture(unittest.TestCase):
             self.db.execute('BEGIN IMMEDIATE')
             before = self.db.total_changes
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^owner_binding_conflict$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
 
     def test_active_capacity_refuses_before_writing(self):
@@ -415,7 +418,7 @@ class MoveFixture(unittest.TestCase):
             self.db.execute('BEGIN IMMEDIATE')
             before = self.db.total_changes
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_capacity$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
             self.db.rollback()
     def test_missing_partial_and_changed_mirror_group_refuse_before_writing(self):
@@ -430,14 +433,14 @@ class MoveFixture(unittest.TestCase):
                         self.db.execute('DROP TABLE main.' + table)
                     before = self.db.total_changes
                     with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_unprepared$'):
-                        move_import.apply_import(self.db, plan)
+                        attached_oracle.apply_import(self.db, plan)
                     self.assertEqual(self.db.total_changes, before)
                     self.db.rollback()
             self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('ALTER TABLE main.owner_mirror_reports RENAME COLUMN first_at TO wrong_time')
             before = self.db.total_changes
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^host_mirror_unprepared$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertEqual(self.db.total_changes, before)
             self.db.rollback()
             for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
@@ -447,8 +450,8 @@ class MoveFixture(unittest.TestCase):
             self.db.execute('BEGIN IMMEDIATE')
             prepare_host_mirror_as_6c(self.db)
             prepared = self.plan(token)
-            move_import.apply_import(self.db, prepared)
-            self.assertEqual(move_import.verify_import(self.db, prepared), prepared.summary)
+            attached_oracle.apply_import(self.db, prepared)
+            self.assertEqual(attached_oracle.verify_import(self.db, prepared), prepared.summary)
 
     def test_ten_thousand_rows_on_attached_files(self):
         self.seed(owner(1))
@@ -487,7 +490,7 @@ class MoveFixture(unittest.TestCase):
             plan = self.plan(token)
             before = self.write_snapshot()
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertTrue(self.db.in_transaction)
             self.assertEqual(self.write_snapshot(), before)
             self.db.commit()
@@ -504,7 +507,7 @@ class MoveFixture(unittest.TestCase):
             self.db.execute('BEGIN')
             before = self.write_snapshot()
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertTrue(self.db.in_transaction)
             self.assertEqual(self.write_snapshot(), before)
             other.rollback()
@@ -523,7 +526,7 @@ class MoveFixture(unittest.TestCase):
             self.db.execute('BEGIN IMMEDIATE')
             before = self.write_snapshot()
             with self.assertRaisesRegex(move_import.MoveImportRefused, '^could_not_apply$'):
-                move_import.apply_import(self.db, plan)
+                attached_oracle.apply_import(self.db, plan)
             self.assertEqual(self.write_snapshot(), before)
             self.db.commit()
         self.assertEqual(self.write_snapshot(), before)
@@ -551,7 +554,7 @@ class MoveFixture(unittest.TestCase):
     def assert_no_writes(self, plan, refused):
         before = self.db.total_changes
         with self.assertRaisesRegex(move_import.MoveImportRefused, '^' + refused + '$'):
-            move_import.apply_import(self.db, plan)
+            attached_oracle.apply_import(self.db, plan)
         self.assertEqual(self.db.total_changes, before)
 
     def test_fresh_plan_cannot_apply_to_the_populated_target(self):
@@ -668,6 +671,17 @@ class MoveFixture(unittest.TestCase):
         self.seed_all()
         self.memberships = {uid(1): frozenset(('asks.id',)), uid(10): frozenset(('controls.id',))}
         self.assert_split_matches_attached()
+
+    def test_split_equivalence_uses_the_frozen_attached_writer_and_verifier(self):
+        self.seed(owner(1))
+        self.seed_peer()
+        unavailable = AssertionError('The product attached path cannot supply the oracle.')
+        with patch.object(move_import, 'apply_import', side_effect=unavailable, create=True), \
+                patch.object(move_import, 'verify_import', side_effect=unavailable, create=True):
+            self.assert_split_matches_attached()
+        self.assertEqual(self.db.execute('SELECT id FROM main.requests').fetchall(), [])
+        self.assertEqual(self.db.execute('SELECT rowid,id FROM duplum.requests ORDER BY rowid').fetchall(),
+                         [(1, uid(1)), (2, uid(4))])
 
     def test_split_matches_attached_import_with_original_admission_and_display_copy(self):
         saved, identity = self.seed_admitted(1)

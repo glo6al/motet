@@ -732,7 +732,7 @@ class MoveStorageTests(unittest.TestCase):
             self.assertTrue(private.lock_is_held(fd))
             proof = backup_for(self.h)
             with self.scope(host_lock_fd=fd) as held:
-                self.prepare_and_publish(held, proof)
+                move.prepare_move(held, proof)
                 self.assertIsNotNone(held.partner_lock_fd)
                 with held.backup_holds() as backup_scope:
                     self.assertEqual((backup_scope.host_lock_fd, backup_scope.host_database_fd),
@@ -744,15 +744,21 @@ class MoveStorageTests(unittest.TestCase):
                         finally:
                             private.close_lock(probe)
                     with self.assertRaises(storage.StorageError) as refused:
-                        with move.open_move_writer(held, proof):
+                        with move.open_partner_builder(held, proof):
                             self.fail('Backup A lock may still be held.')
                     self.assertEqual(refused.exception.kind, 'move_scope')
-                with move.open_move_writer(held, proof) as db:
+
+                def check_writer(db):
                     self.assertTrue(db.in_transaction)
                     self.assertIsNone(db.isolation_level)
                     self.assertEqual(db.execute('PRAGMA fullfsync').fetchone(), (1,))
-                    for schema in ('main', 'duplum'):
-                        self.assertEqual(db.execute('PRAGMA ' + schema + '.secure_delete').fetchone(), (1,))
+                    self.assertEqual(db.execute('PRAGMA main.secure_delete').fetchone(), (1,))
+
+                with move.open_partner_builder(held, proof) as (db, _):
+                    check_writer(db)
+                move.publish_partner(held)
+                with move.open_host_switch(held, proof) as (db, _):
+                    check_writer(db)
                 self.assertTrue(private.lock_is_held(fd))
             with self.assertRaises(storage.StorageError):
                 held.check_paths()
@@ -760,25 +766,36 @@ class MoveStorageTests(unittest.TestCase):
         finally:
             private.close_lock(fd)
 
-    def test_attached_writer_qualifies_bridge_attachment_marker(self):
-        proof = backup_for(self.h)
-        self.prepare()
-        before = snapshot(self.host)
-        with self.scope() as held:
-            # The names left unread are exactly the files behind the scope's two lock handles.
-            self.assertEqual({tuple(private.path_identity(str(self.host / path))) for path in self.held_locks()},
-                             {tuple(private.file_identity(fd)[:2]) for fd in (held.host_lock_fd, held.partner_lock_fd)})
-            before = snapshot(self.host, self.held_locks())
-            self.assertEqual({path for path, value in before.items() if isinstance(value, tuple)}, self.held_locks())
-            with move.open_move_writer(held, proof) as db:
-                self.assertEqual(db.execute('SELECT duplum_bridge_attachment_state(?)', (b'{}',)).fetchone(),
-                                 (CLEAR,))
-            with patch.object(move, 'bind_bridge_marker', return_value=False):
-                with self.assertRaises(storage.StorageError) as refused:
-                    with move.open_move_writer(held, proof):
-                        self.fail('Writer accepted an unavailable marker.')
-                self.assertEqual(refused.exception.kind, 'schema_marker_unavailable')
-            self.assertEqual(snapshot(self.host, self.held_locks()), before)
+    def test_single_file_writers_qualify_bridge_attachment_marker(self):
+        for name, opener in ((storage.PREPARING_DATABASE, move.open_partner_builder),
+                             (storage.DATABASE, move.open_host_switch)):
+            with self.subTest(name=name):
+                self.fresh()
+                proof = backup_for(self.h)
+                if name == storage.PREPARING_DATABASE:
+                    self.staging()
+                else:
+                    self.prepare()
+                before = snapshot(self.host)
+                with self.scope() as held:
+                    held._pin_partner(name)
+                    locks = self.held_locks()
+                    self.assertEqual({private.path_identity(str(self.host / path)) for path in locks},
+                                     {private.file_identity(fd)[:2]
+                                      for fd in (held.host_lock_fd, held.partner_lock_fd)})
+                    held_before = snapshot(self.host, locks)
+                    self.assertEqual({path for path, value in held_before.items() if isinstance(value, tuple)},
+                                     locks)
+                    with opener(held, proof) as (db, _):
+                        self.assertEqual(db.execute('SELECT duplum_bridge_attachment_state(?)', (b'{}',)).fetchone(),
+                                         (CLEAR,))
+                    with patch.object(move, 'bind_bridge_marker', return_value=False):
+                        with self.assertRaises(storage.StorageError) as refused:
+                            with opener(held, proof):
+                                self.fail('Writer accepted an unavailable marker.')
+                        self.assertEqual(refused.exception.kind, 'schema_marker_unavailable')
+                    self.assertEqual(snapshot(self.host, locks), held_before)
+                self.assertEqual(snapshot(self.host), before)
 
     def test_backup_digest_is_checked_before_preparation_and_writer(self):
         proof = backup_for(self.h)
@@ -791,7 +808,7 @@ class MoveStorageTests(unittest.TestCase):
             self.assertFalse(self.partner.exists())
             self.prepare_and_publish(held, backup_for(self.h))
             with self.assertRaises(storage.StorageError) as refused:
-                with move.open_move_writer(held, proof):
+                with move.open_host_switch(held, proof):
                     self.fail('Writer used an older backup.')
             self.assertEqual(refused.exception.kind, 'backup')
 
@@ -992,23 +1009,11 @@ class MoveStorageTests(unittest.TestCase):
         proof = backup_for(self.h)
         with self.scope() as held:
             self.prepare_and_publish(held, proof)
-            attached = []
-            connect = sqlite3.connect
-
-            def outside_writer(*args, **kwargs):
-                self.assertFalse(any(connection.in_transaction for connection in attached))
-                connection = connect(*args, **kwargs)
-                if args[0] != ':memory:':
-                    attached.append(connection)
-                return connection
-
-            with patch.object(sqlite3, 'connect', outside_writer), move.open_move_writer(held, proof) as db:
-                for recheck in (False, True):
-                    if recheck:
-                        held.check_paths()
-                    probe = subprocess.run([sys.executable, '-B', '-c', LOCK_PROBE, str(self.h)],
-                                           capture_output=True, timeout=15)
-                    self.assertEqual(probe.returncode, 23, probe.stderr.decode(errors='replace'))
+            with move.open_host_switch(held, proof) as (db, _):
+                self.assert_busy_writer(self.h)
+                held.check_paths()
+                held.check_partner()
+                self.assert_busy_writer(self.h)
                 db.execute("UPDATE notes SET message='Fictional rolled back body'")
         self.assertEqual(backup_for(self.h), proof)
 
@@ -1016,20 +1021,18 @@ class MoveStorageTests(unittest.TestCase):
         proof = backup_for(self.h)
         with self.scope() as held:
             self.prepare_and_publish(held, proof)
-            with move.open_move_writer(held, proof):
-                open_file = private.NoLinkFolder.open
+            with move.open_host_switch(held, proof):
+                open_file = private.NoLinkFolder.open_existing_rw
 
-                def reject_another_database_open(folder, name, *args, **kwargs):
+                def reject_another_database_open(folder, name):
                     self.assertFalse(folder.path == str(self.host) and name == storage.HOST_DATABASE)
-                    return open_file(folder, name, *args, **kwargs)
+                    return open_file(folder, name)
 
-                with patch.object(private.NoLinkFolder, 'open', reject_another_database_open):
+                with patch.object(private.NoLinkFolder, 'open_existing_rw', reject_another_database_open):
                     with self.assertRaises(storage.StorageError) as refused:
                         self.recover(host_lock_fd=held.host_lock_fd)
                 self.assertEqual(refused.exception.kind, 'move_scope')
-                probe = subprocess.run([sys.executable, '-B', '-c', LOCK_PROBE, str(self.h)],
-                                       capture_output=True, timeout=15)
-                self.assertEqual(probe.returncode, 23, probe.stderr.decode(errors='replace'))
+                self.assert_busy_writer(self.h)
         self.assertEqual(backup_for(self.h), proof)
         self.assertEqual(self.recover().action, 'reuse')
 
