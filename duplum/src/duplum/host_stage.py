@@ -176,10 +176,11 @@ class HostStage:
         ids = list(ids)
         timeout = decision.budget(in_writer)
         deadline = decision.clock() + timeout
-        if self.presence.closed():
-            return decision.record('native', None, {})
-        connection = self.connection(timeout)
+        connection = None
         try:
+            if self.presence.closed():                  # a failure in the check itself is not answering too
+                return decision.record('native', None, {})
+            connection = self.connection(timeout)
             connection.connect()                        # open: a refusal here is not answering, like any error
             boot, rows = self._exchange(connection, decision, deadline, read, ids)
             return decision.record('host', boot, rows)
@@ -188,7 +189,11 @@ class HostStage:
         except Exception:
             raise HostNotAnswering() from None
         finally:
-            connection.close()
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass                                # a failed close changes no answer
 
     def _credential(self):
         with storage.open_folder(os.path.join(self.state, 'duplum'), private=True) as folder:
