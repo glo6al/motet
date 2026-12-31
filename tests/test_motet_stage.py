@@ -176,9 +176,21 @@ class Route(Home, unittest.TestCase):
         _, _, (proof, _) = ask(self.port, self.credential, 'agents', [], nonce=nonce)
         self.assertEqual(proof['boot'], self.route.boot)
         uuid.UUID(proof['boot'])
-        parts = (self.port, nonce, proof['boot'], proof['origin'], proof['protocol'])
+        self.assertEqual(set(proof), {'boot', 'protocol', 'proof'})
+        parts = (self.port, nonce, proof['boot'], proof['protocol'])
         self.assertEqual(proof['proof'], motet_stage.signed(self.credential, 'server', *parts))
         self.assertNotEqual(proof['proof'], service_owner._signed(self.credential, 'server', *parts))
+        for origin in (0, 1):           # a proof that includes an origin does not verify
+            self.assertNotEqual(proof['proof'], motet_stage.signed(
+                self.credential, 'server', self.port, nonce, proof['boot'], origin, proof['protocol']))
+
+    def test_without_a_credential_nothing_is_signed_and_none_is_made(self):
+        path = self.state / 'duplum' / service_owner.CREDENTIAL
+        path.unlink()
+        self.route.forget()
+        status, answer, signed = ask(self.port, self.credential, 'agents', ['c:one'])
+        self.assertEqual((status, answer, signed), (403, {'error': service_owner.AUTH}, None))
+        self.assertFalse(path.exists())
 
     def test_each_request_field_wrong_in_turn_is_refused(self):
         owner_domain = lambda p: p.update(signature=service_owner._signed(
@@ -411,7 +423,7 @@ class EveryD0Fixture(unittest.TestCase):
             with self.subTest(row=case.id), ExitStack() as stack:
                 f = d0.Fixture(case, stack)
                 matrix.baseline(case, f)
-                route = motet_stage.StageRoute(str(f.home), 1, 0, server.stage_agents, lambda: f.capture)
+                route = motet_stage.StageRoute(str(f.home), 1, server.stage_agents, lambda: f.capture)
                 for read, current, fields in (('agents', f.stage, motet_stage.AGENT_FIELDS),
                                               ('readiness', f.capture, motet_stage.READINESS_FIELDS)):
                     ids = sorted(current) + ['c:' + str(uuid.uuid4())]
