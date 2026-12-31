@@ -92,6 +92,84 @@ class MoveStorageTests(unittest.TestCase):
             os.fstat(pin)
         self.assertEqual(self.h.read_bytes(), before)
 
+    def test_one_file_openers_never_overlap_connections_to_the_writer_file(self):
+        staging = self.staging()
+        backup = backup_for(self.h)
+        active, writes = {}, []
+        begin = move.MoveOperations.begin_move
+
+        def track(opener):
+            @contextmanager
+            def opened(*args, **kwargs):
+                with opener(*args, **kwargs) as db:
+                    files = [(name, Path(path)) for _, name, path in db.execute('PRAGMA database_list')
+                             if name != 'temp']
+                    self.assertEqual([name for name, _ in files], ['main'])
+                    active[db] = files[0][1]
+                    try:
+                        yield db
+                    finally:
+                        del active[db]
+            return opened
+
+        def checked_begin(operations, *, readonly=False):
+            if not readonly:
+                path = active[operations.db]
+                self.assertEqual(list(active.values()).count(path), 1)
+                writes.append((path, set(active.values()) - {path}))
+                if path == self.h:
+                    self.assert_busy_writer(self.d, exclusive=True)
+            return begin(operations, readonly=readonly)
+
+        with patch.object(move, '_host_connection', track(move._host_connection)), \
+                patch.object(move, '_partner_connection', track(move._partner_connection)), \
+                patch.object(move.MoveOperations, 'begin_move', checked_begin), self.scope() as held:
+            held._pin_partner(storage.PREPARING_DATABASE)
+            pin = held.partner_database_fd
+            with move.open_partner_builder(held, backup) as (db_d, host):
+                self.assertTrue(db_d.in_transaction and host.in_transaction)
+                db_d.execute('CREATE TABLE fictional_uncommitted(value TEXT)')
+            with self.assertRaises(sqlite3.ProgrammingError):
+                host.execute('SELECT 1')
+            names = []
+            rename = private.publish_no_replace
+
+            def record(source, temporary, target, final):
+                names.append(final)
+                return rename(source, temporary, target, final)
+
+            with patch.object(private, 'publish_no_replace', side_effect=record):
+                self.assertEqual(move.publish_partner(held), staging['origin'])
+            self.assertEqual(names, [storage.ORIGIN_FILE, storage.DATABASE])
+            self.assertEqual(held.partner_database_fd, pin)
+            with move.open_host_switch(held, backup) as (db_h, partner):
+                self.assertTrue(db_h.in_transaction and partner.in_transaction)
+                self.assert_busy_writer(self.h)
+                db_h.execute("UPDATE notes SET message='Fictional uncommitted edit'")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                partner.execute('SELECT 1')
+            with move.open_partner_finisher(held) as db_d:
+                self.assertTrue(db_d.in_transaction)
+                self.assertIsNone(db_d.execute("SELECT 1 FROM sqlite_master WHERE name='fictional_uncommitted'").fetchone())
+                with self.assertRaisesRegex(storage.StorageError, 'already in use'):
+                    with move._partner_connection(held, storage.DATABASE, readonly=True):
+                        self.fail('A second connection cannot open on this file.')
+        self.assertEqual(writes, [(self.staged_db, {self.h}), (self.h, {self.d}), (self.d, set())])
+        self.assertEqual(backup_for(self.h), backup)
+
+    def assert_busy_writer(self, path, *, exclusive=False):
+        args = [sys.executable, '-B', '-c', LOCK_PROBE, str(path)]
+        if exclusive:
+            args.append('exclusive')
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                _, error = child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                self.fail('The writer probe did not finish.')
+        self.assertEqual(child.returncode, 23, error.decode(errors='replace'))
+
     def prepare(self):
         proof = backup_for(self.h)
         with self.scope() as held:
@@ -723,7 +801,7 @@ LOCK_PROBE = """
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1], timeout=0) as db:
     try:
-        db.execute('BEGIN IMMEDIATE')
+        db.execute('BEGIN EXCLUSIVE' if len(sys.argv) == 3 else 'BEGIN IMMEDIATE')
     except sqlite3.OperationalError as error:
         if 'locked' in str(error):
             sys.exit(23)
