@@ -134,3 +134,51 @@ def _matches(fd, identity, journal):
     elif info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
         return False
     return not journal or os.read(fd, 1) in (b'', b'\0')
+
+
+def refuse_super_names(database, names):
+    if any(name.startswith(database + '-mj') for name in names):
+        raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+
+
+def check_one_file_before_open(databases, host, *, empty_host):
+    """Qualify every companion before any SQLite connection can use it."""
+    for folder, database in databases:
+        names = tuple(companion_names(folder, database))
+        refuse_super_names(database, names)
+        journal = database + '-journal'
+        if not names:
+            continue
+        if names != (journal,):
+            raise storage.StorageError('companions', 'Duplum SQLite companion files are unavailable.')
+        if folder is host and empty_host:
+            _check_empty_host_journal(folder, journal)
+        fd = storage._private_companion(folder, journal)
+        try:
+            if os.read(fd, 1) not in (b'', b'\0'):
+                try:
+                    master = storage._journal_master(fd)
+                except storage.StorageError as error:
+                    raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL) from error
+                if master is not None:
+                    raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+        finally:
+            os.close(fd)
+
+
+def one_file_leftovers(databases):
+    """Capture only inert rollback journals, after the SQLite sessions close."""
+    journals = []
+    for folder, database in databases:
+        journal = database + '-journal'
+        for name in companion_names(folder, database):
+            if name != journal:
+                raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+            fd = storage._private_companion(folder, name)
+            try:
+                if os.read(fd, 1) not in (b'', b'\0'):
+                    raise storage.StorageError('recovery', 'Duplum storage still has a live journal.')
+                journals.append((folder, name, private.file_identity(fd)))
+            finally:
+                os.close(fd)
+    return journals, []
