@@ -362,6 +362,8 @@ def _unexpected_partner_entry(name):
 
 def _partner_inventory(folder):
     names = _move_names(folder)
+    for database in (storage.DATABASE, storage.PREPARING_DATABASE):
+        move_journals.refuse_super_names(database, names)
     companions = set(move_journals.companion_names(folder, storage.DATABASE, names=names))
     unknown = names - (_TEMPORARY | _FINAL | companions | {storage.LOCK_FILE})
     if companions and storage.DATABASE not in names:
@@ -417,7 +419,7 @@ def _require_empty(db, marker, origin, schema, *, database='duplum'):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
 
 
-def _recover_locked(scope, reader):
+def _recover_attached(scope, reader):
     scope._hold_partner()
     names = _partner_names(scope)
     paired = storage.DATABASE in names
@@ -513,7 +515,10 @@ def _checked_recovery(scope, reader):
 def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
     """Prepare or finish publishing D under the same lifetime locks."""
     with _require_scope(scope)._use('preparation'):
-        state = _checked_recovery(scope, reader)
+        try:
+            state = _recover_attached(scope, reader)
+        except sqlite3.Error as error:
+            raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
         if state.action == 'already_moved':
             raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
         _verify_backup(scope, backup)
@@ -657,3 +662,89 @@ def open_partner_finisher(scope):
         with _partner_connection(scope, storage.DATABASE, readonly=False) as db_d:
             MoveOperations(db_d).begin_move()
             yield db_d
+
+
+def _pending_intents(scope):
+    """Reserved for the restore and put-back start checks when they land."""
+
+
+def _confirm_no_writer(db):
+    operations = MoveOperations(db)
+    operations.begin_move()
+    operations.abort_move()
+
+
+def _recover_locked(scope, reader):
+    _pending_intents(scope)
+    scope._hold_partner()
+    names = _partner_names(scope) - {storage.PREPARING_JOURNAL}
+    host_entry = scope.host, storage.HOST_DATABASE
+    databases = [host_entry]
+    if scope.partner is not None:
+        databases.extend((scope.partner, name) for name in (storage.DATABASE, storage.PREPARING_DATABASE))
+    move_journals.check_one_file_before_open(databases, scope.host,
+                                           empty_host=_check_delete_header(scope.host_database_fd))
+    checked = [host_entry]
+    with _host_connection(scope, readonly=False) as db:
+        host = _host_marker(db, reader)
+        _confirm_no_writer(db)
+    if host is not None and storage.DATABASE not in names:
+        raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL)
+    if not (names - _STAGED_PAIR):
+        if scope.partner is not None:
+            storage._preparation_entries(scope.partner, names=_move_names(scope.partner))
+        result = MoveRecovery('prepare')
+    else:
+        final_origin = storage.ORIGIN_FILE in names
+        final_database = storage.DATABASE in names
+        database = storage.DATABASE if final_database else storage.PREPARING_DATABASE
+        origin_name = storage.ORIGIN_FILE if final_origin else storage.PREPARING_ORIGIN
+        if names != {database, origin_name} or (host is not None and names != _FINAL):
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+        scope._pin_partner(database)
+        try:
+            with _partner_connection(scope, database, readonly=False) as db:
+                result = _recover_partner(scope, db, host, names == _FINAL, origin_name, reader)
+                _confirm_no_writer(db)
+        except sqlite3.DatabaseError as error:
+            if type(error) is not sqlite3.DatabaseError:
+                raise
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
+        checked.append((scope.partner, database))
+    leftovers = move_journals.one_file_leftovers(checked)
+    scope.check_paths()
+    if scope.partner_database_fd is not None:
+        scope.check_partner()
+    move_journals.remove_after_recovery(checked, leftovers)
+    if result.action == 'already_moved':
+        private.full_flush(scope.partner_database_fd)
+        private.folder_barrier(scope.partner, scope.partner_database_fd)
+    return result
+
+
+def _recover_partner(scope, db, host, final, origin_name, reader):
+    try:
+        origin = _origin(scope, origin_name)
+        marker = _partner_marker(db, origin, reader)
+    except storage.StorageError as error:
+        code = 'origin' if host is not None and error.kind == 'origin' else 'layout_unplaced'
+        raise storage.StorageError(code, _LAYOUT_REFUSAL) from error
+    if not final:
+        if marker['state'] != 'prepared':
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+        return MoveRecovery('prepare')
+    if host is not None and host['origin'] != origin:
+        raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+    if marker['state'] == 'split':
+        if host is None:
+            raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+        if storage.check_split_schema(db, 'main') is not None:
+            raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
+        return MoveRecovery('already_moved', origin)
+    try:
+        _require_empty(db, marker, origin, _prepared_schema(), database='main')
+    except storage.StorageError:
+        return MoveRecovery('step3_pending' if host is not None else 'stale', origin)
+    if host is not None:
+        raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+    return MoveRecovery('reuse', origin)

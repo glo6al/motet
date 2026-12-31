@@ -157,6 +157,59 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(writes, [(self.staged_db, {self.h}), (self.h, {self.d}), (self.d, set())])
         self.assertEqual(backup_for(self.h), backup)
 
+    def test_partner_identity_is_checked_before_and_after_sqlite_opens(self):
+        for when in ('before', 'during'):
+            with self.subTest(when=when):
+                self.fresh()
+                self.staging()
+                backup = backup_for(self.h)
+                raw = self.staged_db.read_bytes()
+                connect = storage._connect
+
+                def replace_partner():
+                    self.staged_db.rename(self.root / ('old-partner-' + when))
+                    private_bytes(self.staged_db, raw)
+
+                def open_with_replacement(path, **options):
+                    if path == str(self.staged_db):
+                        self.assertEqual(when, 'during')
+                        replace_partner()
+                    return connect(path, **options)
+
+                with self.scope() as held:
+                    held._pin_partner(storage.PREPARING_DATABASE)
+                    if when == 'before':
+                        replace_partner()
+                    with patch.object(storage, '_connect', side_effect=open_with_replacement):
+                        with self.assertRaises(storage.StorageError) as refused, move.open_partner_builder(held, backup):
+                            self.fail('A different database was opened under the pinned name.')
+                    self.assertEqual(refused.exception.kind, 'changed')
+                    self.assertFalse(held._open_files)
+                self.assertEqual(backup_for(self.h), backup)
+
+    def test_host_switch_checks_the_backup_after_taking_the_writer_reservation(self):
+        self.staging()
+        proof = backup_for(self.h)
+        with self.scope() as held:
+            held._pin_partner(storage.PREPARING_DATABASE)
+            move.publish_partner(held)
+            with edit(self.h) as db:
+                db.execute("UPDATE notes SET message='Fictional committed change before the switch'")
+            old = move._verify_backup
+            calls = []
+
+            def check(scope, backup):
+                self.assert_busy_writer(self.h)
+                calls.append('reserved')
+                return old(scope, backup)
+
+            with patch.object(move, '_verify_backup', side_effect=check):
+                with self.assertRaises(storage.StorageError) as refused, move.open_host_switch(held, proof):
+                    self.fail('The switch accepted records that differed from their backup.')
+            self.assertEqual(refused.exception.kind, 'backup')
+            self.assertEqual(calls, ['reserved'])
+            self.assertFalse(held._open_files)
+
     def assert_busy_writer(self, path, *, exclusive=False):
         args = [sys.executable, '-B', '-c', LOCK_PROBE, str(path)]
         if exclusive:
@@ -222,11 +275,11 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual(set(path.name for path in self.partner.iterdir()),
                                  {storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
 
-    def test_final_origin_with_matching_preparation_finishes_without_rebuilding(self):
+    def test_final_origin_with_matching_preparation_waits_without_changing_records(self):
         prepared = self.staging()
         self.staged_origin.rename(self.origin)
         before = snapshot(self.host)
-        self.assertEqual(self.recover(), move.MoveRecovery('finish', prepared['origin']))
+        self.assertEqual(self.recover().action, 'prepare')
         self.assertEqual(snapshot(self.host), before)
         self.assertEqual(self.prepare(), move.MoveRecovery('reuse', prepared['origin']))
         self.assertEqual(self.d.read_bytes(), before[self.staged_db.relative_to(self.host)])
@@ -333,7 +386,7 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual(snapshot(self.host), before)
                 self.assertFalse(self.partner.exists())
 
-    def test_damaged_table_in_empty_preparation_is_refused_without_rebuilding(self):
+    def test_damaged_prepared_records_are_not_changed_by_recovery(self):
         for published in (False, True):
             with self.subTest(published=published):
                 self.fresh()
@@ -350,7 +403,9 @@ class MoveStorageTests(unittest.TestCase):
                 with path.open('r+b') as stream:
                     stream.seek((page - 1) * size)
                     stream.write(bytes(size))
-                self.refuse_preserving_files('partner_prepared')
+                before = snapshot(self.host)
+                self.assertEqual(self.recover().action, 'stale' if published else 'prepare')
+                self.assertEqual(snapshot(self.host), before)
 
     def test_preparation_flushes_existing_host_directory_entry_before_publication_or_reuse(self):
         sync, publish = private.NoLinkFolder.sync, private.publish_no_replace
@@ -372,18 +427,20 @@ class MoveStorageTests(unittest.TestCase):
             self.assertEqual(self.prepare().action, 'reuse')
             self.assertEqual(events, [('sync', str(self.host)), ('sync', str(self.partner))])
 
-    def test_partial_publication_with_different_origin_or_bad_schema_refuses(self):
+    def test_partial_publication_checks_origin_before_leaving_layout_for_prepare(self):
         self.staging()
         self.staged_origin.rename(self.origin)
         original = self.origin.read_bytes()
         data = json.loads(original)
         data['origin'] = 1 if data['origin'] != 1 else 2
         self.origin.write_text(json.dumps(data), encoding='utf-8')
-        self.refuse_preserving_files('origin')
+        self.refuse_preserving_files('layout_unplaced')
         self.origin.write_bytes(original)
         with edit(self.staged_db) as db:
             db.execute('ALTER TABLE owner_historical_bindings ADD COLUMN extra TEXT')
-        self.refuse_preserving_files('partner_prepared')
+        before = snapshot(self.host)
+        self.assertEqual(self.recover().action, 'prepare')
+        self.assertEqual(snapshot(self.host), before)
 
     def test_prepared_partner_is_reused_exactly_without_changing_host(self):
         result = self.prepare()
@@ -394,7 +451,7 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(snapshot(self.host), before)
         self.assertEqual(private.path_identity(str(self.d)), identity)
 
-    def test_unmarked_host_refuses_nonempty_split_or_different_partner(self):
+    def test_unmarked_host_keeps_stale_prepared_records_and_refuses_split_records(self):
         variations = (
             ('counter', "INSERT INTO sqlite_sequence VALUES ('owner_changes', 1)"),
             ('trigger', 'DROP TRIGGER duplum_foreign_ids_owner_historical_bindings_id_insert'),
@@ -409,12 +466,74 @@ class MoveStorageTests(unittest.TestCase):
                 self.prepare()
                 with edit(self.d) as db:
                     db.execute(sql)
-                self.refuse_preserving_files('partner_prepared')
+                if description == 'split':
+                    self.refuse_preserving_files('origin')
+                else:
+                    before = snapshot(self.host)
+                    self.assertEqual(self.recover().action, 'stale')
+                    self.assertEqual(snapshot(self.host), before)
 
     def test_final_database_without_origin_is_never_created_again(self):
         self.prepare()
         self.origin.unlink()
-        self.refuse_preserving_files('preparation_entries')
+        self.refuse_preserving_files('layout_unplaced')
+
+    def test_recovery_distinguishes_staging_names_from_unplaced_final_files(self):
+        for staged in ('origin', 'database', 'filled'):
+            with self.subTest(staged=staged):
+                self.fresh()
+                prepared = self.staging()
+                if staged == 'origin':
+                    self.staged_db.unlink()
+                elif staged == 'database':
+                    self.staged_origin.unlink()
+                else:
+                    with edit(self.staged_db) as db:
+                        db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+                before = snapshot(self.host)
+                self.assertEqual(self.recover().action, 'prepare')
+                self.assertEqual(snapshot(self.host), before)
+                self.set_host_marker(prepared['origin'], 'split')
+                self.refuse_preserving_files('partner_missing')
+
+        self.fresh()
+        self.staging()
+        self.staged_db.rename(self.d)
+        before = snapshot(self.host)
+        self.assertEqual(self.recover().action, 'prepare')
+        self.assertEqual(snapshot(self.host), before)
+        with edit(self.d) as db:
+            db.execute("UPDATE duplum_meta SET state='split'")
+        self.refuse_preserving_files('layout_unplaced')
+
+        self.fresh()
+        self.staging()
+        self.staged_origin.rename(self.origin)
+        self.staged_db.unlink()
+        self.refuse_preserving_files('layout_unplaced')
+
+    def test_recovery_keeps_a_final_partner_with_an_unreadable_marker(self):
+        self.prepare()
+        with edit(self.d) as db:
+            db.execute('DROP TABLE duplum_meta')
+        self.refuse_preserving_files('layout_unplaced')
+
+    def test_recovery_calls_pending_intents_before_inventory_or_sqlite_open(self):
+        before = snapshot(self.host)
+        with self.scope() as held, patch.object(move, '_pending_intents') as intents, \
+                patch.object(move, '_partner_names', wraps=move._partner_names) as names, \
+                patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            def check(scope):
+                self.assertIs(scope, held)
+                names.assert_not_called()
+                connect.assert_not_called()
+
+            intents.side_effect = check
+            self.assertEqual(self.recover(scope=held).action, 'prepare')
+            intents.assert_called_once_with(held)
+            names.assert_called()
+            connect.assert_called()
+        self.assertEqual(snapshot(self.host), before)
 
     def test_publication_cannot_replace_a_file_that_appeared_after_recovery(self):
         publish = private.publish_no_replace
@@ -434,10 +553,15 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual((self.partner / name).read_bytes(), b'Fictional file that appeared')
                 self.assertEqual(self.h.read_bytes(), original)
 
-    def test_split_host_requires_matching_split_partner_and_never_creates_one(self):
+    def test_split_host_recovers_only_its_matching_partner_and_never_creates_one(self):
         origin = self.prepare().origin
         self.set_host_marker(origin, 'split')
-        self.refuse_preserving_files('marker')
+        self.refuse_preserving_files('origin')
+        with edit(self.d) as db:
+            db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+        before = snapshot(self.host)
+        self.assertEqual(self.recover(), move.MoveRecovery('step3_pending', origin))
+        self.assertEqual(snapshot(self.host), before)
         with edit(self.d) as db:
             db.execute("UPDATE duplum_meta SET state='split'")
         self.refuse_preserving_files('split_schema')
@@ -445,7 +569,7 @@ class MoveStorageTests(unittest.TestCase):
         self.refuse_preserving_files('origin')
         self.fresh()
         self.set_host_marker(origin, 'split')
-        self.refuse_preserving_files('origin')
+        self.refuse_preserving_files('partner_missing')
         self.assertFalse(self.partner.exists())
         self.host = self.root / 'finished'
         pair = build_split_pair(self.host)
@@ -453,29 +577,34 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(self.recover(), move.MoveRecovery('already_moved', pair['origin']))
         self.assertEqual(snapshot(self.host), before)
 
-    def test_split_recovery_closes_partner_header_cursor_before_schema_check(self):
+    def test_split_recovery_checks_one_file_at_a_time_and_reflushes_partner(self):
         self.host = self.root / 'finished-cursors'
         pair = build_split_pair(self.host)
-        opened = []
-        partner_application_id = storage.StorageOperations.partner_application_id
-        check_split_schema = storage.check_split_schema
+        events = []
+        before = snapshot(self.host)
 
-        def keep_header_cursor(operations):
-            cursor = partner_application_id(operations)
-            opened.append(cursor)
-            return cursor
+        def track(opener, label):
+            @contextmanager
+            def opened(*args, **kwargs):
+                with opener(*args, **kwargs) as db:
+                    events.append(('open', label))
+                    schemas = [name for _, name, _ in db.execute('PRAGMA database_list') if name != 'temp']
+                    self.assertEqual(schemas, ['main'])
+                    yield db
+                events.append(('closed', label))
+            return opened
 
-        def check(db, *args, **kwargs):
-            self.assertTrue(opened)
-            for cursor in opened:
-                with self.assertRaises(sqlite3.ProgrammingError):
-                    cursor.fetchone()
-            return check_split_schema(db, *args, **kwargs)
-
-        with patch.object(storage.StorageOperations, 'partner_application_id', keep_header_cursor):
-            with patch.object(storage, 'check_split_schema', side_effect=check) as checked:
+        with patch.object(move, '_host_connection', track(move._host_connection, 'H')), \
+                patch.object(move, '_partner_connection', track(move._partner_connection, 'D')), \
+                patch.object(private, 'full_flush', side_effect=lambda fd: events.append(('flush', fd))), \
+                patch.object(private, 'folder_barrier', side_effect=lambda folder, fd: events.append(('barrier', fd))):
+            for _ in range(2):
+                events.clear()
                 self.assertEqual(self.recover(), move.MoveRecovery('already_moved', pair['origin']))
-                checked.assert_called_once()
+                self.assertEqual(events[:4], [('open', 'H'), ('closed', 'H'), ('open', 'D'), ('closed', 'D')])
+                self.assertEqual([event for event, _ in events[4:]], ['flush', 'barrier'])
+                self.assertEqual(events[4][1], events[5][1])
+        self.assertEqual(snapshot(self.host), before)
 
     def test_prepared_host_and_each_nonzero_unmarked_header_refuse(self):
         origin = self.prepare().origin
@@ -606,9 +735,23 @@ class MoveStorageTests(unittest.TestCase):
             write_hot_journal(path, original, changed_pages(original, path.read_bytes()), super_journal=master)
         return before, master
 
-    def test_recovery_rolls_back_both_files_before_using_raw_split_marker(self):
+    def test_recovery_refuses_hot_two_file_journal_without_recovering_either_file(self):
         original, _ = self.hot_pair()
         self.assertNotEqual(self.h.read_bytes(), original[self.h.relative_to(self.host)])
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            self.refuse_preserving_files('superjournal')
+        connect.assert_not_called()
+
+    def test_recovery_rolls_back_independent_hot_journals(self):
+        self.prepare()
+        original = snapshot(self.host)
+        with edit(self.h) as db:
+            db.execute("UPDATE notes SET message='Fictional uncommitted body'")
+        with edit(self.d) as db:
+            db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+        for path in (self.h, self.d):
+            before = original[path.relative_to(self.host)]
+            write_hot_journal(path, before, changed_pages(before, path.read_bytes()))
         self.assertEqual(self.recover().action, 'reuse')
         self.assertEqual(snapshot(self.host), original)
         self.assertEqual(storage.recover(str(self.host))['state'], 'unsplit')
@@ -619,24 +762,24 @@ class MoveStorageTests(unittest.TestCase):
         self.host.rename(moved)
         self.host = moved
         with patch.object(storage, '_connect', wraps=storage._connect) as connect:
-            self.refuse_preserving_files('recovery')
+            self.refuse_preserving_files('superjournal')
         connect.assert_not_called()
 
     def test_hot_superjournal_cannot_name_files_outside_checked_pair(self):
         _, master = self.hot_pair()
         master.write_bytes(os.fsencode(str(self.root / 'elsewhere')) + b'\0')
         with patch.object(storage, '_connect', wraps=storage._connect) as connect:
-            self.refuse_preserving_files('recovery')
+            self.refuse_preserving_files('superjournal')
         connect.assert_not_called()
 
-    def test_missing_superjournal_needs_a_raw_split_host_marker_before_sqlite_opens(self):
+    def test_recovery_refuses_a_hot_journal_trailer_even_without_its_superjournal(self):
         original, master = self.hot_pair()
         with self.h.open('r+b') as stream:
             stream.write(original[self.h.relative_to(self.host)][:100])
         self.d.write_bytes(original[self.d.relative_to(self.host)])
         master.unlink()
         with patch.object(storage, '_connect') as connect:
-            self.refuse_preserving_files('recovery')
+            self.refuse_preserving_files('superjournal')
         connect.assert_not_called()
 
     def test_case_alias_for_hot_journal_refuses_before_sqlite_can_use_it(self):
@@ -663,12 +806,11 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(snapshot(self.host), before)
         self.assertEqual(outside.read_bytes(), b'fictional out-of-cohort super-journal')
 
-    def test_empty_zero_headed_and_orphan_superjournals_are_removed_in_order(self):
+    def test_recovery_removes_remaining_empty_and_zero_headed_one_file_journals(self):
         self.prepare()
         original = snapshot(self.host)
         private_bytes(self.journal(self.h), b'\0Fictional leftover')
         private_bytes(self.journal(self.d), b'')
-        private_bytes(self.journal(self.h, '-mjA123'), b'Fictional orphan')
         old = private.NoLinkFolder.remove
         removed = []
 
@@ -678,8 +820,20 @@ class MoveStorageTests(unittest.TestCase):
 
         with patch.object(private.NoLinkFolder, 'remove', tracking):
             self.assertEqual(self.recover().action, 'reuse')
-        self.assertEqual(removed[-1], storage.HOST_DATABASE + '-mjA123')
+        self.assertLessEqual(set(removed), {self.journal(self.h).name, self.journal(self.d).name})
+        self.assertFalse(self.journal(self.h).exists())
+        self.assertFalse(self.journal(self.d).exists())
         self.assertEqual(snapshot(self.host), original)
+
+    def test_recovery_refuses_an_orphan_superjournal_in_either_folder(self):
+        for side in ('host', 'partner'):
+            with self.subTest(side=side):
+                self.fresh()
+                self.prepare()
+                private_bytes(self.journal(self.h if side == 'host' else self.d, '-mjA123'), b'Fictional orphan')
+                with patch.object(storage, '_connect') as connect:
+                    self.refuse_preserving_files('superjournal')
+                connect.assert_not_called()
 
     @unittest.skipUnless(os.name == 'posix', 'A shared mode is a POSIX journal fault.')
     def test_nonprivate_leftover_and_identity_swap_refuse_without_removal(self):
@@ -773,7 +927,7 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(self.recover().action, 'reuse')
 
     def test_process_stop_after_each_publication_step(self):
-        for step, expected in (('origin', 'finish'), ('database', 'reuse'), ('folder', 'reuse')):
+        for step, expected in (('origin', 'prepare'), ('database', 'reuse'), ('folder', 'reuse')):
             with self.subTest(step=step):
                 self.fresh()
                 original = self.h.read_bytes()
