@@ -161,7 +161,11 @@ class MoveOpenerCensusTests(unittest.TestCase):
                 self.assertTrue(held.partner_created)
                 if phase in ('switch', 'finish'):
                     move.publish_partner(held)
-                before = _fixture['snapshot'](files.host)
+                locks = files.held_locks()
+                self.assertEqual({private.path_identity(str(files.host / path)) for path in locks},
+                                 {private.file_identity(fd)[:2]
+                                  for fd in (held.host_lock_fd, held.partner_lock_fd)})
+                before = _fixture['snapshot'](files.host, locks)
                 trace.active = True
                 try:
                     self.operation(phase, held, backup, trace)
@@ -179,7 +183,7 @@ class MoveOpenerCensusTests(unittest.TestCase):
                 self.assertIsNone(held._phase)
                 self.assertFalse(held._open_files)
             self.assert_lifetimes(trace)
-            after = _fixture['snapshot'](files.host)
+            after = _fixture['snapshot'](files.host, locks)
             if phase == 'publish':
                 self.assertEqual(len(before), len(after))
                 self.assertEqual(self.publication_contents(before), self.publication_contents(after))
