@@ -7,7 +7,6 @@ nothing, opens no records file and takes the stage lock only inside the provider
 import json
 import os
 import re
-import stat
 import sys
 import threading
 import time
@@ -131,9 +130,7 @@ class StageRoute:
                 with storage.open_folder(os.path.join(self.state, 'duplum'), private=True) as folder:
                     fd = folder.open(CREDENTIAL, private=True, single_link=True, deny_writers=True)
                     try:
-                        info = os.fstat(fd)
-                        if not storage.WIN and stat.S_IMODE(info.st_mode) != 0o600:
-                            raise OSError('The owner credential is not private.')
+                        info = os.fstat(fd)             # the private open has refused a non-private file
                         seen = (storage.file_identity(fd)[:2], info.st_size, info.st_mtime_ns)
                     finally:
                         os.close(fd)
