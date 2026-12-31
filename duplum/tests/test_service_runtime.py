@@ -25,7 +25,9 @@ HELD = ('A Duplum that is not answering already holds the records, so this one d
 FIXTURES = Path(__file__).resolve().parent
 FixtureManager = runpy.run_path(str(FIXTURES / 'test_services.py'))['FixtureManager']
 
-_PREPARED_MODULES = {'service_health', 'service_listener', 'service_owner', 'service_runtime'}
+# Motet's dormant stage route (D1.2) reuses the owner credential and signatures; only the explicit
+# prepare_server(stage_route=True) imports it.
+_PREPARED_MODULES = {'service_health', 'service_listener', 'service_owner', 'service_runtime', 'motet_stage'}
 
 
 def prepared_references(source):
@@ -86,7 +88,8 @@ class ServiceRuntimeTests(unittest.TestCase):
                 references = prepared_references(candidate.read_text(encoding='utf-8'))
                 if references:
                     callers[candidate.relative_to(root).as_posix()] = references
-        self.assertEqual(callers, {'duplum/src/duplum/service_runtime.py': {'service_owner'}})
+        self.assertEqual(callers, {'duplum/src/duplum/service_runtime.py': {'service_owner'},
+                                   'src/motet_stage.py': {'service_owner'}, 'src/server.py': {'motet_stage'}})
         for source, module in (
                 ('import duplum.service_health as service', 'service_health'),
                 ('from duplum import service_listener', 'service_listener'),
