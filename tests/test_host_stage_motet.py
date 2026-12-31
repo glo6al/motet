@@ -106,17 +106,29 @@ class BesideMotet(unittest.TestCase):
         thread = threading.Thread(target=bridge, daemon=True)
         thread.start()
         waits = []
+
+        def checked():
+            # Let the bridge check at least once in this phase (bounded), so its checks meet every start and stop.
+            seen = len(checks)
+            for _ in range(200):
+                if len(checks) > seen:
+                    return
+                time.sleep(0.005)
+            self.fail('the bridge stopped checking')
         try:
             for _ in range(50):
                 listener, fd, waited = self.start(port)
                 waits.append(waited)
+                checked()
                 self.stop(listener, fd)
+                checked()
         finally:
             done.set()
             thread.join(5)
         self.assertEqual(len(waits), 50)
         self.assertLess(max(waits), 1.0, waits)
-        self.assertIn(True, checks)
+        self.assertIn(True, checks)              # the bridge saw Motet closed between starts
+        self.assertIn(False, checks)             # and open while it ran
 
     def test_a_motet_starting_during_a_check_binds_only_after_the_bridge_lets_go(self):
         port, events, binding = free_port(), [], threading.Event()

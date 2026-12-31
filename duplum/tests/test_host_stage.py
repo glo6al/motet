@@ -236,6 +236,25 @@ class Classification(State, unittest.TestCase):
                 self.read(motet.server_address[1])
         self.assertEqual(self.logged, [stage.OVER_LIMIT])
 
+    def test_a_failure_letting_the_lock_go_is_not_answering_and_a_failed_close_changes_nothing(self):
+        real = storage.close_lock
+
+        def failing(fd):
+            real(fd)
+            raise OSError('fictional release failure')
+        with patch.object(storage, 'close_lock', failing):
+            with self.assertRaises(stage.HostNotAnswering):
+                self.read(free_port())
+
+        class Closing(http.client.HTTPConnection):
+            def close(self):
+                super().close()
+                raise OSError('fictional close failure')
+        motet = self.motet()
+        port = motet.server_address[1]
+        answer = self.read(port, connection=lambda timeout: Closing('127.0.0.1', port, timeout=timeout))
+        self.assertEqual(answer['source'], 'host')
+
     def test_the_new_types_are_never_refusals(self):
         self.assertEqual(stage.HostNotAnswering.__mro__[1:], (Exception, BaseException, object))
         self.assertTrue(issubclass(stage.HostSwitched, stage.HostNotAnswering))
