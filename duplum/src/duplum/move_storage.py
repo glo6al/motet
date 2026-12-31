@@ -107,6 +107,8 @@ class _MoveScope:
             folder = self.host.folder('duplum', private=True, listing=True, writable=True)
             self.partner_created = True
         self._stack.enter_context(folder)
+        if create and folder.identity()[0] != self.host.identity()[0]:
+            raise storage.StorageError('storage_unsupported', _LAYOUT_REFUSAL)
         names = _partner_inventory(folder)
         if not names and not create:
             folder.close()
@@ -149,6 +151,14 @@ class _MoveScope:
             _check_paths(((path, private.file_identity(self.partner_database_fd)[:2]),))
         except (OSError, storage.StorageError) as error:
             raise storage.StorageError('changed', _LAYOUT_REFUSAL) from error
+
+    def _release_partner_pin(self):
+        if self.partner_database_fd is not None:
+            if self._open_files:
+                raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
+            self.check_partner()
+            self._partner_pins.close()
+            self.partner_database_fd = self._partner_name = None
 
     def check_paths(self):
         """Revalidate names without opening a SQLite data file."""
@@ -513,32 +523,59 @@ def _checked_recovery(scope, reader):
 
 
 def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
-    """Prepare or finish publishing D under the same lifetime locks."""
+    """Prepare D on staging names only, under the same lifetime locks."""
     with _require_scope(scope)._use('preparation'):
-        try:
-            state = _recover_attached(scope, reader)
-        except sqlite3.Error as error:
-            raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
-        if state.action == 'already_moved':
-            raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
+        state = _checked_recovery(scope, reader)
+        if state.action in ('already_moved', 'step3_pending'):
+            raise storage.StorageError(state.action, _LAYOUT_REFUSAL)
         _verify_backup(scope, backup)
+        if state.action in ('reuse', 'stale'):
+            _unpublish_partner(scope, state.origin, reader)
+        elif _partner_names(scope) & _FINAL:
+            _restage_names(scope)
         scope._hold_partner(create=True)
-        scope.host.sync()
-        folder = scope.partner
-        if state.action == 'reuse':
-            folder.sync()
-            return state
-        if state.action == 'prepare':
-            with storage._private_creation_mask():
-                prepared = storage._prepare_locked(folder, names=_move_names(folder))
-            private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
-            origin = prepared['origin']
-        else:
-            origin = state.origin
-        scope.check_paths()
-        private.publish_no_replace(folder, storage.PREPARING_DATABASE, folder, storage.DATABASE)
-        folder.sync()
-        return MoveRecovery('reuse', origin)
+        private.folder_barrier(scope.host, scope.host_database_fd)
+        scope._release_partner_pin()
+        with storage._private_creation_mask():
+            prepared = storage._prepare_locked(scope.partner, names=_move_names(scope.partner))
+        scope._pin_partner(storage.PREPARING_DATABASE)
+        return MoveRecovery('prepared', prepared['origin'])
+
+
+def _check_unpublish(scope, origin, reader):
+    if any(move_journals.companion_names(scope.host, storage.HOST_DATABASE)):
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+    with _host_connection(scope, readonly=True) as db:
+        if _host_marker(db, reader) is not None or any(
+                name.casefold() == 'duplum_partner_digest'
+                or (kind == 'table' and name in storage.TOMBSTONES and sql == storage.TOMBSTONES[name])
+                for kind, name, _, sql in MoveOperations(db).main_schema()):
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+    with _partner_connection(scope, storage.DATABASE, readonly=True) as db:
+        if (_origin(scope) != origin or _partner_marker(db, origin, reader)['state'] != 'prepared'
+                or MoveOperations(db).partner_integrity('main').fetchall() != [('ok',)]):
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+
+
+def _unpublish_partner(scope, origin, reader):
+    try:
+        _check_unpublish(scope, origin, reader)
+    except (OSError, sqlite3.Error, storage.StorageError) as error:
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
+    _restage_names(scope)
+
+
+def _restage_names(scope):
+    scope.check_paths()
+    scope.check_partner()
+    folder = scope.partner
+    names = _partner_names(scope)
+    if storage.DATABASE in names:
+        private.publish_no_replace(folder, storage.DATABASE, folder, storage.PREPARING_DATABASE)
+        scope._partner_name = storage.PREPARING_DATABASE
+    if storage.ORIGIN_FILE in names:
+        private.publish_no_replace(folder, storage.ORIGIN_FILE, folder, storage.PREPARING_ORIGIN)
+    private.folder_barrier(folder, scope.partner_database_fd)
 
 
 @contextmanager
