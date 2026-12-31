@@ -148,7 +148,7 @@ class MoveHostOperations:
 
 
 class MoveBridgeOperations:
-    """Offline statements using the coordinator's explicitly attached partner."""
+    """Transaction boundaries shared by the two one-file writers."""
     __slots__ = ('db',)
 
     def __init__(self, db):
@@ -165,48 +165,6 @@ class MoveBridgeOperations:
 
     def keep_writes(self):
         return self.db.execute('RELEASE duplum_move_import')
-
-    def requests(self):
-        return self.db.execute('SELECT id,data FROM duplum.requests')
-
-    def historical(self):
-        return self.db.execute('SELECT id,record FROM duplum.owner_historical_bindings')
-
-    def admissions(self):
-        return self.db.execute('SELECT id,hash,outcome,at,rev FROM duplum.owner_admissions')
-
-    def identities(self):
-        return self.db.execute('SELECT id,identity FROM duplum.owner_record_identity')
-
-    def foreign_ids(self):
-        return self.db.execute('SELECT id,class FROM duplum.foreign_ids')
-
-    def frontier(self):
-        return self.db.execute("SELECT seq FROM duplum.sqlite_sequence WHERE name='owner_changes'")
-
-    def copy_request(self, ident):
-        return self.db.execute('INSERT INTO duplum.requests(rowid,id,data) '
-                               'SELECT rowid,id,data FROM main.requests WHERE id=?', (ident,))
-
-    def write_historical(self, ident, record):
-        return self.db.execute('INSERT INTO duplum.owner_historical_bindings VALUES (?,?)', (ident, record))
-
-    def write_imported_admission(self, ident):
-        return self.db.execute('INSERT INTO duplum.owner_admissions(rowid,id,hash,outcome,at,rev) '
-                               'SELECT rowid,id,hash,outcome,at,rev FROM main.owner_admissions WHERE id=?', (ident,))
-
-    def write_imported_identity(self, ident):
-        return self.db.execute('INSERT INTO duplum.owner_record_identity(rowid,id,identity) '
-                               'SELECT rowid,id,identity FROM main.owner_record_identity WHERE id=?', (ident,))
-
-    def reserve_host_id(self, ident):
-        return self.db.execute("INSERT INTO duplum.foreign_ids VALUES (?,'host_kept')", (ident,))
-
-    def clear_frontier(self):
-        return self.db.execute("DELETE FROM duplum.sqlite_sequence WHERE name='owner_changes'")
-
-    def write_frontier(self, value):
-        return self.db.execute("INSERT INTO duplum.sqlite_sequence(name,seq) VALUES ('owner_changes',?)", (value,))
 
 
 class MoveSingleBridgeOperations(MoveBridgeOperations):

@@ -768,9 +768,6 @@ class GeneratorTests(unittest.TestCase):
                 split_pair = move.cloned_pair()
                 split_digest = move.apply_split_bridge(split_pair)
                 move.apply_split_host(split_pair, split_digest)
-                with move.window() as token:
-                    move.apply(token)
-                move.db.rollback()
             finally:
                 move.doCleanups()
         finally:

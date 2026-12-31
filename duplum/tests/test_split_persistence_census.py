@@ -137,7 +137,7 @@ FAMILIES = {'1': ('done: 5b2', 'src/officer_messaging.py', ('MessagingStore._sav
         'ClaudeMod.poll_call',
         'ClaudeMod.call')),
  '9': ('done: 5b2', 'duplum/src/duplum/claude_delivery.py', ('ClaudeMod.maintain', 'ClaudeMod.uncertain')),
- '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import',)),
+ '6b': ('6b dormant offline', 'duplum/src/duplum/move_import.py', ('apply_import_d', 'apply_import_h')),
  '3o': ('done: 5b3', 'duplum/src/duplum/delivery_records.py', ('DeliveryRecords.retention_delete_request', 'DeliveryRecords.retention_shared_before', 'DeliveryRecords.retention_request_ids', 'DeliveryRecords.retention_clear_shared_preview', 'DeliveryRecords.retention_codex_missing', 'DeliveryRecords.retention_hold_codex')),
  '3p': ('done: 5b3', 'duplum/src/duplum/split_requests.py', ('SplitRequestStore._retention_after_delete', 'SplitRequestStore._retention_holds', 'SplitRequestStore._retention_one', 'SplitRequestStore.prune_in', 'SplitRequestStore._retention_expired', 'SplitRequestStore.prune', 'SplitRequestStore._retention_shared_one')),
  '3q': ('done: 5b3', 'duplum/src/duplum/owner_records.py', ('OwnerOperations.delete_historical_binding',)),
@@ -161,14 +161,6 @@ WRITERS = {
  ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.reserve_host_id'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.clear_frontier'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.write_frontier'): '6b dormant offline',
- ('duplum/src/duplum/move_import.py', 'apply_import'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.clear_frontier'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_admission'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_imported_identity'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.copy_request'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.reserve_host_id'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_frontier'): '6b dormant offline',
- ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.write_historical'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveHostOperations.delete_moved'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_copy'): '6b dormant offline',
  ('duplum/src/duplum/move_records.py', 'MoveHostOperations.write_cursor'): '6b dormant offline',
@@ -389,8 +381,8 @@ PAIRS = {'P1': (('src/officer_messaging.py', 'MessagingStore._prune_rows', 'sql'
          'call',
          'DeliveryRecords._borrowed().shared_update_policy'))}
 
-FAMILY_SIGNATURE = '5a7e718a24733c1a8dcbe5ba52fa8e5d3963bb5539a3d898a375f62d2161d5bd'
-WRITER_SIGNATURE = 'ad6ae68b5d36c49c7fa8b27346e8d02a0b0696ce707b7ef6447927c8498e87c2'
+FAMILY_SIGNATURE = 'cc49fcacb8f6bf336f7d0293446f139d9a4149afcf6de40c7242537a40f688db'
+WRITER_SIGNATURE = '164603413c68054edc9ec03c5f4d0ddf8ebdcd5644afbb4cbb7d6ba1732c2a47'
 PAIR_SIGNATURE = 'c75374e955351b204cc0127c6277fec48999e65c6a5dc3a0ee7a314c4874541e'
 
 _SQL_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|[A-Za-z_][A-Za-z_0-9]*)'

@@ -3,7 +3,6 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
-from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -12,7 +11,6 @@ from threading import Lock
 
 from duplum import move_journals, private_storage as private, storage
 from duplum.attachment_marker import bind_bridge_marker
-from duplum.move_records import MoveBridgeOperations
 
 
 _TEMPORARY = {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL}
@@ -33,17 +31,16 @@ class MoveOperations:
     def __init__(self, db):
         self.db = db
 
-    def partner_user_version(self, schema='duplum'):
-        return self.db.execute('PRAGMA main.user_version' if schema == 'main' else 'PRAGMA duplum.user_version')
+    def partner_user_version(self):
+        return self.db.execute('PRAGMA main.user_version')
 
-    def partner_integrity(self, schema='duplum'):
-        return self.db.execute('PRAGMA main.integrity_check' if schema == 'main' else 'PRAGMA duplum.integrity_check')
+    def partner_integrity(self):
+        return self.db.execute('PRAGMA main.integrity_check')
 
-    def prepared_entry(self, table, schema='duplum'):
+    def prepared_entry(self, table):
         if table not in _EMPTY_TABLES:
             raise ValueError('Unsupported prepared table.')
-        prefix = 'SELECT 1 FROM main.' if schema == 'main' else 'SELECT 1 FROM duplum.'
-        return self.db.execute(prefix + table + ' LIMIT 1')
+        return self.db.execute('SELECT 1 FROM main.' + table + ' LIMIT 1')
 
     def main_schema(self):
         return self.db.execute('SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY type,name')
@@ -54,10 +51,11 @@ class MoveOperations:
     def touch_schema(self):
         return self.db.execute('SELECT count(*) FROM main.sqlite_master')
 
-    def secure_delete(self, schema):
-        if schema not in ('main', 'duplum'):
-            raise ValueError('Unsupported move schema.')
-        return self.db.execute('PRAGMA ' + schema + '.secure_delete')
+    def secure_delete(self):
+        return self.db.execute('PRAGMA main.secure_delete')
+
+    def transaction_active(self):
+        return self.db.in_transaction
 
     def begin_move(self, *, readonly=False):
         return self.db.execute('BEGIN' if readonly else 'BEGIN IMMEDIATE')
@@ -261,36 +259,6 @@ def _verify_backup(scope, backup):
 
 
 @contextmanager
-def _connection(scope, partner_name=None, *, origin=None, write_partner=False):
-    """Keep every data pin until SQLite has closed, even on an attach refusal."""
-    with ExitStack() as stack:
-        pins = []
-        if partner_name is not None:
-            folder = scope.partner
-            fd = folder.open(partner_name, private=True, single_link=True)
-            stack.callback(os.close, fd)
-            storage._header_origin(fd, origin)
-            path = os.path.join(folder.path, partner_name)
-            pins.append((path, private.file_identity(fd)[:2]))
-        else:
-            path = None
-        scope.check_paths()
-        _check_paths(pins)
-        old_mask = os.umask(0o077)
-        stack.callback(os.umask, old_mask)
-        host_path = os.path.join(scope.host.path, storage.HOST_DATABASE)
-        db = stack.enter_context(closing(storage._connect(host_path, isolation_level=None)))
-        operations = storage.StorageOperations(db)
-        if path is not None:
-            operations.attach_partner(Path(path).as_uri() + ('?mode=rw' if write_partner else '?mode=ro'))
-        scope.check_paths()
-        _check_paths(pins)
-        yield db
-        scope.check_paths()
-        _check_paths(pins)
-
-
-@contextmanager
 def _one_file_connection(scope, folder, name, fd, check, *, readonly):
     identity = private.file_identity(fd)[:2]
     if identity in scope._open_files:
@@ -313,11 +281,11 @@ def _one_file_connection(scope, folder, name, fd, check, *, readonly):
                     storage._full_sync(db)
                     storage._fullfsync(db)
                     storage.StorageOperations(db).secure_delete_on()
-                    if operations.secure_delete('main').fetchone() != (1,):
+                    if operations.secure_delete().fetchone() != (1,):
                         raise storage.StorageError('secure_delete', _LAYOUT_REFUSAL)
                 yield db
             finally:
-                if MoveBridgeOperations(db).transaction_active():
+                if operations.transaction_active():
                     operations.abort_move()
     finally:
         scope._open_files.remove(identity)
@@ -501,91 +469,20 @@ def _prepared_schema():
         return MoveOperations(reference).main_schema().fetchall()
 
 
-def _require_empty(db, marker, origin, schema, *, database='duplum'):
+def _require_empty(db, marker, origin, schema):
     if marker != dict(id=1, version=storage.FORMAT_VERSION, min_reader=storage.CURRENT_READER,
                       state='prepared', origin=origin):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     operations = MoveOperations(db)
     try:
-        integrity = operations.partner_integrity(database).fetchall()
+        integrity = operations.partner_integrity().fetchall()
     except sqlite3.Error as error:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL) from error
     if integrity != [('ok',)]:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
-    actual = operations.main_schema() if database == 'main' else storage.StorageOperations(db).schema_rows('duplum')
-    if (actual.fetchall() != schema or operations.partner_user_version(database).fetchone() != (0,)
-            or any(operations.prepared_entry(name, database).fetchone() is not None for name in _EMPTY_TABLES)):
+    if (operations.main_schema().fetchall() != schema or operations.partner_user_version().fetchone() != (0,)
+            or any(operations.prepared_entry(name).fetchone() is not None for name in _EMPTY_TABLES)):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
-
-
-def _recover_attached(scope, reader):
-    scope._hold_partner()
-    names = _partner_names(scope)
-    paired = storage.DATABASE in names
-    if paired and names != _FINAL:
-        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
-    empty_host = _check_delete_header(scope.host_database_fd)
-    raw = storage._attachment_marker(scope.host_database_fd)
-    origin = _origin(scope) if paired else None
-    if raw is not None and (not paired or raw['origin'] != origin):
-        raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-    databases = [(scope.host, storage.HOST_DATABASE)]
-    if paired:
-        databases.append((scope.partner, storage.DATABASE))
-    def host_is_split():
-        marker = storage.read_host_header(scope.host_database_fd, reader)
-        return marker is not None and marker['state'] == 'split'
-
-    move_journals.check_before_open(databases, scope.host, paired,
-                                   host_is_split=host_is_split, empty_host=empty_host)
-    schemas = ('main', 'duplum') if paired else ('main',)
-    with _connection(scope, storage.DATABASE if paired else None, origin=origin, write_partner=True) as db:
-        storage._delete_mode(db, schemas)
-        storage._full_sync(db, schemas)
-        storage._fullfsync(db)
-        host = _host_marker(db, reader)
-        partner = storage._read_meta(db, reader, 'duplum') if paired else None
-        if paired:
-            with closing(storage.StorageOperations(db).partner_application_id()) as cursor:
-                if partner['origin'] != origin or cursor.fetchone() != (origin,):
-                    raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-        if host is not None:
-            storage._same_markers(host, partner)
-            if storage.check_split_schema(db, 'duplum') is not None:
-                raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
-            result = MoveRecovery('already_moved', origin)
-        elif paired:
-            _require_empty(db, partner, origin, _prepared_schema())
-            result = MoveRecovery('reuse', origin)
-        else:
-            result = None
-        # A remaining zero-headed journal can still belong to a live writer.
-        # Check the real SQLite writer lock on every database before touching it.
-        leftovers = move_journals.checked_leftovers(databases)
-        operations = MoveOperations(db)
-        operations.begin_move()
-        operations.abort_move()
-    scope.check_paths()
-    if result is None:
-        result = _staged_state(scope, names, reader)
-    move_journals.remove_after_recovery(databases, leftovers)
-    return result
-
-
-def _staged_state(scope, names, reader):
-    if storage.ORIGIN_FILE not in names:
-        if scope.partner is not None:
-            storage._preparation_entries(scope.partner, names=_move_names(scope.partner))
-        return MoveRecovery('prepare')
-    if names != {storage.ORIGIN_FILE, storage.PREPARING_DATABASE}:
-        raise storage.StorageError('preparation_entries', _LAYOUT_REFUSAL)
-    origin = _origin(scope)
-    with _connection(scope, storage.PREPARING_DATABASE, origin=origin) as db:
-        partner = storage._read_meta(db, reader, 'duplum')
-        if storage.StorageOperations(db).partner_application_id().fetchone() != (origin,):
-            raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-        _require_empty(db, partner, origin, _prepared_schema())
-    return MoveRecovery('finish', origin)
 
 
 def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reader=storage.CURRENT_READER):
@@ -642,7 +539,7 @@ def _check_unpublish(scope, origin, reader):
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
     with _partner_connection(scope, storage.DATABASE, readonly=True) as db:
         if (_origin(scope) != origin or _partner_marker(db, origin, reader)['state'] != 'prepared'
-                or MoveOperations(db).partner_integrity('main').fetchall() != [('ok',)]):
+                or MoveOperations(db).partner_integrity().fetchall() != [('ok',)]):
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
 
 
@@ -665,43 +562,6 @@ def _restage_names(scope):
     if storage.ORIGIN_FILE in names:
         private.publish_no_replace(folder, storage.ORIGIN_FILE, folder, storage.PREPARING_ORIGIN)
     private.folder_barrier(folder, scope.partner_database_fd)
-
-
-@contextmanager
-def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
-    """Borrow the checked attached writer. The later coordinator owns commit."""
-    with _require_scope(scope)._use('writer'):
-        _verify_backup(scope, backup)
-        if _partner_names(scope) != _FINAL:
-            raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
-        for folder, name in ((scope.host, storage.HOST_DATABASE), (scope.partner, storage.DATABASE)):
-            if any(move_journals.companion_names(folder, name)):
-                raise storage.StorageError('recovery', _LAYOUT_REFUSAL)
-        origin = _origin(scope)
-        expected = _prepared_schema()
-        with _connection(scope, storage.DATABASE, origin=origin, write_partner=True) as db:
-            schemas = ('main', 'duplum')
-            storage._delete_mode(db, schemas)
-            storage._full_sync(db, schemas)
-            storage._fullfsync(db)
-            backend = storage.StorageOperations(db)
-            backend.secure_delete_on()
-            operations = MoveOperations(db)
-            if any(operations.secure_delete(schema).fetchone() != (1,) for schema in schemas):
-                raise storage.StorageError('secure_delete', _LAYOUT_REFUSAL)
-            operations.begin_move()
-            try:
-                if _host_marker(db, reader) is not None:
-                    raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
-                if backend.partner_application_id().fetchone() != (origin,):
-                    raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-                _require_empty(db, storage._read_meta(db, reader, 'duplum'), origin, expected)
-                if not bind_bridge_marker(db):
-                    raise storage.StorageError('schema_marker_unavailable', 'Duplum attachment checks are unavailable.')
-                yield db
-            finally:
-                if MoveBridgeOperations(db).transaction_active():
-                    operations.abort_move()
 
 
 def _opener_layout(scope, names, database):
@@ -738,7 +598,7 @@ def open_partner_builder(scope, backup, *, reader=storage.CURRENT_READER):
             _bind_marker(db_d)
             MoveOperations(db_d).begin_move()
             _require_empty(db_d, _partner_marker(db_d, origin, reader), origin,
-                           _prepared_schema(), database='main')
+                           _prepared_schema())
             if _host_marker(h_read, reader) is not None:
                 raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
             yield db_d, h_read
@@ -808,7 +668,7 @@ def _recover_locked(scope, reader):
     databases = [host_entry]
     if scope.partner is not None:
         databases.extend((scope.partner, name) for name in (storage.DATABASE, storage.PREPARING_DATABASE))
-    move_journals.check_one_file_before_open(databases, scope.host,
+    move_journals.check_before_open(databases, scope.host,
                                            empty_host=_check_delete_header(scope.host_database_fd))
     checked = [host_entry]
     with _host_connection(scope, readonly=False) as db:
@@ -831,13 +691,15 @@ def _recover_locked(scope, reader):
         try:
             with _partner_connection(scope, database, readonly=False) as db:
                 result = _recover_partner(scope, db, host, names == _FINAL, origin_name, reader)
+                if result.action == 'already_moved' and storage.check_split_schema(db, 'main') is not None:
+                    raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
                 _confirm_no_writer(db)
         except sqlite3.DatabaseError as error:
             if type(error) is not sqlite3.DatabaseError:
                 raise
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
         checked.append((scope.partner, database))
-    leftovers = move_journals.one_file_leftovers(checked)
+    leftovers = move_journals.checked_leftovers(checked)
     scope.check_paths()
     if scope.partner_database_fd is not None:
         scope.check_partner()
@@ -864,11 +726,9 @@ def _recover_partner(scope, db, host, final, origin_name, reader):
     if marker['state'] == 'split':
         if host is None:
             raise storage.StorageError('origin', _LAYOUT_REFUSAL)
-        if storage.check_split_schema(db, 'main') is not None:
-            raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
         return MoveRecovery('already_moved', origin)
     try:
-        _require_empty(db, marker, origin, _prepared_schema(), database='main')
+        _require_empty(db, marker, origin, _prepared_schema())
     except storage.StorageError:
         return MoveRecovery('step3_pending' if host is not None else 'stale', origin)
     if host is not None:
