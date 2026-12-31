@@ -556,26 +556,49 @@ def load_key():
     return room
 
 
-def prepare_server():
-    """Lock, bind, then publish keys. Failed second starts cannot rewrite a header."""
+def stage_agents():
+    """The stage as the bridge's stage read sees it: a copy of AGENTS under LOCK, exactly as snapshot() takes it."""
+    with LOCK:
+        return {aid: dict(item) for aid, item in AGENTS.items()}
+
+
+def stage_readiness():
+    """The readiness sampler's current dictionary, as the chat directory reads it."""
+    live = getattr(getattr(MESSAGING, 'shared', None), 'readiness_snapshot', None)
+    return live.get('snapshot') if isinstance(live, dict) else {}
+
+
+def prepare_server(stage_route=False):
+    """Lock, bind, then publish keys. Failed second starts cannot rewrite a header.
+
+    Dormant, and off in daily use: ``stage_route`` also takes the presence lock before the bind and answers the
+    bridge's stage reads. Its start returns the presence lock as a third item, released last (motet_stage.close)."""
     global KEY
     lock = private_storage.open_lock_file(os.path.join(key_directory(), 'motet.lock'))
-    listener = None
+    listener = presence = None
     try:
         if not private_storage.try_lock(lock):
             raise OSError('Another Motet is running; stop it before starting this build')
+        if stage_route:
+            import motet_stage
+            presence = motet_stage.take_presence(key_directory())
         try:
             listener = Server(('127.0.0.1', PORT), H)
         except OSError:
             raise OSError('Port %d is unavailable. Another Motet may be running. '
                           'Windows can hold a port for a minute or two after a stop; '
                           'try again shortly, or set PORT.' % PORT) from None
+        if stage_route:
+            listener.stage = motet_stage.StageRoute(key_directory(), listener.server_address[1], STAGE_ORIGIN,
+                                                    stage_agents, stage_readiness)
         KEY = load_key()
-        return listener, lock
+        return (listener, lock, presence) if stage_route else (listener, lock)
     except BaseException:
         if listener is not None:
             listener.server_close()
         private_storage.close_lock(lock)
+        if presence is not None:
+            private_storage.close_lock(presence)
         raise
 
 
@@ -586,6 +609,7 @@ def start_server():
         raise SystemExit('Motet could not start: %s' % error) from None
 
 
+STAGE_ORIGIN = 0              # the stage proof's origin: RULING PENDING
 HOOK_KEY = ''                  # set only while publishing startup keys
 KEY = ''                       # set in main(); importing this file must not write ~/.live-room
 
@@ -7518,6 +7542,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         FAULT_CAPTURE.set_request('POST', self.path)
+        if getattr(self.server, 'stage', None) is not None and self.path.startswith('/motet/owner/v1/stage/'):
+            return self.server.stage.handle(self)
         if self.path.startswith('/officer/fixes'):
             return self.officer_fix_http('POST')
         if self.path.startswith('/officer/self'):

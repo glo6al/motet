@@ -1064,6 +1064,28 @@ DORMANT_RELAY_TABLES = frozenset({
     'claude_attachment_receipts', 'claude_attachment_retired_starts',
 })
 OUTSIDE_PARENTS = {
+    ('src/motet_stage.py', 'StageRoute._authenticate', 'call', 'package.service_owner._matches', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute._authenticate', 'call', 'peer.digest', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute.credential', 'call', 'package.service_owner.owner_credential', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): reads the owner credential file through its own private folder hold, without create; no records file, SQL or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'package.service_owner._decode', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): pure strict JSON parsing of a request body; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'package.service_owner._decode', 2):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): pure strict JSON parsing of a request body; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'peer.HEX.fullmatch', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'StageRoute.handle', 'call', 'peer.digest', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
+    ('src/motet_stage.py', 'signed', 'call', 'peer.mac', 1):
+        ('one-side', 'Dormant D1.2 stage route (motet_stage): a pure signing, digest or comparison helper over request bytes; no SQL, lock, records file or delivery transaction.'),
+    ('src/server.py', 'stage_readiness', 'argument', 'shared.<object>', 1):
+        ('one-side', 'Dormant D1.2 stage read (stage_readiness): reads the published readiness cache value only, as configure_shared_directory publishes it; no delivery transaction or H callback.'),
+    ('src/server.py', 'stage_readiness', 'argument', 'shared.readiness_snapshot', 1):
+        ('one-side', 'Dormant D1.2 stage read (stage_readiness): reads the published readiness cache value only, as configure_shared_directory publishes it; no delivery transaction or H callback.'),
+    ('src/server.py', 'stage_readiness', 'call', 'shared.readiness_snapshot.get', 1):
+        ('one-side', 'Dormant D1.2 stage read (stage_readiness): reads the published readiness cache value only, as configure_shared_directory publishes it; no delivery transaction or H callback.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'appearance', 'owner_protocol.ProtocolError()', 1):
         ('one-side', 'Pure fixed transaction-refusal error value at the dormant record boundary; no SQL, scope or compensation. The actual receipt lookup remains separately inventoried and unselected by daily ingress.'),
     ('src/officer_owner_admission.py', 'HostAdmissions.admission_record', 'call', 'owner_client.record', 1):
