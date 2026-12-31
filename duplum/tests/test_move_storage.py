@@ -226,7 +226,13 @@ class MoveStorageTests(unittest.TestCase):
     def prepare(self):
         proof = backup_for(self.h)
         with self.scope() as held:
-            return move.prepare_move(held, proof)
+            return self.prepare_and_publish(held, proof)
+
+    def prepare_and_publish(self, held, proof):
+        result = move.prepare_move(held, proof)
+        self.assertEqual(result.action, 'prepared')
+        self.assertEqual(move.publish_partner(held), result.origin)
+        return result
 
     def recover(self, **kwargs):
         return move.recover_move_records(str(self.host), **kwargs)
@@ -269,21 +275,24 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in connect.call_args_list], [str(self.h)])
                 if contents == 'nothing':
                     self.assertFalse(self.partner.exists())
-                self.assertEqual(self.prepare().action, 'reuse')
+                self.assertEqual(self.prepare().action, 'prepared')
                 self.assertEqual(self.h.read_bytes(), original)
                 self.assertEqual(self.recover().action, 'reuse')
                 self.assertEqual(set(path.name for path in self.partner.iterdir()),
                                  {storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
 
     def test_final_origin_with_matching_preparation_waits_without_changing_records(self):
-        prepared = self.staging()
+        self.staging()
         self.staged_origin.rename(self.origin)
+        with edit(self.staged_db) as db:
+            db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
         before = snapshot(self.host)
         self.assertEqual(self.recover().action, 'prepare')
         self.assertEqual(snapshot(self.host), before)
-        self.assertEqual(self.prepare(), move.MoveRecovery('reuse', prepared['origin']))
-        self.assertEqual(self.d.read_bytes(), before[self.staged_db.relative_to(self.host)])
-        self.assertEqual(self.origin.read_bytes(), before[self.origin.relative_to(self.host)])
+        self.assertEqual(self.prepare().action, 'prepared')
+        with edit(self.d) as db:
+            self.assertEqual(db.execute('SELECT * FROM owner_record_identity').fetchall(), [])
+        self.assertEqual(self.recover().action, 'reuse')
         self.assertEqual(self.h.read_bytes(), before[self.h.relative_to(self.host)])
 
     def test_ordinary_clutter_is_ignored_without_removing_or_opening_it(self):
@@ -292,7 +301,7 @@ class MoveStorageTests(unittest.TestCase):
         for name, body in noise.items():
             private_bytes(self.partner / name, body)
         self.assertEqual(self.recover().action, 'prepare')
-        self.assertEqual(self.prepare().action, 'reuse')
+        self.assertEqual(self.prepare().action, 'prepared')
         self.assertEqual(self.recover().action, 'reuse')
         self.assertEqual({name: (self.partner / name).read_bytes() for name in noise}, noise)
 
@@ -407,25 +416,21 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual(self.recover().action, 'stale' if published else 'prepare')
                 self.assertEqual(snapshot(self.host), before)
 
-    def test_preparation_flushes_existing_host_directory_entry_before_publication_or_reuse(self):
-        sync, publish = private.NoLinkFolder.sync, private.publish_no_replace
-        events = []
-
-        def syncing(folder):
-            events.append(('sync', folder.path))
-            return sync(folder)
-
-        def publishing(source, old, target, new):
-            events.append(('publish', new))
-            return publish(source, old, target, new)
-
-        private.make_private_folder(str(self.partner))
-        with patch.object(private.NoLinkFolder, 'sync', syncing), patch.object(private, 'publish_no_replace', publishing):
-            self.assertEqual(self.prepare().action, 'reuse')
-            self.assertLess(events.index(('sync', str(self.host))), events.index(('publish', storage.ORIGIN_FILE)))
-            events.clear()
-            self.assertEqual(self.prepare().action, 'reuse')
-            self.assertEqual(events, [('sync', str(self.host)), ('sync', str(self.partner))])
+    def test_preparation_barriers_a_new_folder_and_leaves_only_staging_names(self):
+        proof = backup_for(self.h)
+        with self.scope() as held, patch.object(private, 'folder_barrier', wraps=private.folder_barrier) as barrier, \
+                patch.object(private, 'publish_no_replace') as publish:
+            result = move.prepare_move(held, proof)
+            self.assertEqual(result.action, 'prepared')
+            self.assertTrue(held.partner_created)
+            barrier.assert_any_call(held.host, held.host_database_fd)
+            publish.assert_not_called()
+            self.assertEqual(held._partner_name, storage.PREPARING_DATABASE)
+            self.assertEqual(private.file_identity(held.partner_database_fd)[:2],
+                             private.path_identity(str(self.staged_db)))
+        self.assertEqual({path.name for path in self.partner.iterdir()},
+                         {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.LOCK_FILE})
+        self.assertEqual(backup_for(self.h), proof)
 
     def test_partial_publication_checks_origin_before_leaving_layout_for_prepare(self):
         self.staging()
@@ -442,14 +447,115 @@ class MoveStorageTests(unittest.TestCase):
         self.assertEqual(self.recover().action, 'prepare')
         self.assertEqual(snapshot(self.host), before)
 
-    def test_prepared_partner_is_reused_exactly_without_changing_host(self):
-        result = self.prepare()
+    def test_prepare_unpublishes_reusable_and_stale_database_before_the_origin(self):
+        rename = private.publish_no_replace
+        for filled, action in ((False, 'reuse'), (True, 'stale')):
+            with self.subTest(filled=filled):
+                self.fresh()
+                published = self.prepare()
+                if filled:
+                    with edit(self.d) as db:
+                        db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+                proof = backup_for(self.h)
+                before = snapshot(self.host)
+                self.assertEqual(self.recover(), move.MoveRecovery(action, published.origin))
+                self.assertEqual(snapshot(self.host), before)
+                calls = []
+
+                def unpublish(source, old, target, new):
+                    calls.append((old, new))
+                    return rename(source, old, target, new)
+
+                with self.scope() as held, patch.object(private, 'publish_no_replace', side_effect=unpublish):
+                    prepared = move.prepare_move(held, proof)
+                    self.assertEqual(prepared.action, 'prepared')
+                self.assertEqual(calls, [(storage.DATABASE, storage.PREPARING_DATABASE),
+                                         (storage.ORIGIN_FILE, storage.PREPARING_ORIGIN)])
+                self.assertFalse(self.d.exists() or self.origin.exists())
+                with edit(self.staged_db) as db:
+                    self.assertEqual(db.execute('SELECT * FROM owner_record_identity').fetchall(), [])
+                self.assertEqual(backup_for(self.h), proof)
+
+    def test_interrupted_unpublish_waits_and_next_prepare_discards_the_filled_file(self):
+        self.prepare()
+        with edit(self.d) as db:
+            db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+        proof = backup_for(self.h)
+        result = subprocess.run([sys.executable, '-B', '-c', PUBLISH_CHILD, str(self.host), 'unpublish-database'],
+                                capture_output=True, timeout=25)
+        self.assertEqual(result.returncode, 71, result.stderr.decode(errors='replace'))
+        self.assertEqual({path.name for path in self.partner.iterdir()},
+                         {storage.PREPARING_DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
         before = snapshot(self.host)
-        identity = private.path_identity(str(self.d))
-        self.assertEqual(self.recover(), result)
-        self.assertEqual(self.prepare(), result)
+        self.assertEqual(self.recover().action, 'prepare')
         self.assertEqual(snapshot(self.host), before)
-        self.assertEqual(private.path_identity(str(self.d)), identity)
+        with self.scope() as held:
+            self.assertEqual(move.prepare_move(held, proof).action, 'prepared')
+        with edit(self.staged_db) as db:
+            self.assertEqual(db.execute('SELECT * FROM owner_record_identity').fetchall(), [])
+        self.assertFalse(self.d.exists() or self.origin.exists())
+        self.assertEqual(backup_for(self.h), proof)
+
+    def test_unpublish_rechecks_each_b5_condition_and_preserves_both_files(self):
+        tombstone = next(iter(storage.TOMBSTONES.values()))
+        cases = (('host journal', 'journal'), ('marked host', 'marker'),
+                 ('host application id', 'PRAGMA application_id=33'), ('host version', 'PRAGMA user_version=33'),
+                 ('host tombstone', tombstone), ('host digest', 'CREATE TABLE duplum_partner_digest (digest TEXT)'),
+                 ('split partner', "UPDATE duplum_meta SET state='split'"),
+                 ('mismatched origin', 'PRAGMA application_id=0'), ('partner integrity', 'integrity'))
+        for description, sql in cases:
+            with self.subTest(description=description):
+                self.fresh()
+                origin = self.prepare().origin
+                if sql == 'journal':
+                    private_bytes(self.journal(self.h), b'\0')
+                elif sql == 'marker':
+                    self.set_host_marker(origin, 'split')
+                elif sql == 'integrity':
+                    with edit(self.d) as db:
+                        page_size, = db.execute('PRAGMA page_size').fetchone()
+                        root_page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='owner_record_identity'").fetchone()
+                    with self.d.open('r+b') as stream:
+                        stream.seek((root_page - 1) * page_size)
+                        stream.write(bytes(page_size))
+                else:
+                    file = self.d if description in ('split partner', 'mismatched origin') else self.h
+                    with edit(file) as db:
+                        db.execute(sql)
+                before = snapshot(self.host)
+                proof = backup_for(self.h)
+                with self.scope() as held:
+                    held._pin_partner(storage.DATABASE)
+                    with patch.object(move, '_checked_recovery', return_value=move.MoveRecovery('reuse', origin)), \
+                            patch.object(private, 'publish_no_replace') as rename, \
+                            self.assertRaises(storage.StorageError) as refused:
+                        move.prepare_move(held, proof)
+                    self.assertEqual(refused.exception.kind, 'layout_unplaced')
+                    rename.assert_not_called()
+                self.assertEqual(snapshot(self.host), before)
+
+    def test_prepare_refuses_to_rebuild_a_partner_with_step_three_pending(self):
+        origin = self.prepare().origin
+        self.set_host_marker(origin, 'split')
+        with edit(self.d) as db:
+            db.execute("INSERT INTO owner_record_identity VALUES ('fictional','{}')")
+        before = snapshot(self.host)
+        with self.scope() as held, self.assertRaises(storage.StorageError) as refused:
+            move.prepare_move(held, backup_for(self.h))
+        self.assertEqual(refused.exception.kind, 'step3_pending')
+        self.assertEqual(snapshot(self.host), before)
+
+    def test_ordinary_preparation_never_treats_a_published_partner_as_staging(self):
+        staged = self.staging()
+        self.assertEqual(staged['database'], storage.PREPARING_DATABASE)
+        self.assertEqual(staged['origin_file'], storage.PREPARING_ORIGIN)
+        self.assertFalse(self.d.exists() or self.origin.exists())
+        self.prepare()
+        before = snapshot(self.host)
+        with self.assertRaises(storage.StorageError) as refused:
+            self.staging()
+        self.assertEqual(refused.exception.kind, 'preparation_entries')
+        self.assertEqual(snapshot(self.host), before)
 
     def test_unmarked_host_keeps_stale_prepared_records_and_refuses_split_records(self):
         variations = (
@@ -626,7 +732,7 @@ class MoveStorageTests(unittest.TestCase):
             self.assertTrue(private.lock_is_held(fd))
             proof = backup_for(self.h)
             with self.scope(host_lock_fd=fd) as held:
-                move.prepare_move(held, proof)
+                self.prepare_and_publish(held, proof)
                 self.assertIsNotNone(held.partner_lock_fd)
                 with held.backup_holds() as backup_scope:
                     self.assertEqual((backup_scope.host_lock_fd, backup_scope.host_database_fd),
@@ -656,8 +762,9 @@ class MoveStorageTests(unittest.TestCase):
 
     def test_attached_writer_qualifies_bridge_attachment_marker(self):
         proof = backup_for(self.h)
+        self.prepare()
+        before = snapshot(self.host)
         with self.scope() as held:
-            move.prepare_move(held, proof)
             # The names left unread are exactly the files behind the scope's two lock handles.
             self.assertEqual({tuple(private.path_identity(str(self.host / path))) for path in self.held_locks()},
                              {tuple(private.file_identity(fd)[:2]) for fd in (held.host_lock_fd, held.partner_lock_fd)})
@@ -682,7 +789,7 @@ class MoveStorageTests(unittest.TestCase):
                 move.prepare_move(held, proof)
             self.assertEqual(refused.exception.kind, 'backup')
             self.assertFalse(self.partner.exists())
-            move.prepare_move(held, backup_for(self.h))
+            self.prepare_and_publish(held, backup_for(self.h))
             with self.assertRaises(storage.StorageError) as refused:
                 with move.open_move_writer(held, proof):
                     self.fail('Writer used an older backup.')
@@ -884,7 +991,7 @@ class MoveStorageTests(unittest.TestCase):
     def test_writer_rechecks_keep_sqlite_lock_against_a_second_process(self):
         proof = backup_for(self.h)
         with self.scope() as held:
-            move.prepare_move(held, proof)
+            self.prepare_and_publish(held, proof)
             attached = []
             connect = sqlite3.connect
 
@@ -908,7 +1015,7 @@ class MoveStorageTests(unittest.TestCase):
     def test_refused_host_reentry_leaves_writer_lock_in_place(self):
         proof = backup_for(self.h)
         with self.scope() as held:
-            move.prepare_move(held, proof)
+            self.prepare_and_publish(held, proof)
             with move.open_move_writer(held, proof):
                 open_file = private.NoLinkFolder.open
 
@@ -936,7 +1043,7 @@ class MoveStorageTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 71, result.stderr.decode(errors='replace'))
                 self.assertEqual(self.h.read_bytes(), original)
                 self.assertEqual(self.recover().action, expected)
-                self.assertEqual(self.prepare().action, 'reuse')
+                self.assertEqual(self.prepare().action, 'prepared')
                 self.assertEqual(self.h.read_bytes(), original)
 
 
@@ -974,7 +1081,8 @@ proof = move_storage.VerifiedBackup(len(body), hashlib.sha256(body).hexdigest())
 publish = private_storage.publish_no_replace
 def stop_after_publish(source, old, target, new):
     publish(source, old, target, new)
-    if new == {'origin': storage.ORIGIN_FILE, 'database': storage.DATABASE}.get(step):
+    if new == {'origin': storage.ORIGIN_FILE, 'database': storage.DATABASE,
+               'unpublish-database': storage.PREPARING_DATABASE}.get(step):
         os._exit(71)
 sync = private_storage.NoLinkFolder.sync
 def stop_after_sync(folder):
@@ -985,6 +1093,7 @@ private_storage.publish_no_replace = stop_after_publish
 private_storage.NoLinkFolder.sync = stop_after_sync
 with move_storage.hold_move_locks(state) as held:
     move_storage.prepare_move(held, proof)
+    move_storage.publish_partner(held)
 """
 
 
