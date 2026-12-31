@@ -258,29 +258,37 @@ def _verify_backup(scope, backup):
         raise storage.StorageError('backup', 'Duplum move records differ from the verified backup.')
 
 
-def _check_partner_header(fd):
+class PartnerJournalMode(storage.StorageError):
+    """A bad journal header on D, distinct from the host's mode refusal."""
+
+
+def _check_partner_header(fd, read_origin):
     position = os.lseek(fd, 0, os.SEEK_CUR)
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         header = os.read(fd, 100)
+        if len(header) != 100 or header[:16] != b'SQLite format 3\0':
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+        os.lseek(fd, 0, os.SEEK_SET)
+        storage._header_origin(fd, read_origin())
+    except storage.StorageError as error:
+        if error.kind == 'journal_mode':
+            raise PartnerJournalMode(error.kind, str(error)) from error
+        raise
     finally:
         os.lseek(fd, position, os.SEEK_SET)
-    if len(header) != 100 or header[:16] != b'SQLite format 3\0':
-        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
-    if header[18:20] != b'\x01\x01':
-        raise storage.StorageError('journal_mode', _LAYOUT_REFUSAL)
 
 
 @contextmanager
-def _one_file_connection(scope, folder, name, fd, check, *, readonly):
+def _one_file_connection(scope, folder, name, fd, check, *, readonly, origin_name=None):
     identity = private.file_identity(fd)[:2]
     if identity in scope._open_files:
         raise storage.StorageError('move_scope', 'Duplum move records are already in use.')
     scope._open_files.add(identity)
     try:
         check()
-        if folder is scope.partner:
-            _check_partner_header(fd)
+        if origin_name is not None:
+            _check_partner_header(fd, lambda: _origin(scope, origin_name))
         with storage._private_creation_mask(), closing(storage._connect(
                 os.path.join(folder.path, name), readonly=readonly, isolation_level=None)) as db:
             check()
@@ -311,7 +319,7 @@ def _host_connection(scope, *, readonly):
                                 scope.check_paths, readonly=readonly)
 
 
-def _partner_connection(scope, name, *, readonly):
+def _partner_connection(scope, name, *, readonly, origin_name=None):
     if scope._partner_name != name:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
 
@@ -319,7 +327,10 @@ def _partner_connection(scope, name, *, readonly):
         scope.check_paths()
         scope.check_partner()
 
-    return _one_file_connection(scope, scope.partner, name, scope.partner_database_fd, check, readonly=readonly)
+    if origin_name is None:
+        origin_name = storage.ORIGIN_FILE if name == storage.DATABASE else storage.PREPARING_ORIGIN
+    return _one_file_connection(scope, scope.partner, name, scope.partner_database_fd, check,
+                                readonly=readonly, origin_name=origin_name)
 
 
 _FLUSH_PROBE = re.compile(r'\.duplum-flush-probe-[0-9a-f]{24}\Z')
@@ -490,13 +501,13 @@ def _require_empty(db, marker, origin, schema):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     operations = MoveOperations(db)
     try:
-        integrity = operations.partner_integrity().fetchall()
-    except sqlite3.Error as error:
+        empty = (operations.partner_integrity().fetchall() == [('ok',)]
+                 and operations.main_schema().fetchall() == schema
+                 and operations.partner_user_version().fetchone() == (0,)
+                 and all(operations.prepared_entry(name).fetchone() is None for name in _EMPTY_TABLES))
+    except (sqlite3.Error, ValueError, OverflowError) as error:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL) from error
-    if integrity != [('ok',)]:
-        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
-    if (operations.main_schema().fetchall() != schema or operations.partner_user_version().fetchone() != (0,)
-            or any(operations.prepared_entry(name).fetchone() is not None for name in _EMPTY_TABLES)):
+    if not empty:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
 
 
@@ -519,7 +530,7 @@ def _recover_for_move(scope, reader):
 def _checked_recovery(scope, reader):
     try:
         return _recover_locked(scope, reader)
-    except sqlite3.Error as error:
+    except (sqlite3.Error, ValueError, OverflowError) as error:
         raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
 
 
@@ -546,6 +557,8 @@ def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
 def _check_unpublish(scope, origin, reader):
     if any(move_journals.companion_names(scope.host, storage.HOST_DATABASE)):
         raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+    scope.check_partner()
+    _check_partner_header(scope.partner_database_fd, lambda: _origin(scope))
     with _host_connection(scope, readonly=True) as db:
         if _host_marker(db, reader) is not None or any(
                 name.casefold() == 'duplum_partner_digest'
@@ -608,6 +621,7 @@ def open_partner_builder(scope, backup, *, reader=storage.CURRENT_READER):
         _opener_layout(scope, _STAGED_PAIR, storage.PREPARING_DATABASE)
         _verify_backup(scope, backup)
         origin = _origin(scope, storage.PREPARING_ORIGIN)
+        _check_partner_header(scope.partner_database_fd, lambda: origin)
         with _host_connection(scope, readonly=True) as h_read, \
                 _partner_connection(scope, storage.PREPARING_DATABASE, readonly=False) as db_d:
             _bind_marker(db_d)
@@ -685,6 +699,12 @@ def _recover_locked(scope, reader):
         databases.extend((scope.partner, name) for name in (storage.DATABASE, storage.PREPARING_DATABASE))
     move_journals.check_before_open(databases, scope.host,
                                            empty_host=_check_delete_header(scope.host_database_fd))
+    database = storage.DATABASE if storage.DATABASE in names else storage.PREPARING_DATABASE
+    origin_name = storage.ORIGIN_FILE if storage.ORIGIN_FILE in names else storage.PREPARING_ORIGIN
+    paired = names == {database, origin_name}
+    if paired and names - _STAGED_PAIR:
+        scope._pin_partner(database)
+        _check_partner_header(scope.partner_database_fd, lambda: _origin(scope, origin_name))
     checked = [host_entry]
     with _host_connection(scope, readonly=False) as db:
         host = _host_marker(db, reader)
@@ -696,22 +716,15 @@ def _recover_locked(scope, reader):
             storage._preparation_entries(scope.partner, names=_move_names(scope.partner))
         result = MoveRecovery('prepare')
     else:
-        final_origin = storage.ORIGIN_FILE in names
-        final_database = storage.DATABASE in names
-        database = storage.DATABASE if final_database else storage.PREPARING_DATABASE
-        origin_name = storage.ORIGIN_FILE if final_origin else storage.PREPARING_ORIGIN
-        if names != {database, origin_name} or (host is not None and names != _FINAL):
+        if not paired or (host is not None and names != _FINAL):
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
-        scope._pin_partner(database)
         try:
-            with _partner_connection(scope, database, readonly=False) as db:
+            with _partner_connection(scope, database, readonly=False, origin_name=origin_name) as db:
                 result = _recover_partner(scope, db, host, names == _FINAL, origin_name, reader)
                 if result.action == 'already_moved' and storage.check_split_schema(db, 'main') is not None:
                     raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
                 _confirm_no_writer(db)
-        except sqlite3.DatabaseError as error:
-            if type(error) is not sqlite3.DatabaseError:
-                raise
+        except (sqlite3.Error, ValueError, OverflowError) as error:
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
         checked.append((scope.partner, database))
     leftovers = move_journals.checked_leftovers(checked)

@@ -439,7 +439,7 @@ class MoveStorageTests(unittest.TestCase):
         data = json.loads(original)
         data['origin'] = 1 if data['origin'] != 1 else 2
         self.origin.write_text(json.dumps(data), encoding='utf-8')
-        self.refuse_preserving_files('layout_unplaced')
+        self.refuse_preserving_files('origin')
         self.origin.write_bytes(original)
         with edit(self.staged_db) as db:
             db.execute('ALTER TABLE owner_historical_bindings ADD COLUMN extra TEXT')
@@ -626,10 +626,80 @@ class MoveStorageTests(unittest.TestCase):
         names = {entry.name for entry in self.partner.iterdir()}
         self.assertEqual(names, {storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
         with patch.object(storage, '_connect', wraps=storage._connect) as connect:
-            for _ in range(2):
+            for _ in range(3):
                 self.refuse_preserving_files('journal_mode')
                 self.assertEqual({entry.name for entry in self.partner.iterdir()}, names)
-        self.assertEqual([call.args[0] for call in connect.call_args_list], [str(self.h), str(self.h)])
+        connect.assert_not_called()
+
+    def test_empty_partner_preserves_hot_journal_and_one_page_can_still_recover(self):
+        for action in ('reuse', 'already_moved'):
+            with self.subTest(action=action):
+                self.fresh()
+                if action == 'already_moved':
+                    self.host = self.root / 'split-with-missing-partner-pages'
+                    pair = build_split_pair(self.host)
+                    self.h, self.partner, self.d = (pair[key] for key in ('host', 'partner', 'database'))
+                else:
+                    self.prepare()
+                original = self.d.read_bytes()
+                page_size = int.from_bytes(original[16:18], 'big')
+                if page_size == 1:
+                    page_size = 65536
+                journal = write_hot_journal(self.d, original, tuple(range(1, len(original) // page_size + 1)))
+                self.d.write_bytes(b'')
+                before = journal.read_bytes(), private.path_identity(str(journal)), journal.stat().st_mode
+                with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+                    for _ in range(3):
+                        self.refuse_preserving_files('layout_unplaced')
+                connect.assert_not_called()
+                self.assertEqual((journal.read_bytes(), private.path_identity(str(journal)), journal.stat().st_mode),
+                                 before)
+                self.d.write_bytes(original[:page_size])
+                self.assertEqual(self.recover().action, action)
+                self.assertEqual(self.d.read_bytes(), original)
+                self.assertFalse(journal.exists())
+
+    def test_catalogue_errors_with_invalid_utf8_messages_have_typed_refusals(self):
+        for side, expected in (('H', 'recovery'), ('D', 'layout_unplaced')):
+            with self.subTest(side=side):
+                self.fresh()
+                self.prepare()
+                path = self.h if side == 'H' else self.d
+                with edit(path) as db:
+                    db.execute('CREATE TABLE ficQQQional(x)')
+                raw = path.read_bytes()
+                damaged = raw.replace(b'TABLE ficQQQional', b'TABLX ficQQQional').replace(b'QQQ', b'\xff\xfeQ')
+                self.assertNotEqual(raw, damaged)
+                path.write_bytes(damaged)
+                for _ in range(3):
+                    self.refuse_preserving_files(expected)
+
+    def test_bad_partner_schema_format_without_a_readable_marker_is_unplaced(self):
+        for byte in (9, 255):
+            with self.subTest(byte=byte):
+                self.fresh()
+                self.prepare()
+                raw = bytearray(self.d.read_bytes())
+                raw[47] = byte
+                self.d.write_bytes(raw)
+                for _ in range(3):
+                    self.refuse_preserving_files('layout_unplaced')
+
+    def test_prepared_partner_with_unreadable_extra_catalogue_entries_is_not_empty(self):
+        for expected in ('stale', 'step3_pending'):
+            for declaration in ('CREATE TABLE ficQQQional(x)', 'CREATE VIEW vv AS SELECT 1 /*QQQ*/'):
+                with self.subTest(host=expected, declaration=declaration):
+                    self.fresh()
+                    origin = self.prepare().origin
+                    if expected == 'step3_pending':
+                        self.set_host_marker(origin, 'split')
+                    with edit(self.d) as db:
+                        db.execute(declaration)
+                    self.d.write_bytes(self.d.read_bytes().replace(b'QQQ', b'f\xfff'))
+                    before = snapshot(self.host)
+                    for _ in range(3):
+                        self.assertEqual(self.recover().action, expected)
+                        self.assertEqual(snapshot(self.host), before)
 
     def test_recovery_keeps_a_final_partner_with_an_unreadable_marker(self):
         self.prepare()
