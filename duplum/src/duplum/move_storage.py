@@ -258,6 +258,19 @@ def _verify_backup(scope, backup):
         raise storage.StorageError('backup', 'Duplum move records differ from the verified backup.')
 
 
+def _check_partner_header(fd):
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        header = os.read(fd, 100)
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
+    if len(header) != 100 or header[:16] != b'SQLite format 3\0':
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+    if header[18:20] != b'\x01\x01':
+        raise storage.StorageError('journal_mode', _LAYOUT_REFUSAL)
+
+
 @contextmanager
 def _one_file_connection(scope, folder, name, fd, check, *, readonly):
     identity = private.file_identity(fd)[:2]
@@ -266,6 +279,8 @@ def _one_file_connection(scope, folder, name, fd, check, *, readonly):
     scope._open_files.add(identity)
     try:
         check()
+        if folder is scope.partner:
+            _check_partner_header(fd)
         with storage._private_creation_mask(), closing(storage._connect(
                 os.path.join(folder.path, name), readonly=readonly, isolation_level=None)) as db:
             check()

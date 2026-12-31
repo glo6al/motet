@@ -618,6 +618,19 @@ class MoveStorageTests(unittest.TestCase):
         self.staged_db.unlink()
         self.refuse_preserving_files('layout_unplaced')
 
+    def test_recovery_refuses_published_wal_partner_before_sqlite_and_keeps_every_file(self):
+        self.prepare()
+        with closing(sqlite3.connect(str(self.d))) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+        self.assertEqual(self.d.read_bytes()[18:20], b'\x02\x02')
+        names = {entry.name for entry in self.partner.iterdir()}
+        self.assertEqual(names, {storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
+        with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+            for _ in range(2):
+                self.refuse_preserving_files('journal_mode')
+                self.assertEqual({entry.name for entry in self.partner.iterdir()}, names)
+        self.assertEqual([call.args[0] for call in connect.call_args_list], [str(self.h), str(self.h)])
+
     def test_recovery_keeps_a_final_partner_with_an_unreadable_marker(self):
         self.prepare()
         with edit(self.d) as db:
