@@ -591,14 +591,16 @@ def prepare_server(stage_route=False):
         if stage_route:
             listener.stage = motet_stage.StageRoute(key_directory(), listener.server_address[1],
                                                     stage_agents, stage_readiness)
+            listener.stage.watch(listener)
         KEY = load_key()
         return (listener, lock, presence) if stage_route else (listener, lock)
     except BaseException:
+        if presence is not None:           # every release attempted in order, the presence lock last
+            motet_stage.close(listener, lock, presence, stop_messaging=lambda: None)
+            raise
         if listener is not None:
             listener.server_close()
         private_storage.close_lock(lock)
-        if presence is not None:
-            private_storage.close_lock(presence)
         raise
 
 
@@ -7540,9 +7542,10 @@ class H(BaseHTTPRequestHandler):
         return d if isinstance(d, dict) else None
 
     def do_POST(self):
-        FAULT_CAPTURE.set_request('POST', self.path)
+        # The dormant stage route runs before fault capture is labelled: it records nothing, here or anywhere.
         if getattr(self.server, 'stage', None) is not None and self.path.startswith('/motet/owner/v1/stage/'):
             return self.server.stage.handle(self)
+        FAULT_CAPTURE.set_request('POST', self.path)
         if self.path.startswith('/officer/fixes'):
             return self.officer_fix_http('POST')
         if self.path.startswith('/officer/self'):
