@@ -25,16 +25,16 @@ def preparation_references(source, path):
     forbidden = {'prepare_production', 'discard_stale_preparation', 'split_fixture',
                  'check_split_schema', 'production_schema', 'move_import', 'split_guards',
                  'bridge_trigger_definitions', 'drop_shared_request_namespace_guards', 'probe_split',
-                 'move_storage', 'move_journals', 'hold_move_locks', 'recover_move_records',
+                 'move_storage', 'move_journals', 'move_coordinator', 'hold_move_locks', 'recover_move_records',
                  'prepare_move', 'open_move_writer', '_prepare_locked'}
     if path != 'duplum/src/duplum/move_import.py':
         forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot',
                       'plan_import', 'apply_import', 'verify_import'}
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None):\n'
+    wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None, host_rows=None):\n'
         '    from duplum.production_schema import check_split_schema as check\n'
-        '    return check(db, schema, host_schema=host_schema)\n').body[0]
+        '    return check(db, schema, host_schema=host_schema, host_rows=host_rows)\n').body[0]
     found = []
     for node in ast.walk(tree):
         if path != 'src/attachments_owner_guards.py' and (
@@ -59,6 +59,17 @@ def preparation_references(source, path):
         owner = parents.get(node)
         while owner is not None and not isinstance(owner, ast.FunctionDef):
             owner = parents.get(owner)
+        if path == 'duplum/src/duplum/move_coordinator.py':
+            if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
+                    and names == ['duplum', 'move_digest', 'move_import', 'move_journals', 'move_preflight',
+                                  'move_storage', 'private_storage', 'split_guards', 'storage']):
+                continue
+            if isinstance(node, ast.Call) and owner is not None and (owner.name, names[0]) in {
+                    ('_build_partner', 'check_split_schema'), ('_build_partner', 'bridge_trigger_definitions'),
+                    ('_plan', 'plan_import'), ('_finish_partner', 'check_split_schema'),
+                    ('move_records', 'hold_move_locks'), ('move_records', 'prepare_move'),
+                    ('move_records', 'recover_move_records'), ('_recheck_switch', 'recover_move_records')}:
+                continue
         if path == 'duplum/src/duplum/move_storage.py':
             if isinstance(node, ast.ImportFrom):
                 if names in (['duplum', 'move_journals', 'private_storage', 'storage'],
@@ -71,6 +82,10 @@ def preparation_references(source, path):
                 continue
         if (path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.Call)
                 and owner is not None and owner.name == 'prepare_production' and names == ['_prepare_locked']):
+            continue
+        if (path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.ImportFrom)
+                and isinstance(owner, ast.FunctionDef) and owner.name == '_status_partner'
+                and names == ['duplum', 'move_journals', 'move_storage']):
             continue
         if path == 'duplum/src/duplum/production_schema.py':
             if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'

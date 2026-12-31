@@ -3657,8 +3657,12 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.rollback_snapshot'),
 })
 
-# The dormant attached coordinator has exact statement owners.
+# The dormant one-file coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
+    ('duplum/src/duplum/move_records.py', 'MoveHostOperations.data_version'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.columns'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.saved_partner_digest'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.rows'),
     ('duplum/src/duplum/move_digest.py', '_rows'),
     ('duplum/src/duplum/move_digest.py', 'digest_d'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.request_row'),
@@ -3691,6 +3695,12 @@ MOVE_IMPLEMENTATION_READERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_WRITERS = frozenset({
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.install_declaration'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.remove_moved_table'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.save_partner_digest'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.write_host_marker'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.finish_partner_marker'),
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.insert_whole_row'),
     ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_request_row'),
     ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_admission_row'),
     ('duplum/src/duplum/move_records.py', 'MoveSingleBridgeOperations.insert_identity_row'),
@@ -3705,6 +3715,7 @@ MOVE_IMPLEMENTATION_WRITERS = frozenset({
 })
 
 MOVE_IMPLEMENTATION_BOUNDARIES = frozenset({
+    ('duplum/src/duplum/move_coordinator.py', 'MoveCoordinatorOperations.commit_move'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.begin_move'),
     ('duplum/src/duplum/move_storage.py', 'MoveOperations.abort_move'),
     ('duplum/src/duplum/move_records.py', 'MoveBridgeOperations.hold_writes'),

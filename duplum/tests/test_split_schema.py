@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from duplum import namespace, storage
+from duplum import move_digest, namespace, storage
 from duplum.production_schema import check_split_schema
 
 # Like the journal fixture, this helper is test data, not an installed module.
@@ -35,6 +35,26 @@ class SplitSchemaTests(unittest.TestCase):
         with closing(sqlite3.connect(self.pair['host_text'])) as db:
             db.execute('ATTACH DATABASE ? AS duplum', (str(self.pair['database']),))
             self.assertIsNone(check_split_schema(db, 'duplum', host_schema='main'))
+
+    def test_explicit_host_rows_compare_two_unattached_snapshots(self):
+        with closing(sqlite3.connect(self.pair['host_text'])) as host:
+            rows = list(host.execute('SELECT type,name,tbl_name,sql FROM sqlite_master'))
+        self.db.close()
+        with closing(sqlite3.connect(self.pair['database'])) as bridge:
+            self.assertEqual([row[1] for row in bridge.execute('PRAGMA database_list')], ['main'])
+            self.assertIsNone(storage.check_split_schema(bridge, host_rows=iter(rows)))
+            for broken_name in ('requests', 'peer_requests_target'):
+                with self.subTest(name=broken_name):
+                    changed = [(kind, name, table, sql + ' ' if name == broken_name else sql)
+                               for kind, name, table, sql in rows]
+                    self.assertEqual(storage.check_split_schema(bridge, host_rows=changed), 'schema_host_text')
+            self.assertEqual(storage.check_split_schema(bridge, host_rows=[]), 'schema_host_text')
+
+    def test_attached_host_schema_and_supplied_host_rows_are_exclusive(self):
+        host_rows = list(self.db.execute('SELECT type,name,tbl_name,sql FROM host.sqlite_master'))
+        self.assertIsNone(self.check())
+        self.assertEqual(storage.check_split_schema(self.db, host_schema='host', host_rows=host_rows),
+                         'schema_unavailable')
 
     def test_split_schema_build_validates_and_fences_writes_without_sqlite_json(self):
         def without_json(action, first, second, *_):
@@ -101,13 +121,22 @@ class SplitSchemaTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.IntegrityError):
                     host.execute('INSERT INTO ' + name + ' VALUES (1)')
             expected_host = {name for name, rule in storage.TABLE_MAP.items() if rule.owner == 'host'}
-            self.assertEqual(set(fixture['HOST_TABLE_SQL']), expected_host)
+            self.assertEqual(set(fixture['HOST_TABLE_SQL']) | {'duplum_partner_digest'}, expected_host)
             self.assertTrue(expected_host <= set(tables))
+            self.assertEqual(tables['duplum_partner_digest'],
+                             'CREATE TABLE duplum_partner_digest (digest TEXT NOT NULL, tables INTEGER NOT NULL, '
+                             'rows INTEGER NOT NULL)')
+            self.assertEqual(host.execute('SELECT * FROM duplum_partner_digest').fetchall(),
+                             [move_digest.digest_d(self.db)])
             self.assertIn('requests', tables)
             self.assertFalse(storage._OWNER_PROTOCOL_TABLES & set(tables))
             self.assertIsNone(host.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone())
             self.assertEqual(host.execute('SELECT * FROM controls').fetchall(),
                              [('fictional-host-control', 'fictional host data')])
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM host.sqlite_master WHERE name='duplum_partner_digest'").fetchone())
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE name='duplum_partner_digest'").fetchone())
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM owner_changes').fetchone(), (0,))
         self.assertEqual(self.db.execute("SELECT seq FROM sqlite_sequence WHERE name='owner_changes'").fetchone(),
                          (fixture['OWNER_CHANGE_FRONTIER'],))

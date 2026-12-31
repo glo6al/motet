@@ -64,7 +64,7 @@ class MoveInspectionOperations:
 
 
 class MoveHostOperations:
-    """Named statements for the coordinator's locked, attached host database."""
+    """Named statements on H's checked connection."""
     __slots__ = ('db',)
 
     MIRROR_SCHEMA = {
@@ -81,6 +81,9 @@ class MoveHostOperations:
 
     def __init__(self, db):
         self.db = db
+
+    def data_version(self):
+        return self.db.execute('PRAGMA main.data_version').fetchone()[0]
 
     def mirror_schema(self):
         return self.db.execute("SELECT name,sql FROM main.sqlite_master WHERE type='table' "

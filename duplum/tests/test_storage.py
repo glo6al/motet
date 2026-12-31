@@ -1,5 +1,6 @@
 """Storage and recovery operate only on private disposable fixture records."""
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from duplum import private_storage, storage
+from duplum.__main__ import main as command
 
 
 JOURNAL_FIXTURE = runpy.run_path(str(Path(__file__).with_name('storage_journal_fixture.py')))
@@ -158,7 +160,14 @@ class StorageTests(unittest.TestCase):
                 main, partner = self.pair()
                 for path in (main, partner):
                     self.private_bytes(Path(str(path) + '-journal'), raw)
-                self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+                report = storage.recover(str(self.host))
+                before = self.files()
+                with patch.object(storage, '_connect', side_effect=AssertionError('Journal present')):
+                    self.assertEqual(storage.status(str(self.host)), dict(report, duplum_reader=None))
+                self.assertEqual(self.files(), before)
+                with closing(storage.open_checked(str(self.partner))):
+                    pass
+                self.assertEqual(storage.recover(str(self.host)), report)
 
     def test_an_unreferenced_private_superjournal_does_not_strand_verified_storage(self):
         self.pair()
@@ -384,9 +393,9 @@ class StorageTests(unittest.TestCase):
     def test_status_host_and_partner_markers_must_agree(self):
         main, partner = self.pair()
         with closing(sqlite3.connect(str(partner))) as db, db:
-            db.execute("UPDATE duplum_meta SET state='prepared'")
+            db.execute("UPDATE duplum_meta SET min_reader=2")
         with self.assertRaises(storage.StorageError) as refusal:
-            storage.status(str(self.host))
+            storage.status(str(self.host), reader=2)
         self.assertEqual(refusal.exception.kind, 'marker')
 
     def test_recovered_partner_application_id_must_match_the_origin(self):
@@ -430,15 +439,82 @@ class StorageTests(unittest.TestCase):
                 pass
         self.assertEqual(refusal.exception.kind, 'origin')
 
-    def test_status_checks_its_header_view_against_the_opened_read_only_connection(self):
-        self.pair()
-        original = storage.read_host_marker
-        def changed(db, reader=storage.CURRENT_READER):
-            return dict(original(db, reader), state='prepared')
-        with patch.object(storage, 'read_host_marker', side_effect=changed):
+    def test_status_rechecks_both_path_pins_after_reading_partner_metadata(self):
+        main, _ = self.pair()
+        original = storage._read_meta
+        identity = private_storage.path_identity
+        changed = False
+
+        def change_after_read(db, reader, schema='main'):
+            nonlocal changed
+            marker = original(db, reader, schema)
+            changed = True
+            return marker
+
+        def path_identity(path):
+            result = identity(path)
+            return (result[0], result[1] + 1) if changed and Path(path) == main else result
+
+        with patch.object(storage, '_read_meta', side_effect=change_after_read), \
+                patch.object(private_storage, 'path_identity', side_effect=path_identity):
             with self.assertRaises(storage.StorageError) as refusal:
                 storage.status(str(self.host))
-        self.assertEqual(refusal.exception.kind, 'marker')
+        self.assertEqual(refusal.exception.kind, 'changed')
+
+    def test_move_status_reads_only_immutable_partner_in_rows_3_4_6_and_7(self):
+        main, partner = self.pair()
+        backup = '20261230T081500Z-pre-move-3f9a0c12'
+        self.private_bytes(self.host / 'duplum-move.json', json.dumps(dict(
+            version=1, origin=self.origin, backup=backup, owner_changes_frontier=0)).encode('utf-8'))
+        for layout, h_split, d_state, row in ((7, True, 'split', None), (6, True, 'prepared', 'E32'),
+                                              (4, False, 'prepared', 'E16'), (3, False, 'prepared', 'E16')):
+            with self.subTest(layout=layout):
+                with closing(sqlite3.connect(str(main))) as db, db:
+                    marker = (storage.encode_host_marker(self.origin, storage.CURRENT_READER, 'split')
+                              if h_split else dict(application_id=0, user_version=0))
+                    for key, value in marker.items():
+                        db.execute('PRAGMA ' + key + '=' + str(value))
+                with closing(sqlite3.connect(str(partner))) as db, db:
+                    db.execute('UPDATE duplum_meta SET state=?', (d_state,))
+                    if layout == 3:
+                        db.execute('DELETE FROM requests')
+                before = self.files()
+                out, err = StringIO(), StringIO()
+                with patch.object(storage, '_connect', wraps=storage._connect) as connect, \
+                        redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(command(['storage', 'status', '--state-dir', str(self.host)]), 0)
+                connect.assert_called_once_with(str(partner), readonly=True, immutable=True)
+                if row == 'E16':
+                    self.assertEqual(out.getvalue().splitlines(),
+                                     ["Duplum's records are still kept with Motet's. They move at a later start."])
+                elif row == 'E32':
+                    self.assertEqual(out.getvalue().splitlines(), [
+                        "The move of Duplum's records did not finish cleanly. They are checked when Motet next starts, "
+                        'and agent messaging is off until then.',
+                        'The backup made before the move is kept in:', backup])
+                else:
+                    self.assertEqual(json.loads(out.getvalue())['state'], 'split')
+                self.assertEqual(err.getvalue(), '')
+                self.assertEqual(self.files(), before)
+
+    def test_move_status_preserves_hot_partner_journal_and_never_opens_sqlite(self):
+        main, partner = self.pair()
+        self.rollback_change(partner, 'UPDATE requests SET value=1')
+        for h_split in (True, False):
+            with self.subTest(h_split=h_split):
+                if not h_split:
+                    with closing(sqlite3.connect(str(main))) as db, db:
+                        db.execute('PRAGMA application_id=0')
+                        db.execute('PRAGMA user_version=0')
+                before = self.files()
+                with patch.object(storage, '_connect', side_effect=AssertionError('A journal forbids a status read.')):
+                    if h_split:
+                        with self.assertRaises(storage.StorageError) as refusal:
+                            storage.status(str(self.host))
+                        self.assertEqual(refusal.exception.kind, 'recovery')
+                    else:
+                        self.assertEqual(storage.status(str(self.host))['state'], 'unsplit')
+                self.assertEqual(self.files(), before)
 
     def test_status_refuses_a_hot_host_journal_even_when_the_partner_is_clean(self):
         main, partner = self.pair()

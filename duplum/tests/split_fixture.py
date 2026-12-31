@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from duplum import namespace, private_storage, split_guards, storage
+from duplum import move_digest, namespace, private_storage, split_guards, storage
 from duplum.delivery_records import DeliveryRecords
 from duplum.owner_records import OwnerOperations
 
@@ -114,6 +114,7 @@ def build_split_pair(host_state_dir, *, bridge_authorizer=None):
                 refusal = storage.check_split_schema(db, host_schema='host')
                 if refusal is not None:
                     raise AssertionError('Fictional copied schema refused before tombstones: ' + refusal)
+                digest = move_digest.digest_d(db)
                 db.execute("UPDATE duplum_meta SET state='split'")
             for event in ('insert', 'update'):
                 host_db.execute('DROP TRIGGER duplum_foreign_ids_requests_id_' + event)
@@ -122,6 +123,8 @@ def build_split_pair(host_state_dir, *, bridge_authorizer=None):
                 host_db.execute(sql)
             for name in storage._OWNER_PROTOCOL_TABLES:
                 host_db.execute('DROP TABLE ' + name)
+            host_db.execute(storage.PARTNER_DIGEST_SQL)
+            host_db.execute('INSERT INTO duplum_partner_digest VALUES (?, ?, ?)', digest)
             origin = prepared['origin']
             marker = storage.encode_host_marker(origin, storage.CURRENT_READER, 'split')
             host_db.execute('PRAGMA application_id=%d' % marker['application_id'])

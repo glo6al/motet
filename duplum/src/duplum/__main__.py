@@ -69,7 +69,16 @@ def main(argv=None, *, service=None, repoint=None, production=None, online=None)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         print('Duplum storage status could not verify the private records. Nothing was changed.', file=sys.stderr)
         return 1
-    print(json.dumps(report, sort_keys=True))
+    if report.get('move_row') == 'E16':
+        print("Duplum's records are still kept with Motet's. They move at a later start.")
+    elif report.get('move_row') == 'E32':
+        print("The move of Duplum's records did not finish cleanly. They are checked when Motet next starts, "
+              'and agent messaging is off until then.')
+        if 'backup' in report:
+            print('The backup made before the move is kept in:')
+            print(report['backup'])
+    else:
+        print(json.dumps(report, sort_keys=True))
     return 0
 
 

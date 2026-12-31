@@ -2430,6 +2430,18 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
     ('src/officer_messaging.py', 'MessagingStore.tick', 'argument', 'peer.PeerError', 1):
         ('one-side', 'Pure error/limit callback value or exception translation; surrounding producer ownership stays separately classified.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection', 'appearance', 'protection.HostProtectionOperation', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection.__init__', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection.__init__', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection.classified_rows', 'appearance', 'package.move_preflight.PreflightUnavailable()', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection.classified_rows', 'call', 'package.move_preflight.PreflightUnavailable', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
+    ('src/officer_move_preflight.py', 'MoveHostProtection.classified_rows', 'sql', 'requests', 1):
+        ('open: later', 'Dormant move projection or refusal; the exact H snapshot supplies protected request rows, with no daily caller.'),
     ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight.PreflightUnavailable', 1):
         ('open: later', 'Dormant offline move inspection/host facts, with no product import or startup activation; records move remains builds 6-9.'),
     ('src/officer_move_preflight.py', 'inspection_window', 'call', 'package.move_preflight._registered_store', 1):
@@ -4146,13 +4158,32 @@ def split_factory_permissions(tree, path):
              and isinstance(node.func, ast.Name) and node.func.id == 'SplitRequestStore'})
 
 
+def move_lifecycle_import_permissions(tree, path):
+    if path == 'duplum/src/duplum/move_coordinator.py':
+        body = tree.body
+        names = ('move_digest', 'move_import', 'move_journals', 'move_preflight', 'move_storage',
+                 'private_storage', 'split_guards', 'storage')
+    elif path == 'duplum/src/duplum/storage.py':
+        status = next((node for node in tree.body if isinstance(node, ast.FunctionDef)
+                       and node.name == '_status_partner'), None)
+        body = status.body if status is not None else ()
+        names = ('move_journals', 'move_storage')
+    else:
+        return set()
+    matches = {id(node) for node in body if isinstance(node, ast.ImportFrom)
+               and node.module == 'duplum' and node.level == 0
+               and tuple((item.name, item.asname) for item in node.names) ==
+                   tuple((name, None) for name in names)}
+    return matches if len(matches) == 1 else set()
+
+
 def dormant_split_imports(trees):
     """Exact errors and the single guarded lazy factory; no other unit import."""
     found = []
     for path, tree in trees.items():
         allowed, errors = split_error_permissions(tree, path)
         factory_imports, _ = split_factory_permissions(tree, path)
-        allowed |= factory_imports
+        allowed |= factory_imports | move_lifecycle_import_permissions(tree, path)
         if errors or split_factory_reader_failures(tree, path):
             found.append(path)
         for node in ast.walk(tree):
@@ -4167,7 +4198,7 @@ def dormant_split_imports(trees):
                 names = [node.attr]
             else:
                 continue
-            forbidden = {'split_requests', 'split_fixture_support', 'move_import', 'move_storage'}
+            forbidden = {'split_requests', 'split_fixture_support', 'move_import', 'move_storage', 'move_coordinator'}
             if path not in ('duplum/src/duplum/move_import.py', 'duplum/src/duplum/move_storage.py'):
                 forbidden |= {'MoveHostOperations', 'MoveBridgeOperations', 'import_snapshot'}
             if path != 'duplum/src/duplum/move_storage.py':
@@ -4729,6 +4760,7 @@ class OutsideParentInventoryTests(unittest.TestCase):
                            "__import__('duplum.split_requests')",
                            "importlib.import_module('duplum.split_requests')",
                            'from duplum import move_import',
+                           'from duplum import move_coordinator',
                            'from duplum.move_records import MoveHostOperations',
                            'from duplum.move_records import MoveBridgeOperations',
                            'from duplum import move_records\nmove_records.MoveHostOperations(db)',
@@ -4737,6 +4769,9 @@ class OutsideParentInventoryTests(unittest.TestCase):
                 with self.subTest(path=path, source=source):
                     self.assertEqual(dormant_split_imports({path: ast.parse(source)}), [path])
         self.assertEqual(dormant_split_imports({'src/fictional.py': ast.parse('import unrelated')}), [])
+        storage = 'duplum/src/duplum/storage.py'
+        moved = ast.parse('def unrelated():\n    from duplum import move_journals, move_storage')
+        self.assertEqual(dormant_split_imports({storage: moved}), [storage])
 
     def test_readiness_thread_wake_and_live_control_parents_remain_reachable(self):
         server = self.trees['src/server.py']
