@@ -207,13 +207,15 @@ class Route(Home, unittest.TestCase):
         self.assertEqual(ask(self.port, self.credential, 'agents', ['c:one'], nonce=nonce)[0], 403)
 
     def test_a_peer_that_is_not_loopback_and_a_wrong_host_are_refused(self):
+        body = encode({'credential_id': self.credential.ident, 'nonce': secrets.token_hex(32)})
+
         def handler(peer, host):
             headers = email.parser.BytesParser(_class=http.client.HTTPMessage).parsebytes(
-                b'Host: %s\r\nContent-Length: 2\r\n\r\n' % host.encode())
+                b'Host: %s\r\nContent-Length: %d\r\n\r\n' % (host.encode(), len(body)))
             sent = []
             return sent, SimpleNamespace(
                 path=PREFIX + 'challenge', command='POST', headers=headers, client_address=(peer, 40000),
-                server=SimpleNamespace(server_address=('127.0.0.1', self.port)), rfile=io.BytesIO(b'{}'),
+                server=SimpleNamespace(server_address=('127.0.0.1', self.port)), rfile=io.BytesIO(body),
                 connection=SimpleNamespace(settimeout=lambda _: None), close_connection=False,
                 send=lambda status, body, *args, **kwargs: sent.append((status, body)))
         for peer, host in (('192.0.2.7', '127.0.0.1:%d' % self.port), ('127.0.0.1', 'localhost:%d' % self.port)):
@@ -221,6 +223,9 @@ class Route(Home, unittest.TestCase):
                 sent, fake = handler(peer, host)
                 self.route.handle(fake)
                 self.assertEqual(sent, [(403, encode({'error': service_owner.AUTH}))])
+        sent, fake = handler('127.0.0.1', '127.0.0.1:%d' % self.port)      # the same challenge from loopback
+        self.route.handle(fake)
+        self.assertEqual(sent[0][0], 200)
 
     def test_a_re_pointed_or_missing_credential_needs_no_restart(self):
         self.assertEqual(ask(self.port, self.credential, 'agents', ['c:one'])[0], 200)
