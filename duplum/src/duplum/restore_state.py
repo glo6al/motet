@@ -8,7 +8,7 @@ import re
 import stat
 from types import MappingProxyType
 from duplum import private_storage as private
-from duplum.backup_manifest import NAME
+NAME = re.compile(r'[0-9]{8}T[0-9]{6}Z-(manual|pre-move)-[0-9a-f]{8}\Z')
 
 JOURNAL='restore.json'
 LIMIT=16*1024*1024

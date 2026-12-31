@@ -20,6 +20,20 @@ INTENT = dict(restore_id='a' * 32, created='2026-12-30T12:00:00Z',
 
 
 class JournalTests(unittest.TestCase):
+    def test_backup_name_validation_matches_the_offline_manifest(self):
+        from duplum.backup_manifest import NAME
+        self.assertEqual(state.NAME.pattern, NAME.pattern)
+        self.assertEqual(state.NAME.flags, NAME.flags)
+        good = ('20261229T120000Z-manual-11111111', '20261229T120000Z-pre-move-abcdef09')
+        bad = ('', '../20261229T120000Z-manual-11111111',
+               '20261229T120000Z-manual-11111111\n', '20261229T120000Z-manual-11111111/extra',
+               '20261229T120000Z-manual-ABCDEF09', '20261229T120000Z-automatic-11111111',
+               '20261229T120000Z-manual-1111111', '２０２６1229T120000Z-manual-11111111')
+        for name in good + bad:
+            with self.subTest(name=name):
+                self.assertEqual(bool(state.NAME.fullmatch(name)), name in good)
+                self.assertEqual(bool(state.NAME.fullmatch(name)), bool(NAME.fullmatch(name)))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
