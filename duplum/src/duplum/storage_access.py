@@ -3697,7 +3697,6 @@ INSPECTION_IMPLEMENTATION_BOUNDARIES = frozenset({
 # The dormant attached coordinator has exact statement owners.
 MOVE_IMPLEMENTATION_READERS = frozenset({
     ('duplum/src/duplum/move_digest.py', '_rows'),
-    ('duplum/src/duplum/move_digest.py', '_cell_bytes.read_chunk'),
     ('duplum/src/duplum/move_digest.py', 'digest_d'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.request_row'),
     ('duplum/src/duplum/move_records.py', 'MoveHostOperations.original_admission_row'),
