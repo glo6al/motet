@@ -28,7 +28,8 @@ FORMS = (
                          'flush=True); faulthandler.dump_traceback_later(60, repeat=True); runpy.run_path(\'tests/')
                + NAME + re.escape('\', run_name=\'__main__\')"')),
 )
-# A file run in parts: the line names its part first, and the file counts only when every one of its parts is run.
+# A file run in parts: the line names its part first, and the file counts only when each of its parts is run exactly
+# once, all in one job and under one step condition, so no part can run where another does not.
 PART_FORM = re.compile(r'(?P<part>[A-Z][A-Z0-9_]*=[a-z]+) python tests/(?P<file>test_[A-Za-z0-9_-]*\.py)' + COMMENT)
 PARTS = {'test_duplum_downgrade_contract.py': {'DUPLUM_CONTRACT_PART=rest', 'DUPLUM_CONTRACT_PART=generator'}}
 # A step's condition, as written, under which it runs on at least one row of the matrix.
@@ -133,15 +134,19 @@ def analyse(text, parts=PARTS):
         body, after = blocks(jobs_lines, index, 2)
         index = after
         named |= analyse_job(job, body, problems)
-    parted = {item for item in named if ' ' in item}
+    parted = {item for item in named if isinstance(item, tuple)}
     named -= parted
-    for name in sorted({item.split(' ', 1)[0] for item in parted}):
-        run = {item.split(' ', 1)[1] for item in parted if item.split(' ', 1)[0] == name}
-        if run == parts.get(name):
-            named.add(name)
-        else:
-            problems.append('%s is run in parts %s, not in every one of %s' % (name, sorted(run),
+    for name in sorted({item[0] for item in parted}):
+        runs = sorted(item[1:] for item in parted if item[0] == name)
+        run = sorted(part for part, _, _, _ in runs)
+        if run != sorted(parts.get(name, ())):
+            problems.append('%s is run in parts %s, not in every one of %s' % (name, run,
                                                                             sorted(parts.get(name, ()))))
+        elif len({(job, condition) for _, job, condition, _ in runs}) != 1:
+            problems.append('%s is run in parts under different jobs or conditions: %s'
+                            % (name, sorted({(job, condition or '') for _, job, condition, _ in runs})))
+        else:
+            named.add(name)
     return named, problems
 
 
@@ -183,11 +188,11 @@ def analyse_steps(job, lines, problems):
     for number, start in enumerate(starts):
         end = starts[number + 1] if number + 1 < len(starts) else len(lines)
         step = [lines[start].replace('- ', '  ', 1)] + lines[start + 1:end]
-        named |= analyse_step('%s step %d' % (job, number + 1), step, problems)
+        named |= analyse_step('%s step %d' % (job, number + 1), step, problems, job)
     return named
 
 
-def analyse_step(where, lines, problems):
+def analyse_step(where, lines, problems, job=None):
     """The files one step runs; none if anything about the step is in doubt."""
     before = len(problems)
     keys, run, inline = {}, None, False
@@ -242,7 +247,7 @@ def analyse_step(where, lines, problems):
         if match:
             found.add(match.group(1))
         elif part:
-            found.add(part.group('file') + ' ' + part.group('part'))
+            found.add((part.group('file'), part.group('part'), job, '%s line %d' % (where, number + 1)))
         elif MENTION.search(text if not inline else plain(text)):
             mentions.append(text)
     for text in mentions:
@@ -251,6 +256,7 @@ def analyse_step(where, lines, problems):
         problems.append('%s: a step condition not on the list: %s' % (where, keys.get('if')))
     if found and keys.get('shell') not in SHELLS:
         problems.append('%s: a shell not on the list: %s' % (where, keys.get('shell')))
+    found = {(item[0], item[1], item[2], keys.get('if'), item[3]) if isinstance(item, tuple) else item for item in found}
     return found if len(problems) == before else set()
 
 
@@ -350,6 +356,24 @@ class ReaderTests(unittest.TestCase):
         self.assert_refused('      - run: |', '          if true; then', '          PART=two python tests/test_fictional_x.py',
                             '          fi', '      - run: PART=one python tests/test_fictional_x.py', parts=parts,
                             problem='outside the allowed forms')
+
+    def test_a_part_run_twice_or_where_another_part_is_not(self):
+        parts = {'test_fictional_x.py': {'PART=one', 'PART=two'}}
+        one, two = '      - run: PART=one python tests/test_fictional_x.py', '      - run: PART=two python tests/test_fictional_x.py'
+        self.assert_refused(one, two, two, parts=parts, problem='not in every one of')
+        self.assert_refused(one, '      - run: |', '          PART=two python tests/test_fictional_x.py',
+                            '          PART=two python tests/test_fictional_x.py', parts=parts, problem='not in every one of')
+        self.assert_refused(one, two, "        if: ${{ !cancelled() && runner.os != 'Windows' }}", parts=parts,
+                            problem='under different jobs or conditions')
+        self.assert_refused(one, '        if: ${{ !cancelled() }}', two, parts=parts,
+                            problem='under different jobs or conditions')
+        other = HEAD.replace('  tests:', '  others:') + '\n' + one + '\n' + HEAD[HEAD.index('  tests:'):].replace(
+            'jobs:\n', '') + '\n' + two
+        named, problems = analyse(other + '\n', parts)
+        self.assertNotIn('test_fictional_x.py', named)
+        self.assertTrue(any('under different jobs or conditions' in item for item in problems), problems)
+        named, problems = analyse(sample(one, '        if: ${{ !cancelled() }}', two, '        if: ${{ !cancelled() }}'), parts)
+        self.assertEqual((named, problems), ({'test_fictional_x.py'}, []))
 
     def test_a_line_in_a_here_document(self):
         self.assert_refused('      - run: |', "          python - <<'EOF'", '          python tests/test_fictional_x.py',
