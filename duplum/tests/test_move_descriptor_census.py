@@ -1,14 +1,17 @@
 """Census the coordinator's file handles on real, private fixture databases."""
 from contextlib import ExitStack, closing
 import os
+import runpy
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import unquote
 
 from duplum import move_coordinator as coordinator, move_import, move_storage, private_storage, storage
-import test_move_coordinator as fixture
+
+fixture = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('test_move_coordinator.py'))))
 
 
 def _file_role(path):

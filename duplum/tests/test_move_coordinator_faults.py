@@ -3,15 +3,19 @@
 from contextlib import closing
 import json
 import os
+from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from duplum import move_coordinator, move_import, move_storage, storage
 from duplum.move_records import MoveHostOperations
-import test_move_coordinator as fixture
+
+fixture = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('test_move_coordinator.py'))))
 
 
 _WRITER = """
