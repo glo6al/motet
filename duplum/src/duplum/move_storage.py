@@ -280,10 +280,21 @@ def _require_scope(scope):
     return scope
 
 
-def _verify_backup(scope, backup):
+class InvalidVerifiedBackup(storage.StorageError):
+    """The supplied backup participant violated the move's contract."""
+
+    def __init__(self):
+        super().__init__('backup', 'Duplum move needs a verified backup.')
+
+
+def _require_verified_backup(backup):
     if (type(backup) is not VerifiedBackup or type(backup.size) is not int or backup.size < 0
             or not isinstance(backup.sha256, str) or not re.fullmatch('[0-9a-f]{64}', backup.sha256)):
-        raise storage.StorageError('backup', 'Duplum move needs a verified backup.')
+        raise InvalidVerifiedBackup()
+
+
+def _verify_backup(scope, backup):
+    _require_verified_backup(backup)
     scope.check_paths()
     fd = scope.host_database_fd
     before = private.file_identity(fd)

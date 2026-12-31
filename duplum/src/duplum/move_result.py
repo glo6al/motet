@@ -16,12 +16,20 @@ _ROWS = {
     'origin': 'E15',
     'partner_missing': 'E14',
     'storage_unsupported': 'E37',
-    # These retain the existing outcome without introducing a wording row.
     'already_moved': None,
-    'host_prepared': None,
+    'host_prepared': 'E38',
     'backup': None,
 }
 _INFO_ROWS = frozenset({'E17', 'E38', 'E43'})
+_BACKUP_ROWS_BEFORE_E45 = frozenset({'I8', 'I17', 'I17b', 'I30', 'I36', 'I37'})
+
+
+class BackupRefused(Exception):
+    """The backup participant refused with its own approved wording row."""
+
+    def __init__(self, row):
+        super().__init__()
+        self.row = row
 
 
 @dataclass(frozen=True)
@@ -30,6 +38,7 @@ class MoveResult:
     row: str = None
     backup: str = None
     moved_at: datetime = None
+    follow_up_row: str = None
 
 
 def split_origin(fd, reader=storage.CURRENT_READER):
@@ -61,9 +70,19 @@ def result_for(outcome, host_state_dir, *, reader=storage.CURRENT_READER, host_o
     The caller may pass the split origin from its existing descriptor. Otherwise
     metadata-bearing rows read the raw marker without opening a database.
     """
+    if isinstance(outcome, BackupRefused):
+        row = outcome.row
+        if type(row) is str:
+            if row in _BACKUP_ROWS_BEFORE_E45:
+                return MoveResult('backup', row, follow_up_row='E45')
+            if row == 'I4':
+                return MoveResult('backup', row)
+        return MoveResult('backup')
     if outcome not in _ROWS:
         raise ValueError('Unknown records move outcome.')
     row = _ROWS[outcome]
+    if outcome == 'host_prepared':
+        return MoveResult(outcome, row)
     if row in _INFO_ROWS and host_origin is None:
         try:
             directory = storage._canonical(host_state_dir)

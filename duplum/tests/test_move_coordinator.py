@@ -9,10 +9,11 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from duplum import move_coordinator as coordinator, move_digest, move_preflight, move_storage, private_storage, storage
 from duplum.attachment_marker import bind_bridge_marker
+from duplum.move_result import BackupRefused, MoveResult
 _split = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
 _import = runpy.run_path(str(Path(__file__).with_name('test_move_import.py')))
 OWNER_CHANGE_FRONTIER = _split['OWNER_CHANGE_FRONTIER']
@@ -85,12 +86,12 @@ class PartnerBuildTests(unittest.TestCase):
                              [(79, 'text', b'\x80\xff')])
             self.assertEqual(db.execute('SELECT id FROM owner_historical_bindings').fetchall(), [(uid(1),)])
 
-    def run_move(self, *, bad_backup=False):
+    def run_move(self, *, make_backup=None, with_result=False):
         backup_directory = self.host.parent / 'backups'
         if not backup_directory.exists():
             private_storage.make_private_folder(str(backup_directory))
         with private_storage.open_folder(str(backup_directory), private=True, listing=True, writable=True) as folder:
-            def make_backup(scope):
+            def copy_backup(scope):
                 self.assertEqual(scope._phase, 'backup')
                 os.lseek(scope.host_database_fd, 0, os.SEEK_SET)
                 generation = len(tuple(backup_directory.iterdir()))
@@ -99,8 +100,7 @@ class PartnerBuildTests(unittest.TestCase):
                     for chunk in iter(lambda: os.read(scope.host_database_fd, 4096), b''):
                         out.write(chunk)
                 saved = (backup_directory / name).read_bytes()
-                return move_storage.VerifiedBackup(len(saved), '0' * 64 if bad_backup else
-                                                    hashlib.sha256(saved).hexdigest()), name
+                return move_storage.VerifiedBackup(len(saved), hashlib.sha256(saved).hexdigest()), name
 
             def drop_guards(db):
                 for event in ('insert', 'update'):
@@ -115,9 +115,10 @@ class PartnerBuildTests(unittest.TestCase):
             self.inputs.prepare_host_mirror = prepare_mirror
             self.inputs.check_host_guards = lambda db: db.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'duplum_foreign_ids_requests_%'").fetchone() == (0,)
-            return coordinator.move_records(str(self.host), host_lock_fd=None,
-                                            backups=SimpleNamespace(folder=folder, make_backup=make_backup),
-                                            inputs=self.inputs).outcome
+            participant = SimpleNamespace(folder=folder, make_backup=make_backup or copy_backup)
+            result = coordinator.move_records(str(self.host), host_lock_fd=None,
+                                              backups=participant, inputs=self.inputs)
+            return result if with_result else result.outcome
 
     def test_whole_move_switches_both_files_and_records_the_frontier(self):
         with closing(sqlite3.connect(str(self.h))) as db, db:
@@ -222,9 +223,55 @@ class PartnerBuildTests(unittest.TestCase):
 
     def test_backup_mismatch_refuses_before_a_database_is_staged(self):
         before = self.h.read_bytes()
-        self.assertEqual(self.run_move(bad_backup=True), 'backup')
+        saved = move_storage.VerifiedBackup(len(before), '0' * 64)
+        result = self.run_move(
+            make_backup=lambda scope: (saved, '20261231T134900Z-pre-move-00000000'), with_result=True)
+        self.assertEqual(result, MoveResult('waits', 'E12'))
         self.assertEqual(self.h.read_bytes(), before)
         self.assertFalse(self.d.exists())
+
+    def test_backup_participant_refusals_keep_their_row_then_e45_except_i4(self):
+        before = self.h.read_bytes()
+        for row, follow_up in (
+                ('I4', None), ('I8', 'E45'), ('I17', 'E45'), ('I17b', 'E45'),
+                ('I30', 'E45'), ('I36', 'E45'), ('I37', 'E45')):
+            with self.subTest(row=row):
+                refuse = BackupRefused(row)
+                with patch.object(move_storage, 'prepare_move') as prepare:
+                    result = self.run_move(make_backup=Mock(side_effect=refuse), with_result=True)
+                prepare.assert_not_called()
+                self.assertEqual(result, MoveResult('backup', row, follow_up_row=follow_up))
+                self.assertEqual(self.h.read_bytes(), before)
+                self.assertFalse(self.d.exists())
+
+    def test_malformed_backup_proof_never_reaches_a_product_opener(self):
+        before = self.h.read_bytes()
+        name = '20261231T134900Z-pre-move-00000000'
+        malformed = (
+            None, (object(), name), (move_storage.VerifiedBackup(True, '0' * 64), name),
+            (move_storage.VerifiedBackup(len(before), 'not-a-digest'), name),
+            (move_storage.VerifiedBackup(len(before), hashlib.sha256(before).hexdigest()), '../' + name),
+        )
+        for case, saved in enumerate(malformed, 1):
+            with self.subTest(case=case):
+                with patch.object(move_storage, 'prepare_move') as prepare:
+                    result = self.run_move(make_backup=lambda scope: saved, with_result=True)
+                prepare.assert_not_called()
+                self.assertEqual(result, MoveResult('backup'))
+                self.assertEqual(self.h.read_bytes(), before)
+                self.assertFalse(self.d.exists())
+        with self.assertRaises(move_storage.InvalidVerifiedBackup) as refused:
+            move_storage._require_verified_backup(object())
+        self.assertEqual(refused.exception.kind, 'backup')
+
+    def test_ordinary_moved_start_has_no_wording_and_never_asks_for_a_backup(self):
+        self.assertEqual(self.run_move(), 'moved')
+        before = self.h.read_bytes()
+        backup = Mock(side_effect=AssertionError('Asked for a second backup.'))
+        result = self.run_move(make_backup=backup, with_result=True)
+        backup.assert_not_called()
+        self.assertEqual(result, MoveResult('already_moved'))
+        self.assertEqual(self.h.read_bytes(), before)
 
     def test_bad_saved_digest_rolls_back_host_and_keeps_the_published_partner(self):
         original = coordinator.MoveCoordinatorOperations.save_partner_digest

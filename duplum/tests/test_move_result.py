@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from duplum import move_coordinator, private_storage, storage
-from duplum.move_result import MoveResult, _backup_details, result_for, split_origin
+from duplum.move_result import BackupRefused, MoveResult, _backup_details, result_for, split_origin
 
 
 _ORIGIN = 123
@@ -50,7 +50,7 @@ class MoveResultTests(unittest.TestCase):
             ('moved', 'E17'), ('finished_pending', 'E32b'), ('waits', 'E12'),
             ('commit_unknown', 'E32'), ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
             ('origin', 'E15'), ('partner_missing', 'E14'), ('storage_unsupported', 'E37'),
-            ('already_moved', None), ('host_prepared', None), ('backup', None),
+            ('already_moved', None), ('host_prepared', 'E38'), ('backup', None),
         )
         for outcome, row in rows:
             with self.subTest(outcome=outcome):
@@ -66,6 +66,19 @@ class MoveResultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
             result_for('/fictional/path', str(self.directory))
 
+    def test_prepared_host_always_uses_the_short_e38_form(self):
+        self.host()
+        self.information()
+        with patch.object(storage, 'read_host_header', side_effect=AssertionError('Unexpected header read')):
+            result = result_for('host_prepared', str(self.directory), host_origin=_ORIGIN)
+        self.assertEqual(result, MoveResult('host_prepared', 'E38'))
+
+    def test_invalid_backup_rows_do_not_expose_caller_details(self):
+        for row in (['I8'], 'I1', 'I6', 'I7', 'I38', 'E12', '/fictional/path'):
+            with self.subTest(row=row):
+                result = result_for(BackupRefused(row), str(self.directory))
+                self.assertEqual(result, MoveResult('backup'))
+
     def test_only_allowed_rows_receive_verified_information_without_sqlite(self):
         self.host()
         self.information()
@@ -74,7 +87,7 @@ class MoveResultTests(unittest.TestCase):
                 with self.subTest(outcome=outcome):
                     value = result_for(outcome, str(self.directory))
                     self.assertEqual(value, MoveResult(outcome, row, _BACKUP, _STAMP))
-                    self.assertEqual(set(asdict(value)), {'outcome', 'row', 'backup', 'moved_at'})
+                    self.assertEqual(set(asdict(value)), {'outcome', 'row', 'backup', 'moved_at', 'follow_up_row'})
                     with self.assertRaises(FrozenInstanceError):
                         value.backup = 'fictional'
             self.assertEqual(_backup_details('E43', str(self.directory), _ORIGIN), (_BACKUP, _STAMP))

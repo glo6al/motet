@@ -10,7 +10,7 @@ from threading import RLock
 
 from duplum import (move_digest, move_import, move_journals, move_preflight, move_stop, move_storage,
                     private_storage, split_guards, storage)
-from duplum.move_result import result_for
+from duplum.move_result import BackupRefused, result_for
 from duplum.protection import HostProtectionOperation
 
 
@@ -332,9 +332,16 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
                 return _finish_outcome(scope, reader, pending=True)
             move_storage.qualify_move_storage(scope, backups.folder)
             with scope.backup_holds():
-                backup, basename = backups.make_backup(scope)
+                try:
+                    saved = backups.make_backup(scope)
+                except BackupRefused as refusal:
+                    return refusal
+            if not isinstance(saved, tuple) or len(saved) != 2:
+                raise move_storage.InvalidVerifiedBackup()
+            backup, basename = saved
+            move_storage._require_verified_backup(backup)
             if not isinstance(basename, str) or _BACKUP_NAME.fullmatch(basename) is None:
-                _refuse('backup')
+                raise move_storage.InvalidVerifiedBackup()
             move_storage.prepare_move(scope, backup, reader=reader)
             plan, digest = _build_partner(scope, backup, inputs, reader)
             origin = move_storage.publish_partner(scope)
@@ -346,6 +353,8 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
                 return _recheck_switch(scope, reader)
             except move_storage.PartnerJournalMode:
                 return 'layout_unplaced'
+            except move_storage.InvalidVerifiedBackup:
+                return 'backup'
             except (OSError, sqlite3.Error, ValueError):
                 return 'waits'
             try:
@@ -357,9 +366,11 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
         return 'already_moved' if error.split_host else 'waits'
     except move_storage.PartnerJournalMode:
         return 'layout_unplaced'
+    except move_storage.InvalidVerifiedBackup:
+        return 'backup'
     except storage.StorageError as error:
         if error.kind in {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-                          'layout_unplaced', 'superjournal', 'backup'}:
+                          'layout_unplaced', 'superjournal'}:
             return error.kind
         return 'waits'
     except (OSError, sqlite3.Error, ValueError):
