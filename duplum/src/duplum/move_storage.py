@@ -16,6 +16,7 @@ from duplum.move_records import MoveBridgeOperations
 
 _TEMPORARY = {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL}
 _FINAL = {storage.DATABASE, storage.ORIGIN_FILE}
+_STAGED_PAIR = {storage.PREPARING_DATABASE, storage.PREPARING_ORIGIN}
 _SERVICE_FOLDERS = {'runtime', 'service'}
 _SERVICE_FILES = {'owner-credential.json', 'credential-repoint.json', 'credential-repoint.lock'}
 _SERVICE_TEMP = re.compile(r'(?:\.owner-credential-|\.repoint-)[0-9a-f]{24}\Z')
@@ -31,24 +32,34 @@ class MoveOperations:
     def __init__(self, db):
         self.db = db
 
-    def partner_user_version(self):
-        return self.db.execute('PRAGMA duplum.user_version')
+    def partner_user_version(self, schema='duplum'):
+        return self.db.execute('PRAGMA main.user_version' if schema == 'main' else 'PRAGMA duplum.user_version')
 
-    def partner_integrity(self):
-        return self.db.execute('PRAGMA duplum.integrity_check')
+    def partner_integrity(self, schema='duplum'):
+        return self.db.execute('PRAGMA main.integrity_check' if schema == 'main' else 'PRAGMA duplum.integrity_check')
 
-    def prepared_entry(self, table):
+    def prepared_entry(self, table, schema='duplum'):
         if table not in _EMPTY_TABLES:
             raise ValueError('Unsupported prepared table.')
-        return self.db.execute('SELECT 1 FROM duplum.' + table + ' LIMIT 1')
+        prefix = 'SELECT 1 FROM main.' if schema == 'main' else 'SELECT 1 FROM duplum.'
+        return self.db.execute(prefix + table + ' LIMIT 1')
+
+    def main_schema(self):
+        return self.db.execute('SELECT type,name,tbl_name,sql FROM main.sqlite_master ORDER BY type,name')
+
+    def encoding(self):
+        return self.db.execute('PRAGMA main.encoding')
+
+    def touch_schema(self):
+        return self.db.execute('SELECT count(*) FROM main.sqlite_master')
 
     def secure_delete(self, schema):
         if schema not in ('main', 'duplum'):
             raise ValueError('Unsupported move schema.')
         return self.db.execute('PRAGMA ' + schema + '.secure_delete')
 
-    def begin_move(self):
-        return self.db.execute('BEGIN IMMEDIATE')
+    def begin_move(self, *, readonly=False):
+        return self.db.execute('BEGIN' if readonly else 'BEGIN IMMEDIATE')
 
     def abort_move(self):
         return self.db.rollback()
@@ -74,6 +85,9 @@ class _MoveScope:
         self.host_lock_fd = host_lock_fd
         self.host_database_fd = host_database_fd
         self.partner = self.partner_lock_fd = None
+        self.partner_created = False
+        self.partner_database_fd = self._partner_name = self._partner_pins = None
+        self._open_files = set()
         self._phase = None
         self._paths = [
             (host.path, host.identity()[:2]),
@@ -91,6 +105,7 @@ class _MoveScope:
                 return
             self.host.mkdir('duplum')
             folder = self.host.folder('duplum', private=True, listing=True, writable=True)
+            self.partner_created = True
         self._stack.enter_context(folder)
         names = _partner_inventory(folder)
         if not names and not create:
@@ -112,6 +127,28 @@ class _MoveScope:
         self._paths.extend(((folder.path, folder.identity()[:2]),
                             (os.path.join(folder.path, storage.LOCK_FILE), private.file_identity(fd)[:2])))
         self.partner, self.partner_lock_fd = folder, fd
+
+    def _pin_partner(self, name):
+        if name not in (storage.DATABASE, storage.PREPARING_DATABASE) or self.partner is None:
+            raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+        if self.partner_database_fd is None:
+            if self._partner_pins is None:
+                self._partner_pins = self._stack.enter_context(ExitStack())
+            self.partner_database_fd = self.partner.open_existing_rw(name)
+            self._partner_pins.callback(os.close, self.partner_database_fd)
+            self._partner_name = name
+        if self._partner_name != name:
+            raise storage.StorageError('changed', _LAYOUT_REFUSAL)
+        self.check_partner()
+
+    def check_partner(self):
+        if self.partner_database_fd is None:
+            raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+        path = os.path.join(self.partner.path, self._partner_name)
+        try:
+            _check_paths(((path, private.file_identity(self.partner_database_fd)[:2]),))
+        except (OSError, storage.StorageError) as error:
+            raise storage.StorageError('changed', _LAYOUT_REFUSAL) from error
 
     def check_paths(self):
         """Revalidate names without opening a SQLite data file."""
@@ -240,6 +277,55 @@ def _connection(scope, partner_name=None, *, origin=None, write_partner=False):
         _check_paths(pins)
 
 
+@contextmanager
+def _one_file_connection(scope, folder, name, fd, check, *, readonly):
+    identity = private.file_identity(fd)[:2]
+    if identity in scope._open_files:
+        raise storage.StorageError('move_scope', 'Duplum move records are already in use.')
+    scope._open_files.add(identity)
+    try:
+        check()
+        with storage._private_creation_mask(), closing(storage._connect(
+                os.path.join(folder.path, name), readonly=readonly, isolation_level=None)) as db:
+            check()
+            storage._delete_mode(db)
+            operations = MoveOperations(db)
+            if operations.encoding().fetchone() != ('UTF-8',):
+                raise storage.StorageError('storage_unsupported', _LAYOUT_REFUSAL)
+            try:
+                if readonly:
+                    operations.begin_move(readonly=True)
+                    operations.touch_schema().fetchone()
+                else:
+                    storage._full_sync(db)
+                    storage._fullfsync(db)
+                    storage.StorageOperations(db).secure_delete_on()
+                    if operations.secure_delete('main').fetchone() != (1,):
+                        raise storage.StorageError('secure_delete', _LAYOUT_REFUSAL)
+                yield db
+            finally:
+                if MoveBridgeOperations(db).transaction_active():
+                    operations.abort_move()
+    finally:
+        scope._open_files.remove(identity)
+
+
+def _host_connection(scope, *, readonly):
+    return _one_file_connection(scope, scope.host, storage.HOST_DATABASE, scope.host_database_fd,
+                                scope.check_paths, readonly=readonly)
+
+
+def _partner_connection(scope, name, *, readonly):
+    if scope._partner_name != name:
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+
+    def check():
+        scope.check_paths()
+        scope.check_partner()
+
+    return _one_file_connection(scope, scope.partner, name, scope.partner_database_fd, check, readonly=readonly)
+
+
 def _check_delete_header(fd):
     if os.fstat(fd).st_size == 0:
         return True  # First start may initialize it after journal qualification.
@@ -289,8 +375,8 @@ def _partner_names(scope):
     return set() if scope.partner is None else _partner_inventory(scope.partner) - {storage.LOCK_FILE}
 
 
-def _origin(scope):
-    return storage._origin(scope.partner)
+def _origin(scope, name=storage.ORIGIN_FILE):
+    return storage._origin(scope.partner, storage.PRODUCTION_LAYOUT._replace(origin_file=name))
 
 
 def _host_marker(db, reader):
@@ -311,23 +397,23 @@ def _prepared_schema():
         for name in storage.BORN_TABLE_SQL:
             expected.create_born_table(name)
         expected.install_binding_triggers()
-        return expected.schema_rows().fetchall()
+        return MoveOperations(reference).main_schema().fetchall()
 
 
-def _require_empty(db, marker, origin, schema):
+def _require_empty(db, marker, origin, schema, *, database='duplum'):
     if marker != dict(id=1, version=storage.FORMAT_VERSION, min_reader=storage.CURRENT_READER,
                       state='prepared', origin=origin):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
     operations = MoveOperations(db)
     try:
-        integrity = operations.partner_integrity().fetchall()
+        integrity = operations.partner_integrity(database).fetchall()
     except sqlite3.Error as error:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL) from error
     if integrity != [('ok',)]:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
-    if (storage.StorageOperations(db).schema_rows('duplum').fetchall() != schema
-            or operations.partner_user_version().fetchone() != (0,)
-            or any(operations.prepared_entry(name).fetchone() is not None for name in _EMPTY_TABLES)):
+    actual = operations.main_schema() if database == 'main' else storage.StorageOperations(db).schema_rows('duplum')
+    if (actual.fetchall() != schema or operations.partner_user_version(database).fetchone() != (0,)
+            or any(operations.prepared_entry(name, database).fetchone() is not None for name in _EMPTY_TABLES)):
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
 
 
@@ -485,3 +571,89 @@ def open_move_writer(scope, backup, *, reader=storage.CURRENT_READER):
             finally:
                 if MoveBridgeOperations(db).transaction_active():
                     operations.abort_move()
+
+
+def _opener_layout(scope, names, database):
+    if _partner_names(scope) != names:
+        raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+    for folder, name in ((scope.host, storage.HOST_DATABASE), (scope.partner, database)):
+        if any(move_journals.companion_names(folder, name)):
+            raise storage.StorageError('recovery', _LAYOUT_REFUSAL)
+    scope.check_partner()
+
+
+def _partner_marker(db, origin, reader):
+    marker = storage._read_meta(db, reader)
+    if (marker['origin'] != origin
+            or storage.StorageOperations(db).host_application_id().fetchone() != (origin,)):
+        raise storage.StorageError('origin', _LAYOUT_REFUSAL)
+    return marker
+
+
+def _bind_marker(db):
+    if not bind_bridge_marker(db):
+        raise storage.StorageError('schema_marker_unavailable', 'Duplum attachment checks are unavailable.')
+
+
+@contextmanager
+def open_partner_builder(scope, backup, *, reader=storage.CURRENT_READER):
+    """Hold a read snapshot of H while building only staged D."""
+    with _require_scope(scope)._use('partner_builder'):
+        _opener_layout(scope, _STAGED_PAIR, storage.PREPARING_DATABASE)
+        _verify_backup(scope, backup)
+        origin = _origin(scope, storage.PREPARING_ORIGIN)
+        with _host_connection(scope, readonly=True) as h_read, \
+                _partner_connection(scope, storage.PREPARING_DATABASE, readonly=False) as db_d:
+            _bind_marker(db_d)
+            MoveOperations(db_d).begin_move()
+            _require_empty(db_d, _partner_marker(db_d, origin, reader), origin,
+                           _prepared_schema(), database='main')
+            if _host_marker(h_read, reader) is not None:
+                raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
+            yield db_d, h_read
+
+
+def publish_partner(scope):
+    """Flush staged D and publish its origin before its database."""
+    with _require_scope(scope)._use('publish_partner'):
+        _opener_layout(scope, _STAGED_PAIR, storage.PREPARING_DATABASE)
+        origin = _origin(scope, storage.PREPARING_ORIGIN)
+        folder, fd = scope.partner, scope.partner_database_fd
+        private.full_flush(fd)
+        private.folder_barrier(folder, fd)
+        if scope.partner_created:
+            private.folder_barrier(scope.host, scope.host_database_fd)
+        private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
+        private.publish_no_replace(folder, storage.PREPARING_DATABASE, folder, storage.DATABASE)
+        scope._partner_name = storage.DATABASE
+        private.folder_barrier(folder, fd)
+        scope.check_partner()
+        return origin
+
+
+@contextmanager
+def open_host_switch(scope, backup, *, reader=storage.CURRENT_READER):
+    """Hold D's read snapshot before taking H's writer reservation."""
+    with _require_scope(scope)._use('host_switch'):
+        _opener_layout(scope, _FINAL, storage.DATABASE)
+        origin = _origin(scope)
+        with _partner_connection(scope, storage.DATABASE, readonly=True) as d_read, \
+                _host_connection(scope, readonly=False) as db_h:
+            _bind_marker(db_h)
+            MoveOperations(db_h).begin_move()
+            _verify_backup(scope, backup)
+            if _host_marker(db_h, reader) is not None:
+                raise storage.StorageError('already_moved', _LAYOUT_REFUSAL)
+            if _partner_marker(d_read, origin, reader)['state'] != 'prepared':
+                raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
+            yield db_h, d_read
+
+
+@contextmanager
+def open_partner_finisher(scope):
+    """Open only final D for the caller's last transaction."""
+    with _require_scope(scope)._use('partner_finisher'):
+        _opener_layout(scope, _FINAL, storage.DATABASE)
+        with _partner_connection(scope, storage.DATABASE, readonly=False) as db_d:
+            MoveOperations(db_d).begin_move()
+            yield db_d

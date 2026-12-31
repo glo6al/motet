@@ -42,9 +42,10 @@ class DormancyTests(unittest.TestCase):
                         found.append(relative)
         self.assertEqual(found, [])
 
-    def test_move_flush_helpers_are_confined_to_move_storage(self):
+    def test_move_flush_and_one_file_openers_are_dormant(self):
         allowed = {'duplum/src/duplum/move_storage.py', 'duplum/src/duplum/private_storage.py'}
-        helpers = {'full_flush', 'folder_barrier'}
+        helpers = {'full_flush', 'folder_barrier', 'open_partner_builder', 'open_host_switch',
+                   'open_partner_finisher', 'publish_partner'}
         callers = []
         for folder in ('src', 'scripts', 'duplum/src'):
             for path in (ROOT / folder).rglob('*.py'):
