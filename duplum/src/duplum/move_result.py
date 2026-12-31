@@ -40,6 +40,14 @@ class MoveResult:
     moved_at: datetime = None
     follow_up_row: str = None
 
+    @property
+    def settings_row(self):
+        if self.row == 'I4':
+            return 'B11'
+        if self.row in _BACKUP_ROWS_BEFORE_E45:
+            return 'B17'
+        return None
+
 
 def split_origin(fd, reader=storage.CURRENT_READER):
     """Read only the split marker from an already held H descriptor."""

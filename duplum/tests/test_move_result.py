@@ -63,6 +63,7 @@ class MoveResultTests(unittest.TestCase):
                                              reader=storage.CURRENT_READER)
                 wrap.assert_called_once_with(outcome, directory, reader=storage.CURRENT_READER)
                 self.assertEqual(result, MoveResult(outcome, row))
+                self.assertIsNone(result.settings_row)
         with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
             result_for('/fictional/path', str(self.directory))
 

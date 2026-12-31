@@ -241,6 +241,7 @@ class PartnerBuildTests(unittest.TestCase):
                     result = self.run_move(make_backup=Mock(side_effect=refuse), with_result=True)
                 prepare.assert_not_called()
                 self.assertEqual(result, MoveResult('backup', row, follow_up_row=follow_up))
+                self.assertEqual(result.settings_row, 'B11' if row == 'I4' else 'B17')
                 self.assertEqual(self.h.read_bytes(), before)
                 self.assertFalse(self.d.exists())
 
