@@ -23,6 +23,9 @@ def ident():
 
 
 class FakeDesktop:
+    # How long the timeout behaviours stay silent: far past the shortened deadline, and cut short when closed.
+    SILENCE = 10
+
     def __init__(self, path, behavior='success'):
         self.path = path
         self.behavior = behavior
@@ -75,7 +78,7 @@ class FakeDesktop:
                     method = message.get('method')
                     if method == 'initialize':
                         if self.behavior == 'pre_timeout':
-                            self.stop.wait(1); return
+                            self.stop.wait(self.SILENCE); return
                         if self.behavior == 'oversize':
                             sock.sendall(struct.pack('<I', control._MAX_FRAME + 1)); return
                         if self.behavior == 'flood':
@@ -91,7 +94,7 @@ class FakeDesktop:
                             return
                     elif method in ('thread-follower-steer-turn', 'thread-follower-interrupt-turn'):
                         if self.behavior == 'post_timeout':
-                            self.stop.wait(1); return
+                            self.stop.wait(self.SILENCE); return
                         if self.behavior == 'disconnect':
                             return
                         if self.behavior == 'version_reject':
@@ -138,8 +141,9 @@ class DesktopControlTests(unittest.TestCase):
         self.target, self.turn = ident(), ident()
         self.fake = None
         self.stack = []
-        for mock in (patch.object(control, '_verify_build'), patch.object(control, '_endpoint', return_value=self.endpoint),
-                     patch.object(control, '_TIMEOUT', 0.25)):
+        # The exchange keeps the adapter's own deadline: a slow runner must not turn a
+        # good answer into 'failed'. Only the two timeout tests shorten it.
+        for mock in (patch.object(control, '_verify_build'), patch.object(control, '_endpoint', return_value=self.endpoint)):
             mock.start(); self.stack.append(mock)
 
     def tearDown(self):
@@ -205,10 +209,12 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(self.run_action(behavior='version_reject')['state'], 'unknown')
         self.assertEqual(len(self.fake.messages), 3)
 
+    @patch.object(control, '_TIMEOUT', 2)  # Room for the exchanges before the silence, well short of it.
     def test_pre_send_timeout_failed(self):
         self.assertEqual(self.run_action(behavior='pre_timeout')['state'], 'failed')
         self.assertEqual(len(self.fake.messages), 1)
 
+    @patch.object(control, '_TIMEOUT', 2)  # Room for the exchanges before the silence, well short of it.
     def test_post_send_timeout_unknown(self):
         self.assertEqual(self.run_action(behavior='post_timeout')['state'], 'unknown')
         self.assertEqual(len(self.fake.messages), 3)
