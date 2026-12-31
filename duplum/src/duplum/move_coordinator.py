@@ -296,7 +296,7 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
     """
     try:
         with inputs.stopped_producers, move_storage.hold_move_locks(
-                host_state_dir, host_lock_fd=host_lock_fd) as scope:
+                host_state_dir, host_lock_fd=host_lock_fd, reader=reader) as scope:
             recovered = move_storage.recover_move_records(host_state_dir, scope=scope, reader=reader).action
             if recovered == 'already_moved':
                 return recovered
@@ -324,6 +324,8 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
             except OSError:
                 return 'waits'
             return _finish_outcome(scope, reader)
+    except move_storage.PartnerLocked as error:
+        return 'already_moved' if error.split_host else 'waits'
     except move_storage.PartnerJournalMode:
         return 'layout_unplaced'
     except storage.StorageError as error:
