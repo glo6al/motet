@@ -45,7 +45,7 @@ class DormancyTests(unittest.TestCase):
     def test_move_flush_and_one_file_openers_are_dormant(self):
         allowed = {'duplum/src/duplum/move_storage.py', 'duplum/src/duplum/private_storage.py'}
         helpers = {'full_flush', 'folder_barrier', 'open_partner_builder', 'open_host_switch',
-                   'open_partner_finisher', 'publish_partner'}
+                   'open_partner_finisher', 'publish_partner', 'qualify_move_storage'}
         callers = []
         for folder in ('src', 'scripts', 'duplum/src'):
             for path in (ROOT / folder).rglob('*.py'):

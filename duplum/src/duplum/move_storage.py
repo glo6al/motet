@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import stat
 from threading import Lock
@@ -107,8 +108,10 @@ class _MoveScope:
             folder = self.host.folder('duplum', private=True, listing=True, writable=True)
             self.partner_created = True
         self._stack.enter_context(folder)
-        if create and folder.identity()[0] != self.host.identity()[0]:
-            raise storage.StorageError('storage_unsupported', _LAYOUT_REFUSAL)
+        if create:
+            _check_move_devices(self, folder)
+            if self.partner_created:
+                _qualify_flush_folder(folder)
         names = _partner_inventory(folder)
         if not names and not create:
             folder.close()
@@ -336,6 +339,85 @@ def _partner_connection(scope, name, *, readonly):
     return _one_file_connection(scope, scope.partner, name, scope.partner_database_fd, check, readonly=readonly)
 
 
+_FLUSH_PROBE = re.compile(r'\.duplum-flush-probe-[0-9a-f]{24}\Z')
+_STORAGE_UNSUPPORTED = 'Move storage could not be qualified.'
+
+
+def _flush_probe_identity(fd):
+    private.check_private_fd(fd, single_link=True)
+    identity = private.file_identity(fd)
+    if identity[2] != 0:
+        raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED)
+    return identity[:2]
+
+
+def _remove_flush_probe(folder, name, identity):
+    outcome = folder.remove(name, lambda fd: _flush_probe_identity(fd) == identity)
+    if outcome not in ('removed', 'absent'):
+        raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED)
+
+
+def _qualify_flush_folder(folder):
+    try:
+        for name in folder.names():
+            if _FLUSH_PROBE.fullmatch(name):
+                fd = folder.open(name, private=True, single_link=True)
+                try:
+                    identity = _flush_probe_identity(fd)
+                finally:
+                    os.close(fd)
+                _remove_flush_probe(folder, name, identity)
+        name = '.duplum-flush-probe-' + secrets.token_hex(12)
+        fd = folder.create(name)
+        identity = None
+        try:
+            identity = private.file_identity(fd)[:2]
+            private.full_flush(fd)
+            private.folder_barrier(folder, fd)
+        finally:
+            # The Windows creation handle does not share deletion.
+            os.close(fd)
+            if identity is not None:
+                _remove_flush_probe(folder, name, identity)
+    except OSError as error:
+        raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED) from error
+
+
+def _check_move_devices(scope, *folders):
+    try:
+        device = private.file_identity(scope.host_database_fd)[0]
+        if any(folder.identity()[0] != device for folder in (scope.host, *folders)):
+            raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED)
+    except OSError as error:
+        raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED) from error
+
+
+def qualify_move_storage(scope, backups_folder):
+    """Check the raw H header and flush semantics before move preparation."""
+    with _require_scope(scope)._use('qualification'), ExitStack() as holds:
+        partner = scope.partner
+        if partner is None:
+            try:
+                partner = holds.enter_context(scope.host.folder('duplum', private=True, listing=True, writable=True))
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED) from error
+        folders = (scope.host, backups_folder) if partner is None else (scope.host, partner, backups_folder)
+        try:
+            _check_move_devices(scope, *folders[1:])
+            fd = scope.host_database_fd
+            os.lseek(fd, 0, os.SEEK_SET)
+            header = os.read(fd, 100)
+            if (len(header) != 100 or header[:16] != b'SQLite format 3\0'
+                    or header[18:20] != b'\x01\x01' or header[56:60] != b'\0\0\0\x01'):
+                raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED)
+            for folder in folders:
+                _qualify_flush_folder(folder)
+        except OSError as error:
+            raise storage.StorageError('storage_unsupported', _STORAGE_UNSUPPORTED) from error
+
+
 def _check_delete_header(fd):
     if os.fstat(fd).st_size == 0:
         return True  # First start may initialize it after journal qualification.
@@ -354,6 +436,13 @@ def _move_names(folder):
         if private.ordinary_clutter_name(name) and stat.S_ISREG(folder.child_stat(name).st_mode):
             continue
         try:
+            if _FLUSH_PROBE.fullmatch(name):
+                fd = folder.open(name, private=True, single_link=True)
+                try:
+                    _flush_probe_identity(fd)
+                finally:
+                    os.close(fd)
+                continue
             if name in _SERVICE_FOLDERS:
                 with folder.folder(name, private=True):
                     continue
