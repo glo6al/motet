@@ -102,7 +102,7 @@ class BesideMotet(unittest.TestCase):
         def bridge():
             while not done.is_set():
                 checks.append(presence._check())      # a fresh check every 10 ms: the most the rule allows
-                time.sleep(stage.CLOSED_REUSE)
+                time.sleep(0.010)
         thread = threading.Thread(target=bridge, daemon=True)
         thread.start()
         waits = []
