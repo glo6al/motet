@@ -835,18 +835,18 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn(('not_submitted', 409, 'The fictional send was refused.'), refusals)
 
     def test_refusal_validation_classification_has_one_exact_site(self):
-        expected = frozenset({('src/officer_owner_admission.py', 'validate_receipt')})
+        expected = frozenset({('duplum/src/duplum/owner_receipts.py', 'validate_receipt')})
         self.assertEqual(trace.REFUSAL_VALIDATION_SITES, expected)
         self.assertEqual(trace.refusal_validation_source_failures(), [])
         self.assertEqual({tuple(item[3:5]) for item in self.walk['validations']}, expected)
         self.assertFalse(expected & {tuple(item[3:5]) for item in self.walk['refusals']})
 
     def test_recorder_keeps_other_refusal_constructions_authoritative(self):
-        import officer_owner_admission as admission
+        from duplum import owner_receipts as admission
         ident, digest = str(uuid.UUID(int=1)), 'ab' * 32
         value = dict(request_id=ident, hash=digest, outcome='refused', at=100., rev=0,
                      refusal=dict(kind='generic', status=409, message='Fictional validation control.'))
-        other_sites = {('src/officer_owner_admission.py', 'fictional_validator'),
+        other_sites = {('duplum/src/duplum/owner_receipts.py', 'fictional_validator'),
                        ('src/fictional_validation.py', 'validate_receipt')}
         recorder = trace.Recorder().install()
         try:
@@ -864,7 +864,7 @@ class GeneratorTests(unittest.TestCase):
                       '        Refusal("generic", 409, "Fictional class control.")\n')
             saved = vars(admission).get('FictionalReceiptValidator')
             try:
-                exec(compile(source, str(ROOT / 'src' / 'officer_owner_admission.py'), 'exec'), vars(admission))
+                exec(compile(source, str(ROOT / 'duplum' / 'src' / 'duplum' / 'owner_receipts.py'), 'exec'), vars(admission))
                 admission.FictionalReceiptValidator().validate_receipt()
             finally:
                 if saved is None:
@@ -879,7 +879,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual({tuple(item[3:5]) for item in found['refusals']}, other_sites | trace.REFUSAL_VALIDATION_SITES)
 
     def test_second_refusal_construction_site_fails_the_generator(self):
-        target = (ROOT / 'src' / 'officer_owner_admission.py').resolve()
+        target = (ROOT / 'duplum' / 'src' / 'duplum' / 'owner_receipts.py').resolve()
         original = Path.read_text
         base = original(target, encoding='utf-8')
         tree = ast.parse(base)

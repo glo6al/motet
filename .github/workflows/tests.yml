@@ -612,6 +612,12 @@ jobs:
           python tests/test_host_id_controls.py
           python tests/test_host_id_unsent.py
           python tests/test_host_id_retention.py
+      - name: Check shared receipt validation
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tests/test_owner_receipt_move.py
       - name: Check delivery storage read boundary (part 1 of 2)
         if: ${{ !cancelled() }}
         timeout-minutes: 5

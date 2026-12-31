@@ -29,7 +29,7 @@ _RELATIVE = {}
 
 # This received profile is checked, never issued as a new authoritative refusal.
 REFUSAL_VALIDATION_SITES = frozenset({
-    ('src/officer_owner_admission.py', 'validate_receipt'),
+    ('duplum/src/duplum/owner_receipts.py', 'validate_receipt'),
 })
 
 
