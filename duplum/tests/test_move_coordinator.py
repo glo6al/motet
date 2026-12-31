@@ -198,6 +198,27 @@ class PartnerBuildTests(unittest.TestCase):
         self.assertEqual(observations[-1], 'resume')
         self.assertEqual(len(set(snapshots)), 2)
 
+    def test_wal_partner_refuses_as_unplaced_before_recovery_or_switch(self):
+        def make_wal():
+            target = self.d.with_name(storage.DATABASE)
+            original = target.read_bytes()
+            target.write_bytes(original[:18] + b'\x02\x02' + original[20:])
+
+        write_info = coordinator._write_move_info
+
+        def replace_header(*args):
+            write_info(*args)
+            make_wal()
+
+        before = self.h.read_bytes()
+        with patch.object(coordinator, '_write_move_info', side_effect=replace_header):
+            self.assertEqual(self.run_move(), 'layout_unplaced')
+        self.assertEqual(self.h.read_bytes(), before)
+        self.assertEqual(self.run_move(), 'layout_unplaced')
+        self.assertEqual(self.h.read_bytes(), before)
+        self.assertEqual(set(path.name for path in self.d.parent.iterdir()),
+                         {storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE})
+
     def test_backup_mismatch_refuses_before_a_database_is_staged(self):
         before = self.h.read_bytes()
         self.assertEqual(self.run_move(bad_backup=True), 'backup')

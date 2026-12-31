@@ -315,6 +315,8 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
                 _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
             except _SwitchCommitFailed:
                 return _recheck_switch(scope, reader)
+            except move_storage.PartnerJournalMode:
+                return 'layout_unplaced'
             except (OSError, sqlite3.Error, ValueError):
                 return 'waits'
             try:
@@ -322,6 +324,8 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
             except OSError:
                 return 'waits'
             return _finish_outcome(scope, reader)
+    except move_storage.PartnerJournalMode:
+        return 'layout_unplaced'
     except storage.StorageError as error:
         if error.kind in {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
                           'layout_unplaced', 'superjournal', 'backup'}:

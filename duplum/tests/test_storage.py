@@ -499,6 +499,20 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(err.getvalue(), '')
                 self.assertEqual(self.files(), before)
 
+    def test_move_status_qualifies_raw_partner_header_before_opening_sqlite(self):
+        _, partner = self.pair()
+        good = partner.read_bytes()
+        wal = good[:18] + b'\x02\x02' + good[20:]
+        for contents, expected in ((b'', 'layout_unplaced'), (wal, 'journal_mode')):
+            with self.subTest(expected=expected):
+                partner.write_bytes(contents)
+                before = self.files()
+                with patch.object(storage, '_connect', side_effect=AssertionError('Unqualified SQLite read')):
+                    with self.assertRaises(storage.StorageError) as refusal:
+                        storage.status(str(self.host))
+                self.assertEqual(refusal.exception.kind, expected)
+                self.assertEqual(self.files(), before)
+
     def test_move_status_preserves_hot_partner_journal_and_never_opens_sqlite(self):
         main, partner = self.pair()
         self.rollback_change(partner, 'UPDATE requests SET value=1')
