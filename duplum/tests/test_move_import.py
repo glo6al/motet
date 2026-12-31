@@ -717,6 +717,127 @@ class MoveFixture(unittest.TestCase):
         # 6c ruling 4 requires the attached writer to preserve the same source positions.
         self.assert_attached_matches_paths(paths, digest)
 
+    def assert_split_refused(self, db, reason, operation, *args, **kwargs):
+        before = db.total_changes, db.in_transaction
+        with self.assertRaisesRegex(move_import.MoveImportRefused, '^' + reason + '$'):
+            operation(*args, **kwargs)
+        self.assertEqual((db.total_changes, db.in_transaction), before)
+
+    def test_split_guards_bind_bridge_apply_to_the_host_snapshot_and_evidence(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                host.rollback()
+                self.assert_split_refused(bridge, 'plan_unavailable',
+                                          move_import.apply_import_d, bridge, host, plan)
+                host.execute('BEGIN')
+                plan = plan_import()
+            self.assert_split_refused(bridge, 'plan_unavailable',
+                                      move_import.apply_import_d, bridge, host, plan)
+
+    def test_split_guards_reject_bridge_verify_after_evidence_expires(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                move_import.apply_import_d(bridge, host, plan)
+                self.assertEqual(move_import.verify_import_d(bridge, plan), plan.summary)
+            self.assert_split_refused(bridge, 'plan_unavailable', move_import.verify_import_d, bridge, plan)
+
+    def test_split_guards_bind_host_apply_to_its_own_writer(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        digest = self.apply_split_bridge(paths)
+        other_path = paths[0].with_name('other-fictional-host.db')
+        with self.readonly(paths[0]) as host, self.readonly(paths[1]) as bridge, \
+                closing(sqlite3.connect(other_path)) as other:
+            host.backup(other)
+            bridge.execute('BEGIN')
+            with self.split_window(host) as plan_import:
+                plan = plan_import()
+                self.assert_split_refused(host, 'writer_required', move_import.apply_import_h,
+                                          host, bridge, plan, expected_digest=digest)
+                host.execute('BEGIN')
+                plan = plan_import()
+                other.execute('BEGIN IMMEDIATE')
+                self.assert_split_refused(other, 'plan_unavailable', move_import.apply_import_h,
+                                          other, bridge, plan, expected_digest=digest)
+
+    def test_split_guards_reject_host_verify_after_evidence_expires(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        digest = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            bridge.execute('BEGIN')
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN IMMEDIATE')
+                plan = plan_import()
+                move_import.apply_import_h(host, bridge, plan, expected_digest=digest)
+                self.assertEqual(move_import.verify_import_h(host, plan), plan.summary)
+            self.assert_split_refused(host, 'plan_unavailable', move_import.verify_import_h, host, plan)
+
+    def test_split_guards_reject_reusing_a_bridge_plan_even_after_rollback(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                move_import.apply_import_d(bridge, host, plan)
+                bridge.rollback()
+                bridge.execute('BEGIN IMMEDIATE')
+                self.assert_split_refused(bridge, 'plan_unavailable',
+                                          move_import.apply_import_d, bridge, host, plan)
+
+    def test_split_guards_reject_reusing_a_host_plan_even_after_rollback(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        digest = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge:
+            bridge.execute('BEGIN')
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN IMMEDIATE')
+                plan = plan_import()
+                move_import.apply_import_h(host, bridge, plan, expected_digest=digest)
+                host.rollback()
+                host.execute('BEGIN IMMEDIATE')
+                self.assert_split_refused(host, 'plan_unavailable', move_import.apply_import_h,
+                                          host, bridge, plan, expected_digest=digest)
+
+    def test_split_guards_require_host_apply_even_if_all_rows_already_match(self):
+        self.db.execute('INSERT INTO main.owner_mirror_cursor VALUES (1,?)',
+                        (fixture['OWNER_CHANGE_FRONTIER'],))
+        paths = self.cloned_pair()
+        with closing(sqlite3.connect(paths[0])) as host, self.split_window(host) as plan_import:
+            host.execute('BEGIN IMMEDIATE')
+            plan = plan_import()
+            self.assert_split_refused(host, 'plan_unavailable', move_import.verify_import_h, host, plan)
+
+    def test_split_guards_refuse_a_bridge_with_only_a_historical_binding(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        with self.readonly(paths[0]) as host, closing(sqlite3.connect(paths[1])) as bridge:
+            self.assertTrue(bind_bridge_marker(bridge))
+            with self.split_window(host) as plan_import:
+                host.execute('BEGIN')
+                plan = plan_import()
+                bridge.execute('BEGIN IMMEDIATE')
+                record = historical_binding.canonical_record(uid(2), json.dumps(owner(2)))
+                bridge.execute('INSERT INTO owner_historical_bindings VALUES (?,?)', (uid(2), json.dumps(record)))
+                self.assert_split_refused(bridge, 'target_already_populated',
+                                          move_import.apply_import_d, bridge, host, plan)
+
     def test_split_bridge_refuses_stale_source_and_conflicting_target(self):
         self.seed_admitted(1)
         self.db.commit()
