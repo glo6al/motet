@@ -439,7 +439,7 @@ class MoveStorageTests(unittest.TestCase):
         data = json.loads(original)
         data['origin'] = 1 if data['origin'] != 1 else 2
         self.origin.write_text(json.dumps(data), encoding='utf-8')
-        self.refuse_preserving_files('origin')
+        self.refuse_preserving_files('layout_unplaced')
         self.origin.write_bytes(original)
         with edit(self.staged_db) as db:
             db.execute('ALTER TABLE owner_historical_bindings ADD COLUMN extra TEXT')
@@ -583,6 +583,129 @@ class MoveStorageTests(unittest.TestCase):
         self.prepare()
         self.origin.unlink()
         self.refuse_preserving_files('layout_unplaced')
+
+    def test_recovery_orders_host_state_names_origin_and_partner_header(self):
+        cases = (
+            ('prepared', 'missing-lock', 'host_prepared'),
+            ('prepared', 'short', 'host_prepared'),
+            ('split', 'staging-only', 'partner_missing'),
+            ('split', 'staging-origin', 'layout_unplaced'),
+            ('split', 'empty-origin', 'layout_unplaced'),
+            (None, 'empty-origin', 'layout_unplaced'),
+            (None, 'bad-origin', 'layout_unplaced'),
+            ('split', 'bad-origin', 'origin'),
+            ('split', 'wal-and-bad-origin', 'journal_mode'),
+        )
+        for state, damage, expected in cases:
+            with self.subTest(state=state, damage=damage):
+                self.fresh()
+                origin = self.prepare().origin
+                if state is not None:
+                    self.set_host_marker(origin, state)
+                if damage == 'missing-lock':
+                    (self.partner / storage.LOCK_FILE).unlink()
+                elif damage == 'short':
+                    self.d.write_bytes(b'')
+                elif damage == 'staging-only':
+                    self.d.rename(self.staged_db)
+                    self.origin.rename(self.staged_origin)
+                    self.staged_db.write_bytes(b'')
+                elif damage == 'staging-origin':
+                    self.origin.rename(self.staged_origin)
+                elif damage == 'empty-origin':
+                    self.origin.write_bytes(b'')
+                else:
+                    header = bytearray(self.d.read_bytes())
+                    header[68:72] = (2 if origin == 1 else 1).to_bytes(4, 'big')
+                    if damage == 'wal-and-bad-origin':
+                        header[18:20] = b'\x02\x02'
+                    self.d.write_bytes(header)
+                with patch.object(storage, '_connect') as opened:
+                    for _ in range(2):
+                        self.refuse_preserving_files(expected)
+                    opened.assert_not_called()
+
+    def test_recovery_wraps_access_failures_at_each_partner_file(self):
+        cases = (
+            ('open', storage.LOCK_FILE),
+            ('open_existing_rw', storage.DATABASE),
+            ('open', storage.ORIGIN_FILE),
+        )
+        faults = (FileNotFoundError, OSError, private.PrivateStorageError, BlockingIOError)
+        for method, name in cases:
+            for fault in faults:
+                with self.subTest(name=name, fault=fault.__name__):
+                    self.fresh()
+                    self.prepare()
+                    original = getattr(private.NoLinkFolder, method)
+                    error = fault('Fictional partner file access refusal.')
+
+                    def fail_at_partner(folder, entry, *args, **kwargs):
+                        if folder.path == str(self.partner) and entry == name:
+                            raise error
+                        return original(folder, entry, *args, **kwargs)
+
+                    before = snapshot(self.host)
+                    with patch.object(private.NoLinkFolder, method, fail_at_partner):
+                        with self.assertRaises(storage.StorageError) as refused:
+                            self.recover()
+                    self.assertEqual(refused.exception.kind, 'layout_unplaced')
+                    cause = refused.exception.__cause__
+                    while cause is not None and cause is not error:
+                        cause = cause.__cause__
+                    self.assertIs(cause, error)
+                    self.assertEqual(snapshot(self.host), before)
+
+    def test_partner_lifetime_lock_wins_before_database_access_but_after_host_prepared(self):
+        origin = self.prepare().origin
+        lock = self.partner / storage.LOCK_FILE
+        ready = self.root / 'lifetime-ready'
+        before = snapshot(self.host)
+        code = """
+import sys
+from pathlib import Path
+from duplum import private_storage
+fd = private_storage.open_private_rw(sys.argv[1])
+try:
+    assert private_storage.try_lock(fd, record_ownership=True)
+    Path(sys.argv[2]).touch(exist_ok=False)
+    sys.stdin.read()
+finally:
+    private_storage.close_lock(fd)
+"""
+        source = Path(move.__file__).resolve().parent.parent
+        bootstrap = 'import sys;sys.path.insert(0, sys.argv.pop(1));' + code
+        command = [sys.executable, '-B', '-I', '-c', bootstrap, str(source), str(lock), str(ready)]
+        deadline = time.monotonic() + 29
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                for _ in range(1450):
+                    if ready.exists():
+                        break
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        self.fail('Lifetime lock fixture did not reach its held state.')
+                    time.sleep(0.02)
+                else:
+                    self.fail('Lifetime lock fixture reached its deadline.')
+                for _ in range(2):
+                    with self.assertRaises(move.PartnerLocked) as refused:
+                        self.recover()
+                    self.assertEqual(refused.exception.kind, 'locked')
+                    self.assertFalse(refused.exception.split_host)
+                self.set_host_marker(origin, 'split')
+                with self.assertRaises(move.PartnerLocked) as refused:
+                    self.recover()
+                self.assertTrue(refused.exception.split_host)
+                self.set_host_marker(origin, 'prepared')
+                with self.assertRaises(storage.StorageError) as refused:
+                    self.recover()
+                self.assertEqual(refused.exception.kind, 'host_prepared')
+            finally:
+                child.kill()
+                child.communicate(timeout=1)
+        self.assertEqual({k: v for k, v in snapshot(self.host).items() if k.name != storage.HOST_DATABASE},
+                         {k: v for k, v in before.items() if k.name != storage.HOST_DATABASE})
 
     def test_recovery_distinguishes_staging_names_from_unplaced_final_files(self):
         for staged in ('origin', 'database', 'filled'):

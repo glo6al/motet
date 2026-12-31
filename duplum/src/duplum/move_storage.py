@@ -77,6 +77,12 @@ class MoveRecovery:
     origin: int = None
 
 
+class PartnerLocked(storage.StorageError):
+    def __init__(self, split_host):
+        super().__init__('locked', 'Duplum storage is already in use.')
+        self.split_host = split_host
+
+
 class _MoveScope:
     def __init__(self, stack, host, host_lock_fd, host_database_fd):
         self._stack = stack
@@ -94,7 +100,15 @@ class _MoveScope:
             (os.path.join(host.path, storage.HOST_DATABASE), private.file_identity(host_database_fd)[:2]),
         ]
 
-    def _hold_partner(self, create=False):
+    def _hold_partner(self, create=False, *, split_host=False):
+        try:
+            self._acquire_partner(create, split_host)
+        except storage.StorageError:
+            raise
+        except OSError as error:
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
+
+    def _acquire_partner(self, create, split_host):
         if self.partner is not None:
             return
         try:
@@ -110,21 +124,32 @@ class _MoveScope:
             _check_move_devices(self, folder)
             if self.partner_created:
                 _qualify_flush_folder(folder)
-        names = _partner_inventory(folder)
-        if not names and not create:
-            folder.close()
-            return
+        names = set(folder.names())
+        if storage.LOCK_FILE not in names and not (split_host and storage.DATABASE not in names):
+            if not _partner_inventory(folder):
+                names.clear()
         if not names:
+            if not create:
+                folder.close()
+                return
             fd = folder.open_or_create(storage.LOCK_FILE)
             try:
                 if not private.try_lock(fd, record_ownership=True):
-                    raise storage.StorageError('locked', 'Duplum storage is already in use.')
+                    raise PartnerLocked(split_host)
             except BaseException:
                 private.close_lock(fd)
                 raise
         else:
-            fd = storage._lock(folder, folder.path, storage.LOCK_FILE, record_ownership=True)
+            try:
+                fd = storage._lock(folder, folder.path, storage.LOCK_FILE, record_ownership=True,
+                                   busy_error=PartnerLocked(split_host))
+            except FileNotFoundError as error:
+                if split_host and storage.DATABASE not in names:
+                    raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL) from error
+                raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
         self._stack.callback(private.close_lock, fd)
+        if not split_host or storage.DATABASE in names:
+            _partner_inventory(folder)
         if create:
             folder.sync()
         self._paths.extend(((folder.path, folder.identity()[:2]),
@@ -137,7 +162,10 @@ class _MoveScope:
         if self.partner_database_fd is None:
             if self._partner_pins is None:
                 self._partner_pins = self._stack.enter_context(ExitStack())
-            self.partner_database_fd = self.partner.open_existing_rw(name)
+            try:
+                self.partner_database_fd = self.partner.open_existing_rw(name)
+            except OSError as error:
+                raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
             self._partner_pins.callback(os.close, self.partner_database_fd)
             self._partner_name = name
         if self._partner_name != name:
@@ -207,7 +235,7 @@ def _one_host_scope(host):
 
 
 @contextmanager
-def hold_move_locks(host_state_dir, *, host_lock_fd=None):
+def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT_READER):
     """Take H then D, or borrow the caller's verified lifetime H lock."""
     directory = storage._canonical(host_state_dir)
     with ExitStack() as stack:
@@ -222,14 +250,16 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None):
                 raise storage.StorageError('host_missing', 'The host records lock file is missing.') from error
             stack.callback(private.close_lock, host_lock_fd)
         else:
-            storage._host_lock_proof(host, directory, host_lock_fd)
+            missing = storage.StorageError('host_missing', 'The host records lock file is missing.')
+            storage._host_lock_proof(host, directory, host_lock_fd, missing_error=missing)
         try:
             host_database_fd = host.open_existing_rw(storage.HOST_DATABASE)
         except FileNotFoundError as error:
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
         scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
-        scope._hold_partner()
+        marker = _raw_move_host(host_database_fd, reader)
+        scope._hold_partner(split_host=marker is not None)
         try:
             yield scope
         finally:
@@ -262,18 +292,21 @@ class PartnerJournalMode(storage.StorageError):
     """A bad journal header on D, distinct from the host's mode refusal."""
 
 
-def _check_partner_header(fd, read_origin):
+def _check_partner_header(fd, read_origin, *, split=False):
     position = os.lseek(fd, 0, os.SEEK_CUR)
     try:
+        origin = read_origin()
         os.lseek(fd, 0, os.SEEK_SET)
         header = os.read(fd, 100)
         if len(header) != 100 or header[:16] != b'SQLite format 3\0':
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+        if header[18:20] != b'\x01\x01':
+            raise PartnerJournalMode('journal_mode', 'Duplum storage requires delete journal mode.')
         os.lseek(fd, 0, os.SEEK_SET)
-        storage._header_origin(fd, read_origin())
+        storage._header_origin(fd, origin)
     except storage.StorageError as error:
-        if error.kind == 'journal_mode':
-            raise PartnerJournalMode(error.kind, str(error)) from error
+        if error.kind == 'origin' and not split:
+            raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
         raise
     finally:
         os.lseek(fd, position, os.SEEK_SET)
@@ -288,7 +321,8 @@ def _one_file_connection(scope, folder, name, fd, check, *, readonly, origin_nam
     try:
         check()
         if origin_name is not None:
-            _check_partner_header(fd, lambda: _origin(scope, origin_name))
+            _check_partner_header(fd, lambda: _origin(scope, origin_name),
+                                  split=_raw_move_host(scope.host_database_fd, storage.CURRENT_READER) is not None)
         with storage._private_creation_mask(), closing(storage._connect(
                 os.path.join(folder.path, name), readonly=readonly, isolation_level=None)) as db:
             check()
@@ -471,7 +505,18 @@ def _partner_names(scope):
 
 
 def _origin(scope, name=storage.ORIGIN_FILE):
-    return storage._origin(scope.partner, storage.PRODUCTION_LAYOUT._replace(origin_file=name))
+    try:
+        return storage._origin(scope.partner, storage.PRODUCTION_LAYOUT._replace(origin_file=name),
+                               chain_access_error=True)
+    except OSError as error:
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
+
+
+def _raw_move_host(fd, reader):
+    marker = storage.read_host_header(fd, reader)
+    if marker is not None and marker['state'] == 'prepared':
+        raise storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
+    return marker
 
 
 def _host_marker(db, reader):
@@ -513,13 +558,18 @@ def _require_empty(db, marker, origin, schema):
 
 def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reader=storage.CURRENT_READER):
     """Call before a raw header check or native fence. Ordinary recovery is separate."""
-    if scope is None:
-        with hold_move_locks(host_state_dir, host_lock_fd=host_lock_fd) as held:
-            return _recover_for_move(held, reader)
-    held = _require_scope(scope)
-    if storage._canonical(host_state_dir) != held.host.path or host_lock_fd is not None:
-        raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
-    return _recover_for_move(held, reader)
+    try:
+        if scope is None:
+            with hold_move_locks(host_state_dir, host_lock_fd=host_lock_fd, reader=reader) as held:
+                return _recover_for_move(held, reader)
+        held = _require_scope(scope)
+        if storage._canonical(host_state_dir) != held.host.path or host_lock_fd is not None:
+            raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
+        return _recover_for_move(held, reader)
+    except storage.StorageError:
+        raise
+    except OSError as error:
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
 
 
 def _recover_for_move(scope, reader):
@@ -691,7 +741,10 @@ def _confirm_no_writer(db):
 
 def _recover_locked(scope, reader):
     _pending_intents(scope)
-    scope._hold_partner()
+    raw_host = _raw_move_host(scope.host_database_fd, reader)
+    scope._hold_partner(split_host=raw_host is not None)
+    if raw_host is not None and (scope.partner is None or storage.DATABASE not in scope.partner.names()):
+        raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL)
     names = _partner_names(scope) - {storage.PREPARING_JOURNAL}
     host_entry = scope.host, storage.HOST_DATABASE
     databases = [host_entry]
@@ -702,9 +755,12 @@ def _recover_locked(scope, reader):
     database = storage.DATABASE if storage.DATABASE in names else storage.PREPARING_DATABASE
     origin_name = storage.ORIGIN_FILE if storage.ORIGIN_FILE in names else storage.PREPARING_ORIGIN
     paired = names == {database, origin_name}
+    if names - _STAGED_PAIR and (not paired or (raw_host is not None and names != _FINAL)):
+        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
     if paired and names - _STAGED_PAIR:
         scope._pin_partner(database)
-        _check_partner_header(scope.partner_database_fd, lambda: _origin(scope, origin_name))
+        _check_partner_header(scope.partner_database_fd, lambda: _origin(scope, origin_name),
+                              split=raw_host is not None)
     checked = [host_entry]
     with _host_connection(scope, readonly=False) as db:
         host = _host_marker(db, reader)
