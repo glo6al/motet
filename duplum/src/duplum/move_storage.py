@@ -193,7 +193,15 @@ class _MoveScope:
         """Revalidate names without opening a SQLite data file."""
         if self._stack is None:
             raise storage.StorageError('move_scope', 'Duplum move locks are unavailable.')
-        _check_paths(self._paths)
+        try:
+            _check_paths(self._paths)
+        except FileNotFoundError:
+            for name in (storage.HOST_DATABASE, storage.HOST_LOCK):
+                try:
+                    private.path_identity(os.path.join(self.host.path, name))
+                except FileNotFoundError as error:
+                    raise storage.StorageError('host_missing', 'The host records file is missing.') from error
+            raise
 
     @contextmanager
     def _use(self, phase):
