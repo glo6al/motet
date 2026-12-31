@@ -35,6 +35,8 @@ def preparation_references(source, path):
     wrapper = ast.parse('def check_split_schema(db, schema="main", *, host_schema=None):\n'
         '    from duplum.production_schema import check_split_schema as check\n'
         '    return check(db, schema, host_schema=host_schema)\n').body[0]
+    restore_check = ast.parse("if _restore is not None and check_split_schema(db, 'main') is not None:\n"
+        "    raise StorageError('changed', 'Restored split schema could not be checked.')\n").body[0]
     found = []
     for node in ast.walk(tree):
         if path != 'src/attachments_owner_guards.py' and (
@@ -72,6 +74,12 @@ def preparation_references(source, path):
         if (path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.Call)
                 and owner is not None and owner.name == 'prepare_production' and names == ['_prepare_locked']):
             continue
+        if (path == 'duplum/src/duplum/storage.py' and isinstance(node, ast.Call)
+                and owner is not None and owner.name == '_check_pair_common'
+                and names == ['check_split_schema']):
+            statement = parents.get(parents.get(parents.get(node)))
+            if isinstance(statement, ast.If) and ast.dump(statement) == ast.dump(restore_check):
+                continue
         if path == 'duplum/src/duplum/production_schema.py':
             if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
                     and names == ['duplum', 'namespace', 'split_guards']):
@@ -136,6 +144,11 @@ class DormantPreparationTests(unittest.TestCase):
         path = 'duplum/src/duplum/storage.py'
         self.assertEqual(preparation_references(source, path), [])
         self.assertTrue(preparation_references(source, 'duplum/src/duplum/fictional.py'))
+        for old, new in (("_restore is not None and check_split_schema", "check_split_schema"),
+                         ("def _check_pair_common(", "def other_pair_check(")):
+            with self.subTest(change=new):
+                self.assertNotEqual(source.replace(old, new), source)
+                self.assertTrue(preparation_references(source.replace(old, new), path))
         for extra in ('\nfrom duplum import production_schema\n',
                       '\ndef other(db):\n    return check_split_schema(db)\n',
                       '\ndef other(db):\n    from duplum.production_schema import check_split_schema as check\n    return check(db)\n',
