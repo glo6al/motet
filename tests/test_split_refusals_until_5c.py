@@ -166,7 +166,7 @@ class SplitRefusalsTests(unittest.TestCase):
     def test_submit_control_reserves_before_the_real_control_lookup(self):
         with refusal_fixture() as f:
             ident = new_id()
-            with patch.object(f.store, '_control_target', side_effect=messaging.MessagingError(409, 'Fictional target unavailable.')):
+            with patch.object(messaging.sys, 'platform', 'darwin'), patch.object(f.store, '_control_target', side_effect=messaging.MessagingError(409, 'Fictional target unavailable.')):
                 result = f.store.submit_control('interrupt', f.row['agent'], '', ident, f.agents, author='owner')
             self.assertEqual(result['state'], 'failed')
             self.assertIsNotNone(f.store.db.execute('SELECT 1 FROM controls WHERE id=?', (ident,)).fetchone())

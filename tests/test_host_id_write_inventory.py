@@ -20,6 +20,15 @@ from test_split_persistence_census import _identifier, _lexical_facts, DML
 
 TABLES = frozenset({'requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments'})
 NAMED = frozenset({'replace_request', 'replace_changed_request', 'write_payload'})
+MANAGED_REGISTRY_REASON = "Writes the managed registry, not the host's records file. It has no ID check today (P6 covers only places that check H's requests before writing). Its IDs are derived UUIDs that no send path reuses as a message ID, and no reader joins the registry to bridge requests. Splitting loses nothing that exists now."
+MANAGED_REGISTRY_IN_SCOPE_WHEN = 'If a later cut makes any of these IDs reach a bridge request, or adds a reader that joins the registry with D.'
+OUT_OF_SCOPE = {
+    ('src/motet_fix_agents.py', 'Agents.enqueue', 'self.managed.enqueue'): ('out of scope', MANAGED_REGISTRY_REASON, MANAGED_REGISTRY_IN_SCOPE_WHEN),
+    ('src/motet_fix_agents.py', 'Agents.stop', 'self.managed.stop'): ('out of scope', MANAGED_REGISTRY_REASON, MANAGED_REGISTRY_IN_SCOPE_WHEN),
+    ('src/claude_managed.py', 'Adapter.start_managed_work_once', 'self.manager.enqueue'): ('out of scope', MANAGED_REGISTRY_REASON, MANAGED_REGISTRY_IN_SCOPE_WHEN),
+}
+
+# These descriptive entries never exempt SQL from the host records census.
 REGISTRY = {
     ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload', 'DELETE requests', 1): 'attachment exact',
     ('src/attachments_owner_guards.py', 'OwnerAttachmentGuard.write_payload', 'INSERT requests', 1): 'attachment exact',
@@ -110,6 +119,27 @@ class HostIdWriteInventoryTests(unittest.TestCase):
         self.assertEqual(len(REGISTRY), 40)
         self.assertEqual(hashlib.sha256(repr(sorted(REGISTRY.items())).encode()).hexdigest(), SIGNATURE)
         self.assertEqual(sum(not k[2].startswith('CALL ') for k in REGISTRY), 34)
+
+    def test_managed_registry_exclusions_name_only_the_three_real_writers(self):
+        self.assertEqual(set(OUT_OF_SCOPE), {
+            ('src/motet_fix_agents.py', 'Agents.enqueue', 'self.managed.enqueue'),
+            ('src/motet_fix_agents.py', 'Agents.stop', 'self.managed.stop'),
+            ('src/claude_managed.py', 'Adapter.start_managed_work_once', 'self.manager.enqueue'),
+        })
+        for (path, owner, operation), (status, reason, condition) in OUT_OF_SCOPE.items():
+            with self.subTest(writer=owner):
+                self.assertEqual(status, 'out of scope')
+                self.assertEqual(reason, MANAGED_REGISTRY_REASON)
+                self.assertEqual(condition, MANAGED_REGISTRY_IN_SCOPE_WHEN)
+                _, calls, _ = _lexical_facts(sources()[path])
+                self.assertEqual(sum(call == operation for call, _, _ in calls[owner]), 1)
+
+    def test_managed_registry_description_cannot_exempt_an_unclassified_request_writer(self):
+        for path in {key[0] for key in OUT_OF_SCOPE}:
+            with self.subTest(path=path):
+                planted = sources()[path] + "\ndef unclassified(db): db.execute('INSERT INTO requests VALUES (1,2)')\n"
+                with self.assertRaisesRegex(AssertionError, 'unclassified'):
+                    validate({**current(), **scan({path: planted})})
 
     def test_an_unlisted_ask_writer_fails_by_original_owner(self):
         extra = {}

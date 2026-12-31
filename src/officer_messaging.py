@@ -678,6 +678,7 @@ class MessagingStore:
         self._split_requests_entry = None
         self._split_request_writer = None
         self._split_request_counts = {}
+        self.fulfilment_owed = False
         self.bridge_host = BridgeHost(self)
         self.codex = codex_delivery.CodexDelivery(self.bridge_host)
         self.state_dir = os.path.abspath(state_dir)
@@ -1869,11 +1870,15 @@ class MessagingStore:
         with self.lock:
             self._reject_attachment_reservation(request_id)
             split = self._storage_views.mode == 'split'
-            prepared = None
+            prepared, deferred = None, False
             if split:
                 row['completed_at'] = time.time()
                 if row['action'] == 'interrupt' and row['state'] == 'interrupted':
-                    prepared = self._reconcile_fulfillments(_prepare=True, _control=row)
+                    try:
+                        prepared = self._reconcile_fulfillments(_prepare=True, _control=row)
+                    except (sqlite3.Error, OwnerGuardError, RequestStorageError, peer_admin.ReadUnavailable, MessagingError):
+                        prepared, deferred = (), True
+                        self.fulfilment_owed = True
             with self.db:
                 if not split:
                     row['completed_at'] = time.time()
@@ -1883,6 +1888,8 @@ class MessagingStore:
                         self._reconcile_fulfillments(_prepared=prepared)
                     else:
                         self._reconcile_fulfillments()
+            if split and prepared is not None and not deferred:
+                self.fulfilment_owed = False
         self._history_outcome(row, 'control')
         return self._public_control(row)
 
@@ -2480,6 +2487,17 @@ class MessagingStore:
         return not held
 
     def tick(self):
+        if self.fulfilment_owed:
+            with self.lock:
+                if self.fulfilment_owed:
+                    with self._worker_delivery_scope():
+                        try:
+                            prepared = self._reconcile_fulfillments(_prepare=True)
+                            with self.db:
+                                self._reconcile_fulfillments(_prepared=prepared)
+                        except (sqlite3.Error, OwnerGuardError, RequestStorageError, peer_admin.ReadUnavailable, MessagingError):
+                            return  # Known controls stay final; a later tick retries only annotation.
+                        self.fulfilment_owed = False
         try:
             self.antigravity.tick()
         except (sqlite3.OperationalError, OwnerGuardError, RequestStorageError):

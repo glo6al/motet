@@ -587,6 +587,12 @@ jobs:
           python tests/test_split_reply_worker_settlement.py
           python tests/test_owner_retry_process_stop.py
           python tests/test_peer_attachment_turn_order.py
+      - name: Check deferred control fulfilment
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tests/test_control_fulfilment_retry.py
       - name: Check split host ID gates
         if: ${{ !cancelled() }}
         timeout-minutes: 5
