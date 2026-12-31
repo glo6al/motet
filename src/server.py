@@ -589,7 +589,7 @@ def prepare_server(stage_route=False):
                           'Windows can hold a port for a minute or two after a stop; '
                           'try again shortly, or set PORT.' % PORT) from None
         if stage_route:
-            listener.stage = motet_stage.StageRoute(key_directory(), listener.server_address[1], STAGE_ORIGIN,
+            listener.stage = motet_stage.StageRoute(key_directory(), listener.server_address[1],
                                                     stage_agents, stage_readiness)
         KEY = load_key()
         return (listener, lock, presence) if stage_route else (listener, lock)
@@ -609,7 +609,6 @@ def start_server():
         raise SystemExit('Motet could not start: %s' % error) from None
 
 
-STAGE_ORIGIN = 0              # the stage proof's origin: RULING PENDING
 HOOK_KEY = ''                  # set only while publishing startup keys
 KEY = ''                       # set in main(); importing this file must not write ~/.live-room
 

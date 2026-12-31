@@ -81,9 +81,9 @@ def close(listener, lock, presence):
 
 
 class StageRoute:
-    def __init__(self, state, port, origin, agents, readiness, *, protocol=PROTOCOL,
+    def __init__(self, state, port, agents, readiness, *, protocol=PROTOCOL,
                  clock=time.time, monotonic=time.monotonic):
-        self.state, self.port, self.origin, self.protocol = state, port, origin, protocol
+        self.state, self.port, self.protocol = state, port, protocol
         self.reads = {'agents': (agents, AGENT_FIELDS), 'readiness': (readiness, READINESS_FIELDS)}
         self.boot = str(uuid4())                # this start's identity, in memory only
         self.clock, self.monotonic = clock, monotonic
@@ -180,9 +180,9 @@ class StageRoute:
                 return refuse(403, AUTH)
             nonce = body['nonce']
             handler.stage_challenge = (nonce, self.monotonic() + 10)
-            proof = signed(credential, 'server', self.port, nonce, self.boot, self.origin, self.protocol)
-            return handler.send(200, encode(dict(boot=self.boot, origin=self.origin, protocol=self.protocol,
-                                                 proof=proof)), JSON)
+            # No records origin: the credential binds the installation, and the handler never opens records.
+            proof = signed(credential, 'server', self.port, nonce, self.boot, self.protocol)
+            return handler.send(200, encode(dict(boot=self.boot, protocol=self.protocol, proof=proof)), JSON)
         nonce = self._authenticate(handler, raw, credential)
         if nonce is None:
             return refuse(403, AUTH)
