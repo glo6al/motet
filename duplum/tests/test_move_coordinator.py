@@ -1,5 +1,5 @@
 """Exercise the offline D writer on private files with fictional records."""
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from duplum import move_coordinator as coordinator, move_digest, move_preflight, move_storage, private_storage, storage
-from split_fixture import OWNER_CHANGE_FRONTIER, _synthetic_host
-from test_move_import import Mask, owner, uid
+from duplum.attachment_marker import bind_bridge_marker
+from split_fixture import OWNER_CHANGE_FRONTIER, _synthetic_host, build_split_pair
+from test_move_import import Mask, attached_oracle, owner, uid
 
 
 class PartnerBuildTests(unittest.TestCase):
@@ -126,6 +127,72 @@ class PartnerBuildTests(unittest.TestCase):
         self.assertEqual(data['owner_changes_frontier'], OWNER_CHANGE_FRONTIER)
         self.assertEqual(self.run_move(), 'already_moved')
 
+    def test_whole_move_matches_frozen_attached_oracle_with_and_without_traffic(self):
+        for traffic in (False, True):
+            with self.subTest(traffic=traffic):
+                self.setUp()
+                if traffic:
+                    with closing(sqlite3.connect(str(self.h))) as db, db:
+                        db.execute('INSERT INTO requests(rowid,id,data) VALUES (41,?,?)',
+                                   (uid(1), json.dumps(owner(1))))
+                        db.execute('INSERT INTO peer_nonces(rowid,sender,nonce,created) VALUES (79,?,?,?)',
+                                   ('fictional-sender', 'fictional-nonce', 1000))
+
+                expected = build_split_pair(self.host.parent / 'oracle')
+                expected['host_text'].write_bytes(self.h.read_bytes())
+                with closing(sqlite3.connect(str(expected['host_text']))) as oracle:
+                    oracle.execute('ATTACH DATABASE ? AS duplum', (str(expected['database']),))
+                    self.assertTrue(bind_bridge_marker(oracle))
+                    oracle.execute('BEGIN IMMEDIATE')
+                    oracle.execute('INSERT INTO duplum.peer_nonces(rowid,sender,nonce,created) '
+                                   'SELECT rowid,sender,nonce,created FROM main.peer_nonces')
+                    with coordinator._evidence(oracle, nullcontext()) as evidence:
+                        plan = attached_oracle.plan_import(
+                            oracle, evidence, payload_sql=Mask(), now=1001,
+                            host_reader=lambda kinds: move_preflight.HostFacts(
+                                {'fictional-host-control': frozenset({'controls.id'})},
+                                0, 0, 0, frozenset()))
+                        attached_oracle.apply_import(oracle, plan)
+                        attached_oracle.verify_import(oracle, plan)
+                    oracle.commit()
+
+                self.assertEqual(self.run_move(), 'moved')
+                with closing(sqlite3.connect(str(self.d.with_name(storage.DATABASE)))) as actual, \
+                        closing(sqlite3.connect(str(expected['database']))) as oracle, oracle:
+                    origin = storage._read_meta(actual)['origin']
+                    # The independently generated origin is the sole variable fixture value.
+                    oracle.execute('UPDATE duplum_meta SET origin=?', (origin,))
+                    self.assertEqual(move_digest.digest_d(actual), move_digest.digest_d(oracle))
+                    self.assertEqual(actual.execute('SELECT rowid FROM requests').fetchall(),
+                                     [(41,)] if traffic else [])
+                    self.assertEqual(actual.execute('SELECT rowid FROM peer_nonces').fetchall(),
+                                     [(79,)] if traffic else [])
+
+    def test_single_entry_exclusion_stays_held_between_both_host_snapshots(self):
+        observations = []
+
+        @contextmanager
+        def stop_once():
+            observations.append('stop')
+            try:
+                yield
+            finally:
+                observations.append('resume')
+
+        def read_host(db, kinds):
+            self.assertEqual(observations[0], 'stop')
+            self.assertNotIn('resume', observations)
+            self.assertTrue(db.in_transaction)
+            observations.append(db)
+            return self.host_facts(db, kinds)
+
+        self.inputs.stopped_producers = stop_once()
+        self.inputs.host_reader = read_host
+        self.assertEqual(self.run_move(), 'moved')
+        snapshots = observations[1:-1]
+        self.assertEqual(observations[-1], 'resume')
+        self.assertEqual(len(set(snapshots)), 2)
+
     def test_backup_mismatch_refuses_before_a_database_is_staged(self):
         before = self.h.read_bytes()
         self.assertEqual(self.run_move(bad_backup=True), 'backup')
@@ -155,21 +222,22 @@ class PartnerBuildTests(unittest.TestCase):
         self.assertEqual(self.run_move(), 'already_moved')
 
     def test_switch_refuses_each_host_layout_fault_without_committing(self):
-        digest_sql = storage.PARTNER_DIGEST_SQL
         faults = {
-            'shape': ('DROP TABLE duplum_partner_digest',
-                      'CREATE TABLE duplum_partner_digest(digest TEXT,tables INTEGER,rows INTEGER)'),
+            'shape': ('ALTER TABLE duplum_partner_digest RENAME TO fictional_digest_copy',
+                      'CREATE TABLE duplum_partner_digest(digest TEXT,tables INTEGER,rows INTEGER)',
+                      'INSERT INTO duplum_partner_digest SELECT * FROM fictional_digest_copy',
+                      'DROP TABLE fictional_digest_copy'),
             'zero': ('DELETE FROM duplum_partner_digest',),
             'two': ('INSERT INTO duplum_partner_digest SELECT * FROM duplum_partner_digest',),
             'value': ("UPDATE duplum_partner_digest SET digest='fictional-wrong-digest'",),
             'tombstone shape': ('DROP TABLE foreign_ids', 'CREATE TABLE foreign_ids(unavailable INTEGER)'),
             'moved table stayed': ('DROP TABLE foreign_ids',
                                    'CREATE TABLE foreign_ids(id TEXT PRIMARY KEY NOT NULL,class TEXT NOT NULL)'),
+            'owner protocol table stayed': (storage.BORN_TABLE_SQL['owner_admissions'],),
             'guard layout': ('CREATE TRIGGER duplum_foreign_ids_requests_id_insert '
                              'BEFORE INSERT ON requests BEGIN SELECT 1; END',),
             'marker': ('PRAGMA user_version=0',),
         }
-        self.assertIn('NOT NULL', digest_sql)
         verify = coordinator._verify_switched_host
         for label, statements in faults.items():
             with self.subTest(label=label):

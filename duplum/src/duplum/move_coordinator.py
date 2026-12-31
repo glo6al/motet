@@ -1,5 +1,5 @@
 """Dormant participants for the one-file records move."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from itertools import zip_longest
 import json
 import os
@@ -121,7 +121,7 @@ def _plan(db, evidence, inputs):
 
 def _build_partner(scope, backup, inputs, reader):
     with move_storage.open_partner_builder(scope, backup, reader=reader) as (db_d, h_read):
-        with _evidence(h_read, inputs.stopped_producers) as evidence:
+        with _evidence(h_read, nullcontext()) as evidence:
             host_rows = list(move_storage.MoveOperations(h_read).main_schema())
             _copy_whole_schema(h_read, db_d, host_rows)
             plan = _plan(h_read, evidence, inputs)
@@ -209,7 +209,7 @@ def _verify_switched_host(db, inputs, origin, digest, reader):
 
 def _switch_host(scope, backup, inputs, prior_digest, digest, origin, reader):
     with move_storage.open_host_switch(scope, backup, reader=reader) as (db_h, d_read):
-        with _evidence(db_h, inputs.stopped_producers) as evidence:
+        with _evidence(db_h, nullcontext()) as evidence:
             plan = _plan(db_h, evidence, inputs)
             if move_digest.digest_d(d_read) != digest:
                 _refuse('waits')
@@ -289,9 +289,14 @@ def _recheck_switch(scope, reader):
 
 
 def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storage.CURRENT_READER):
-    """Move private records using only held storage and the supplied offline participants."""
+    """Move private records using only held storage and the supplied offline participants.
+
+    The caller's producer exclusion spans both snapshots. Each H connection gets
+    its own evidence without releasing or re-entering that exclusion in between.
+    """
     try:
-        with move_storage.hold_move_locks(host_state_dir, host_lock_fd=host_lock_fd) as scope:
+        with inputs.stopped_producers, move_storage.hold_move_locks(
+                host_state_dir, host_lock_fd=host_lock_fd) as scope:
             recovered = move_storage.recover_move_records(host_state_dir, scope=scope, reader=reader).action
             if recovered == 'already_moved':
                 return recovered

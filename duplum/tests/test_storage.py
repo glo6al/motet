@@ -80,7 +80,15 @@ class StorageTests(unittest.TestCase):
     def healthy_and_idempotent(self):
         report = storage.recover(str(self.host))
         before = self.files()
-        self.assertEqual(storage.status(str(self.host)), report)
+        # Recovery already qualified the companion. Check the captured bytes
+        # independently of status to distinguish the one permitted partial read.
+        journal_name = self.partner.relative_to(self.host) / (storage.DATABASE + '-journal')
+        journal = before.get(str(journal_name))
+        if journal is not None and journal[:1] in (b'', b'\0'):
+            with patch.object(storage, '_connect', side_effect=AssertionError('Journal present')):
+                self.assertEqual(storage.status(str(self.host)), dict(report, duplum_reader=None))
+        else:
+            self.assertEqual(storage.status(str(self.host)), report)
         with closing(storage.open_checked(str(self.partner))):
             pass
         self.assertEqual(storage.recover(str(self.host)), report)
@@ -160,14 +168,8 @@ class StorageTests(unittest.TestCase):
                 main, partner = self.pair()
                 for path in (main, partner):
                     self.private_bytes(Path(str(path) + '-journal'), raw)
-                report = storage.recover(str(self.host))
-                before = self.files()
-                with patch.object(storage, '_connect', side_effect=AssertionError('Journal present')):
-                    self.assertEqual(storage.status(str(self.host)), dict(report, duplum_reader=None))
-                self.assertEqual(self.files(), before)
-                with closing(storage.open_checked(str(self.partner))):
-                    pass
-                self.assertEqual(storage.recover(str(self.host)), report)
+                self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+                self.assertEqual(Path(str(partner) + '-journal').read_bytes(), raw)
 
     def test_an_unreferenced_private_superjournal_does_not_strand_verified_storage(self):
         self.pair()
