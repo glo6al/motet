@@ -78,6 +78,20 @@ class MoveStorageTests(unittest.TestCase):
         # The two lock files a move scope holds: the host lifetime lock and the partner's lock.
         return {Path(storage.HOST_LOCK), self.partner.relative_to(self.host) / storage.LOCK_FILE}
 
+    def test_move_scope_holds_one_writable_pin_for_the_existing_host(self):
+        before = self.h.read_bytes()
+        original = private.NoLinkFolder.open_existing_rw
+        with patch.object(private.NoLinkFolder, 'open_existing_rw', autospec=True,
+                          side_effect=original) as opened:
+            with self.scope() as held:
+                opened.assert_called_once_with(held.host, storage.HOST_DATABASE)
+                pin = held.host_database_fd
+                self.assertEqual(private.file_identity(pin)[:2], private.path_identity(str(self.h)))
+                self.assertEqual(os.read(pin, len(before)), before)
+        with self.assertRaises(OSError):
+            os.fstat(pin)
+        self.assertEqual(self.h.read_bytes(), before)
+
     def prepare(self):
         proof = backup_for(self.h)
         with self.scope() as held:

@@ -176,7 +176,7 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None):
         else:
             storage._host_lock_proof(host, directory, host_lock_fd)
         try:
-            host_database_fd = host.open(storage.HOST_DATABASE, private=True, single_link=True)
+            host_database_fd = host.open_existing_rw(storage.HOST_DATABASE)
         except FileNotFoundError as error:
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
