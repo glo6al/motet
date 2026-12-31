@@ -1,6 +1,7 @@
 """Check the move's journals before SQLite opens and after it closes."""
 import os
 import stat
+import struct
 
 from duplum import private_storage as private, storage
 
@@ -75,8 +76,50 @@ def refuse_super_names(database, names):
         raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
 
 
+def _saved_page_says_wal(fd, page_size, nonce):
+    record = os.read(fd, page_size + 4)
+    if (len(record) != page_size + 4 or record[:16] != b'SQLite format 3\x00'
+            or 2 not in record[18:20]):
+        return False
+    checksum = (nonce + sum(record[index] for index in range(page_size - 200, 0, -200))) & 0xffffffff
+    return checksum == int.from_bytes(record[page_size:], 'big')
+
+
+def _hot_journal_restores_wal(fd):
+    """Scan complete rollback records for a valid WAL-mode database header."""
+    size = os.fstat(fd).st_size
+    offset = 0
+    original_pages = 0
+    while offset + 28 <= size:
+        os.lseek(fd, offset, os.SEEK_SET)
+        header = os.read(fd, 28)
+        if len(header) != 28 or header[:8] != storage._JOURNAL_MAGIC:
+            return False
+        count, nonce, header_pages, sector_size, page_size = struct.unpack('>5I', header[8:])
+        if offset == 0:
+            original_pages = header_pages
+        if (not 32 <= sector_size <= 65536 or sector_size & (sector_size - 1)
+                or not 512 <= page_size <= 65536 or page_size & (page_size - 1)):
+            return False
+        offset += sector_size
+        record_size = page_size + 8  # Page number, page image, checksum.
+        available = max(0, size - offset) // record_size
+        records = available if count == 0xffffffff else min(count, available)
+        for record in range(records):
+            os.lseek(fd, offset + record * record_size, os.SEEK_SET)
+            page = int.from_bytes(os.read(fd, 4), 'big')
+            if page == 0:
+                return False
+            if page == 1 and original_pages and _saved_page_says_wal(fd, page_size, nonce):
+                return True
+        offset += records * record_size
+        offset += (-offset) % sector_size
+    return False
+
+
 def check_before_open(databases, host, *, empty_host):
     """Qualify every companion before any SQLite connection can use it."""
+    restores_wal = False
     for folder, database in databases:
         names = tuple(companion_names(folder, database))
         refuse_super_names(database, names)
@@ -96,8 +139,11 @@ def check_before_open(databases, host, *, empty_host):
                     raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL) from error
                 if master is not None:
                     raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+                restores_wal = restores_wal or _hot_journal_restores_wal(fd)
         finally:
             os.close(fd)
+    if restores_wal:
+        raise storage.StorageError('layout_unplaced', 'Duplum move records are not in a supported layout.')
 
 
 def checked_leftovers(databases):

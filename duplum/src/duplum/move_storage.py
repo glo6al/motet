@@ -9,7 +9,7 @@ import sqlite3
 import stat
 from threading import Lock
 
-from duplum import move_journals, private_storage as private, storage
+from duplum import move_journals, move_stop, private_storage as private, storage
 from duplum.attachment_marker import bind_bridge_marker
 
 
@@ -595,6 +595,7 @@ def _checked_recovery(scope, reader):
 def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
     """Prepare D on staging names only, under the same lifetime locks."""
     with _require_scope(scope)._use('preparation'):
+        move_stop.reached('prepare_started')
         state = _checked_recovery(scope, reader)
         if state.action in ('already_moved', 'step3_pending'):
             raise storage.StorageError(state.action, _LAYOUT_REFUSAL)
@@ -609,6 +610,7 @@ def prepare_move(scope, backup, *, reader=storage.CURRENT_READER):
         with storage._private_creation_mask():
             prepared = storage._prepare_locked(scope.partner, names=_move_names(scope.partner))
         scope._pin_partner(storage.PREPARING_DATABASE)
+        move_stop.reached('prepare_staged')
         return MoveRecovery('prepared', prepared['origin'])
 
 
@@ -694,6 +696,7 @@ def open_partner_builder(scope, backup, *, reader=storage.CURRENT_READER):
 def publish_partner(scope):
     """Flush staged D and publish its origin before its database."""
     with _require_scope(scope)._use('publish_partner'):
+        move_stop.reached('publish_started')
         _opener_layout(scope, _STAGED_PAIR, storage.PREPARING_DATABASE)
         origin = _origin(scope, storage.PREPARING_ORIGIN)
         folder, fd = scope.partner, scope.partner_database_fd
@@ -701,10 +704,14 @@ def publish_partner(scope):
         private.folder_barrier(folder, fd)
         if scope.partner_created:
             private.folder_barrier(scope.host, scope.host_database_fd)
+        move_stop.reached('publish_flushed')
         private.publish_no_replace(folder, storage.PREPARING_ORIGIN, folder, storage.ORIGIN_FILE)
+        move_stop.reached('publish_origin_renamed')
         private.publish_no_replace(folder, storage.PREPARING_DATABASE, folder, storage.DATABASE)
         scope._partner_name = storage.DATABASE
+        move_stop.reached('publish_database_renamed')
         private.folder_barrier(folder, fd)
+        move_stop.reached('publish_synced')
         scope.check_partner()
         return origin
 

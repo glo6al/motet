@@ -36,8 +36,10 @@ class DormancyTests(unittest.TestCase):
                     if relative == 'duplum/src/duplum/move_import.py':
                         imports -= {'move_preflight', 'row_import'}
                     if relative == 'duplum/src/duplum/move_coordinator.py':
-                        imports -= {'move_digest', 'move_import', 'move_preflight'}
-                    if imports & ({'move_coordinator', 'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
+                        imports -= {'move_digest', 'move_import', 'move_preflight', 'move_result', 'move_stop'}
+                    if relative == 'duplum/src/duplum/move_storage.py':
+                        imports -= {'move_stop'}
+                    if imports & ({'move_coordinator', 'move_result', 'move_stop', 'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
                                    'move_digest'} | split):
                         found.append(relative)
         self.assertEqual(found, [])

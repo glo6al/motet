@@ -8,8 +8,9 @@ import secrets
 import sqlite3
 from threading import RLock
 
-from duplum import (move_digest, move_import, move_journals, move_preflight, move_storage,
+from duplum import (move_digest, move_import, move_journals, move_preflight, move_stop, move_storage,
                     private_storage, split_guards, storage)
+from duplum.move_result import result_for
 from duplum.protection import HostProtectionOperation
 
 
@@ -121,11 +122,14 @@ def _plan(db, evidence, inputs):
 
 def _build_partner(scope, backup, inputs, reader):
     with move_storage.open_partner_builder(scope, backup, reader=reader) as (db_d, h_read):
+        move_stop.reached('build_started')
         with _evidence(h_read, nullcontext()) as evidence:
             host_rows = list(move_storage.MoveOperations(h_read).main_schema())
             _copy_whole_schema(h_read, db_d, host_rows)
+            move_stop.reached('build_copied')
             plan = _plan(h_read, evidence, inputs)
             move_import.apply_import_d(db_d, h_read, plan)
+            move_stop.reached('build_imported')
             installed = {name for kind, name, _, _ in move_storage.MoveOperations(db_d).main_schema()
                          if kind == 'trigger'}
             target = MoveCoordinatorOperations(db_d)
@@ -137,7 +141,9 @@ def _build_partner(scope, backup, inputs, reader):
                     or move_storage.MoveOperations(db_d).partner_integrity().fetchall() != [('ok',)]):
                 _refuse('layout_unplaced')
             digest = move_digest.digest_d(db_d)
+            move_stop.reached('build_verified')
             target.commit_move()
+            move_stop.reached('build_committed')
     return plan, digest
 
 
@@ -150,6 +156,7 @@ class _SwitchCommitFailed(Exception):
 
 
 def _write_move_info(scope, origin, basename, frontier):
+    move_stop.reached('info_started')
     record = dict(version=1, origin=origin, backup=basename, owner_changes_frontier=frontier)
     raw = (json.dumps(record, ensure_ascii=True, sort_keys=True) + '\n').encode('ascii')
     folder = scope.host
@@ -161,8 +168,11 @@ def _write_move_info(scope, origin, basename, frontier):
             output.write(raw)
             output.flush()
             private_storage.full_flush(output.fileno())
+        move_stop.reached('info_flushed')
         private_storage.replace_child(folder, temporary, folder, _INFO_FILE)
+        move_stop.reached('info_renamed')
         private_storage.folder_barrier(folder, scope.host_database_fd)
+        move_stop.reached('info_synced')
     finally:
         folder.remove(temporary, lambda other: private_storage.file_identity(other)[:2] == identity)
 
@@ -209,6 +219,7 @@ def _verify_switched_host(db, inputs, origin, digest, reader):
 
 def _switch_host(scope, backup, inputs, prior_digest, digest, origin, reader):
     with move_storage.open_host_switch(scope, backup, reader=reader) as (db_h, d_read):
+        move_stop.reached('switch_started')
         with _evidence(db_h, nullcontext()) as evidence:
             plan = _plan(db_h, evidence, inputs)
             if move_digest.digest_d(d_read) != digest:
@@ -225,19 +236,24 @@ def _switch_host(scope, backup, inputs, prior_digest, digest, origin, reader):
             ops.install_declaration(storage.PARTNER_DIGEST_SQL)
             ops.save_partner_digest(digest)
             ops.write_host_marker(origin)
+            move_stop.reached('switch_imported')
             move_import.verify_import_h(db_h, plan)
             _verify_switched_host(db_h, inputs, origin, digest, reader)
             scope.check_partner()
             scope.check_paths()
+            move_stop.reached('switch_verified')
             try:
                 ops.commit_move()
             except (sqlite3.Error, OSError) as error:
                 raise _SwitchCommitFailed from error
+            move_stop.reached('switch_committed')
 
 
 def _flush_host(scope):
     private_storage.full_flush(scope.host_database_fd)
+    move_stop.reached('host_flushed')
     private_storage.folder_barrier(scope.host, scope.host_database_fd)
+    move_stop.reached('host_synced')
 
 
 def _finish_partner(scope, reader, *, pending=False):
@@ -253,17 +269,22 @@ def _finish_partner(scope, reader, *, pending=False):
                 return 'waits'
         digest = _read_saved_digest(db)
     with move_storage.open_partner_finisher(scope) as db:
+        move_stop.reached('finish_started')
         if (move_digest.digest_d(db) != digest
                 or move_storage.MoveOperations(db).partner_integrity().fetchall() != [('ok',)]
                 or storage.check_split_schema(db, 'main') is not None):
             return 'layout_unplaced'
         ops = MoveCoordinatorOperations(db)
         ops.finish_partner_marker()
+        move_stop.reached('finish_marked')
         scope.check_partner()
         ops.commit_move()
+        move_stop.reached('finish_committed')
     try:
         private_storage.full_flush(scope.partner_database_fd)
+        move_stop.reached('finish_flushed')
         private_storage.folder_barrier(scope.partner, scope.partner_database_fd)
+        move_stop.reached('finish_synced')
     except OSError:
         return 'waits'
     return 'finished_pending' if pending else 'moved'
@@ -289,6 +310,13 @@ def _recheck_switch(scope, reader):
 
 
 def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storage.CURRENT_READER):
+    """Return a content-free result after the checked move has released its pins."""
+    outcome = _move_records(host_state_dir, host_lock_fd=host_lock_fd, backups=backups, inputs=inputs, reader=reader)
+    move_stop.reached('move_closed')
+    return result_for(outcome, host_state_dir, reader=reader)
+
+
+def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
     """Move private records using only held storage and the supplied offline participants.
 
     The caller's producer exclusion spans both snapshots. Each H connection gets
@@ -314,6 +342,7 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
             try:
                 _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
             except _SwitchCommitFailed:
+                move_stop.reached('switch_commit_raised')
                 return _recheck_switch(scope, reader)
             except move_storage.PartnerJournalMode:
                 return 'layout_unplaced'

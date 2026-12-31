@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import unquote
 
-from duplum import move_coordinator as coordinator, move_import, move_storage, private_storage, storage
+from duplum import move_coordinator as coordinator, move_import, move_stop, move_storage, private_storage, storage
 
 fixture = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('test_move_coordinator.py'))))
 
@@ -131,6 +131,14 @@ class MoveDescriptorCensusTests(unittest.TestCase):
             trace.instrument(stack)
             for phase in ('_build_partner', '_switch_host', '_finish_partner'):
                 trace.mark_phase(stack, phase, getattr(coordinator, phase))
+            hook = move_stop.reached
+
+            def note(point):
+                if point == 'move_closed':
+                    trace.event('phase', None, None)
+                return hook(point)
+
+            stack.enter_context(patch.object(move_stop, 'reached', note))
             if failure is not None:
                 owner, method = failure
                 stack.enter_context(patch.object(owner, method, side_effect=OSError('Fictional I/O refusal.')))
@@ -180,7 +188,8 @@ class MoveDescriptorCensusTests(unittest.TestCase):
         for action, file, _ in events:
             if action == 'phase':
                 current = file
-                phases[current] = []
+                if current is not None:
+                    phases[current] = []
             elif current is not None and action.startswith('sqlite-'):
                 phases[current].append((action, file[0]))
         self.assertEqual(phases, {

@@ -93,7 +93,8 @@ class PartnerBuildTests(unittest.TestCase):
             def make_backup(scope):
                 self.assertEqual(scope._phase, 'backup')
                 os.lseek(scope.host_database_fd, 0, os.SEEK_SET)
-                name = '20261231T134900Z-pre-move-deadbeef'
+                generation = len(tuple(backup_directory.iterdir()))
+                name = '20261231T134900Z-pre-move-%08x' % generation
                 with os.fdopen(folder.create(name), 'wb') as out:
                     for chunk in iter(lambda: os.read(scope.host_database_fd, 4096), b''):
                         out.write(chunk)
@@ -116,7 +117,7 @@ class PartnerBuildTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'duplum_foreign_ids_requests_%'").fetchone() == (0,)
             return coordinator.move_records(str(self.host), host_lock_fd=None,
                                             backups=SimpleNamespace(folder=folder, make_backup=make_backup),
-                                            inputs=self.inputs)
+                                            inputs=self.inputs).outcome
 
     def test_whole_move_switches_both_files_and_records_the_frontier(self):
         with closing(sqlite3.connect(str(self.h))) as db, db:
