@@ -138,7 +138,7 @@ class State:
         return server
 
     def client(self, port, **kwargs):
-        kwargs.setdefault('probe', stage.PresenceProbe(self.state))
+        kwargs.setdefault('presence', stage.Presence(self.state, port))
         return stage.HostStage(self.state, port, log=self.logged.append, **kwargs)
 
     def presence(self):
@@ -170,13 +170,12 @@ class Classification(State, unittest.TestCase):
         answer = self.client(motet.server_address[1]).stage_readiness(stage.HostDecision(), ['x:two', 'c:gone'])
         self.assertEqual(answer['rows'], {'x:two': dict(capability='reachable', reason='', readiness_cause='ready')})
 
-    def test_closed_is_a_refused_connection_with_the_presence_lock_free(self):
-        port = free_port()
-        started = time.monotonic()
-        answer = self.read(port)
-        self.assertEqual(answer, {'source': 'native', 'boot': None, 'rows': {}},
-                         'refused after %.3f s' % (time.monotonic() - started))
-        self.assertTrue(os.path.exists(self.presence()))   # an absent file was made, privately, to be probed
+    def test_closed_is_the_presence_lock_free_and_the_address_free_without_connecting(self):
+        made = []
+        answer = self.read(free_port(), connection=lambda timeout: made.append(timeout))
+        self.assertEqual(answer, {'source': 'native', 'boot': None, 'rows': {}})
+        self.assertEqual(made, [])
+        self.assertTrue(os.path.exists(self.presence()))   # an absent file was made, privately, to be checked
 
     def test_a_refusal_with_the_lock_held_is_not_answering_here_or_by_another_process(self):
         port = free_port()
@@ -245,61 +244,123 @@ class Classification(State, unittest.TestCase):
 
 
 class Presence(State, unittest.TestCase):
-    """G2 on every hosted platform."""
+    """The closed check (ruling 2) and G2, on every hosted platform."""
 
-    def fresh(self):
-        return stage.PresenceProbe(self.state).free()
+    def closed(self, port=None):
+        return stage.Presence(self.state, port or free_port()).closed()
+
+    def listener(self, *options):
+        test = socket.socket()
+        self.addCleanup(test.close)
+        for option in options:
+            test.setsockopt(socket.SOL_SOCKET, option, 1)
+        test.bind(('127.0.0.1', 0))
+        test.listen(8)
+        return test.getsockname()[1]
+
+    def test_nothing_bound_and_the_lock_free_is_closed_within_10_ms(self):
+        port, costs = free_port(), []
+        for _ in range(5):
+            started = time.perf_counter()
+            self.assertTrue(stage.Presence(self.state, port).closed())
+            costs.append(time.perf_counter() - started)
+        self.assertLess(min(costs), 0.010, costs)          # the check's own cost, not the scheduler's worst
+
+    def test_a_listener_with_or_without_address_options_is_open(self):
+        options = [(), (socket.SO_REUSEADDR,)]
+        if os.name == 'nt':
+            options.append((socket.SO_EXCLUSIVEADDRUSE,))
+        for chosen in options:
+            with self.subTest(options=chosen):
+                self.assertFalse(self.closed(self.listener(*chosen)))
+
+    def test_a_lock_held_by_another_process_is_open_with_no_bind(self):
+        self.holder()
+        port = free_port()
+        with patch.object(stage.socket, 'socket', side_effect=AssertionError('bound while the lock was held')):
+            self.assertFalse(self.closed(port))
+
+    def test_a_bind_refused_for_any_other_reason_is_open(self):
+        port = free_port()
+        with patch.object(stage.socket.socket, 'bind', side_effect=PermissionError('fictional reserved range')):
+            self.assertFalse(self.closed(port))
+
+    def test_a_recreated_presence_file_beside_a_listener_is_open(self):
+        port = self.listener()
+        os.unlink(self.presence()) if os.path.exists(self.presence()) else None
+        storage.close_lock(storage.open_lock_file(self.presence()))
+        self.assertFalse(self.closed(port))
+        os.unlink(self.presence())
+        self.assertFalse(self.closed(port))
+
+    def test_the_check_never_listens_and_leaves_no_socket_open(self):
+        made = []
+
+        class Audited(socket.socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+
+            def listen(self, *args):
+                raise AssertionError('the check called listen()')
+        free, held = free_port(), self.listener()
+        with patch.object(stage.socket, 'socket', Audited):
+            self.assertTrue(self.closed(free))
+            self.assertFalse(self.closed(held))
+        self.assertEqual(len(made), 2)
+        self.assertEqual([test.fileno() for test in made], [-1, -1])
 
     def test_held_released_and_a_killed_holder(self):
+        port = free_port()
         child = self.holder()
-        self.assertFalse(self.fresh())
+        self.assertFalse(self.closed(port))
         child.stdin.close()
         child.wait(10)
-        self.assertTrue(self.fresh())
+        self.assertTrue(self.closed(port))
         child = self.holder()
-        self.assertFalse(self.fresh())
+        self.assertFalse(self.closed(port))
         child.kill()
         child.wait(10)
         # The system lets a killed holder's lock go as the process ends; Windows may take a moment longer.
         deadline = time.monotonic() + 2
-        while not self.fresh() and time.monotonic() < deadline:
+        while not self.closed(port) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertTrue(self.fresh())
+        self.assertTrue(self.closed(port))
 
-    def test_a_probe_never_disturbs_the_holder(self):
+    def test_a_check_never_disturbs_the_holder(self):
         self.holder()
         for _ in range(20):
-            self.assertFalse(self.fresh())
+            self.assertFalse(self.closed())
         fd = storage.open_lock_file(self.presence())
         try:
             self.assertFalse(storage.try_lock(fd))
         finally:
             storage.close_lock(fd)
 
-    def test_at_most_once_a_second_with_jitter_reusing_the_last_answer(self):
-        clock, jitter, made = [0.0], [0.5], []
-        probe = stage.PresenceProbe(self.state, clock=lambda: clock[0], jitter=lambda: jitter[0])
-        real = probe._probe
-        probe._probe = lambda: made.append(clock[0]) or real()
+    def test_closed_is_reused_under_10_ms_and_open_up_to_1_s(self):
+        clock, made = [0.0], []
+        presence = stage.Presence(self.state, free_port(), clock=lambda: clock[0])
+        real = presence._check
+        presence._check = lambda: made.append(clock[0]) or real()
+        self.assertTrue(presence.closed())
+        clock[0] = 0.0099
+        presence.closed()
+        clock[0] = 0.010
+        presence.closed()
+        self.assertEqual(made, [0.0, 0.010])
         fd = self.hold_here()
-        self.assertFalse(probe.free())
+        clock[0] = 0.020
+        self.assertFalse(presence.closed())
         storage.close_lock(fd)
-        for clock[0] in (0.5, 1.0, 1.049):
-            self.assertFalse(probe.free())          # reused: the lock was let go at 0.0; next probe at 1.05
-        jitter[0], clock[0] = 0.0, 1.05
-        self.assertTrue(probe.free())               # next probe at 2.05
-        jitter[0], clock[0] = 1.0, 2.049
-        probe.free()
-        clock[0] = 2.05
-        probe.free()                                # next probe at 3.15
-        clock[0] = 3.149
-        probe.free()
-        clock[0] = 3.15
-        probe.free()
-        self.assertEqual(made, [0.0, 1.05, 2.05, 3.15])
+        for clock[0] in (0.5, 1.0199):
+            self.assertFalse(presence.closed())             # a reused "open" only makes the bridge ask Motet
+        clock[0] = 1.020
+        self.assertTrue(presence.closed())
+        self.assertEqual(made, [0.0, 0.010, 0.020, 1.020])
 
-    def test_one_probe_per_process_and_folder(self):
-        self.assertIs(stage.presence_probe(self.state), stage.presence_probe(self.state + os.sep))
+    def test_one_check_per_process_folder_and_port(self):
+        self.assertIs(stage.presence_for(self.state, 1), stage.presence_for(self.state + os.sep, 1))
+        self.assertIsNot(stage.presence_for(self.state, 1), stage.presence_for(self.state, 2))
 
 
 class Limits(State, unittest.TestCase):

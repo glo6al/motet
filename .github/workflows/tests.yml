@@ -433,6 +433,9 @@ jobs:
       - name: Check Motet's stage route and presence lock
         run: python tests/test_motet_stage.py
         if: ${{ !cancelled() }}
+      - name: Check the bridge's closed check beside Motet's listener
+        run: python tests/test_host_stage_motet.py
+        if: ${{ !cancelled() }}
       - run: python tests/test_continued_chats.py
         if: ${{ !cancelled() }}
       - run: python tests/test_continuation_storage.py
