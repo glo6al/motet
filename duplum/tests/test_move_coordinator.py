@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import tempfile
 from types import SimpleNamespace
@@ -12,8 +13,12 @@ from unittest.mock import patch
 
 from duplum import move_coordinator as coordinator, move_digest, move_preflight, move_storage, private_storage, storage
 from duplum.attachment_marker import bind_bridge_marker
-from split_fixture import OWNER_CHANGE_FRONTIER, _synthetic_host, build_split_pair
-from test_move_import import Mask, attached_oracle, owner, uid
+_split = runpy.run_path(str(Path(__file__).with_name('split_fixture.py')))
+_import = runpy.run_path(str(Path(__file__).with_name('test_move_import.py')))
+OWNER_CHANGE_FRONTIER = _split['OWNER_CHANGE_FRONTIER']
+_synthetic_host = _split['_synthetic_host']
+build_split_pair = _split['build_split_pair']
+Mask, attached_oracle, owner, uid = (_import[name] for name in ('Mask', 'attached_oracle', 'owner', 'uid'))
 
 
 class PartnerBuildTests(unittest.TestCase):
