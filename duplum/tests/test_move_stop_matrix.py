@@ -216,7 +216,10 @@ class MoveStopTests(unittest.TestCase):
                         with self.assertRaises(storage.StorageError) as caught:
                             move_storage.recover_move_records(str(case.host))
                         self.assertEqual(caught.exception.kind, expected)
-                        self.assertEqual(case.run_move(), expected)
+                        result = case.run_move(with_result=True)
+                        self.assertEqual(result.outcome, expected)
+                        if row == 10:
+                            self.assertEqual(result, fixture.MoveResult('host_prepared', 'E38'))
                         self.assertEqual(_files(case.host), original)
                 finally:
                     case.doCleanups()

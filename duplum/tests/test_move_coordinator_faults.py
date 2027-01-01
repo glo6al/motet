@@ -160,7 +160,7 @@ class MoveCoordinatorFaultTests(unittest.TestCase):
                     committed.append(self.h.read_bytes())
 
                 with patch.object(move_coordinator, '_write_move_info', update_after_publish):
-                    self.assertEqual(self.run_move(), 'waits')
+                    self.assertEqual(self.run_move(with_result=True), fixture.MoveResult('waits', 'E12'))
                 self.assertEqual(committed, [self.h.read_bytes()])
                 with closing(sqlite3.connect(str(self.h))) as db:
                     self.assertIsNone(storage.read_host_marker(db))
