@@ -1218,7 +1218,7 @@ finally:
             db.execute("UPDATE notes SET message='Fictional uncommitted body'")
         with edit(self.d) as db:
             db.execute("UPDATE duplum_meta SET state='split'")
-        master = self.journal(self.h, '-mjA123')
+        master = self.journal(self.h, '-mjA1B2C39D4')
         private_bytes(master, b''.join(os.fsencode(str(self.journal(db))) + b'\0' for db in (self.h, self.d)))
         for path in (self.h, self.d):
             original = before[path.relative_to(self.host)]
@@ -1320,7 +1320,7 @@ finally:
             with self.subTest(side=side):
                 self.fresh()
                 self.prepare()
-                private_bytes(self.journal(self.h if side == 'host' else self.d, '-mjA123'), b'Fictional orphan')
+                private_bytes(self.journal(self.h if side == 'host' else self.d, '-mjA1B2C39D4'), b'Fictional orphan')
                 with patch.object(storage, '_connect') as connect:
                     self.refuse_preserving_files('superjournal')
                 connect.assert_not_called()
