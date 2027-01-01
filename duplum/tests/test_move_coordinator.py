@@ -360,7 +360,8 @@ class PartnerBuildTests(unittest.TestCase):
     def test_switch_commit_refusal_rechecks_once_after_closing_the_connections(self):
         original_commit = coordinator.MoveCoordinatorOperations.commit_move
         original_recover = move_storage.recover_move_records
-        for phase, expected in (('before', 'waits'), ('after', 'finished_pending'), ('unknown', 'commit_unknown')):
+        for phase, expected in (('before', 'waits'), ('after', 'finished_pending'),
+                                ('unknown-before', 'commit_unknown'), ('unknown-after', 'commit_unknown')):
             with self.subTest(phase=phase):
                 self.setUp()
                 attempts = []
@@ -369,7 +370,7 @@ class PartnerBuildTests(unittest.TestCase):
                     filename = ops.db.execute('PRAGMA database_list').fetchone()[2]
                     if Path(filename) != self.h:
                         return original_commit(ops)
-                    if phase != 'before':
+                    if phase in ('after', 'unknown-after'):
                         original_commit(ops)
                     raise sqlite3.OperationalError('Fictional ambiguous commit.')
 
@@ -377,13 +378,17 @@ class PartnerBuildTests(unittest.TestCase):
                     scope = kwargs['scope']
                     self.assertFalse(scope._open_files)
                     attempts.append(state)
-                    if len(attempts) == 2 and phase == 'unknown':
+                    if len(attempts) == 2 and phase.startswith('unknown'):
                         raise storage.StorageError('recovery', 'Fictional recovery failure.')
                     return original_recover(state, **kwargs)
 
                 with patch.object(coordinator.MoveCoordinatorOperations, 'commit_move', commit), \
                         patch.object(move_storage, 'recover_move_records', recover):
-                    self.assertEqual(self.run_move(), expected)
+                    result = self.run_move(with_result=True)
+                self.assertEqual(result.outcome, expected)
+                if expected == 'commit_unknown':
+                    self.assertEqual((result.row, result.settings_row, result.backup),
+                                     ('E32', 'B10', '20261231T134900Z-pre-move-00000000'))
                 self.assertEqual(len(attempts), 2)
 
     def test_schema_verification_refusal_rolls_back_before_publication(self):

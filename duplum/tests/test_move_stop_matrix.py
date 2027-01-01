@@ -1,5 +1,5 @@
 """Crash the offline move at its named boundaries on private fixture files."""
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import ast
 import json
 import os
@@ -82,6 +82,15 @@ def stop_child(host, name, ready):
                 time.sleep(0.1)
             raise RuntimeError('The fixture parent missed the checkpoint.')
 
+    if stage == 'hold_partner_lock':
+        fd = fixture.private_storage.open_private_rw(str(case.d.with_name(storage.LOCK_FILE)))
+        try:
+            assert fixture.private_storage.try_lock(fd, record_ownership=True)
+            checkpoint(stage)
+        finally:
+            fixture.private_storage.close_lock(fd)
+        return
+
     move_stop.reached = checkpoint
     if commit_mode:
         commit = move_coordinator.MoveCoordinatorOperations.commit_move
@@ -99,8 +108,10 @@ def stop_child(host, name, ready):
     raise RuntimeError('The move completed without reaching the named checkpoint.')
 
 
-def hard_stop(host, name, artifacts):
-    ready, report = artifacts / 'ready', artifacts / 'child.log'
+@contextmanager
+def at_owned_checkpoint(host, name, artifacts):
+    label = name.replace(':', '-')
+    ready, report = artifacts / (label + '-ready'), artifacts / (label + '-child.log')
     command = [sys.executable, '-I', '-B', '-c', _CHILD, str(TEST_FILE), str(host), name, str(ready)]
     deadline = time.monotonic() + STOP_BASE
     with report.open('wb') as output:
@@ -113,6 +124,7 @@ def hard_stop(host, name, artifacts):
                     if ready.exists():
                         if child.poll() is not None:
                             raise AssertionError('The stop child exited after signalling but before the parent killed it.')
+                        yield
                         return
                     if child.poll() is not None:
                         raise AssertionError(report.read_text(encoding='utf-8', errors='replace'))
@@ -125,8 +137,79 @@ def hard_stop(host, name, artifacts):
                 child.wait()
 
 
-def _files(state):
-    return {child.relative_to(state): child.read_bytes() for child in state.rglob('*') if child.is_file()}
+def hard_stop(host, name, artifacts):
+    with at_owned_checkpoint(host, name, artifacts):
+        pass
+
+
+def _files(state, *, held_partner=False):
+    partner_lock = state / 'duplum' / storage.LOCK_FILE
+    return {child.relative_to(state): child.read_bytes() for child in state.rglob('*')
+            if child.is_file() and not (held_partner and child == partner_lock)}
+
+
+def seed_move_rows(case):
+    """Capture the live rowids and full original contents before the move."""
+    seeds = {
+        ('foreign_ids', 'class'): 'control',
+        ('owner_admissions', 'outcome'): 'refused',
+        ('owner_changes', 'kind'): 'update',
+        ('peer_execution', 'execution'): 'completed',
+        ('peer_execution', 'capture'): 'captured',
+        ('peer_execution', 'evidence'): '{}',
+        ('peer_inbox_requests', 'state'): 'replied',
+        ('peer_reply_deliveries', 'state'): 'queued',
+        ('peer_reply_deliveries', 'data'): '{}',
+        ('antigravity_message_claims', 'result'): 'accepted',
+    }
+    singletons = {'claude_mod_decision_counter', 'shared_bridge_service'}
+    with closing(sqlite3.connect(str(case.h))) as db, db:
+        db.executemany('INSERT INTO requests(rowid,id,data) VALUES (?,?,?)', (
+            (30 + index, fixture.uid(index), json.dumps(fixture.owner(index)))
+            for index in range(1, 4)))
+        for table in sorted(move_coordinator._WHOLE_TABLES):
+            columns = db.execute(f'PRAGMA table_info("{table}")').fetchall()
+            if not columns:
+                raise AssertionError(f'Moved table missing from original fixture: {table}')
+            count = 1 if table in singletons else 6 if table == 'peer_execution' else 3
+            for index in range(1, count + 1):
+                row = []
+                for _, column, affinity, _, _, _ in columns:
+                    if (table, column) in seeds:
+                        value = seeds[table, column]
+                    elif (table, column) in {('peer_requests', 'transport_id'),
+                                             ('shared_bridge_requests', 'transport_id'),
+                                             ('peer_execution', 'request_id')}:
+                        value = fixture.uid(500 + index + (3 if table == 'shared_bridge_requests' else 0))
+                    elif affinity.upper() in ('INTEGER', 'REAL'):
+                        value = (130 + index if table == 'owner_changes' and column == 'seq' else index)
+                    elif affinity.upper() == 'BLOB':
+                        value = f'fictional-{column}-{index}'.encode('ascii')
+                    else:
+                        # The inbox payloads refer to the matching request rows.
+                        stem = 'peer_inbox_requests' if table == 'peer_inbox_payloads' and column == 'request_id' else table
+                        value = f'fictional-{stem}-{column}-{index}'
+                    row.append(value)
+                db.execute(f'INSERT INTO "{table}" VALUES ({",".join("?" for _ in row)})', row)
+        return {table: read_rows(db, table) for table in sorted(move_coordinator._WHOLE_TABLES | {'requests'})}
+
+
+def read_rows(db, table):
+    return db.execute(f'SELECT rowid,* FROM "{table}" ORDER BY rowid').fetchall()
+
+
+def assert_original_rows(test, case, original):
+    with closing(sqlite3.connect(str(case.h))) as host:
+        expected = sorted(row[1] for row in original['requests'])
+        test.assertEqual(host.execute('SELECT id FROM owner_copies ORDER BY id').fetchall(),
+                         [(ident,) for ident in expected])
+    with closing(sqlite3.connect(str(case.d.with_name(storage.DATABASE)))) as partner:
+        for table, want in original.items():
+            with test.subTest(original_table=table):
+                actual = read_rows(partner, table)
+                if table == 'foreign_ids':
+                    actual = [row for row in actual if row[2] != 'host_kept']
+                test.assertEqual(actual, want)
 
 
 class MoveStopTests(unittest.TestCase):
@@ -142,16 +225,20 @@ class MoveStopTests(unittest.TestCase):
         self.assertEqual(len(points), len(set(points)))
         self.assertEqual(set(points), {item.partition(':')[0] for item in STOP_CASES})
 
-    def assert_moved_partition(self, case):
+    def assert_moved_partition(self, case, original=None):
         with closing(sqlite3.connect(str(case.h))) as host:
             marker = storage.read_host_marker(host)
             self.assertEqual(marker['state'], 'split')
-            self.assertEqual(host.execute('SELECT id FROM owner_copies').fetchall(), [(fixture.uid(1),)])
+            if original is None:
+                self.assertEqual(host.execute('SELECT id FROM owner_copies').fetchall(), [(fixture.uid(1),)])
             digest = move_coordinator._read_saved_digest(host)
         with closing(sqlite3.connect(str(case.d.with_name(storage.DATABASE)))) as partner:
             self.assertEqual(storage._read_meta(partner), marker)
-            self.assertEqual(partner.execute('SELECT id FROM requests').fetchall(), [(fixture.uid(1),)])
+            if original is None:
+                self.assertEqual(partner.execute('SELECT id FROM requests').fetchall(), [(fixture.uid(1),)])
             self.assertEqual(move_digest.digest_d(partner), digest)
+        if original is not None:
+            assert_original_rows(self, case, original)
 
     def test_each_stop_reaches_the_ordered_recovery_row_and_converges_on_two_restarts(self):
         completed = 0
@@ -161,9 +248,7 @@ class MoveStopTests(unittest.TestCase):
                 case.setUp()
                 with self.subTest(recovery=expected):
                     try:
-                        with closing(sqlite3.connect(str(case.h))) as db, db:
-                            db.execute('INSERT INTO requests VALUES (?,?)',
-                                       (fixture.uid(1), json.dumps(fixture.owner(1))))
+                        original_rows = seed_move_rows(case)
                         original_h = case.h.read_bytes()
                         hard_stop(case.host, name, case.host.parent)
                         recovery = move_storage.recover_move_records(str(case.host))
@@ -174,12 +259,12 @@ class MoveStopTests(unittest.TestCase):
                             'prepare': 'moved', 'stale': 'moved', 'step3_pending': 'finished_pending',
                             'already_moved': 'already_moved',
                         }[expected])
-                        self.assert_moved_partition(case)
+                        self.assert_moved_partition(case, original_rows)
                         final = _files(case.host)
                         self.assertEqual(move_storage.recover_move_records(str(case.host)).action, 'already_moved')
                         self.assertEqual(case.run_move(), 'already_moved')
                         self.assertEqual(_files(case.host), final)
-                        self.assert_moved_partition(case)
+                        self.assert_moved_partition(case, original_rows)
                         completed += 1
                     finally:
                         case.doCleanups()
@@ -243,6 +328,14 @@ class MoveStopTests(unittest.TestCase):
             self.assertEqual(storage.read_host_header(raw_host.fileno())['state'], 'split')
         self.assertNotEqual(partial_h, original_h)
 
+        with at_owned_checkpoint(case.host, 'hold_partner_lock', case.host.parent):
+            for header, outcome in ((partial_h[:100], 'unavailable'), (original_h[:100], 'waits')):
+                case.h.write_bytes(header + partial_h[100:])
+                before = _files(case.host, held_partner=True)
+                self.assertEqual(case.run_move(with_result=True).outcome, outcome)
+                self.assertEqual(_files(case.host, held_partner=True), before)
+            case.h.write_bytes(partial_h)
+
         self.assertEqual(move_storage.recover_move_records(str(case.host)).action, 'stale')
         self.assertEqual(case.h.read_bytes(), original_h)
         self.assertFalse(journal.exists())
@@ -281,7 +374,7 @@ class MoveStopTests(unittest.TestCase):
                         partner.unlink()
                         partner.with_name(storage.ORIGIN_FILE).unlink()
                     else:
-                        path = case.h.with_name(case.h.name + '-mjFICT')
+                        path = case.h.with_name(case.h.name + '-mjA1B2C39D4')
                         os.close(fixture.private_storage.create_private_file(str(path)))
                     original = _files(case.host)
                     for _ in range(2):
@@ -289,9 +382,10 @@ class MoveStopTests(unittest.TestCase):
                             move_storage.recover_move_records(str(case.host))
                         self.assertEqual(caught.exception.kind, expected)
                         result = case.run_move(with_result=True)
-                        self.assertEqual(result.outcome, expected)
-                        if row == 10:
-                            self.assertEqual(result, fixture.MoveResult('host_prepared', 'E38'))
+                        outcome = 'unavailable' if row in (10, 11) else expected
+                        self.assertEqual(result.outcome, outcome)
+                        if outcome == 'unavailable':
+                            self.assertIsNone(result.row)
                         self.assertEqual(_files(case.host), original)
                 finally:
                     case.doCleanups()

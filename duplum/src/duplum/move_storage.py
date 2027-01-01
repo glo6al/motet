@@ -826,8 +826,12 @@ def _recover_locked(scope, reader):
     databases = [host_entry]
     if scope.partner is not None:
         databases.extend((scope.partner, name) for name in (storage.DATABASE, storage.PREPARING_DATABASE))
-    move_journals.check_before_open(databases, scope.host,
-                                           empty_host=_check_delete_header(scope.host_database_fd))
+    try:
+        move_journals.check_before_open(databases, scope.host,
+                                        empty_host=_check_delete_header(scope.host_database_fd))
+    except move_journals.WalRestoringJournal as error:
+        error.raw_host_split = raw_host is not None
+        raise
     database = storage.DATABASE if storage.DATABASE in names else storage.PREPARING_DATABASE
     origin_name = storage.ORIGIN_FILE if storage.ORIGIN_FILE in names else storage.PREPARING_ORIGIN
     paired = names == {database, origin_name}

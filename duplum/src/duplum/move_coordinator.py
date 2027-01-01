@@ -12,7 +12,7 @@ import traceback
 
 from duplum import (move_digest, move_import, move_journals, move_preflight, move_stop, move_storage,
                     private_storage, split_guards, storage)
-from duplum.move_result import BackupRefused, result_for
+from duplum.move_result import BackupRefused, MoveResult, result_for
 from duplum.protection import HostProtectionOperation
 
 
@@ -319,6 +319,8 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
     """Return a content-free result after the checked move has released its pins."""
     outcome = _move_records(host_state_dir, host_lock_fd=host_lock_fd, backups=backups, inputs=inputs, reader=reader)
     move_stop.reached('move_closed')
+    if isinstance(outcome, MoveResult):
+        return outcome
     return result_for(outcome, host_state_dir, reader=reader)
 
 
@@ -347,6 +349,10 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
 
 def _move_refusal(error, scope):
     split = scope.host_split if scope is not None else getattr(error, 'host_split', None)
+    # A validated saved WAL-mode page is a definite layout fault, even
+    # while the still-present H journal prevents normal state classification.
+    if isinstance(error, move_journals.WalRestoringJournal) and error.on_host:
+        return 'layout_unplaced' if error.raw_host_split else 'unrecognised'
     if split is None:
         if isinstance(error, move_storage.PartnerLocked) and error.split_host is False:
             return 'waits'
@@ -361,11 +367,15 @@ def _move_refusal(error, scope):
         if isinstance(error, ValueError):
             return 'layout_unplaced'
         return 'finish_later' if scope is not None and scope.switch_committed else 'unavailable'
+    if isinstance(error, move_storage.InvalidVerifiedBackup):
+        return 'backup'
     if isinstance(error, move_storage.PartnerJournalMode):
         return 'layout_unplaced'
+    if isinstance(error, storage.StorageError) and error.kind == 'journal_mode':
+        return 'unrecognised'
     if isinstance(error, storage.StorageError) and error.kind in {
             'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-            'layout_unplaced', 'superjournal', 'backup', 'unrecognised'}:
+            'layout_unplaced', 'superjournal', 'unrecognised'}:
         return error.kind
     return 'waits'
 
@@ -401,7 +411,12 @@ def _move_locked(scope, backups, inputs, reader):
         _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
     except _SwitchCommitFailed:
         move_stop.reached('switch_commit_raised')
-        return _recheck_switch(scope, reader)
+        outcome = _recheck_switch(scope, reader)
+        if outcome == 'commit_unknown':
+            # The raw H marker can still be unmarked. The checked publication
+            # in this run already supplied the origin of its move information.
+            return result_for(outcome, scope.host.path, reader=reader, host_origin=origin)
+        return outcome
     except (move_storage.PartnerJournalMode, move_storage.InvalidVerifiedBackup):
         raise
     except (OSError, sqlite3.Error, ValueError):
