@@ -46,6 +46,7 @@
         "/history/status",
         "/hook",
         "/keep",
+        "/motet/owner/v1/stage/",
         "/native/v1/",
         "/officer/",
         "/officer/engine-tool",
@@ -78,7 +79,7 @@
         "/unlink",
         "/watch"
       ],
-      "dispatch": "287090842105cfb8ae6394cebeb3b9bd9ae97f2d0f05e8c5bf3721e9a6acdb82"
+      "dispatch": "747f2a966c7ad884dafc211d4278b4875e42da103dc510bed806b9f0e02a5276"
     },
     "attachments_http": {
       "route_strings": [
@@ -980,6 +981,18 @@
     [
       "POST",
       "/antigravity-messages/report"
+    ],
+    [
+      "POST",
+      "/motet/owner/v1/stage/challenge"
+    ],
+    [
+      "POST",
+      "/motet/owner/v1/stage/agents"
+    ],
+    [
+      "POST",
+      "/motet/owner/v1/stage/readiness"
     ]
   ],
   "rpc": {
@@ -1788,6 +1801,21 @@
       "service",
       "POST",
       "/hook"
+    ],
+    [
+      "service",
+      "POST",
+      "/motet/owner/v1/stage/agents"
+    ],
+    [
+      "service",
+      "POST",
+      "/motet/owner/v1/stage/challenge"
+    ],
+    [
+      "service",
+      "POST",
+      "/motet/owner/v1/stage/readiness"
     ],
     [
       "service",

@@ -169,6 +169,8 @@ SERVICE = [('POST', '/hook'), ('POST','/permission'), ('POST','/officer/engine-t
 SERVICE += [('POST','/claude-mod/'+name) for name in ('setup','register','enroll','connect','poll','event','disconnect','decision')]
 SERVICE += [('POST',prefix+name) for prefix in ('/bridge/v2/','/peer/','/peer-reply/v1/') for name in ('challenge','receipt' if prefix=='/peer-reply/v1/' else 'rpc')]
 SERVICE += [('POST','/antigravity-messages/'+name) for name in ('poll','report')]
+# Dormant: answered only when Motet is started with its stage route; signed with the owner credential, never a page pass.
+SERVICE += [('POST','/motet/owner/v1/stage/'+name) for name in ('challenge','agents','readiness')]
 RPC = {'shared': ('list_agents','send_message','get_reply','list_requests',
                   'list_inboxes','send_inbox_message','get_inbox_reply','list_inbox_requests',
                   'check_inbox','claim_inbox_message','answer_inbox_message'),
@@ -180,7 +182,7 @@ RPC = {'shared': ('list_agents','send_message','get_reply','list_requests',
 STRUCTURAL = {
  'server': {'/api/attachments/','/api/dictation/','/api/managed-claude/','/api/new-chat/',
             '/bridge-admin/','/bridge/v2/','/claude-mod/','/history/','/native/v1/',
-            '/officer/','/peer/','/peer-reply/v1/','/app-icon/','/fs/','/static/'},
+            '/officer/','/peer/','/peer-reply/v1/','/app-icon/','/fs/','/static/','/motet/owner/v1/stage/'},
  'attachments_http': {'/','/(ask|requests(/by-prepare)?|question-intent)','/(requests|files|answers|expiry)(/|$)',
                       '/answers/','/confirm','/conversations/','/deletion-intent','/deletions/',
                       '/drafts/','/files/','/management','/preview','/recover','/requests',
