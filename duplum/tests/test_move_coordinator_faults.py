@@ -45,6 +45,12 @@ class MoveCoordinatorFaultTests(unittest.TestCase):
     host_facts = fixture.PartnerBuildTests.host_facts
     run_move = fixture.PartnerBuildTests.run_move
 
+    def test_partner_lifetime_lock_waits_only_for_an_unmarked_host(self):
+        for split, expected in ((False, 'waits'), (True, 'already_moved')):
+            with self.subTest(split=split), patch.object(
+                    move_storage, 'hold_move_locks', side_effect=move_storage.PartnerLocked(split)):
+                self.assertEqual(self.run_move(), expected)
+
     @property
     def published_partner(self):
         return self.d.with_name(storage.DATABASE)

@@ -705,7 +705,7 @@ def _status_partner(folder, path, pins, stack, host, reader):
     stack.callback(os.close, fd)
     pins.append((path, private_storage.file_identity(fd)[:2]))
     _require_paths(pins)
-    move_storage._check_partner_header(fd, read_origin)
+    move_storage._check_partner_header(fd, read_origin, split=True)
     if host is not None and origin != host['origin']:
         raise StorageError('origin', 'Duplum records do not match their origin.')
     if companions:
