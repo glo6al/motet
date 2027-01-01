@@ -21,8 +21,13 @@ _ROWS = {
     'already_moved': None,
     'host_prepared': 'E38',
     'backup': None,
+    'unavailable': None,
 }
-_INFO_ROWS = frozenset({'E17', 'E32', 'E38', 'E43'})
+_INFO_ROWS = frozenset({'E17', 'E32', 'E32b', 'E38', 'E43'})
+_SETTINGS_ROWS = {
+    'E14': 'B8', 'E15': 'B8', 'E32': 'B10', 'E38': 'B12', 'I4': 'I4',
+    **dict.fromkeys(('E33', 'E34', 'E35', 'E36', 'E37'), 'B11'),
+}
 _BACKUP_ROWS_BEFORE_E45 = frozenset({'I8', 'I17', 'I17b', 'I30', 'I36', 'I37'})
 
 
@@ -44,15 +49,10 @@ class MoveResult:
 
     @property
     def settings_row(self):
-        if self.outcome == 'finish_later':
-            return 'B10'
-        if self.outcome == 'unrecognised':
-            return 'B11'
-        if self.row == 'I4':
-            return 'I4'
         if self.row in _BACKUP_ROWS_BEFORE_E45:
             return 'B17'
-        return None
+        return _SETTINGS_ROWS.get(self.row)
+
 
 
 def split_origin(fd, reader=storage.CURRENT_READER):
@@ -95,7 +95,7 @@ def result_for(outcome, host_state_dir, *, reader=storage.CURRENT_READER, host_o
     if outcome not in _ROWS:
         raise ValueError('Unknown records move outcome.')
     row = _ROWS[outcome]
-    if outcome in ('commit_unknown', 'host_prepared'):
+    if outcome == 'host_prepared':
         return MoveResult(outcome, row)
     if row in _INFO_ROWS and host_origin is None:
         try:
