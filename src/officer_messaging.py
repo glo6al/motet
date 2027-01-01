@@ -679,6 +679,7 @@ class MessagingStore:
         self._split_request_writer = None
         self._split_request_counts = {}
         self.fulfilment_owed = False
+        self.control_results_owed = {}
         self.bridge_host = BridgeHost(self)
         self.codex = codex_delivery.CodexDelivery(self.bridge_host)
         self.state_dir = os.path.abspath(state_dir)
@@ -1784,6 +1785,24 @@ class MessagingStore:
             raise MessagingError(409, 'That request identifier already belongs to a queued message.')
         return None
 
+    def _write_owed_control_results(self, rows):
+        for row in rows:
+            self.db.execute('UPDATE controls SET data=? WHERE id=?',
+                            (json.dumps(row), row['request_id']))
+
+    def _settle_control_result(self, agent):
+        """Repair this chat before a replay or a new control is considered."""
+        if self._storage_views.mode != 'split' or agent not in self.control_results_owed:
+            return
+        row = self.control_results_owed[agent]
+        try:
+            with self.db:
+                self._write_owed_control_results((row,))
+        except BaseException:
+            self.db.rollback()
+            raise
+        del self.control_results_owed[agent]
+
     def submit_control(self, action, agent, instruction, request_id, agents, execute=None, author='motet', directory_revision=None, admission=None):
         if action not in ('steer', 'interrupt') or not valid_uuid(request_id) or not isinstance(agent, str) or author not in AUTHORS:
             raise MessagingError(400, 'Invalid control request.')
@@ -1793,11 +1812,13 @@ class MessagingStore:
             raise MessagingError(400, 'An interrupt cannot include another instruction.')
         if directory_revision is not None:
             with self.lock:
+                self._settle_control_result(agent)
                 old = self._existing_control(action, agent, instruction, request_id, author)
                 if old is not None:
                     return old
             agents, _ = self._prepare_directory_owner(agent, directory_revision)
         with self.lock:
+            self._settle_control_result(agent)
             old = self._existing_control(action, agent, instruction, request_id, author)
             if old is not None:
                 return old
@@ -1879,17 +1900,24 @@ class MessagingStore:
                     except (sqlite3.Error, OwnerGuardError, RequestStorageError, peer_admin.ReadUnavailable, MessagingError):
                         prepared, deferred = (), True
                         self.fulfilment_owed = True
-            with self.db:
-                if not split:
-                    row['completed_at'] = time.time()
-                self.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(row), request_id))
-                if row['action'] == 'interrupt' and row['state'] == 'interrupted':
-                    if split:
-                        self._reconcile_fulfillments(_prepared=prepared)
-                    else:
-                        self._reconcile_fulfillments()
+            try:
+                with self.db:
+                    if not split:
+                        row['completed_at'] = time.time()
+                    self.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(row), request_id))
+                    if row['action'] == 'interrupt' and row['state'] == 'interrupted':
+                        if split:
+                            self._reconcile_fulfillments(_prepared=prepared)
+                        else:
+                            self._reconcile_fulfillments()
+            except BaseException:
+                if split and row['action'] == 'interrupt' and row['state'] == 'interrupted':
+                    self.control_results_owed[agent] = copy.deepcopy(row)
+                    self.fulfilment_owed = True
+                    self.db.rollback()
+                raise
             if split and prepared is not None and not deferred:
-                self.fulfilment_owed = False
+                self.fulfilment_owed = bool(self.control_results_owed)
         self._history_outcome(row, 'control')
         return self._public_control(row)
 
@@ -2058,7 +2086,9 @@ class MessagingStore:
             requests = self._rows()
         controls = self._controls()
         if split and _control is not None:
-            controls = [_control if item.get('request_id') == _control['request_id'] else item for item in controls]
+            pending_controls = (_control,) if isinstance(_control, dict) else _control
+            overrides = {item['request_id']: item for item in pending_controls}
+            controls = [overrides.get(item.get('request_id'), item) for item in controls]
         asks = {rid: (text, created, decision) for rid, text, created, decision in self.db.execute(
             f'SELECT id, user_text, created, decision FROM asks WHERE {self._unreserved("asks.id")}')}
         # Includes protected collisions as occupied keys only. Their evidence
@@ -2492,12 +2522,16 @@ class MessagingStore:
                 if self.fulfilment_owed:
                     with self._worker_delivery_scope():
                         try:
-                            prepared = self._reconcile_fulfillments(_prepare=True)
+                            owed = tuple(self.control_results_owed.values())
+                            prepared = self._reconcile_fulfillments(_prepare=True, _control=owed or None)
                             with self.db:
+                                self._write_owed_control_results(owed)
                                 self._reconcile_fulfillments(_prepared=prepared)
                         except (sqlite3.Error, OwnerGuardError, RequestStorageError, peer_admin.ReadUnavailable, MessagingError):
                             self.db.rollback()
                             return  # Known controls stay final; a later tick retries only annotation.
+                        for row in owed:
+                            self.control_results_owed.pop(row['agent'], None)
                         self.fulfilment_owed = False
         try:
             self.antigravity.tick()

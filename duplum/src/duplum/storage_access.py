@@ -31,6 +31,8 @@ HOST_MODULES = (
 
 REMAINING_FAMILIES = {
     'host_remaining_officer_messaging': (
+        ('src/officer_messaging.py', 'MessagingStore._write_owed_control_results'),
+        ('src/officer_messaging.py', 'MessagingStore._settle_control_result'),
         ('src/officer_messaging.py', 'BridgeHost.steered_turns'),
         ('src/officer_messaging.py', 'MessagingStore.__init__'),
         ('src/officer_messaging.py', 'MessagingStore._attachment_reservation'),

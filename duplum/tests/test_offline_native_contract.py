@@ -232,7 +232,7 @@ class OfflineNativeContractTests(unittest.TestCase):
         self.assertNotIn('preflight_tools_and_offline_recovery', access.REMAINING_FAMILIES)
         self.assertNotIn('provider_record_discovery', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 93))
         self.assertEqual([len(EXPECTED_CLOSED[role]) for role in ('CLOSED_READERS', 'CLOSED_WRITERS', 'CLOSED_BOUNDARIES')], [9, 1, 6])
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))

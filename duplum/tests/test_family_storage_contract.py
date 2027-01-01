@@ -168,7 +168,7 @@ class FamilyStorageContractTests(unittest.TestCase):
         for family in ('progress', 'codex_delivery', 'antigravity_delivery', 'inbox'):
             self.assertNotIn(family, access.REMAINING_FAMILIES)
         remaining = {item for members in access.REMAINING_FAMILIES.values() for item in members}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 93))
         owners = READERS | WRITERS | BOUNDARIES
         self.assertEqual(len(owners), 15)
         self.assertTrue(READERS <= access.CLOSED_READERS)

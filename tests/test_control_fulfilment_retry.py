@@ -85,7 +85,8 @@ class ControlFulfilmentRetryTests(unittest.TestCase):
                         with patch.object(messaging.sys, 'platform', 'darwin'), \
                                 patch.object(f.store, '_control_target', return_value=(
                                     f.control_turn, str(f.root), f.control_transcript)), \
-                                patch.object(f.store, '_metadata', return_value=Path(f.control_transcript['path']).stat()):
+                                patch.object(f.store, '_metadata', return_value=Path(f.control_transcript['path']).stat()), \
+                                patch.object(messaging.time, 'time', return_value=f.now + 10):
                             with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
                                 f.store.submit_control('interrupt', f.row['agent'], '', ident,
                                                        f.agents, author='owner', execute=execute)
@@ -119,9 +120,7 @@ class ControlFulfilmentRetryTests(unittest.TestCase):
                 if not during_stop:
                     self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
                 else:
-                    # A failed H commit cannot retain the control result; that
-                    # pre-existing limit is distinct from a wedged worker.
-                    self.assertEqual(self.fulfilments(f), [])
+                    self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
 
     def test_busy_after_interrupt_preserves_result_and_next_control_is_accepted(self):
         with refusal_fixture(region='U6-rows') as f:

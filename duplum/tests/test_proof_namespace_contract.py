@@ -122,7 +122,7 @@ class ProofNamespaceContractTests(unittest.TestCase):
         self.assertNotIn('proof_store_and_driver', access.REMAINING_FAMILIES)
         self.assertNotIn('namespace_mutation_and_mixed_lookup', access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 91))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 93))
         closed = set()
         for role, keys in EXPECTED_CLOSED.items():
             self.assertTrue(keys <= getattr(access, role))

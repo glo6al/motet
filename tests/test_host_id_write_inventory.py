@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / 'duplum/tests'))
 from test_split_persistence_census import _identifier, _lexical_facts, DML
 
 TABLES = frozenset({'requests', 'controls', 'expired_controls', 'asks', 'request_fulfillments'})
-NAMED = frozenset({'replace_request', 'replace_changed_request', 'write_payload'})
+NAMED = frozenset({'replace_request', 'replace_changed_request', 'write_payload', '_write_owed_control_results'})
 MANAGED_REGISTRY_REASON = "Writes the managed registry, not the host's records file. It has no ID check today (P6 covers only places that check H's requests before writing). Its IDs are derived UUIDs that no send path reuses as a message ID, and no reader joins the registry to bridge requests. Splitting loses nothing that exists now."
 MANAGED_REGISTRY_IN_SCOPE_WHEN = 'If a later cut makes any of these IDs reach a bridge request, or adds a reader that joins the registry with D.'
 OUT_OF_SCOPE = {
@@ -71,7 +71,39 @@ REGISTRY = {
     ('src/server.py', 'officer_record_unsent', 'UPDATE asks', 2): '5c1 non-reserving ask',
     ('src/server.py', 'officer_retry_admission', 'UPDATE asks', 1): 'later: 5c3',
 }
-SIGNATURE = '930c291f058fe924f732071043a44d5a066aa596f2201e4cf94540d41a6ffea7'
+
+# Ruled6: result persistence never introduces a new ID.
+REGISTRY.update({('src/officer_messaging.py', 'MessagingStore._settle_control_result', 'CALL self._write_owed_control_results', 1): '5c1 '
+                                                                                                                    'existing '
+                                                                                                                    'control: '
+                                                                                                                    'known '
+                                                                                                                    'result '
+                                                                                                                    'retained '
+                                                                                                                    'in '
+                                                                                                                    'memory, '
+                                                                                                                    'same '
+                                                                                                                    'previously '
+                                                                                                                    'admitted '
+                                                                                                                    'control '
+                                                                                                                    'ID; '
+                                                                                                                    'H '
+                                                                                                                    'writer '
+                                                                                                                    'only',
+ ('src/officer_messaging.py', 'MessagingStore._write_owed_control_results', 'UPDATE controls', 1): '5c1 existing '
+                                                                                                   'control: known '
+                                                                                                   'result retained in '
+                                                                                                   'memory, same '
+                                                                                                   'previously '
+                                                                                                   'admitted control '
+                                                                                                   'ID; H writer only',
+ ('src/officer_messaging.py', 'MessagingStore.tick', 'CALL self._write_owed_control_results', 1): '5c1 existing '
+                                                                                                  'control: known '
+                                                                                                  'result retained in '
+                                                                                                  'memory, same '
+                                                                                                  'previously admitted '
+                                                                                                  'control ID; H '
+                                                                                                  'writer only'})
+SIGNATURE = '519dfa4604886277e0cb90cec5bb78d6e34c90223c4e5e41a2720ea97e5ba2b7'
 
 
 def scan(sources):
@@ -116,9 +148,9 @@ def validate(found, expected=REGISTRY):
 class HostIdWriteInventoryTests(unittest.TestCase):
     def test_exact_writer_inventory_and_reviewed_assignments(self):
         validate(current())
-        self.assertEqual(len(REGISTRY), 40)
+        self.assertEqual(len(REGISTRY), 43)
         self.assertEqual(hashlib.sha256(repr(sorted(REGISTRY.items())).encode()).hexdigest(), SIGNATURE)
-        self.assertEqual(sum(not k[2].startswith('CALL ') for k in REGISTRY), 34)
+        self.assertEqual(sum(not k[2].startswith('CALL ') for k in REGISTRY), 35)
 
     def test_managed_registry_exclusions_name_only_the_three_real_writers(self):
         self.assertEqual(set(OUT_OF_SCOPE), {
