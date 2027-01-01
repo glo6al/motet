@@ -1338,7 +1338,7 @@ finally:
             before = journal.read_bytes()
             with self.assertRaises(storage.StorageError) as refused:
                 self.recover()
-            self.assertEqual(refused.exception.kind, 'recovery')
+            self.assertEqual(refused.exception.kind, 'locked')
             self.assertIn('locked', str(refused.exception.__cause__))
             self.assertEqual(journal.read_bytes(), before)
         finally:
