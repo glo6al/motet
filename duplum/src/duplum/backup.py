@@ -144,6 +144,40 @@ def verify_backup(folder, name=None):
             raise BackupError('reader') from None
         raise BackupError('verification') from None
 
+
+def restorable_for(folder, origin):
+    """Choose a checked backup name and its wording kind, without changing files."""
+    try:
+        listed = sorted(list_backups(folder), key=lambda item: item['name'], reverse=True)
+    except BackupError:
+        return None
+    matching = [item for item in listed if item['layout'] == 'split'
+                and type(origin) is int and item['origin'] == origin]
+    before_move = [item for item in listed if item['kind'] == 'pre-move']
+    checked = {}
+    # Eight per pass, at most sixteen checks: bad split backups must not hide
+    # the pre-move fallback. A name present in both passes is checked once.
+    for candidates, kind in ((matching, 'newer'), (before_move, 'pre-move')):
+        for item in candidates[:8]:
+            name = item['name']
+            if name not in checked:
+                try:
+                    checked[name] = verify_backup(folder, name)
+                except BackupError:
+                    checked[name] = None
+            verified = checked[name]
+            if verified is None:
+                continue
+            # Recheck the verified description; the listing may have changed.
+            if kind == 'newer':
+                if verified['layout'] != 'split' or verified['origin'] != origin:
+                    continue
+            elif verified['kind'] != 'pre-move':
+                continue
+            return name, kind
+    return None
+
+
 def _verified(folder):
     result=[]
     for item in list_backups(folder.path):
