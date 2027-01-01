@@ -11,7 +11,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
-from duplum import private_storage as private, restore_journal as writer, restore_state as state
+from duplum import private_storage as private, restore_journal as writer, restore_state as state, storage
 from duplum.restore_locks import hold_restore_locks
 
 INTENT = dict(restore_id='a' * 32, created='2026-12-30T12:00:00Z',
@@ -371,10 +371,19 @@ class JournalTests(unittest.TestCase):
         stopped, published, ready = threading.Event(), threading.Event(), threading.Barrier(3, timeout=20)
         errors, results, seen = [], [], []
         first_held, second_finished = threading.Event(), threading.Event()
+        begin_started, begin_finished = threading.Event(), threading.Event()
+        transient = []
         def read():
             try:
                 while not stopped.is_set():
-                    pending = state.read_pending(self.path)
+                    finished_before_read = begin_finished.is_set()
+                    try:
+                        pending = state.read_pending(self.path)
+                    except state.RestoreError as error:
+                        if error.code != 'journal' or finished_before_read or not begin_started.is_set():
+                            raise
+                        transient.append(error.code)
+                        continue
                     if pending is not None:
                         self.assertEqual((pending.revision, pending.stage), (1, 'begun'))
                         seen.append(pending)
@@ -390,7 +399,11 @@ class JournalTests(unittest.TestCase):
                     if letter == 'a':
                         first_held.set()
                         self.assertTrue(second_finished.wait(20))
-                    results.append(writer.begin(held, dict(INTENT, restore_id=letter * 32)))
+                    begin_started.set()
+                    try:
+                        results.append(writer.begin(held, dict(INTENT, restore_id=letter * 32)))
+                    finally:
+                        begin_finished.set()
             except state.RestoreError as error:
                 errors.append(error.code)
             except BaseException as error:
@@ -413,10 +426,76 @@ class JournalTests(unittest.TestCase):
             reader.join(5)
         self.assertFalse(reader.is_alive() or any(thread.is_alive() for thread in writers))
         self.assertEqual(len(results), 1)
+        self.assertEqual(state.read_pending(self.path), results[0].pending)
         self.assertEqual(len(errors), 1)
         self.assertIn(errors[0], ('running', 'changed'))
         self.assertTrue(seen)
         self.assertTrue(all(pending == results[0].pending for pending in seen))
+
+    def test_pending_reader_during_private_folder_creation(self):
+        entered, release = threading.Event(), threading.Event()
+        failures, results = [], []
+        def pause():
+            entered.set()
+            self.assertTrue(release.wait(10), 'The creation-window reader did not finish.')
+        if private.WIN:
+            original = private._win_private
+            creator = private._win_mkdir.__code__
+            def paused(*args, **kwargs):
+                answer = original(*args, **kwargs)
+                if (threading.current_thread() is child
+                        and sys._getframe(1).f_code is creator and not entered.is_set()):
+                    pause()
+                return answer
+            target, attribute = private, '_win_private'
+        else:
+            original = private.NoLinkFolder.mkdir
+            def paused(folder, name):
+                answer = original(folder, name)
+                if name == 'restore-set-aside':
+                    pause()
+                return answer
+            target, attribute = private.NoLinkFolder, 'mkdir'
+        with hold_restore_locks(self.path) as held:
+            def begin():
+                try:results.append(writer.begin(held, INTENT))
+                except BaseException as error:failures.append(error)
+            child = threading.Thread(target=begin)
+            with mock.patch.object(target, attribute, paused):
+                child.start()
+                try:
+                    self.assertTrue(entered.wait(10), repr(failures))
+                    if private.WIN:
+                        with self.assertRaises(state.RestoreError) as caught:
+                            state.read_pending(self.path)
+                        self.assertEqual(caught.exception.code, 'journal')
+                        with self.assertRaises(storage.StorageError) as caught:
+                            storage.restore_gate(self.path)
+                        self.assertEqual(str(caught.exception), storage.RESTORE_UNFINISHED)
+                    else:
+                        self.assertIsNone(state.read_pending(self.path))
+                        self.assertIsNone(storage.restore_gate(self.path))
+                finally:
+                    release.set()
+                    child.join(10)
+            self.assertFalse(child.is_alive())
+            self.assertEqual(failures, [])
+            self.assertEqual(len(results), 1)
+            self.assertEqual(state.read_pending(self.path), results[0].pending)
+
+        # Exercise the same refused-open path on systems without Windows sharing rules.
+        original = private.NoLinkFolder.folder
+        def refused(folder, name, *args, **kwargs):
+            if name == 'restore-set-aside':
+                raise OSError('fictional folder still held by its creator')
+            return original(folder, name, *args, **kwargs)
+        with mock.patch.object(private.NoLinkFolder, 'folder', refused):
+            with self.assertRaises(state.RestoreError) as caught:
+                state.read_pending(self.path)
+            self.assertEqual(caught.exception.code, 'journal')
+            with self.assertRaises(storage.StorageError) as caught:
+                storage.restore_gate(self.path)
+            self.assertEqual(str(caught.exception), storage.RESTORE_UNFINISHED)
 
     def test_simultaneous_nonblocking_attempts_can_both_refuse_without_writes(self):
         identities = {}
