@@ -14,7 +14,7 @@ from duplum.delivery_records import DeliveryRecords
 from duplum.owner_records import OwnerOperations
 from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
 from duplum.split_requests import SplitNotReady
-from duplum.host_ids import HostIdReservation, HostIdState, HostIdStatus
+from duplum.host_ids import HostIdReservation, HostIdState, HostIdStatus, UnsentAbsence
 
 import copy
 import errno
@@ -524,6 +524,15 @@ class BridgeHost:
             return HostIdStatus(HostIdState.RESERVED, value[len('reserved:'):])
         return HostIdStatus(HostIdState.UNAVAILABLE)
 
+    def unsent_absence(self, ident, intent_hash):
+        from duplum.namespace import NamespaceError
+        from duplum.owner_protocol import BridgeAdmissions, ProtocolError
+        try:
+            with self._host_id_scope() as namespace:
+                return BridgeAdmissions(namespace.db, namespace.lock).unsent_absence(ident, intent_hash)
+        except (NamespaceError, ProtocolError, sqlite3.Error):
+            raise self.__store._split_unavailable() from None
+
     def steered_turns(self):
         controls = [json.loads(raw) for (raw,) in self.__store.db.execute('SELECT data FROM controls')]
         return _SteeredTurns([{key: control.get(key) for key in ('action', 'agent', 'expected_turn_id')}
@@ -560,6 +569,33 @@ class MessagingStore:
         if kind == 'fulfilment':
             return result.state is HostIdState.DELIVERY
         return result.state in (HostIdState.FREE, HostIdState.DELIVERY)
+
+    def _unsent_intent(self, ident):
+        if not self.db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='owner_intents'").fetchone():
+            return None
+        return self.db.execute('SELECT id,hash,phase,result FROM main.owner_intents WHERE id=?', (ident,)).fetchone()
+
+    def _unsent_evidence(self, ident):
+        """Capture H authority before D, never accepting a digest from an ask."""
+        if not self.lock._is_owned() or self.db.in_transaction:
+            raise MessagingError(503, str(self._split_unavailable()))
+        try:
+            retained = self._unsent_intent(ident)
+            fact = self.bridge_host.unsent_absence(ident, retained[1] if retained else None)
+        except (sqlite3.Error, peer_admin.ReadUnavailable):
+            raise MessagingError(503, str(self._split_unavailable())) from None
+        if fact is UnsentAbsence.FREE:
+            return retained, retained is None
+        if fact is not UnsentAbsence.REFUSED_NOT_SUBMITTED or retained is None or retained[0] != ident:
+            return retained, False
+        if retained[2] == 'pending':
+            return retained, True
+        try:
+            result = json.loads(retained[3])
+        except (TypeError, ValueError):
+            return retained, False
+        return retained, (retained[2] == 'refused' and type(result) is dict
+                          and result.get('delivery') == 'not_submitted' and result.get('request_id') == ident)
 
     @property
     def _storage_views(self):

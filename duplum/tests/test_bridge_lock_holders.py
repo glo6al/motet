@@ -218,6 +218,8 @@ def holder_sites(tree, path):
 # Each value is (status, reason).
 # The reasons describe current authority, not permission to activate split mode.
 HOLDERS = {
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.unsent_absence', 'context', '_transaction', 1):
+        ('one-side, needs no H', 'Read-only D snapshot; supplied digest is captured by the host endpoint under H before the host writer.'),
     ('duplum/src/duplum/storage.py', '_prepare_locked', 'context', 'transaction', 1):
         ('one-side, needs no H', 'Offline preparation; host file untouched.'),
     # Dormant C2a relay. The callback is outside these D-only regions.

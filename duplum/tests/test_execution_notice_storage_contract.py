@@ -118,7 +118,7 @@ class ExecutionNoticeStorageContractTests(unittest.TestCase):
         for name in ('execution_and_holds', 'reply_notices'):
             self.assertNotIn(name, access.REMAINING_FAMILIES)
         remaining = {key for values in access.REMAINING_FAMILIES.values() for key in values}
-        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 93))
+        self.assertEqual((len(access.REMAINING_FAMILIES), len(remaining)), (11, 94))
         closed = CLOSED_READS | CLOSED_WRITES | CLOSED_BOUNDARIES
         self.assertEqual((len(CLOSED_READS), len(CLOSED_WRITES), len(CLOSED_BOUNDARIES)), (9, 11, 2))
         self.assertEqual(len(closed), 22)

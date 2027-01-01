@@ -360,6 +360,28 @@ class BridgeAdmissions:
             raise AdmissionUnavailable('The recorded owner refusal is unavailable.')
         return None
 
+    def unsent_absence(self, ident, intent_hash):
+        """One read snapshot; only an exact definitive refusal is absent."""
+        from duplum.host_ids import UnsentAbsence
+        from duplum.namespace import _columns
+        from duplum.namespace_records import NamespaceOperations
+        from duplum.owner_receipts import validate_receipt
+        with self._transaction():
+            reserved = NamespaceOperations(self.conn).existing_class(ident).fetchone()
+            taken = NamespaceOperations(self.conn).conflict(ident, _columns(self.conn)).fetchone()
+            if (reserved or self._other_class(ident)
+                    or OwnerOperations(self.conn).request_exists(ident).fetchone()):
+                return UnsentAbsence.OCCUPIED
+            binding = self._binding(ident)
+            if binding is None:
+                return UnsentAbsence.FREE if taken is None else UnsentAbsence.OCCUPIED
+            if intent_hash is None or binding[0] != intent_hash or binding[1] != 'refused':
+                return UnsentAbsence.OCCUPIED
+            receipt = validate_receipt(self._receipt(ident, intent_hash), ident, intent_hash)
+            return (UnsentAbsence.REFUSED_NOT_SUBMITTED
+                    if receipt['outcome'] == 'refused' and receipt['rev'] == 0
+                    and receipt['refusal']['kind'] == 'not_submitted' else UnsentAbsence.OCCUPIED)
+
     def lookup(self, ident, digest):
         ident, digest = _key((ident, digest))
         with self._transaction():

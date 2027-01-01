@@ -20,3 +20,9 @@ class HostIdState(str, Enum):
 class HostIdStatus:
     state: HostIdState
     category: str = ''
+
+
+class UnsentAbsence(str, Enum):
+    FREE = 'free'
+    REFUSED_NOT_SUBMITTED = 'refused_not_submitted'
+    OCCUPIED = 'occupied'

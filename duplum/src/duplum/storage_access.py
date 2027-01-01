@@ -33,6 +33,7 @@ REMAINING_FAMILIES = {
     'host_remaining_officer_messaging': (
         ('src/officer_messaging.py', 'MessagingStore._write_owed_control_results'),
         ('src/officer_messaging.py', 'MessagingStore._settle_control_result'),
+        ('src/officer_messaging.py', 'MessagingStore._unsent_intent'),
         ('src/officer_messaging.py', 'BridgeHost.steered_turns'),
         ('src/officer_messaging.py', 'MessagingStore.__init__'),
         ('src/officer_messaging.py', 'MessagingStore._attachment_reservation'),
@@ -521,6 +522,7 @@ CLOSED_WRITERS = frozenset({
 })
 # Public spellings remain for existing callers and patch targets.
 CLOSED_READERS = frozenset({
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.unsent_absence'),
     ('duplum/src/duplum/move_records.py', 'MoveInspectionOperations.classified_payloads'),
     ('duplum/src/duplum/antigravity_delivery.py', 'schema'),
     ('duplum/src/duplum/claude_delivery.py', 'ClaudeMod._decision'),
@@ -636,6 +638,20 @@ CLOSED_READERS = frozenset({
 # These compatibility wrappers may only compose named reads/writes and preserve
 # their original error handling. A new forwarding destination needs review.
 CLOSED_CALLS = {
+    ('duplum/src/duplum/owner_protocol.py', 'BridgeAdmissions.unsent_absence'): frozenset({'NamespaceOperations',
+           'NamespaceOperations().conflict',
+           'NamespaceOperations().conflict().fetchone',
+           'NamespaceOperations().existing_class',
+           'NamespaceOperations().existing_class().fetchone',
+           'OwnerOperations',
+           'OwnerOperations().request_exists',
+           'OwnerOperations().request_exists().fetchone',
+           '_columns',
+           'self._binding',
+           'self._other_class',
+           'self._receipt',
+           'self._transaction',
+           'validate_receipt'}),
     ('src/officer_messaging.py', '_Requests.mode'): frozenset({}),
     ('src/officer_messaging.py', '_Requests.write_in'): frozenset({'RequestStorageError', 'SplitNotReady', 'self.__store._count_split_result', 'self.__store._split_requests.write_in', 'self.__store._split_unavailable', 'str', 'views.bridge.lock._is_owned', 'views.host.lock._is_owned'}),
     ('src/officer_messaging.py', 'MessagingStore._split_requests'): frozenset({'HostProtection', 'SplitNotReady', 'SplitRequestStore'}),

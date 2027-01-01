@@ -5210,7 +5210,6 @@ def officer_last_unsent(exclude=None):
             saved = decision.get('unsent', {})
             if (not isinstance(saved, dict) or decision.get('ordinary_send') is not True or decision.get('then_to') or decision.get('loop')
                     or saved.get('state') != 'unsent' or saved.get('agent') != decision.get('agent')
-                    or MESSAGING._storage_views.mode == 'split' and not MESSAGING._host_id(ident, 'absence')
                     or MESSAGING.db.execute('SELECT 1 FROM main.requests WHERE id=?', (ident,)).fetchone()
                     or saved.get('question') != decision.get('question')
                     or type(saved.get('time')) not in (int, float) or not math.isfinite(saved['time'])
@@ -5218,6 +5217,14 @@ def officer_last_unsent(exclude=None):
                     or not isinstance(saved.get('name'), str) or not 0 < len(saved['name']) <= 120
                     or decision.get('context_fence') is not None and decision['context_fence'] != officer_context_fence()):
                 return None
+            if MESSAGING._storage_views.mode == 'split':
+                retained, allowed = MESSAGING._unsent_evidence(ident)
+                if not allowed:
+                    return None
+                with MESSAGING.db:
+                    MESSAGING.db.execute('BEGIN')
+                    if MESSAGING._unsent_intent(ident) != retained:
+                        return None
             return dict(request_id=ident, decision=decision, raw=raw, **saved)
     return None
 
@@ -5232,11 +5239,16 @@ def officer_record_unsent(request_id, decision, error):
             MESSAGING._reject_attachment_reservation(request_id)
             if not MESSAGING._host_id(request_id, 'ask'):
                 raise MessagingError(409, 'That identifier belongs to another owner or peer operation.')
-            if not MESSAGING._host_id(request_id, 'absence'):
-                return  # A bridge delivery is uncertain, just as a retained H row is.
+            retained, allowed = MESSAGING._unsent_evidence(request_id)
+            if not allowed:
+                return  # Only stored matching authority can establish absence.
             if decision.get('retry_from'):
                 prepared_source = officer_last_unsent(exclude=request_id)
         with MESSAGING.db:
+            if split:
+                MESSAGING.db.execute('BEGIN IMMEDIATE')
+                if MESSAGING._unsent_intent(request_id) != retained:
+                    return
             if not split:
                 MESSAGING._reject_attachment_reservation(request_id)
             current = MESSAGING.db.execute('SELECT decision FROM main.asks WHERE id=?', (request_id,)).fetchone()
