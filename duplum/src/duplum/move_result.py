@@ -18,6 +18,7 @@ _ROWS = {
     'origin': 'E15',
     'partner_missing': 'E14',
     'storage_unsupported': 'E37',
+    'fresh': None,
     'already_moved': None,
     'host_prepared': 'E38',
     'backup': None,

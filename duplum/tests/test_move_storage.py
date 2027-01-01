@@ -387,13 +387,15 @@ class MoveStorageTests(unittest.TestCase):
         for name in (storage.HOST_DATABASE, storage.HOST_LOCK):
             with self.subTest(name=name):
                 self.fresh()
+                if name == storage.HOST_DATABASE:
+                    private.make_private_folder(str(self.partner))
                 (self.host / name).unlink()
                 before = snapshot(self.host)
                 with self.assertRaises(storage.StorageError) as refused:
                     self.recover()
                 self.assertEqual(refused.exception.kind, 'host_missing')
                 self.assertEqual(snapshot(self.host), before)
-                self.assertFalse(self.partner.exists())
+                self.assertEqual(self.partner.exists(), name == storage.HOST_DATABASE)
 
     def test_damaged_prepared_records_are_not_changed_by_recovery(self):
         for published in (False, True):

@@ -252,6 +252,26 @@ def _one_host_scope(host):
             _ACTIVE_HOSTS.remove(identity)
 
 
+def _refuse_partner_superjournals(host):
+    # This only places a named refusal before the raw H marker. Recovery
+    # still checks every companion again under the partner's lifetime lock.
+    try:
+        with host.folder('duplum', private=True, listing=True) as partner:
+            for database in (storage.DATABASE, storage.PREPARING_DATABASE):
+                move_journals.active_companions(partner, database)
+    except storage.StorageError as error:
+        if error.kind == 'superjournal':
+            raise
+    except OSError:
+        pass  # The checked partner open handles access errors in its usual order.
+
+
+def _fresh_host(host):
+    return not any(name.casefold() == 'duplum' or
+                   name.casefold().startswith(('duplum-', 'restore.', 'restore-', storage.HOST_DATABASE + '-'))
+                   for name in host.names())
+
+
 @contextmanager
 def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT_READER):
     """Take H then D, or borrow the caller's verified lifetime H lock."""
@@ -264,13 +284,24 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT
         try:
             host_database_fd = host.open_existing_rw(storage.HOST_DATABASE)
         except FileNotFoundError as error:
+            move_journals.active_companions(host, storage.HOST_DATABASE)
+            _refuse_partner_superjournals(host)
+            if _fresh_host(host):
+                raise storage.StorageError('fresh', 'The host records have not been created.') from error
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
+        companions = move_journals.active_companions(host, storage.HOST_DATABASE)
+        _refuse_partner_superjournals(host)
         fields = storage._host_header(host_database_fd)
         raw_split = _header_split(fields, host_database_fd)
-        host_split = None if any(move_journals.companion_names(host, storage.HOST_DATABASE)) else raw_split
+        wal_leftovers = bool(companions) and companions <= {
+            storage.HOST_DATABASE + '-wal', storage.HOST_DATABASE + '-shm',
+        }
+        host_split = None if companions and not wal_leftovers else raw_split
         try:
             marker = _raw_move_host(fields, reader)
+            if wal_leftovers:
+                raise storage.StorageError('journal_mode', 'Duplum storage requires delete journal mode.')
             if host_lock_fd is None:
                 try:
                     host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
@@ -561,10 +592,9 @@ def _header_split(fields, fd):
 
 
 def _raw_move_host(fields, reader):
-    marker = storage._decode_host(*fields, reader) if fields is not None else None
-    if marker is not None and marker['state'] == 'prepared':
+    if fields is not None and fields[1] & 0xffff0000 == storage.HOST_MARKER_MAGIC and not fields[1] & 1:
         raise storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
-    return marker
+    return storage._decode_host(*fields, reader) if fields is not None else None
 
 
 def _host_marker(db, reader):
@@ -618,6 +648,8 @@ def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reade
             raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
         return _recover_for_move(held, reader)
     except storage.StorageError as error:
+        if error.kind == 'fresh' and scope is None and held is None:
+            return MoveRecovery('fresh')
         if error.host_split is None and held is not None:
             error.host_split = held.host_split
         raise

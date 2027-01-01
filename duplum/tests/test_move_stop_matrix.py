@@ -329,10 +329,10 @@ class MoveStopTests(unittest.TestCase):
         self.assertNotEqual(partial_h, original_h)
 
         with at_owned_checkpoint(case.host, 'hold_partner_lock', case.host.parent):
-            for header, outcome in ((partial_h[:100], 'unavailable'), (original_h[:100], 'waits')):
+            for header in (partial_h[:100], original_h[:100]):
                 case.h.write_bytes(header + partial_h[100:])
                 before = _files(case.host, held_partner=True)
-                self.assertEqual(case.run_move(with_result=True).outcome, outcome)
+                self.assertEqual(case.run_move(with_result=True).outcome, 'unavailable')
                 self.assertEqual(_files(case.host, held_partner=True), before)
             case.h.write_bytes(partial_h)
 
@@ -382,10 +382,9 @@ class MoveStopTests(unittest.TestCase):
                             move_storage.recover_move_records(str(case.host))
                         self.assertEqual(caught.exception.kind, expected)
                         result = case.run_move(with_result=True)
-                        outcome = 'unavailable' if row in (10, 11) else expected
-                        self.assertEqual(result.outcome, outcome)
-                        if outcome == 'unavailable':
-                            self.assertIsNone(result.row)
+                        self.assertEqual(result.outcome, expected)
+                        if expected in ('host_prepared', 'superjournal'):
+                            self.assertEqual(result.row, 'E38')
                         self.assertEqual(_files(case.host), original)
                 finally:
                     case.doCleanups()

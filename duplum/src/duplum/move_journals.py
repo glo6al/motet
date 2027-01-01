@@ -76,6 +76,32 @@ def refuse_super_names(database, names):
         raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
 
 
+def active_companions(folder, database):
+    """Read companion names without asking SQLite to open either database."""
+    names = set(companion_names(folder, database))
+    refuse_super_names(database, names)
+    journal = database + '-journal'
+    if journal in names:
+        fd = storage._private_companion(folder, journal)
+        try:
+            if os.read(fd, 1) in (b'', b'\0'):
+                names.remove(journal)
+            else:
+                _refuse_master(fd)
+        finally:
+            os.close(fd)
+    return names
+
+
+def _refuse_master(fd):
+    try:
+        master = storage._journal_master(fd)
+    except storage.StorageError as error:
+        raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL) from error
+    if master is not None:
+        raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+
+
 def _saved_page_says_wal(fd, page_size, nonce):
     record = os.read(fd, page_size + 4)
     if (len(record) != page_size + 4 or record[:16] != b'SQLite format 3\x00'
@@ -139,12 +165,7 @@ def check_before_open(databases, host, *, empty_host):
         fd = storage._private_companion(folder, journal)
         try:
             if os.read(fd, 1) not in (b'', b'\0'):
-                try:
-                    master = storage._journal_master(fd)
-                except storage.StorageError as error:
-                    raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL) from error
-                if master is not None:
-                    raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
+                _refuse_master(fd)
                 if _hot_journal_restores_wal(fd):
                     wal_folders.add(folder)
         finally:

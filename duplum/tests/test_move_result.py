@@ -51,7 +51,8 @@ class MoveResultTests(unittest.TestCase):
             ('commit_unknown', 'E32'), ('finish_later', 'E32'), ('unrecognised', 'E35'),
             ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
             ('origin', 'E15'), ('partner_missing', 'E14'), ('storage_unsupported', 'E37'),
-            ('already_moved', None), ('host_prepared', 'E38'), ('backup', None), ('unavailable', None),
+            ('fresh', None), ('already_moved', None), ('host_prepared', 'E38'), ('backup', None),
+            ('unavailable', None),
         )
         for outcome, row in rows:
             with self.subTest(outcome=outcome):

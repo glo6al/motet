@@ -360,21 +360,24 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
         self.assertIn('journal_mode', kinds)
         split_outcomes = {'reader': 'already_moved', 'locked': 'already_moved',
                           'origin': 'origin', 'partner_missing': 'partner_missing'}
-        unmarked_outcomes = {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-                             'layout_unplaced', 'superjournal', 'unrecognised'}
+        unmarked_outcomes = {'origin', 'partner_missing', 'storage_unsupported', 'layout_unplaced', 'unrecognised'}
+        raw_outcomes = {'fresh', 'host_prepared', 'superjournal'}
         for state in ('unmarked', 'split', 'unknown'):
             self.setUp()
             if state == 'split':
                 self.assertEqual(self.run_move(), 'moved')
             if state == 'unknown':
                 journal = self.h.with_name(self.h.name + '-journal')
-                os.close(fixture.private_storage.create_private_file(str(journal)))
+                with os.fdopen(fixture.private_storage.create_private_file(str(journal)), 'wb') as stream:
+                    stream.write(b'\xd9')
             before = {p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}
             for kind in sorted(kinds):
                 with self.subTest(state=state, kind=kind):
                     error = storage.StorageError(kind, 'Fictional checked recovery refusal.')
                     with patch.object(move_storage, '_recover_locked', side_effect=error):
-                        if state == 'split':
+                        if kind in raw_outcomes:
+                            expected = kind
+                        elif state == 'split':
                             expected = split_outcomes.get(kind, 'layout_unplaced')
                         elif state == 'unmarked':
                             expected = ('unrecognised' if kind == 'journal_mode'

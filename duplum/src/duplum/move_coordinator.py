@@ -348,14 +348,14 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
 
 
 def _move_refusal(error, scope):
+    if isinstance(error, storage.StorageError) and error.kind in ('fresh', 'host_prepared', 'superjournal'):
+        return error.kind
     split = scope.host_split if scope is not None else getattr(error, 'host_split', None)
     # A validated saved WAL-mode page is a definite layout fault, even
     # while the still-present H journal prevents normal state classification.
     if isinstance(error, move_journals.WalRestoringJournal) and error.on_host:
         return 'layout_unplaced' if error.raw_host_split else 'unrecognised'
     if split is None:
-        if isinstance(error, move_storage.PartnerLocked) and error.split_host is False:
-            return 'waits'
         return 'unavailable'
     if split:
         if isinstance(error, storage.StorageError):
@@ -374,8 +374,7 @@ def _move_refusal(error, scope):
     if isinstance(error, storage.StorageError) and error.kind == 'journal_mode':
         return 'unrecognised'
     if isinstance(error, storage.StorageError) and error.kind in {
-            'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-            'layout_unplaced', 'superjournal', 'unrecognised'}:
+            'origin', 'partner_missing', 'storage_unsupported', 'layout_unplaced', 'unrecognised'}:
         return error.kind
     return 'waits'
 
