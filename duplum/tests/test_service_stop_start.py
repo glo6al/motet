@@ -79,7 +79,7 @@ class StopStartTests(unittest.TestCase):
 
     def answer(self, ready=True):
         self.client.status.side_effect = None
-        self.client.status.return_value = dict(ready=ready, release='1.2.3')
+        self.client.status.return_value = dict(ready=ready, release='1.2.3', host=None)
 
     def assert_command(self, action, code, lines, *, enabled=True):
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:

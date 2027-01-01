@@ -2809,6 +2809,10 @@ OUTSIDE_PARENTS = {
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'codex.MessagingError()', 6):
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/officer_messaging.py', 'MessagingStore.owner_capabilities', 'appearance', 'package.stage_reads.HostNotAnswering', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
+    ('src/server.py', 'H.do_POST', 'appearance', 'package.stage_reads.HostNotAnswering', 1):
+        ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'package.host.RequestStorageError', 1):
         ('one-side', 'Fixed exception class or raised exception value only; carrying the refusal has no SQL or lock authority.'),
     ('src/officer_messaging.py', 'MessagingStore.directory_owner_target', 'appearance', 'peer.PeerError', 1):

@@ -924,12 +924,15 @@ class SharedBridge:
         The legacy codex_quiet mark retains the existing waiting-notice lifecycle.
         `admission` marks a new send, before anything is stored, the only place a retry advice is true."""
         from duplum.chat_directory import ContinuationCheckDeferred
+        from duplum.stage_reads import HostNotAnswering
         if self.directory is None:
             raise PeerError(503, 'The chat directory is unavailable.')
         try:
             target = self.directory.resolve(agent_id, revision)
         except ContinuationCheckDeferred as error:
             raise PeerRetry(error.status, str(error)) from None
+        except HostNotAnswering:
+            raise                                       # the typed answer is never turned into a refusal (H2)
         except Exception as error:
             from duplum import chat_directory
             if agent_id.startswith('c:') and isinstance(error, chat_directory.DirectoryError):
@@ -941,6 +944,8 @@ class SharedBridge:
             if quiet:
                 try:
                     relaxed = self.directory.resolve(agent_id, revision, require_reachable=False)
+                except HostNotAnswering:
+                    raise                               # the quiet retry passes it up too
                 except Exception:
                     relaxed = None
                 if (relaxed is not None and relaxed.get('provider') == 'codex'

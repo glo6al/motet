@@ -734,8 +734,18 @@ class ChatDirectory:
         rows). Today's provider failing gives {} as ever; "not answering", which only the real stage client gives,
         passes up instead."""
         try:
-            ids = self._readiness_ids() if ids is None else ids
-            live = self.stage.stage_readiness(HostDecision(site=site), ids)['rows']
+            ids = list(dict.fromkeys(self._readiness_ids() if ids is None else ids))   # the transport rows first
+            decision, limit = HostDecision(site=site), getattr(self.stage, 'limit', None)
+            # More IDs than one call carries: calls of at most ``limit`` under one decision, whose one answer
+            # (same source and boot, else HostSwitched) is joined (ruling cut-c-3, point 1).
+            chunks = [ids[at:at + limit] for at in range(0, len(ids), limit)] if limit and len(ids) > limit else [ids]
+            live, native = {}, False
+            for chunk in chunks:
+                answer = self.stage.stage_readiness(decision, chunk)
+                native = native or answer['source'] == 'native'
+                live.update(answer['rows'] if isinstance(answer['rows'], dict) else {})
+            if native:
+                live = self.live_snapshot()             # a clean "Motet is closed": the bridge's own facts
             return live if isinstance(live, dict) else {}
         except HostNotAnswering:
             raise

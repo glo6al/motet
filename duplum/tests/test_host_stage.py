@@ -996,12 +996,15 @@ class Providers(State, unittest.TestCase):
         provider, clock = stage.InProcessStage(lambda: self.rows, lambda: live), [0.0]
         decision = stage.HostDecision(clock=lambda: clock[0])
         clock[0] = 99.0                                     # spent: the in-process read never consults it
+        # Today's rows as the base read them: whole, absent stays absent (correction H1).
         self.assertEqual(provider.stage_agents(decision, [ONE, GONE], in_writer=True), {
-            'source': 'host', 'boot': None,
-            'rows': {ONE: {'runtime': 'Claude', 'cwd': self.project, 'soft': False}}})
-        self.assertEqual(provider.stage_readiness(decision, [TWO])['rows'],
-                         {TWO: dict(capability='reachable', reason='', readiness_cause='ready')})
+            'source': 'host', 'boot': None, 'rows': {ONE: self.rows[ONE]}})
+        self.assertIsNot(provider.stage_agents(decision, [ONE])['rows'][ONE], self.rows[ONE])   # a copy
+        self.assertEqual(provider.stage_readiness(decision, [TWO])['rows'], {TWO: self.rows[TWO]})
         self.assertEqual(stage.InProcessStage(lambda: None, lambda: {}).stage_agents(decision, [ONE])['rows'], {})
+        # A present row that is not a dict stays present, with empty facts, as the base's sites read it.
+        odd = stage.InProcessStage(lambda: {ONE: None, TWO: 'fictional'}, None)
+        self.assertEqual(odd.stage_agents(decision, [ONE, TWO, GONE])['rows'], {ONE: {}, TWO: {}})
 
         def failing():
             raise OSError('fictional provider failure')

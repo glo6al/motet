@@ -39,15 +39,26 @@ def narrow(current, ids, fields):
             rows[item] = {key: row[key] for key in fields if key in row}
     return rows
 
+def present(current, ids):
+    """Today's rows for the named IDs, as the base read them: every present key stays present, a dict row is copied
+    whole and any other value is empty facts, so each site decides exactly as it did (correction H1)."""
+    if not isinstance(current, dict):
+        return {}
+    return {item: dict(current[item]) if isinstance(current[item], dict) else {}
+            for item in dict.fromkeys(ids) if item in current}
+
+
 class HostDecision:
     """One decision's reads: one elapsed deadline on the monotonic clock, and the first answer's source and boot.
     Single-thread by contract, never shared: any use from another thread raises ``DecisionThreadError``."""
 
-    def __init__(self, *, clock=time.monotonic, site=None, log=None):
+    def __init__(self, *, clock=time.monotonic, site=None, log=None, expect=None):
+        """``expect``: an earlier decision's (source, boot) that this one must match, so a Motet restart between
+        a site's preparation and its final read is ``HostSwitched`` (ruling cut-c-3, point 2)."""
         self.clock, self.started = clock, clock()
         self.thread, self.site = threading.get_ident(), site
         self.log = log or (lambda text: print(text, file=sys.stderr, flush=True))
-        self.source = self.boot = None
+        self.source, self.boot = expect if expect is not None else (None, None)
         self.writer_calls = 0
         self.writer = {}        # read kind: (IDs asked, source, boot, rows, closed proof) of the writer's one call
         self._told = False
@@ -97,7 +108,7 @@ class InProcessStage:
 
     def _answer(self, decision, read, ids):
         decision.own()                                  # the same thread rule as the client
-        return {'source': 'host', 'boot': None, 'rows': narrow(self.reads[read](), list(ids), READS[read])}
+        return {'source': 'host', 'boot': None, 'rows': present(self.reads[read](), list(ids))}
 
     def stage_agents(self, decision, ids, in_writer=False):
         return self._answer(decision, 'agents', ids)

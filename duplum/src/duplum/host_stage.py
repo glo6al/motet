@@ -145,6 +145,8 @@ class _Timed:
 
 
 class HostStage:
+    limit = 4096            # the route's most IDs in one request (cut A); a site naming more splits them, one decision
+
     def __init__(self, state, port, *, protocol=PROTOCOL, presence=None, connection=None,
                  wall=time.time, log=None, clock=time.monotonic):
         self.state, self.port, self.protocol = state, port, protocol
@@ -182,7 +184,12 @@ class HostStage:
         ``lasting`` reads; a recorded answer, closed or open, and a switched Motet end it. Inside a writer a later
         read of the same kind is served from the writer's one answer, with no call (ruling cut-c-1, point 3)."""
         if in_writer and read in getattr(decision, 'writer', {}):
-            return self._served(decision, read, ids)
+            try:                                        # the same boundary as a first read (correction H3)
+                return self._served(decision, read, ids)
+            except HostNotAnswering:
+                raise
+            except Exception:
+                raise HostNotAnswering() from None
         asked = []
         try:
             answer = self._call(decision, read, ids, in_writer, asked)
@@ -200,6 +207,8 @@ class HostStage:
         """A read inside the writer, served from its one answer: an ID the writer did not ask for is not
         answering, and a closed answer only while its proof is under 10 ms old. Asked for and absent stays absent."""
         decision.own()
+        if DECISION_SECONDS - (decision.clock() - decision.started) <= 0:
+            raise HostNotAnswering()                    # the decision's deadline holds for a served read too
         ids = list(ids)
         asked, source, boot, rows, proof = decision.writer[read]
         if not set(ids) <= asked or source == 'native' and not 0 <= self.presence.clock() - proof < CLOSED_REUSE:
@@ -217,7 +226,9 @@ class HostStage:
                 decision.own()
                 start = decision.clock()                # the one clock read that starts the call
                 deadline = start + decision.budget(in_writer, start)
-                ids = list(ids)
+                ids = list(dict.fromkeys(ids))          # one chat scanned at two paths is asked for once
+                if len(ids) > self.limit:
+                    raise HostNotAnswering()            # never sent: Motet would refuse it
                 closed, proof = self.presence.closed(self.state, self.port)
                 if closed:
                     source, boot, rows = 'native', None, {}

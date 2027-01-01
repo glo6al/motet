@@ -43,6 +43,7 @@ if __name__ == '__main__' and sys.argv[1:] == ['--version']:
 import _duplum_path
 from duplum import codex_delivery
 from duplum.split_requests import SplitNotReady
+from duplum.stage_reads import NOT_ANSWERING as STAGE_SENTENCE, HostNotAnswering as STAGE_NOT_ANSWERING
 
 import glob, gzip, hashlib, hmac, http.client, json, math, mimetypes, os, secrets, select, shutil, socket, sqlite3, ssl, subprocess, threading, time, urllib.parse
 import uuid
@@ -7766,6 +7767,8 @@ class H(BaseHTTPRequestHandler):
                     out = MESSAGING.mods.setup_status(agents)
             except claude_mod.ModError as error:
                 return self.send(error.status, json.dumps({'error': str(error), 'error_code': error.code}).encode(), 'application/json')
+            except STAGE_NOT_ANSWERING:                 # D11: an answer at once, with nothing accepted
+                return self.send(409, json.dumps({'error': STAGE_SENTENCE}).encode(), 'application/json')
             except (OSError, ValueError, sqlite3.Error):
                 return self.send(503, b'{"error":"Claude setup unavailable."}', 'application/json')
             return self.send(200, json.dumps(out).encode(), 'application/json')

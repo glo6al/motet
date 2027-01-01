@@ -14,6 +14,7 @@ from duplum.delivery_records import DeliveryRecords
 from duplum.owner_records import OwnerOperations
 from duplum.storage_views import StorageViews, _crossing_scope, _host_scope
 from duplum.split_requests import SplitNotReady
+from duplum.stage_reads import NOT_ANSWERING, HostNotAnswering
 
 import copy
 import errno
@@ -1289,8 +1290,11 @@ class MessagingStore:
         queue_reason = reason
         claude_setup = None
         if isinstance(agent, str) and agent.startswith('c:'):
-            status = self.mods.setup_status(agents)
-            ready, entry, claude_reason = self.mods.capability(agent, agents.get(agent, {}), preview=preview)
+            try:
+                status = self.mods.setup_status(agents)
+                ready, entry, claude_reason = self.mods.capability(agent, agents.get(agent, {}), preview=preview)
+            except HostNotAnswering:
+                raise MessageNotSubmitted(409, NOT_ANSWERING) from None   # D11: nothing accepted
             state = ('connected' if ready else 'setup_needed' if not status['authorized']
                      else 'disconnected' if entry else 'waiting')
             claude_setup = dict(authorized=status['authorized'], state=state, peer_receive=status['peer_receive'])
