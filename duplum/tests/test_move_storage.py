@@ -672,6 +672,125 @@ class MoveStorageTests(unittest.TestCase):
                         self.recover(scope=held)
                 self.assertEqual(refused.exception.kind, 'host_missing')
 
+    def test_checked_recovery_types_sqlite_busy_for_both_files_without_writes(self):
+        connector = storage._connect
+        closed = []
+        opened = []
+        case_number = 0
+
+        class Tracked:
+            def __init__(self, connection):
+                self.connection = connection
+                opened.append(self)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def close(self):
+                closed.append((self, self.connection.in_transaction))
+                self.connection.close()
+
+        def connect(*args, **kwargs):
+            return Tracked(connector(*args, **kwargs))
+
+        child_source = """
+import sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
+    db.execute('BEGIN ' + sys.argv[2])
+    Path(sys.argv[3]).touch(exist_ok=False)
+    sys.stdin.read()
+    db.rollback()
+"""
+        for split in (False, True):
+            for target in ('host', 'partner'):
+                for mode in ('IMMEDIATE', 'EXCLUSIVE'):
+                    with self.subTest(split=split, target=target, mode=mode):
+                        case_number += 1
+                        self.fresh()
+                        if split:
+                            self.host = self.root / ('split-%d' % case_number)
+                            build_split_pair(self.host)
+                        else:
+                            self.prepare()
+                        host_db = self.host / storage.HOST_DATABASE
+                        database = host_db if target == 'host' else self.host / 'duplum' / storage.DATABASE
+                        ready = self.root / ('sqlite-ready-%d' % case_number)
+                        before = snapshot(self.host)
+                        inventory = {p.relative_to(self.host): (p.lstat().st_ino, p.lstat().st_mode)
+                                     for p in self.host.rglob('*')}
+                        command = (sys.executable, '-B', '-I', '-c', child_source, str(database), mode, str(ready))
+                        deadline = time.monotonic() + 29
+                        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                            try:
+                                for _ in range(1450):
+                                    if ready.exists():
+                                        break
+                                    if child.poll() is not None or time.monotonic() >= deadline:
+                                        self.fail('SQLite writer fixture did not reach its busy state.')
+                                    time.sleep(0.02)
+                                else:
+                                    self.fail('SQLite writer fixture reached its deadline.')
+                                for _ in range(2):
+                                    with patch.object(storage, '_connect', connect):
+                                        with self.assertRaises(storage.StorageError) as refused:
+                                            self.recover()
+                                    error = refused.exception.__cause__
+                                    self.assertEqual(refused.exception.kind, 'locked')
+                                    self.assertTrue(move._sqlite_busy(error))
+                                    self.assertEqual(str(error), 'database is locked')
+                                self.assertEqual(snapshot(self.host), before)
+                                self.assertEqual({p.relative_to(self.host): (p.lstat().st_ino, p.lstat().st_mode)
+                                                  for p in self.host.rglob('*')}, inventory)
+                                if not split and target == 'partner':
+                                    marker = storage.encode_host_marker(7, storage.CURRENT_READER, 'prepared')
+                                    with edit(host_db) as db:
+                                        for name, value in marker.items():
+                                            db.execute('PRAGMA %s=%d' % (name, value))
+                                    self.refuse_preserving_files('host_prepared')
+                            finally:
+                                child.kill()
+                                child.communicate(timeout=1)
+                        self.assertEqual({id(item) for item in opened}, {id(item) for item, _ in closed})
+                        self.assertTrue(all(not in_transaction for _, in_transaction in closed))
+
+    def test_busy_classifier_uses_sqlite_code_or_the_exact_legacy_message(self):
+        for message, expected in (('database is locked', True), ('database table is locked', False),
+                                  ('disk I/O error', False)):
+            self.assertEqual(move._sqlite_busy(sqlite3.OperationalError(message)), expected)
+        error = sqlite3.OperationalError('disk I/O error')
+        error.sqlite_errorcode = 5 | (2 << 8)
+        self.assertTrue(move._sqlite_busy(error))
+        error = sqlite3.OperationalError('database is locked')
+        error.sqlite_errorcode = 6
+        self.assertFalse(move._sqlite_busy(error))
+        self.assertFalse(move._sqlite_busy(sqlite3.DatabaseError('database is locked')))
+
+    def test_recovery_preserves_busy_through_marker_empty_check_and_unpublish(self):
+        for owner, name in ((storage.StorageOperations, 'metadata'), (move.MoveOperations, 'prepared_entry')):
+            with self.subTest(boundary=name):
+                self.fresh()
+                self.prepare()
+                error = sqlite3.OperationalError('database is locked')
+                with patch.object(owner, name, side_effect=error):
+                    self.refuse_preserving_files('locked')
+        locked = storage.StorageError('locked', 'Duplum storage is already in use.')
+        with patch.object(move, '_check_unpublish', side_effect=locked):
+            with self.assertRaises(storage.StorageError) as refused:
+                move._unpublish_partner(None, 7, storage.CURRENT_READER)
+            self.assertIs(refused.exception, locked)
+        self.fresh()
+        self.prepare()
+        for file, kind in ((storage.HOST_DATABASE, 'recovery'), (storage.DATABASE, 'layout_unplaced')):
+            def io_failure(path, *args, **kwargs):
+                if Path(path).name == file:
+                    raise sqlite3.OperationalError('disk I/O error')
+                return connector(path, *args, **kwargs)
+
+            connector = storage._connect
+            with patch.object(storage, '_connect', io_failure):
+                self.refuse_preserving_files(kind)
+
     def test_partner_lifetime_lock_wins_before_database_access_but_after_host_prepared(self):
         origin = self.prepare().origin
         lock = self.partner / storage.LOCK_FILE
@@ -1219,7 +1338,7 @@ finally:
             before = journal.read_bytes()
             with self.assertRaises(storage.StorageError) as refused:
                 self.recover()
-            self.assertEqual(refused.exception.kind, 'recovery')
+            self.assertEqual(refused.exception.kind, 'locked')
             self.assertIn('locked', str(refused.exception.__cause__))
             self.assertEqual(journal.read_bytes(), before)
         finally:
