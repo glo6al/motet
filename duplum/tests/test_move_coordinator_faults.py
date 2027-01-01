@@ -537,6 +537,22 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
                 self.assertEqual(self.h.read_bytes(), before)
                 self.assertFalse(self.published_partner.exists())
 
+    def test_step_one_storage_errors_wait_on_an_unmarked_host(self):
+        stages = ((move_coordinator, '_build_partner'), (move_storage, 'publish_partner'))
+        for module, stage in stages:
+            for kind in ('layout_unplaced', 'origin', 'partner_missing'):
+                with self.subTest(stage=stage, kind=kind):
+                    self.setUp()
+                    with self.h.open('rb') as host:
+                        self.assertIsNone(storage.read_host_header(host.fileno()))
+                    before = self.h.read_bytes()
+                    error = storage.StorageError(kind, 'Fictional staging refusal.')
+                    with patch.object(module, stage, side_effect=error) as inject:
+                        outcome = self.run_move()
+                    inject.assert_called_once()
+                    self.assertEqual(outcome, 'waits')
+                    self.assertEqual(self.h.read_bytes(), before)
+
 
 if __name__ == '__main__':
     unittest.main()
