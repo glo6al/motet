@@ -161,6 +161,14 @@ class DormantStart(Home, unittest.TestCase):
             listener.server_close()
             storage.close_lock(lock)
 
+    def test_any_other_path_never_reads_the_server(self):
+        class StandIn:                   # as the way-back contract drives the handler: it has no server
+            path = '/officer/fixes'
+            def officer_fix_http(self, method):
+                return 'answered ' + method
+        with patch.object(server.FAULT_CAPTURE, 'set_request'):
+            self.assertEqual(server.H.do_POST(StandIn()), 'answered POST')
+
     def test_a_default_start_in_its_own_process_touches_and_imports_nothing_new(self):
         script = ('import json, os, sys; sys.path[:0] = [%r]; import server; server.PORT = 0; '
                   'listener, lock = server.prepare_server(); '

@@ -7543,7 +7543,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         # The dormant stage route runs before fault capture is labelled: it records nothing, here or anywhere.
-        if getattr(self.server, 'stage', None) is not None and self.path.startswith('/motet/owner/v1/stage/'):
+        if self.path.startswith('/motet/owner/v1/stage/') and getattr(self.server, 'stage', None) is not None:
             return self.server.stage.handle(self)
         FAULT_CAPTURE.set_request('POST', self.path)
         if self.path.startswith('/officer/fixes'):
