@@ -447,9 +447,71 @@ class GeneratorTests(unittest.TestCase):
                 move.apply_split_host(split_pair, split_digest)
             finally:
                 move.doCleanups()
+            cls._walk_coordinator()
         finally:
             recorder.remove()
         cls.walk = recorder.dump()
+
+    @staticmethod
+    def _walk_coordinator():
+        from duplum import storage
+
+        cases = runpy.run_path(str(ROOT / 'duplum' / 'tests' / 'test_move_coordinator.py'))
+        fixture = cases['PartnerBuildTests']()
+        try:
+            fixture.setUp()
+            uid = cases['uid']
+            request = cases['owner'](1)
+            ident = request['request_id']
+            identity = owner_protocol.Identity(request)
+            agent = request['agent']
+            peer, shared, inbox = uid(71), uid(72), uid(73)
+            principal, credential = uid(74), uid(75)
+            rows = {
+                'shared_bridge_service': (1, 'fictional-key', '{}', 1),
+                'shared_bridge_credentials': (credential, 'fictional-credential', 0, 1),
+                'shared_bridge_requests': (uid(76), agent, '{}', 'fictional-hash', shared, credential, 1, 1, ''),
+                'shared_bridge_nonces': (credential, 'fictional-nonce', 1),
+                'peer_principals': (principal, 'Fictional endpoint', 'codex', uid(100), 'fictional-project',
+                                    '{}', '{}', 'fictional-peer', 0, 0, 1),
+                'peer_requests': (principal, uid(77), principal, 'fictional-hash', peer, 1, 1),
+                'peer_nonces': (principal, 'fictional-nonce', 1),
+                'peer_reply_admissions': (peer, 'fictional-hash'),
+                'peer_execution_events': (uid(78), peer, 'capture', 'fictional', 1, 1, '{}', '{}', 'fictional'),
+                'peer_inbox_requests': (inbox, 'fictional-inbox', 'fictional-revision', 'fictional-hash',
+                                        credential, 1, 2, 'expired', None, None, None),
+                'peer_inbox_payloads': (inbox, 2, 'Fictional request', 'Fictional preview', None, None),
+                'claude_mod_pairs': ('fictional-code', agent, 'fictional-project', 2),
+                'foreign_ids': (uid(79), 'control'),
+                'claude_mod_enrollments': (uid(80), 'fictional-token', agent, 'fictional-project', None, 1, 0),
+                'claude_mod_decisions': (agent, 1, 1, 1, 1),
+                'claude_mod_decision_counter': (1, 1),
+                'claude_mod_reservations': (uid(81), 1, 1),
+                'claude_mod_setup_codes': ('fictional-code', 2),
+                'claude_mod_grants': (uid(82), 'fictional-token', 1, 0),
+                'peer_reply_hook_credentials': (credential, 'fictional-hook', 0, '[]', 1),
+                'peer_reply_nonces': (credential, 'fictional-nonce', 1),
+                'peer_reply_deliveries': (peer, uid(83), 'failed', 1, 1, '{}', 1),
+                'antigravity_message_claims': (shared, 'fictional-claim', 'accepted'),
+                'owner_admissions': (ident, identity.digest, 'accepted', 1000, 1),
+                'owner_refusals': (uid(84), 'fictional-hash', 'generic', 409, 'Fictional refusal.', 1000),
+                'owner_record_identity': (ident, json.dumps(identity.dump())),
+                'owner_changes': (cases['OWNER_CHANGE_FRONTIER'] + 1, ident, identity.digest, 1, 'update'),
+            }
+            whole = {name for name, rule in storage.TABLE_MAP.items() if rule.transfer == 'whole'}
+            assert rows.keys() | {'peer_execution'} == whole
+            with closing(sqlite3.connect(str(fixture.h))) as db, db:
+                db.execute('INSERT INTO requests VALUES (?,?)', (ident, json.dumps(request)))
+                db.executemany('INSERT INTO peer_execution VALUES (?,?,?,?,?,?)', (
+                    (peer, agent, 1, 'completed', 'captured', '{}'),
+                    (shared, agent, 1, 'completed', 'captured', '{}'),
+                ))
+                for table, values in rows.items():
+                    placeholders = ','.join('?' for _ in values)
+                    db.execute(f'INSERT INTO main.{table} VALUES ({placeholders})', values)
+            fixture.assertEqual(fixture.run_move(), 'moved')
+        finally:
+            fixture.doCleanups()
 
     @classmethod
     def tearDownClass(cls):
