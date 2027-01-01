@@ -1,11 +1,10 @@
-"""Split restore stops: 13 default children; 4,503 in explicit full mode.
+"""Split restore stops: 19 default children; 4,503 in explicit full mode.
 
 Full mode is DUPLUM_RESTORE_FULL_MATRIX=1. Its exact count is
 3 + 4*FULL_RESTORE_EVENTS + 2*FULL_UNDO_EVENTS. Census changes fail against
 explicit pins, never a dynamically accepted count. Each Case retains the existing
 single-thread, one-live-child, no-descendant, 30-second absolute deadline.
 """
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -33,8 +32,8 @@ FULL_RESTORE_EVENTS = 795
 FULL_UNDO_EVENTS = 660
 FULL_CHILDREN = 4503
 assert FULL_CHILDREN == 3 + 4*FULL_RESTORE_EVENTS + 2*FULL_UNDO_EVENTS
-DEFAULT_CHILDREN = 13
-assert DEFAULT_CHILDREN == 2 + 5 + 1 + 3 + 1 + 1
+DEFAULT_CHILDREN = 19
+assert DEFAULT_CHILDREN == (1 + 2 * 5) + (1 + 2 * 3) + 1
 RESTORE_POINTS = (
     ('during split object copy', 'copy-write', 'after', '1048576', 1, None),
     ('after D staging is durable', 'receipt', 'after', 'place.prepare:' + backup.PARTNER, 1, None),
@@ -160,19 +159,6 @@ def verify_case(root, image, request, saved):
 def split_child(request, case):
     """Runs inside the existing child harness's resource-denial scope."""
     action = request['action']
-    if action == 'verify-batch':
-        cases = request['cases']
-        if len(cases) not in (len(RESTORE_POINTS), len(UNDO_POINTS)):
-            raise AssertionError('Unexpected split representative batch size')
-        seen = set()
-        for item in cases:
-            previous = Path(item['case']).resolve()
-            if previous == case or previous.parent != case.parent or previous in seen:
-                raise AssertionError('Expected independent sibling split cases')
-            seen.add(previous)
-            root, image = paths(previous)
-            verify_case(root, image, item, Probe['_expected'](previous))
-        return
     if action == 'operation':prepare(case, request['operation'])
     root, image = paths(case)
     if action in ('operation', 'mutate'):
@@ -211,22 +197,11 @@ class SplitCrashTests(unittest.TestCase):
                      entry=entry, continuation=continuation)
 
     def representative_batch(self, operation, roster):
-        requests, deadlines = [], []
         points = RESTORE_POINTS if operation == 'restore' else UNDO_POINTS
-        with ExitStack() as fixtures:
-            for number, (label, entry) in enumerate(representative(roster, points)):
-                case = fixtures.enter_context(Probe['Case']())
-                prepare(case.path, operation)
-                proof, trace = case.run('mutate', expected=DEATH, fixture='split',
-                                       operation=operation, cut=entry['index'], entry=entry)
-                self.assertEqual(trace[-1], entry, label)
-                self.assertEqual(proof['returncode'], DEATH, label)
-                requests.append(dict(case=str(case.path), operation=operation, entry=entry,
-                                     continuation='restore' if operation == 'restore' and number % 2 else 'undo'))
-                deadlines.append(case.deadline)
-            verifier = fixtures.enter_context(Probe['Case']())
-            verifier.deadline = min(deadlines)
-            verifier.run('verify-batch', fixture='split', cases=requests)
+        for number, (label, entry) in enumerate(representative(roster, points)):
+            with self.subTest(stop=label):
+                continuation = 'restore' if operation == 'restore' and number % 2 else 'undo'
+                self.exercise_cut(operation, entry, continuation)
 
     def test_split_restore_stops_in_default_or_explicit_full_mode(self):
         self.assertIs(type(FULL_RESTORE_EVENTS), int,
@@ -242,7 +217,7 @@ class SplitCrashTests(unittest.TestCase):
         else:
             self.representative_batch('restore', roster)
         self.assertEqual(_GLOBALS['_CHILDREN_STARTED'] - before,
-                         1 + 4 * FULL_RESTORE_EVENTS if FULL else 7)
+                         1 + 4 * FULL_RESTORE_EVENTS if FULL else 11)
 
     def test_split_undo_stops_in_default_or_explicit_full_mode(self):
         self.assertIs(type(FULL_UNDO_EVENTS), int,
@@ -257,7 +232,7 @@ class SplitCrashTests(unittest.TestCase):
         else:
             self.representative_batch('undo', roster)
         self.assertEqual(_GLOBALS['_CHILDREN_STARTED'] - before,
-                         1 + 2 * FULL_UNDO_EVENTS if FULL else 5)
+                         1 + 2 * FULL_UNDO_EVENTS if FULL else 7)
 
     def test_split_engine_retains_d_lock_against_a_second_process(self):
         before = _GLOBALS['_CHILDREN_STARTED']
