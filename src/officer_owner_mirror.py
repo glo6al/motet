@@ -108,6 +108,21 @@ def initialize(conn):
         raise
 
 
+def prepare_move_mirror(conn):
+    """Prepare the host mirror inside the checked move writer."""
+    if not conn.in_transaction:
+        raise MirrorError('Mirror preparation requires a writer.')
+    existing = dict(conn.execute(
+        "SELECT name,sql FROM main.sqlite_schema WHERE name IN "
+        "('owner_copies','owner_mirror_cursor','owner_mirror_reports')"))
+    if existing:
+        if existing != _DDL:
+            raise MirrorError('The owner mirror schema changed.')
+        return
+    for declaration in _DDL.values():
+        conn.execute(declaration)
+
+
 class HostMirror:
     def __init__(self, conn, lock, *, writer=None):
         if writer is not None and not callable(writer):

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import _duplum_path
 from duplum.move_preflight import HostFacts, PreflightDamaged, PreflightUnavailable
 from duplum import move_preflight, owner_protocol
+from duplum.protection import HostProtectionOperation
 
 
 @contextmanager
@@ -28,6 +29,37 @@ def inspection_window(store, stopped_producers):
     with move_preflight._registered_store(db, lock, current_pair):
         with move_preflight.inspection_window(db, lock, stopped_producers) as evidence:
             yield evidence
+
+
+class MoveHostProtection(HostProtectionOperation):
+    """Project protected rows only from the move's exact H snapshot."""
+
+    def __init__(self, db):
+        from attachments_owner_guards import (
+            OwnerAttachmentGuard, bind_uninstalled_payload_state, sqlite_payload_state,
+        )
+        if not db.in_transaction:
+            raise PreflightUnavailable('The host snapshot is unavailable.')
+        guard = OwnerAttachmentGuard.probe(db)
+        if guard is not None:
+            guard.require_unshadowed()
+            selected = sqlite_payload_state
+        else:
+            selected = bind_uninstalled_payload_state(db)
+        self._db = db
+        self._expression = selected('requests.data')
+
+    def classified_rows(self, db):
+        if db is not self._db or not db.in_transaction:
+            raise PreflightUnavailable('The host snapshot is unavailable.')
+        expression = self._expression
+        return db.execute('SELECT id,CASE WHEN (' + expression + ')=0 THEN data END,(' +
+                          expression + ') FROM main.requests')
+
+
+def move_payload_rows(db):
+    """Bind the host's protection policy to a fresh coordinator connection."""
+    return MoveHostProtection(db)
 
 
 _HOST_REQUEST_KINDS = frozenset(('attachment', 'legacy', 'unsent'))

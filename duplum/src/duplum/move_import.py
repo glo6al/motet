@@ -51,6 +51,7 @@ class ImportPlan:
     _foreign: tuple = field(repr=False)
     _host_ids: frozenset = field(repr=False)
     _inputs: tuple = field(repr=False, compare=False)
+    _data_version: int = field(repr=False, compare=False)
     _applied: bool = field(default=False, init=False, repr=False, compare=False)
 
 
@@ -84,6 +85,10 @@ def _carried_ids(db, has_admissions):
 
 
 def _plan(db, evidence, payload_sql, host_reader, now):
+    if not move_preflight._valid(db, evidence):
+        raise MoveImportRefused('could_not_read')
+    ops = MoveHostOperations(db)
+    data_version = ops.data_version()
     quiet, (tables, source_rows, facts) = move_preflight.import_snapshot(
         db, evidence, payload_sql=payload_sql, host_reader=host_reader)
     refused = Counter(row.reason for row in source_rows if row.kind == 'refuse')
@@ -95,7 +100,6 @@ def _plan(db, evidence, payload_sql, host_reader, now):
     kinds = Counter(row.kind for row in source_rows)
     if set(kinds) - (_MOVED | _KEPT):
         raise MoveImportRefused('unsupported_row_kind')
-    ops = MoveHostOperations(db)
     mirror = dict(ops.mirror_schema())
     if mirror and mirror != ops.MIRROR_SCHEMA:
         raise MoveImportRefused('host_mirror_schema')
@@ -144,7 +148,7 @@ def _plan(db, evidence, payload_sql, host_reader, now):
     return ImportPlan(ImportSummary(tuple(sorted(kinds.items())), len(reservations)), inverse,
                       digest.hexdigest(), moved, owners, tuple(sorted(foreign.items())),
                       frozenset(row.id for row in source_rows if row.kind in _KEPT),
-                      (db, evidence, payload_sql, host_reader, now))
+                      (db, evidence, payload_sql, host_reader, now), data_version)
 
 
 def plan_import(db, evidence, *, payload_sql, host_reader, now):
@@ -231,11 +235,23 @@ def _import_writes(bridge):
         raise
 
 
-def _require_source(db, plan):
+def _require_source(db, plan, *, stale_reason='plan_unavailable'):
     source, evidence, _, _, _ = plan._inputs
-    if (db is not source or not MoveBridgeOperations(db).transaction_active()
-            or not move_preflight._valid(db, evidence)):
+    if db is not source or not MoveBridgeOperations(db).transaction_active():
+        raise MoveImportRefused(stale_reason)
+    if not move_preflight._valid(db, evidence):
         raise MoveImportRefused('plan_unavailable')
+
+
+def _require_host_source(db, plan):
+    try:
+        _require_source(db, plan, stale_reason='source_changed')
+        host = MoveHostOperations(db)
+        if host.data_version() != plan._data_version:
+            raise MoveImportRefused('source_changed')
+    except sqlite3.Error:
+        raise MoveImportRefused('source_changed') from None
+    return host
 
 
 def _request_row(host, ident, text, refusal):
@@ -323,15 +339,12 @@ def verify_import_d(d_read, plan):
 
 def apply_import_h(db_h, d_read, plan, *, expected_digest):
     """Remove only H's moved requests after checking their copy on D."""
+    host = _require_host_source(db_h, plan)
     boundary = MoveBridgeOperations(db_h)
-    if not boundary.transaction_active():
-        raise MoveImportRefused('writer_required')
-    _require_source(db_h, plan)
     if db_h is d_read or getattr(plan, '_applied_h', False):
         raise MoveImportRefused('plan_unavailable')
     if plan._digest != expected_digest:
         raise MoveImportRefused('source_changed')
-    host = MoveHostOperations(db_h)
     try:
         if dict(host.mirror_schema()) != host.MIRROR_SCHEMA:
             raise MoveImportRefused('host_mirror_unprepared')
@@ -357,10 +370,9 @@ def apply_import_h(db_h, d_read, plan, *, expected_digest):
 
 def verify_import_h(db_h, plan):
     """Check the H-only removal and mirror writes before the caller commits."""
-    _require_source(db_h, plan)
+    host = _require_host_source(db_h, plan)
     if not getattr(plan, '_applied_h', False):
         raise MoveImportRefused('plan_unavailable')
-    host = MoveHostOperations(db_h)
     try:
         copies, _, _ = _prepared_records(plan)
         actual = {saved[0]: tuple(saved) for saved in host.copies() if saved[0] in copies}

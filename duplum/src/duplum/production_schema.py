@@ -4,14 +4,17 @@ import sqlite3
 from duplum import namespace, split_guards
 
 
-def check_split_schema(db, schema='main', *, host_schema=None):
+def check_split_schema(db, schema='main', *, host_schema=None, host_rows=None):
     """Return None or a fixed refusal kind from the canonical split declarations.
 
-    Host-text comparison runs before the mover installs host tombstones. Both
-    prepared and split states are valid here; build 8 must require split at open.
+    Host-text comparison runs before the mover installs host tombstones. Pass
+    either the same connection's host schema or rows from a separate snapshot.
+    Both prepared and split states are valid here; build 8 must require split at open.
     """
     from duplum import storage
     if schema not in ('main', 'duplum', 'host') or host_schema not in (None, 'main', 'duplum', 'host'):
+        return 'schema_unavailable'
+    if host_schema is not None and host_rows is not None:
         return 'schema_unavailable'
     operations = storage.StorageOperations(db)
     try:
@@ -48,7 +51,9 @@ def check_split_schema(db, schema='main', *, host_schema=None):
         if marker['origin'] != operations.application_id_schema(schema).fetchone()[0]:
             return 'schema_origin'
         if host_schema is not None:
-            host_rows = list(operations.schema_rows(host_schema))
+            host_rows = operations.schema_rows(host_schema)
+        if host_rows is not None:
+            host_rows = list(host_rows)
             host_tables = {name: sql for kind, name, _, sql in host_rows if kind == 'table'}
             for name in expected_tables - set(born) - {'sqlite_sequence'}:
                 if name not in host_tables or tables[name] != host_tables[name]:

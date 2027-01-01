@@ -29,6 +29,9 @@ FORMAT_VERSION = CURRENT_READER = 1
 META_TABLE = 'duplum_meta'
 META_SQL = ('CREATE TABLE duplum_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, '
             'origin INTEGER NOT NULL, min_reader INTEGER NOT NULL, state TEXT NOT NULL)')
+PARTNER_DIGEST_TABLE = 'duplum_partner_digest'
+PARTNER_DIGEST_SQL = ('CREATE TABLE duplum_partner_digest (digest TEXT NOT NULL, tables INTEGER NOT NULL, '
+                      'rows INTEGER NOT NULL)')
 READER_REFUSAL = 'Agent messaging is off: these records need a newer Duplum build.'
 HOST_START_REFUSED = 'Agent messaging is off: this build cannot use the prepared Duplum storage layout.'
 
@@ -84,6 +87,7 @@ TABLE_MAP = MappingProxyType({
     **{name: TableRule('host', 'stay', 'claude_attachment') for name in _HOST_CLAUDE_TABLES},
     **{name: TableRule('host', 'stay', 'host_open') for name in _HOST_OPEN_TABLES},
     'requests': TableRule('both', 'split_rows', 'ordinary'),
+    PARTNER_DIGEST_TABLE: TableRule('host', 'new_binding', 'split'),
     META_TABLE: TableRule('bridge', 'new_binding', 'split'),
     'owner_historical_bindings': TableRule('bridge', 'historical_import', 'split'),
     'sqlite_sequence': TableRule('bridge', 'selected_counter', 'owner_protocol'),
@@ -679,6 +683,41 @@ def _require_paths(pins):
             raise StorageError('changed', 'Duplum records changed while opening.')
 
 
+def _status_partner(folder, path, pins, stack, host, reader):
+    from duplum import move_journals, move_storage
+
+    companions = tuple(move_journals.companion_names(folder, DATABASE))
+    if companions:
+        if host is None:
+            return None
+        _companions(folder, DATABASE, allow_journals=False, names=companions)
+    names = move_storage._partner_inventory(folder)
+    if host is None and names - {LOCK_FILE} != {DATABASE, ORIGIN_FILE}:
+        return None
+    origin = _origin(folder)
+    if host is not None and origin != host['origin']:
+        raise StorageError('origin', 'Duplum records do not match their origin.')
+    fd = folder.open(DATABASE, private=True, single_link=True)
+    stack.callback(os.close, fd)
+    _header_origin(fd, origin)
+    pins.append((path, private_storage.file_identity(fd)[:2]))
+    _require_paths(pins)
+    if companions:
+        # An inert journal does not change H's state. D's reader remains unverified.
+        return None
+    with closing(_connect(path, readonly=True, immutable=True)) as db:
+        partner = _read_meta(db, reader)
+    _require_paths(pins)
+    if partner['origin'] != origin:
+        raise StorageError('origin', 'Duplum records do not match their origin.')
+    if host is not None:
+        if host['state'] == 'split' and partner['state'] == 'prepared':
+            _same_markers(host, dict(partner, state='split'))
+        else:
+            _same_markers(host, partner)
+    return partner
+
+
 def _pair(host_state_dir, reader, *, recovery):
     """Own checked existing descriptors and locks for one offline operation."""
     stack = ExitStack()
@@ -701,6 +740,10 @@ def _pair(host_state_dir, reader, *, recovery):
             target_folder = stack.enter_context(folder.folder('duplum', private=True, listing=True, writable=recovery))
             lock = _lock(target_folder, target_dir, LOCK_FILE)
             stack.callback(private_storage.close_lock, lock)
+            target = os.path.join(target_dir, DATABASE)
+            if not recovery:
+                partner = _status_partner(target_folder, target, pins, stack, host, reader)
+                return stack, directory, host, partner, target, pins
             origin = _origin(target_folder)
             if origin != host['origin']:
                 raise StorageError('origin', 'Duplum records do not match their origin.')
@@ -708,29 +751,42 @@ def _pair(host_state_dir, reader, *, recovery):
             stack.callback(os.close, target_fd)
             _header_origin(target_fd, origin)
             _companions(target_folder, DATABASE, allow_journals=recovery, state_folder=folder)
-            target = os.path.join(target_dir, DATABASE)
             pins.append((target, private_storage.file_identity(target_fd)[:2]))
-            if not recovery:
-                _require_paths(pins)
-                with closing(_connect(target, readonly=True, immutable=True)) as db:
-                    partner = _read_meta(db, reader)
-                _require_paths(pins)
-                if partner['origin'] != origin:
-                    raise StorageError('origin', 'Duplum records do not match their origin.')
-                _same_markers(host, partner)
         elif not recovery:
-            # Status also checks an existing partner lock, but never opens an unmarked partner database.
             try:
-                target_folder = stack.enter_context(folder.folder('duplum', private=True))
-                lock = _lock(target_folder, os.path.join(directory, 'duplum'), LOCK_FILE)
+                target_dir = os.path.join(directory, 'duplum')
+                target_folder = stack.enter_context(folder.folder('duplum', private=True, listing=True))
+                lock = _lock(target_folder, target_dir, LOCK_FILE)
             except FileNotFoundError:
                 pass
             else:
                 stack.callback(private_storage.close_lock, lock)
+                try:
+                    partner = _status_partner(target_folder, os.path.join(target_dir, DATABASE),
+                                              pins, stack, host, reader)
+                except (OSError, sqlite3.Error):
+                    # An unmarked H stays authoritative even if D is unreadable.
+                    pass
         return stack, directory, host, partner, target, pins
     except BaseException:
         stack.close()
         raise
+
+
+def _status_move_backup(directory, origin):
+    try:
+        with private_storage.open_folder(directory, private=True) as folder:
+            with os.fdopen(folder.open('duplum-move.json', private=True, single_link=True), 'rb') as file:
+                raw = file.read(1025)
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_pairs)
+        backup = value['backup']
+        if (len(raw) <= 1024 and type(value['version']) is int and value['version'] == 1
+                and type(value['origin']) is int and value['origin'] == origin
+                and isinstance(backup, str) and re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-pre-move-[0-9a-f]{8}', backup)):
+            return backup
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
 
 
 def status(host_state_dir, reader=CURRENT_READER):
@@ -738,11 +794,16 @@ def status(host_state_dir, reader=CURRENT_READER):
     stack, directory, host, partner, target, pins = _pair(host_state_dir, reader, recovery=False)
     with stack:
         _require_paths(pins)
-        with closing(_connect(os.path.join(directory, HOST_DATABASE), readonly=True, immutable=True)) as db:
-            _delete_mode(db)
-            _same_markers(host, read_host_marker(db, reader))
-        _require_paths(pins)
-        return _report(host, partner, reader)
+        report = _report(host, partner if host is not None else None, reader)
+        if partner is not None and partner['state'] == 'prepared':
+            if host is None:
+                report['move_row'] = 'E16'
+            elif host['state'] == 'split':
+                report['move_row'] = 'E32'
+                backup = _status_move_backup(directory, host['origin'])
+                if backup is not None:
+                    report['backup'] = backup
+        return report
 
 
 def recover(host_state_dir, reader=CURRENT_READER):
@@ -780,10 +841,10 @@ def recover(host_state_dir, reader=CURRENT_READER):
             db.close()
 
 
-def check_split_schema(db, schema='main', *, host_schema=None):
+def check_split_schema(db, schema='main', *, host_schema=None, host_rows=None):
     """Validate before host tombstones; build 8 separately requires split state."""
     from duplum.production_schema import check_split_schema as check
-    return check(db, schema, host_schema=host_schema)
+    return check(db, schema, host_schema=host_schema, host_rows=host_rows)
 
 
 def _host_lock_proof(folder, directory, host_lock_fd, *, missing_error=None):

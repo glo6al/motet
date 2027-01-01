@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
-from duplum import attachment_marker, move_digest, native_records, move_records, move_storage, offline_records, storage_access as access
+from duplum import attachment_marker, move_coordinator, move_digest, native_records, move_records, move_storage, offline_records, storage_access as access
 
 
 def _sibling(stem):
@@ -328,7 +328,7 @@ class OfflineNativeContractTests(unittest.TestCase):
 
     def test_default_checker_names_authority_methods_without_whole_module_permissions(self):
         sources = {'duplum/src/duplum/' + Path(module.__file__).name: Path(module.__file__).read_text(encoding='utf-8')
-                   for module in (attachment_marker, native_records, move_records, move_storage, offline_records,
+                   for module in (attachment_marker, native_records, move_coordinator, move_records, move_storage, offline_records,
                                   move_digest)}
         scope = dict(remaining={}, closed=set(), allowed_calls={}, include_host=False)
         with patch.multiple(access, IMPLEMENTATION_READERS=frozenset(), IMPLEMENTATION_WRITERS=frozenset(),

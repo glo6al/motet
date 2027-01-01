@@ -19,7 +19,7 @@ class LayoutDataTests(unittest.TestCase):
                 self.assertEqual(storage.TABLE_MAP[name].transfer, 'whole')
 
     def test_host_records_and_attachment_authority_stay_and_requests_split_by_row(self):
-        self.assertEqual(len(storage.TABLE_MAP), 47)
+        self.assertEqual(len(storage.TABLE_MAP), 48)
         for name in ('controls', 'expired_controls', 'asks', 'request_fulfillments',
                      'owner_intents', 'owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports',
                      'owner_attachment_links', 'owner_attachment_outcomes',
@@ -31,6 +31,7 @@ class LayoutDataTests(unittest.TestCase):
                 self.assertEqual(storage.TABLE_MAP[name].transfer, 'stay')
         self.assertEqual(storage.TABLE_MAP['owner_mirror_reports'], ('host', 'stay', 'owner_protocol'))
         self.assertEqual(storage.TABLE_MAP['requests'], ('both', 'split_rows', 'ordinary'))
+        self.assertEqual(storage.TABLE_MAP['duplum_partner_digest'], ('host', 'new_binding', 'split'))
         self.assertEqual(storage.TABLE_MAP['duplum_meta'], ('bridge', 'new_binding', 'split'))
         self.assertEqual(storage.TABLE_MAP['owner_historical_bindings'], ('bridge', 'historical_import', 'split'))
         self.assertEqual(storage.TABLE_MAP['sqlite_sequence'].transfer, 'selected_counter')
@@ -72,6 +73,7 @@ class LayoutDataTests(unittest.TestCase):
         self.assertIn('owner_changes', storage.PRODUCTION_LAYOUT.tables)
         self.assertNotIn('owner_intents', storage.PRODUCTION_LAYOUT.tables)
         self.assertNotIn('owner_mirror_reports', storage.PRODUCTION_LAYOUT.tables)
+        self.assertNotIn('duplum_partner_digest', storage.PRODUCTION_LAYOUT.tables)
 
     def test_change_counter_is_kept_even_after_real_writer_trims_every_change(self):
         row = dict(request_id='11111111-1111-4111-8111-111111111111',

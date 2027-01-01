@@ -5,6 +5,8 @@ import math
 from pathlib import Path
 import runpy
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -778,13 +780,109 @@ class MoveFixture(unittest.TestCase):
             bridge.execute('BEGIN')
             with self.split_window(host) as plan_import:
                 plan = plan_import()
-                self.assert_split_refused(host, 'writer_required', move_import.apply_import_h,
+                self.assert_split_refused(host, 'source_changed', move_import.apply_import_h,
                                           host, bridge, plan, expected_digest=digest)
+                self.assert_split_refused(host, 'source_changed', move_import.verify_import_h, host, plan)
                 host.execute('BEGIN')
                 plan = plan_import()
                 other.execute('BEGIN IMMEDIATE')
-                self.assert_split_refused(other, 'plan_unavailable', move_import.apply_import_h,
+                self.assert_split_refused(other, 'source_changed', move_import.apply_import_h,
                                           other, bridge, plan, expected_digest=digest)
+                self.assert_split_refused(other, 'source_changed', move_import.verify_import_h, other, plan)
+
+    def change_host_in_child(self, path, sql, values):
+        code = ('from contextlib import closing; import json, sqlite3, sys\n'
+                'with closing(sqlite3.connect(sys.argv[1], isolation_level=None)) as db:\n'
+                '    assert db.execute(sys.argv[2], json.loads(sys.argv[3])).rowcount == 1')
+        command = [sys.executable, '-B', '-c', code, str(path), sql, json.dumps(values)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                _, error = child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                self.fail('The external fixture writer did not finish.')
+        self.assertEqual(child.returncode, 0, error.decode(errors='replace'))
+
+    def assert_stale_host_plan(self, operation):
+        self.seed(owner(1))
+        notes_sql = ('INSERT INTO owner_copies VALUES (?,?,1000,4000,7,?,?,0) '
+                     'ON CONFLICT(id) DO UPDATE SET annotations=excluded.annotations')
+        copy = (uid(1), 'a' * 64, json.dumps(owner(1)))
+        old_notes = json.dumps(dict(opened=[], warnings=['Fictional first note']))
+        new_notes = json.dumps(dict(opened=[dict(at=1010, outcome='opened')],
+                                    warnings=['Fictional later note']))
+        mutations = (
+            ('display notes', notes_sql, (*copy, new_notes)),
+            ('owner change frontier', "UPDATE sqlite_sequence SET seq=999 WHERE name='owner_changes'", ()),
+            ('reserved ID', "INSERT INTO foreign_ids VALUES (?,'host_kept')", (uid(202),)),
+        )
+        for has_existing_copy in (False, True):
+            if has_existing_copy:
+                self.db.execute(notes_sql, (*copy, old_notes))
+            for label, sql, values in mutations:
+                with self.subTest(has_existing_copy=has_existing_copy, mutation=label):
+                    paths = self.cloned_pair()
+                    expected = self.apply_split_bridge(paths)
+                    with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge, \
+                            self.split_window(host) as plan_import:
+                        bridge.execute('BEGIN')
+                        if operation is move_import.verify_import_h:
+                            host.execute('BEGIN IMMEDIATE')
+                            plan = plan_import()
+                            move_import.apply_import_h(host, bridge, plan, expected_digest=expected)
+                            self.assertEqual(operation(host, plan), plan.summary)
+                            host.commit()
+                        else:
+                            plan = plan_import()
+                        self.assertFalse(host.in_transaction)
+                        self.change_host_in_child(paths[0], sql, values)
+                        host.execute('BEGIN IMMEDIATE')
+                        before = move_digest.digest_d(host)
+                        if operation is move_import.verify_import_h:
+                            self.assert_split_refused(host, 'source_changed', operation, host, plan)
+                        else:
+                            self.assert_split_refused(host, 'source_changed', operation, host, bridge, plan,
+                                                      expected_digest=expected)
+                        self.assertEqual(move_digest.digest_d(host), before)
+
+    def test_host_apply_refuses_each_external_change_since_planning(self):
+        self.assert_stale_host_plan(move_import.apply_import_h)
+
+    def test_host_verify_refuses_each_external_change_since_planning(self):
+        self.assert_stale_host_plan(move_import.verify_import_h)
+
+    def test_host_apply_refuses_a_commit_from_a_second_connection_in_this_process(self):
+        self.seed(owner(1))
+        paths = self.cloned_pair()
+        expected = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge, \
+                self.split_window(host) as plan_import:
+            plan = plan_import()
+            self.assertFalse(host.in_transaction)
+            # The first connection has no live read transaction. The second uses one
+            # ordinary autocommit statement and closes before BEGIN IMMEDIATE on H.
+            with closing(sqlite3.connect(paths[0], isolation_level=None)) as other:
+                other.execute("UPDATE sqlite_sequence SET seq=999 WHERE name='owner_changes'")
+            host.execute('BEGIN IMMEDIATE')
+            bridge.execute('BEGIN')
+            self.assert_split_refused(host, 'source_changed', move_import.apply_import_h,
+                                      host, bridge, plan, expected_digest=expected)
+
+    def test_host_plan_remains_valid_through_mirror_preparation_in_its_writer(self):
+        self.seed(owner(1))
+        for table in ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'):
+            self.db.execute('DROP TABLE main.' + table)
+        paths = self.cloned_pair()
+        expected = self.apply_split_bridge(paths)
+        with closing(sqlite3.connect(paths[0])) as host, self.readonly(paths[1]) as bridge, \
+                self.split_window(host) as plan_import:
+            host.execute('BEGIN IMMEDIATE')
+            bridge.execute('BEGIN')
+            plan = plan_import()
+            prepare_host_mirror_as_6c(host)
+            move_import.apply_import_h(host, bridge, plan, expected_digest=expected)
+            self.assertEqual(move_import.verify_import_h(host, plan), plan.summary)
 
     def test_split_guards_reject_host_verify_after_evidence_expires(self):
         self.seed(owner(1))

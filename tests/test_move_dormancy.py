@@ -22,7 +22,8 @@ class DormancyTests(unittest.TestCase):
                 tree = ast.parse(path.read_text(encoding='utf-8'))
                 relative = path.relative_to(ROOT).as_posix()
                 for node in ast.walk(tree):
-                    if (relative != 'duplum/src/duplum/move_import.py' and isinstance(node, ast.Attribute)
+                    if (relative not in {'duplum/src/duplum/move_import.py', 'duplum/src/duplum/move_coordinator.py'}
+                            and isinstance(node, ast.Attribute)
                             and node.attr in split):
                         found.append(relative)
                     if isinstance(node, ast.Import):
@@ -36,14 +37,18 @@ class DormancyTests(unittest.TestCase):
                         imports -= {'move_preflight', 'row_import'}
                     if relative in ('duplum/src/duplum/fold_back_tables.py', 'duplum/src/duplum/put_back_wording.py'):
                         imports -= {'fold_back'}
-                    if imports & ({'move_preflight', 'officer_move_preflight', 'row_import', 'move_import',
-                                   'fold_back', 'downgrade_archive', 'fold_back_tables', 'put_back_wording',
+                    if relative == 'duplum/src/duplum/move_coordinator.py':
+                        imports -= {'move_digest', 'move_import', 'move_preflight'}
+                    if imports & ({'move_coordinator', 'move_preflight', 'officer_move_preflight', 'row_import',
+                                   'move_import', 'fold_back', 'downgrade_archive', 'fold_back_tables',
+                                   'put_back_wording',
                                    'move_digest'} | split):
                         found.append(relative)
         self.assertEqual(found, [])
 
     def test_move_flush_and_one_file_openers_are_dormant(self):
-        allowed = {'duplum/src/duplum/move_storage.py', 'duplum/src/duplum/private_storage.py'}
+        allowed = {'duplum/src/duplum/move_storage.py', 'duplum/src/duplum/private_storage.py',
+                   'duplum/src/duplum/move_coordinator.py'}
         helpers = {'full_flush', 'folder_barrier', 'open_partner_builder', 'open_host_switch',
                    'open_partner_finisher', 'publish_partner', 'qualify_move_storage'}
         callers = []
