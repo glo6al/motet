@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/workspace-room.png" width="1000" alt="The Motet stage in Workspace with 22 fictional agents. Large front monitors and smaller child monitors form several rows on a light floor, with project names below and edge stations partly outside the view. The sidebar groups agents by project. Motet's question box sits at the bottom with three suggested questions above it, and shows the model Motet is set to, Opus 5.5 at Medium effort.">
+  <img src="docs/media/workspace-room.gif" width="1000" alt="A 20-second recording of the Motet stage in Workspace with 22 fictional agents. The room turns as it is dragged. The screen of Ada, the agent waiting on you, comes forward. Motet is asked Who is waiting on me? and answers with a short list. The sidebar groups agents by project, and the question box shows the model Motet is set to, Opus 5.5 at Medium effort.">
 </p>
 
 You have several agents playing at once: Claude Code on one part, Codex on another, Cursor on a third. Each is good alone, but nobody is keeping them together. You find out an agent stopped to ask a question twenty minutes after it asked.
