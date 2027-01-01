@@ -436,6 +436,14 @@ class Route(Home, unittest.TestCase):
         os.chmod(self.state / 'duplum' / service_owner.CREDENTIAL, 0o644)
         self.assertEqual(ask(self.port, self.credential, 'agents', [ONE])[0], 403)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX file modes')
+    def test_a_warm_credential_made_read_only_gives_no_proof_and_is_forgotten(self):
+        self.assertEqual(self.ok(), 200)
+        os.chmod(self.state / 'duplum' / service_owner.CREDENTIAL, 0o400)   # still private: the open accepts it
+        status, answer, signed = ask(self.port, self.credential, 'agents', [ONE])
+        self.assertEqual((status, answer, signed), (403, {'error': service_owner.AUTH}, None))
+        self.assertEqual((self.route._credential, self.route._seen), (None, None))
+
     def test_an_unchanged_credential_is_parsed_once_across_100_calls(self):
         parsed = []
         real = motet_stage.owner_credential

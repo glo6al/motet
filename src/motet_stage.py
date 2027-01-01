@@ -131,7 +131,8 @@ class StageRoute:
                     fd = folder.open(CREDENTIAL, private=True, single_link=True, deny_writers=True)
                     try:
                         info = os.fstat(fd)             # the private open has refused a non-private file
-                        seen = (storage.file_identity(fd)[:2], info.st_size, info.st_mtime_ns)
+                        # A mode change moves none of the others, and a fresh read refuses any mode but 0600.
+                        seen = (storage.file_identity(fd)[:2], info.st_size, info.st_mtime_ns, info.st_mode)
                     finally:
                         os.close(fd)
                     if self._credential is None or seen != self._seen:
