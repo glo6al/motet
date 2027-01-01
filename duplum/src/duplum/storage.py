@@ -694,14 +694,20 @@ def _status_partner(folder, path, pins, stack, host, reader):
     names = move_storage._partner_inventory(folder)
     if host is None and names - {LOCK_FILE} != {DATABASE, ORIGIN_FILE}:
         return None
-    origin = _origin(folder)
-    if host is not None and origin != host['origin']:
-        raise StorageError('origin', 'Duplum records do not match their origin.')
+    origin = None
+
+    def read_origin():
+        nonlocal origin
+        origin = _origin(folder)
+        return origin
+
     fd = folder.open(DATABASE, private=True, single_link=True)
     stack.callback(os.close, fd)
-    _header_origin(fd, origin)
     pins.append((path, private_storage.file_identity(fd)[:2]))
     _require_paths(pins)
+    move_storage._check_partner_header(fd, read_origin)
+    if host is not None and origin != host['origin']:
+        raise StorageError('origin', 'Duplum records do not match their origin.')
     if companions:
         # An inert journal does not change H's state. D's reader remains unverified.
         return None
