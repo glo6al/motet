@@ -43,7 +43,7 @@ class MoveResult:
     @property
     def settings_row(self):
         if self.row == 'I4':
-            return 'B11'
+            return 'I4'
         if self.row in _BACKUP_ROWS_BEFORE_E45:
             return 'B17'
         return None
