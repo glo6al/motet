@@ -83,6 +83,13 @@ class PartnerLocked(storage.StorageError):
         self.split_host = split_host
 
 
+def _sqlite_busy(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    return (code & 0xff) == 5 if code is not None else str(error) == 'database is locked'
+
+
 class _MoveScope:
     def __init__(self, stack, host, host_lock_fd, host_database_fd):
         self._stack = stack
@@ -559,6 +566,8 @@ def _require_empty(db, marker, origin, schema):
                  and operations.partner_user_version().fetchone() == (0,)
                  and all(operations.prepared_entry(name).fetchone() is None for name in _EMPTY_TABLES))
     except (sqlite3.Error, ValueError, OverflowError) as error:
+        if _sqlite_busy(error):
+            raise
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL) from error
     if not empty:
         raise storage.StorageError('partner_prepared', _LAYOUT_REFUSAL)
@@ -589,6 +598,8 @@ def _checked_recovery(scope, reader):
     try:
         return _recover_locked(scope, reader)
     except (sqlite3.Error, ValueError, OverflowError) as error:
+        if _sqlite_busy(error):
+            raise storage.StorageError('locked', 'Duplum storage is already in use.') from error
         raise storage.StorageError('recovery', 'Duplum could not recover the move records safely.') from error
 
 
@@ -633,6 +644,10 @@ def _unpublish_partner(scope, origin, reader):
     try:
         _check_unpublish(scope, origin, reader)
     except (OSError, sqlite3.Error, storage.StorageError) as error:
+        if isinstance(error, storage.StorageError) and error.kind == 'locked':
+            raise
+        if _sqlite_busy(error):
+            raise storage.StorageError('locked', 'Duplum storage is already in use.') from error
         raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
     _restage_names(scope)
 
@@ -660,7 +675,7 @@ def _opener_layout(scope, names, database):
 
 
 def _partner_marker(db, origin, reader):
-    marker = storage._read_meta(db, reader)
+    marker = storage._read_meta(db, reader, propagate=_sqlite_busy)
     if (marker['origin'] != origin
             or storage.StorageOperations(db).host_application_id().fetchone() != (origin,)):
         raise storage.StorageError('origin', _LAYOUT_REFUSAL)
@@ -789,6 +804,8 @@ def _recover_locked(scope, reader):
                     raise storage.StorageError('split_schema', _LAYOUT_REFUSAL)
                 _confirm_no_writer(db)
         except (sqlite3.Error, ValueError, OverflowError) as error:
+            if _sqlite_busy(error):
+                raise storage.StorageError('locked', 'Duplum storage is already in use.') from error
             raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
         checked.append((scope.partner, database))
     leftovers = move_journals.checked_leftovers(checked)
