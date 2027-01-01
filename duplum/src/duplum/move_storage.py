@@ -266,10 +266,21 @@ def _refuse_partner_superjournals(host):
         pass  # The checked partner open handles access errors in its usual order.
 
 
-def _fresh_host(host):
-    return not any(name.casefold() == 'duplum' or
-                   name.casefold().startswith(('duplum-', 'restore.', 'restore-', storage.HOST_DATABASE + '-'))
-                   for name in host.names())
+def _fresh_entries(names):
+    records = _TEMPORARY | _FINAL | {'duplum', storage.HOST_DATABASE, storage.LOCK_FILE}
+    sidecars = ('duplum-', '.duplum-move.json-', '.duplum-flush-probe-',
+                'restore.', 'restore-', '.restore-journal-', 'put-back-', storage.HOST_DATABASE + '-')
+    return not any(name in records or name.startswith(sidecars) for name in map(str.casefold, names))
+
+
+def fresh_state(state_dir):
+    """Check a private state folder for first startup using names alone."""
+    try:
+        directory = storage._canonical(state_dir)
+        with private.open_folder(directory, private=True, listing=True) as host:
+            return _fresh_entries(host.names())
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -284,9 +295,7 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT
         try:
             host_database_fd = host.open_existing_rw(storage.HOST_DATABASE)
         except FileNotFoundError as error:
-            move_journals.active_companions(host, storage.HOST_DATABASE)
-            _refuse_partner_superjournals(host)
-            if _fresh_host(host):
+            if _fresh_entries(host.names()):
                 raise storage.StorageError('fresh', 'The host records have not been created.') from error
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)

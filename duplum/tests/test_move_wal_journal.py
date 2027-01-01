@@ -178,17 +178,30 @@ class MoveWalJournalTests(unittest.TestCase):
         self.assertEqual((result.outcome, result.row, result.settings_row), ('fresh', None, None))
         self.assertEqual(move_storage.recover_move_records(str(case.host)).action, 'fresh')
         self.assertFalse(list(case.host.iterdir()))
-        for name in ('duplum', 'duplum-move.json', 'restore.json', storage.HOST_DATABASE + '-wal'):
+        directories = ('duplum', 'restore-set-aside', 'put-back-20270101T030000Z')
+        files = (storage.DATABASE, storage.ORIGIN_FILE, storage.LOCK_FILE, storage.PREPARING_DATABASE,
+                 storage.PREPARING_ORIGIN, storage.PREPARING_JOURNAL, 'duplum-move.json',
+                 '.duplum-move.json-000000000000000000000000', '.duplum-flush-probe-000000000000000000000000',
+                 'restore.json', storage.HOST_DATABASE + '-wal', storage.HOST_DATABASE + '-mjA1B2C39D4')
+        self.assertTrue(move_storage.fresh_state(case.host))
+        for name in (*directories, *files):
             with self.subTest(name=name):
                 path = case.host / name
-                if name == 'duplum':
+                if name in directories:
                     _coordinator['private_storage'].make_private_folder(str(path))
                 else:
                     private_bytes(path, b'')
-                before = tree_snapshot(case.host)
-                self.assertEqual(case.run_move(with_result=True).outcome, 'unavailable')
-                self.assertEqual(tree_snapshot(case.host), before)
-                path.rmdir() if name == 'duplum' else path.unlink()
+                try:
+                    before = tree_snapshot(case.host)
+                    with patch.object(storage, '_connect', side_effect=AssertionError('SQLite opened')):
+                        self.assertFalse(move_storage.fresh_state(case.host))
+                        self.assertEqual(case.run_move(with_result=True).outcome, 'unavailable')
+                        with self.assertRaises(storage.StorageError) as refused:
+                            move_storage.recover_move_records(str(case.host))
+                        self.assertEqual(refused.exception.kind, 'host_missing')
+                    self.assertEqual(tree_snapshot(case.host), before)
+                finally:
+                    path.rmdir() if name in directories else path.unlink()
         with patch.object(sys, 'path', [str(source), *sys.path]):
             from officer_messaging import MessagingStore
             store = MessagingStore(str(case.host), str(sessions))
@@ -199,6 +212,7 @@ class MoveWalJournalTests(unittest.TestCase):
                 store.close()
         self.assertTrue(case.h.is_file())
         self.assertFalse(case.d.parent.exists())
+        self.assertFalse(move_storage.fresh_state(case.host))
 
     def test_shipped_sqlite_code_sets_no_mode_other_than_delete(self):
         def sql(node):
