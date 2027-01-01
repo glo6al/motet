@@ -21,6 +21,7 @@ from duplum.delivery_records import DeliveryRecords
 from duplum.host import RequestStorageError, REQUEST_LAYOUT_UNAVAILABLE
 from duplum.readiness import readiness_reason, readiness_refusal
 from duplum.claude_receipts import EmptyReplyError, ModError, ReceiptError, reply_text, turn_id
+from duplum.stage_reads import NOT_ANSWERING, HostDecision, HostNotAnswering, InProcessStage
 
 LEASE, PAIR_TTL, TTL, RETENTION = 12, 300, 900, 86400
 RESERVATION_TTL = 86400           # how long a reservation's answer can be asked for again
@@ -282,6 +283,9 @@ class ClaudeMod:
         self.store, self.db = store, store.db
         self.shared = self.peers = self.reply_delivery = None
         self.room_snapshot = None
+        # Today's reads go through the stage shape with today's callables; a stage handed in (tests; the
+        # switch-on) answers instead. One decision per site and thread (the D5 census).
+        self.stage, self._scopes = None, threading.local()
         self.attachment_mount = None
         DeliveryRecords._borrowed(self.db).claude_create_pairs()
         DeliveryRecords._borrowed(self.db).claude_create_enrollments()
@@ -785,9 +789,36 @@ class ClaudeMod:
     def fields(self, entry, fields):
         return fields + (('client_id',) if entry['grant_id'] else ())
 
+    def _stage_agents(self, source, ids, site, *, decision=None, in_writer=False):
+        """Today's agents read in the stage shape: ``source`` is today's callable (or copy) for this read, and None
+        is today's empty room, read from nowhere. Inside a site's scope the read joins that site's decision."""
+        if source is None:
+            return None
+        scope = getattr(self._scopes, 'current', None)
+        if decision is None and scope is not None:
+            decision, in_writer = scope
+        decision = decision or HostDecision(site=site)
+        if self.stage is not None:
+            return self.stage.stage_agents(decision, ids, in_writer)['rows']
+        read = source if callable(source) else (lambda: source)
+        return InProcessStage(read, None).stage_agents(decision, ids, in_writer)['rows']
+
+    def _stage_scope(self, decision, in_writer):
+        mod = self
+
+        class Scope:
+            def __enter__(self):
+                self.previous = getattr(mod._scopes, 'current', None)
+                mod._scopes.current = (decision, in_writer)
+                return decision
+
+            def __exit__(self, *failure):
+                mod._scopes.current = self.previous
+        return Scope()
+
     def room_veto(self, agent, project):
         """Trusted pure in-memory callback; no discovery or filesystem work (folders are resolved off the lock)."""
-        current = self.room_snapshot() if self.room_snapshot else {}
+        current = self._stage_agents(self.room_snapshot, [agent], 'room veto') if self.room_snapshot else {}
         return agent in current and (not local_parent(agent, current[agent])
                                      or not within_project(current[agent].get('cwd'), project))
 
@@ -822,11 +853,17 @@ class ClaudeMod:
             self.maintain()
             row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
-            cause = self.readiness_cause(agent, entry, item)
-            if preview and cause == 'not_set_up':
-                return False, entry, 'Set up Claude once in Motet to connect eligible local chats.'
-            reason = readiness_reason(cause) if preview else readiness_refusal(cause)
-            return not cause, entry, reason
+            try:
+                with self._stage_scope(HostDecision(site='capability'), True):
+                    cause = self.readiness_cause(agent, entry, item)
+            except HostNotAnswering as error:
+                failed = error                          # the maintenance stays; the answer is undone
+            else:
+                if preview and cause == 'not_set_up':
+                    return False, entry, 'Set up Claude once in Motet to connect eligible local chats.'
+                reason = readiness_reason(cause) if preview else readiness_refusal(cause)
+                return not cause, entry, reason
+        raise failed
 
     def peer_ready(self, entry, item=None):
         """Transaction-owned facts only: no lock, filesystem, maintenance or commit."""
@@ -841,8 +878,14 @@ class ClaudeMod:
             self.maintain()
             row = DeliveryRecords._borrowed(self.db).claude_active_agent_enrollments(agent).fetchone()
             entry = self.get(row[0]) if row else None
-            cause = self.readiness_cause(agent, entry, item, peer=True)
-            return not cause, entry, readiness_refusal(cause)
+            try:
+                with self._stage_scope(HostDecision(site='peer capability'), True):
+                    cause = self.readiness_cause(agent, entry, item, peer=True)
+            except HostNotAnswering as error:
+                failed = error                          # the maintenance stays; the answer is undone
+            else:
+                return not cause, entry, readiness_refusal(cause)
+        raise failed
 
     def any_ready(self):
         with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
@@ -1031,9 +1074,13 @@ class ClaudeMod:
                         and not r.get('launched') and r['state'] == 'sending']
             candidates = [r for r in new_rows if self.peer_row(r)]
             owner_pins = [r for r in new_rows if not self.peer_row(r) and r.get('directory_revision')]
-        snapshot = agents() if callable(agents) else agents
+        answering = True
+        try:
+            snapshot = self._stage_agents(agents, [entry['agent']], 'Claude poll')
+        except HostNotAnswering:
+            answering, snapshot = False, None           # no claim this poll; heartbeats and receipts go on
         proof = None
-        if new_rows and (not isinstance(snapshot, dict) or entry['agent'] not in snapshot):
+        if answering and new_rows and (not isinstance(snapshot, dict) or entry['agent'] not in snapshot):
             try:
                 proof = self.shared.metadata_target(entry['agent'], entry['project'])
             except Exception:
@@ -1042,7 +1089,7 @@ class ClaudeMod:
         for row in candidates:
             try:
                 prepared[row['request_id']] = self.shared.prepare_mod_claim(row)
-            except peer_bridge.PeerRetry:
+            except (peer_bridge.PeerRetry, HostNotAnswering):
                 continue  # A later poll can verify the same unclaimed request before its deadline.
             except sqlite3.OperationalError as error:
                 if self.store.requests.mode == 'split' and str(error).startswith((
@@ -1054,7 +1101,7 @@ class ClaudeMod:
         for row in owner_pins:
             try:
                 prepared[row['request_id']] = self.store.owner_pin.prepare(row)
-            except (peer_bridge.PeerRetry, sqlite3.OperationalError, RequestStorageError):
+            except (peer_bridge.PeerRetry, sqlite3.OperationalError, RequestStorageError, HostNotAnswering):
                 continue  # Transient preparation leaves the same row for a later poll.
             except Exception:
                 prepared[row['request_id']] = False
@@ -1066,19 +1113,25 @@ class ClaudeMod:
         if (new_rows and project_text(reported) and reported != entry['project']
                 and _textually_inside(reported, entry['project']) and not _network(reported)):
             observed = (reported, entry['project'], RESOLVER.revalidate(reported, entry['project']))
+        decision = HostDecision(site='Claude poll')     # one answer serves every read in this writer
         with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
-            snapshot = agents() if callable(agents) else agents  # pure current room vetoes
+            try:                                        # pure current room vetoes
+                snapshot = (self._stage_agents(agents, [entry['agent']], 'Claude poll', decision=decision,
+                                               in_writer=True) if answering else None)
+            except HostNotAnswering:
+                answering, snapshot = False, None
             snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
-            if entry['agent'] not in snapshot and proof and self.shared.metadata_current(proof):
+            if answering and entry['agent'] not in snapshot and proof and self.shared.metadata_current(proof):
                 snapshot[entry['agent']] = self.metadata_item(proof)
             self.maintain()
             # Connection or grant replacement during preparation invalidates this
             # poll; retained original attempts can still recover after reconnect.
             entry = self.authenticate(token)
             self.connection_decision(entry)
-            if entry['receipt_only']:
-                data = dict(data, accept=False)
-            result = self.poll(entry, data, snapshot, prepared, observed=observed)
+            if entry['receipt_only'] or not answering:
+                data = dict(data, accept=False)         # not answering: this poll issues no claim
+            with self._stage_scope(decision, True):
+                result = self.poll(entry, data, snapshot, prepared, observed=observed)
             mount = self.attachment_mount
         if mount is None or not data['accept'] or result['claim'] is not None or entry['lifecycle_protocol'] != 2:
             return result
@@ -1350,7 +1403,10 @@ class ClaudeMod:
             historical = data.get('receipt_only') is True and stored is not None and stored[0] == data['project']
             if not historical and not project(data['project']):
                 raise ModError(409, 'The Claude project is not canonical.', 'identity_rejected')
-            snapshot = agents() if callable(agents) else agents
+            try:
+                snapshot = self._stage_agents(agents, [aid], 'registration')
+            except HostNotAnswering:
+                raise ModError(409, NOT_ANSWERING, 'not_observed') from None   # nothing written
             proof = None
             observed = snapshot.get(aid) if isinstance(snapshot, dict) else None
             cwd = observed.get('cwd') if isinstance(observed, dict) else None
@@ -1375,8 +1431,13 @@ class ClaudeMod:
                 proof = proof or self._launch_proof(aid, data['project'])
             with self.store.reservation.host_scope(), self.store.lock, DeliveryRecords._borrowed(self.db).claude_connection_context(self.store.requests.mode):
                 self.maintain()
-                current = agents() if callable(agents) else agents  # pure room snapshot only
-                return self.register(data, token, current, proof)
+                try:                                    # pure room snapshot only
+                    current = self._stage_agents(agents, [aid], 'registration', in_writer=True)
+                except HostNotAnswering:
+                    pass                                # leave the writer so the maintenance commits
+                else:
+                    return self.register(data, token, current, proof)
+            raise ModError(409, NOT_ANSWERING, 'not_observed')
         mount = self.attachment_mount
         if method == 'event' and mount is not None:
             result = self.attachment_event(mount, token, data)

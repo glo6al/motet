@@ -1034,8 +1034,9 @@ class Providers(State, unittest.TestCase):
             self.assertTrue(recorded_parent(item))
             self.assertTrue(local_parent(ONE, item))
             self.assertTrue(eligible(ONE, item))
-            self.assertFalse(ClaudeMod.room_veto(SimpleNamespace(room_snapshot=lambda: answer['rows']), ONE,
-                                                 self.project))
+            mod = ClaudeMod.__new__(ClaudeMod)          # the veto's own attributes only, no store
+            mod.room_snapshot, mod.stage, mod._scopes = (lambda: answer['rows']), None, threading.local()
+            self.assertFalse(mod.room_veto(ONE, self.project))
         self.assertEqual(reached, [(self.project, self.project)])
         self.assertEqual(answer, frozen)
 

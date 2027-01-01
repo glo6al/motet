@@ -14,6 +14,9 @@ READINESS_FIELDS = ('capability', 'reason', 'readiness_cause', 'supported_transp
 READS = {'agents': AGENT_FIELDS, 'readiness': READINESS_FIELDS}
 CALL_SECONDS, DECISION_SECONDS, WRITER_SECONDS = 0.2, 1.0, 0.1   # one call, one decision, one call inside a writer
 # Wording needed before the switch-on (dormant, so it cannot show yet).
+# WORDING.md D11: the answer given at once, with nothing accepted, while Motet is not answering.
+NOT_ANSWERING = ('Motet is not answering, so nothing was sent. Try once more in a minute. '
+                 'If that fails too, do not send again and tell the owner.')
 THREAD_ERROR = 'Programming error: a stage decision at %s was used from a thread other than its own.'
 
 class HostNotAnswering(Exception):
