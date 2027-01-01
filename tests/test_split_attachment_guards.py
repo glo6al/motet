@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -12,7 +13,7 @@ import attachments_owner_guards as guards
 from duplum.attachment_marker import CLEAR, bridge_payload_state
 import officer_messaging as messaging
 import officer_move_preflight
-from duplum import move_import, namespace, owner_protocol, private_storage, split_guards, storage
+from duplum import move_coordinator, move_import, namespace, owner_protocol, private_storage, split_guards, storage
 from test_attachments_owner_guards import fixture_row, held_key, insert, uid
 
 
@@ -170,6 +171,30 @@ class SplitGuardTests(unittest.TestCase):
             self.host.execute('DROP TRIGGER owner_attachment_guard_v1_requests_delete')
         with self.assertRaisesRegex(guards.OwnerGuardError, 'triggers are unavailable'):
             guards.OwnerAttachmentGuard.probe_split(self.host)
+
+    def test_move_switch_checks_the_real_retained_guard_layout(self):
+        self.install_host_guard()
+        self.split_host()
+        before = self.host_attachment_triggers()
+        digest = ('1' * 64, 5, 12)
+        origin = 392
+        with self.host:
+            self.host.execute('BEGIN IMMEDIATE')
+            for table in storage._OWNER_PROTOCOL_TABLES:
+                self.host.execute('DROP TABLE IF EXISTS ' + table)
+            self.host.execute(storage.PARTNER_DIGEST_SQL)
+            ops = move_coordinator.MoveCoordinatorOperations(self.host)
+            ops.save_partner_digest(digest)
+            ops.write_host_marker(origin)
+        inputs = SimpleNamespace(check_host_guards=lambda db: guards.OwnerAttachmentGuard.probe_split(
+            db, lock=self.store.lock) is not None)
+
+        with self.assertRaisesRegex(guards.OwnerGuardError, 'triggers are unavailable'), self.host:
+            self.host.execute('BEGIN IMMEDIATE')
+            move_coordinator._verify_switched_host(self.host, inputs, origin, digest, storage.CURRENT_READER)
+            self.host.execute('DROP TRIGGER owner_attachment_guard_v1_requests_delete')
+            move_coordinator._verify_switched_host(self.host, inputs, origin, digest, storage.CURRENT_READER)
+        self.assertEqual(self.host_attachment_triggers(), before)
 
     def test_bridge_request_triggers_pin_the_bound_marker_expression(self):
         for event in ('insert', 'update'):
