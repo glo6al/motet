@@ -356,6 +356,8 @@ def _move_refusal(error, scope):
     if isinstance(error, move_journals.WalRestoringJournal) and error.on_host:
         return 'layout_unplaced' if error.raw_host_split else 'unrecognised'
     if split is None:
+        if isinstance(error, move_storage.PartnerLocked) and error.split_host is False:
+            return 'waits'
         return 'unavailable'
     if split:
         if isinstance(error, storage.StorageError):

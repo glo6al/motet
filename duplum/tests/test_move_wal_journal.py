@@ -124,6 +124,30 @@ class MoveWalJournalTests(unittest.TestCase):
                     self.assertEqual((result.outcome, result.row), expected)
                     self.assertEqual(tree_snapshot(case.host), before)
 
+    def test_live_host_journal_with_held_partner_lock_uses_raw_header(self):
+        private = _coordinator['private_storage']
+        for split, expected in ((False, ('waits', 'E12')), (True, ('unavailable', None))):
+            with self.subTest(split=split):
+                case = _coordinator['PartnerBuildTests']()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                if split:
+                    self.assertEqual(case.run_move(), 'moved')
+                else:
+                    case.build()
+                journal = write_hot_journal(case.h, case.h.read_bytes(), (1,))
+                self.assertNotEqual(journal.read_bytes()[:1], b'\0')
+                lock = private.open_private_rw(str(case.d.parent / storage.LOCK_FILE))
+                try:
+                    self.assertTrue(private.try_lock(lock))
+                    before = tree_snapshot(case.host)
+                    with patch.object(storage, '_connect', side_effect=AssertionError('SQLite opened')):
+                        result = case.run_move(with_result=True)
+                    self.assertEqual((result.outcome, result.row), expected)
+                    self.assertEqual(tree_snapshot(case.host), before)
+                finally:
+                    private.close_lock(lock)
+
     def test_inert_journal_does_not_hide_a_stray_partner_file(self):
         case = _coordinator['PartnerBuildTests']()
         case.setUp()
