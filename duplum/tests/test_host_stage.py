@@ -4,6 +4,8 @@ A fake Motet on loopback only, signing and checking with its own HMAC, not the c
 folders; each child process is started and ended through its handle, with a bounded wait.
 """
 import ast
+import asyncio
+from contextlib import nullcontext
 import copy
 import hashlib
 import hmac
@@ -14,6 +16,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -29,6 +32,7 @@ from duplum import host_stage as stage
 from duplum import private_storage as storage
 from duplum import service_owner
 from duplum import claude_delivery
+from duplum import peer_bridge
 from duplum.chat_directory import DirectoryError
 from duplum.claude_delivery import ClaudeMod, eligible, local_parent, recorded_parent
 from duplum.claude_receipts import ModError
@@ -136,6 +140,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         declared = {'short_body': len(wire) + 10, 'no_length': 'none', 'signed_length': '+%d' % len(wire)}.get(behaviour)
         if behaviour == 'two_lengths':              # the same length twice
             return self.reply(200, wire, ((HEADERS[-1], signature), ('Content-Length', str(len(wire)))))
+        if behaviour == 'trickle_headers':          # each header line on time for a socket timeout, all late
+            lines = [b'HTTP/1.1 200 OK\r\n', b'Content-Length: %d\r\n' % len(wire),
+                     HEADERS[-1].encode() + b': ' + signature.encode() + b'\r\n',
+                     b'X-Fictional-One: 1\r\n', b'X-Fictional-Two: 2\r\n', b'X-Fictional-Three: 3\r\n', b'\r\n']
+            for line in lines:
+                self.wfile.write(line)
+                self.wfile.flush()
+                time.sleep(0.06)
+            self.wfile.write(wire)
+            return None
         if behaviour == 'trickle_body':             # every piece on time for a socket timeout, the whole late
             self.send_response(200)
             self.send_header('Content-Length', str(len(wire)))
@@ -166,9 +180,11 @@ class State:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = os.path.realpath(temp.name)
+        self.project = os.path.join(self.state, 'fictional project')     # absolute on every platform
+        os.mkdir(self.project)
         storage.make_private_folder(os.path.join(self.state, 'duplum'))
         self.credential = self.publish()
-        self.rows = {ONE: dict(runtime='Claude', cwd='/fictional/project', name='Fictional Orchard', soft=False),
+        self.rows = {ONE: dict(runtime='Claude', cwd=self.project, name='Fictional Orchard', soft=False),
                      TWO: dict(capability='reachable', reason='', readiness_cause='ready', unread='dropped')}
         self.logged = []
 
@@ -222,7 +238,7 @@ class Classification(State, unittest.TestCase):
         answer = self.read(motet.server_address[1])
         self.assertEqual(motet.refused, [])                 # the fake checked the client's key ID and signed request
         self.assertEqual(answer, {'source': 'host', 'boot': motet.boot, 'rows': {
-            ONE: {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
+            ONE: {'runtime': 'Claude', 'cwd': self.project, 'soft': False}}})
         answer = self.client(motet.server_address[1]).stage_readiness(stage.HostDecision(), [TWO, GONE])
         self.assertEqual(answer['rows'], {TWO: dict(capability='reachable', reason='', readiness_cause='ready')})
 
@@ -330,6 +346,59 @@ class Classification(State, unittest.TestCase):
                 self.assertIs(type(caught.exception), stage.HostNotAnswering)
                 self.assertIsNone(decision.source)      # nothing recorded for a call that did not answer
 
+    def test_a_failing_budget_or_clock_is_not_answering(self):
+        made = []
+        client = self.client(1, connection=lambda timeout: made.append(timeout))
+        decision = stage.HostDecision()
+        with patch.object(decision, 'budget', side_effect=RuntimeError('fictional budget failure')):
+            with self.assertRaises(stage.HostNotAnswering) as caught:
+                client.stage_agents(decision, [ONE])
+        self.assertIs(type(caught.exception), stage.HostNotAnswering)
+        for fails_at in (1, 2):         # the call's first clock read (after the decision's own), and the next
+            reads = []
+
+            def clock():
+                reads.append(1)
+                if len(reads) > fails_at:
+                    raise ValueError('fictional clock failure')
+                return 0.0
+            with self.subTest(fails_at=fails_at), self.assertRaises(stage.HostNotAnswering) as caught:
+                client.stage_agents(stage.HostDecision(clock=clock), [ONE])
+            self.assertIs(type(caught.exception), stage.HostNotAnswering)
+        self.assertEqual(made, [])
+
+    def test_an_interruption_that_is_not_an_exception_goes_on_up_with_nothing_left_open(self):
+        motet = self.motet()
+        port, replies, connections = motet.server_address[1], [], []
+        real = http.client.HTTPConnection.getresponse
+
+        def getresponse(connection):
+            replies.append(real(connection))
+            return replies[-1]
+
+        class Cancelled(http.client.HTTPConnection):
+            def close(self):
+                super().close()
+                raise asyncio.CancelledError()
+        make = lambda timeout: connections.append(Cancelled('127.0.0.1', port, timeout=timeout)) or connections[-1]
+        decision = stage.HostDecision()
+        with patch.object(http.client.HTTPConnection, 'getresponse', getresponse):
+            with self.assertRaises(asyncio.CancelledError):
+                self.client(port, connection=make).stage_agents(decision, [ONE])
+        self.assertEqual([reply.fp for reply in replies], [None, None])
+        self.assertEqual([connection.sock for connection in connections], [None])
+        self.assertIsNone(decision.source)
+        fd = storage.open_lock_file(self.presence())        # the presence check let its lock go
+        try:
+            self.assertTrue(storage.try_lock(fd))
+        finally:
+            storage.close_lock(fd)
+
+        def interrupted():
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            stage.InProcessStage(interrupted, interrupted).stage_agents(stage.HostDecision(), [ONE])
+
     def test_integers_are_bounded_before_decoding_the_same_on_every_python(self):
         self.assertEqual(self.read(self.motet('digits_20').server_address[1])['rows'][ONE]['soft'], int('9' * 20))
         for behaviour in ('digits_21', 'digits_5000'):
@@ -343,6 +412,13 @@ class Classification(State, unittest.TestCase):
         with self.assertRaises(stage.HostNotAnswering):
             self.read(motet.server_address[1])
         self.assertLess(time.monotonic() - started, 0.35)   # each read gets only what remains of 200 ms; 0.6 s whole
+
+    def test_headers_that_trickle_past_the_deadline_are_cut_at_the_deadline(self):
+        motet = self.motet('trickle_headers')
+        started = time.monotonic()
+        with self.assertRaises(stage.HostNotAnswering):
+            self.read(motet.server_address[1])
+        self.assertLess(time.monotonic() - started, 0.3)    # every header read gets only what remains; 0.42 s whole
 
     def test_a_body_that_stops_is_not_answering_by_the_deadline_and_its_reply_is_closed(self):
         motet, replies = self.motet('stall_body'), []
@@ -508,6 +584,17 @@ class Presence(State, unittest.TestCase):
         presence.closed(self.state, port)
         self.assertEqual([at for at, _ in made], [5.0, 4.999])
 
+    def test_a_clock_that_goes_back_drops_every_answer_kept_for_every_folder_and_port(self):
+        presence, clock, made = self.fake()
+        first, second = free_port(), free_port()
+        clock[0] = 5.0
+        self.assertTrue(presence.closed(self.state, first)[0])
+        clock[0] = 4.0                                  # back: ask for the other port
+        presence.closed(self.state, second)
+        clock[0] = 5.005                                # the first port's old proof would be 5 ms old again
+        presence.closed(self.state, first)
+        self.assertEqual(made, [(5.0, first), (4.0, second), (5.005, first)])
+
     def test_one_check_per_10_ms_in_the_process_whatever_the_folder_spelling_or_port(self):
         presence, clock, made = self.fake()
         first, second = free_port(), free_port()
@@ -550,12 +637,12 @@ class Limits(State, unittest.TestCase):
     def test_each_call_and_each_decision_has_its_limit(self):
         clock = [0.0]
         decision = stage.HostDecision(clock=lambda: clock[0])
-        self.assertEqual(decision.budget(False), 0.2)
+        self.assertEqual(decision.budget(False, clock[0]), 0.2)
         clock[0] = 0.9
-        self.assertAlmostEqual(decision.budget(False), 0.1)
+        self.assertAlmostEqual(decision.budget(False, clock[0]), 0.1)
         clock[0] = 1.0
         with self.assertRaises(stage.HostNotAnswering):
-            decision.budget(False)
+            decision.budget(False, clock[0])
 
     def test_inside_a_writer_one_call_of_100_ms_and_a_second_is_refused_without_calling(self):
         motet, timeouts = self.motet(), []
@@ -627,6 +714,53 @@ class Limits(State, unittest.TestCase):
                 self.assertIsNone(decision.source)
         self.assertIn('agents', motet.calls)                # the open cases did reach Motet
 
+    def test_the_deadline_starts_before_the_ids_are_read(self):
+        clock, made = [0.0], []
+
+        def slow():
+            clock[0] += 0.15                            # reading the IDs takes longer than the writer's 100 ms
+            yield ONE
+        motet = self.motet()
+        client = self.client(motet.server_address[1], connection=lambda timeout: made.append(timeout))
+        with self.assertRaises(stage.HostNotAnswering):
+            client.stage_agents(stage.HostDecision(clock=lambda: clock[0]), slow(), in_writer=True)
+        self.assertEqual((made, motet.calls), ([], []))
+
+    def test_a_last_body_read_past_the_deadline_is_refused_before_verification(self):
+        motet, clock, checked = self.motet(), [0.0], []
+        real_read, real_matches = http.client.HTTPResponse.read1, stage._matches
+
+        def read1(reply, *args):
+            piece = real_read(reply, *args)
+            if reply.headers.get(HEADERS[-1]):
+                clock[0] += 0.25                        # the stage answer's last read ends past the deadline
+            return piece
+
+        def matches(*args):
+            checked.append(args)
+            return real_matches(*args)
+        with patch.object(http.client.HTTPResponse, 'read1', read1), patch.object(stage, '_matches', matches):
+            with self.assertRaises(stage.HostNotAnswering):
+                self.client(motet.server_address[1]).stage_agents(stage.HostDecision(clock=lambda: clock[0]), [ONE])
+        self.assertEqual(len(checked), 1)               # the server proof only: the late answer was never verified
+
+    def test_a_cached_closed_proof_past_10_ms_at_the_final_check_is_never_closed(self):
+        for then in (0.050, -0.005):                    # a pause past 10 ms, or a clock gone back
+            clock = [0.0]
+            presence = stage.Presence(clock=lambda: clock[0])
+            client = self.client(free_port(), presence=presence)
+            self.assertEqual(client.stage_agents(stage.HostDecision(), [ONE])['source'], 'native')   # proof at 0
+            real = presence.closed
+
+            def paused(*args):
+                answer = real(*args)                    # the cached proof, chosen at 1 ms
+                clock[0] = then                         # then the clock moves before the call's final check
+                return answer
+            clock[0] = 0.001
+            presence.closed = paused
+            with self.subTest(then=then), self.assertRaises(stage.HostNotAnswering):
+                client.stage_agents(stage.HostDecision(), [ONE])
+
     def test_connect_gets_only_what_the_presence_check_left(self):
         motet, clock, timeouts = self.motet(), [0.0], []
         port, real_close = motet.server_address[1], storage.close_lock
@@ -669,6 +803,23 @@ class Threads(State, unittest.TestCase):
         self.assertTrue(issubclass(stage.DecisionThreadError, stage.HostNotAnswering))
         self.assertEqual(self.client(port).stage_agents(decision, [ONE])['source'], 'host')   # its own thread
 
+    def test_the_in_process_providers_keep_the_same_thread_rule(self):
+        called, errors = [], []
+        provider = stage.InProcessStage(lambda: called.append(1) or self.rows, lambda: called.append(1) or {})
+        decision = stage.HostDecision(site='fictional site', log=lambda text: None)
+
+        def other():
+            for read in (provider.stage_agents, provider.stage_readiness):
+                try:
+                    read(decision, [ONE])
+                except stage.HostNotAnswering as error:
+                    errors.append(type(error))
+        thread = threading.Thread(target=other)
+        thread.start()
+        thread.join(5)
+        self.assertEqual((errors, called), ([stage.DecisionThreadError] * 2, []))
+        self.assertEqual(provider.stage_agents(decision, [ONE])['source'], 'host')
+
 
 class Switched(State, unittest.TestCase):
     def test_a_second_boot_closed_after_open_and_open_after_closed(self):
@@ -696,7 +847,7 @@ class Providers(State, unittest.TestCase):
         clock[0] = 99.0                                     # spent: the in-process read never consults it
         self.assertEqual(provider.stage_agents(decision, [ONE, GONE], in_writer=True), {
             'source': 'host', 'boot': None,
-            'rows': {ONE: {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
+            'rows': {ONE: {'runtime': 'Claude', 'cwd': self.project, 'soft': False}}})
         self.assertEqual(provider.stage_readiness(decision, [TWO])['rows'],
                          {TWO: dict(capability='reachable', reason='', readiness_cause='ready')})
         self.assertEqual(stage.InProcessStage(lambda: None, lambda: {}).stage_agents(decision, [ONE])['rows'], {})
@@ -731,8 +882,41 @@ class Providers(State, unittest.TestCase):
             self.assertTrue(local_parent(ONE, item))
             self.assertTrue(eligible(ONE, item))
             self.assertFalse(ClaudeMod.room_veto(SimpleNamespace(room_snapshot=lambda: answer['rows']), ONE,
-                                                 '/fictional/project'))
-        self.assertEqual(reached, [('/fictional/project', '/fictional/project')])
+                                                 self.project))
+        self.assertEqual(reached, [(self.project, self.project)])
+        self.assertEqual(answer, frozen)
+
+
+class RealReaders(State, unittest.TestCase):
+    """Registration and the attachment recheck run on the row the client returned, in a real ClaudeMod over an
+    in-memory store."""
+
+    def test_registration_and_the_attachment_recheck_use_the_returned_row(self):
+        native = str(uuid.UUID(int=0xabc1))
+        self.rows[ONE].update(observed=False, sub=False, how='launched', via='desk')
+        answer = self.client(self.motet().server_address[1]).stage_agents(stage.HostDecision(), [ONE])
+        frozen, agents = copy.deepcopy(answer), answer['rows']
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        peer_bridge.shared_schema(db)
+        mount = []
+        attachments = SimpleNamespace(mount=lambda: mount[0] if mount else None, bind=mount.append,
+                                      busy=lambda agent: False)
+        store = SimpleNamespace(db=db, lock=threading.RLock(), requests=SimpleNamespace(rows=lambda: [], put=None),
+                                worker_failed=False, attachments=attachments,
+                                reservation=SimpleNamespace(host_scope=nullcontext))
+        mod = ClaudeMod(store)
+        setup = mod.setup_code(1234, peer_receive=True)
+        grant = mod.call('setup', dict(code=setup['pair_code']), port=1234)
+        data = dict(native_id=native, project=self.project, client_id=str(uuid.uuid4()), connection_seq=1,
+                    peer_protocol=1, lifecycle_protocol=2, peer_envelope_limit=100000, reply_notice_protocol=1,
+                    release_protocol=1)
+        registered = mod.call('register', data, grant['grant'], agents=agents)
+        entry = mod.get(registered['enrollment_id'])
+        self.assertEqual((entry['agent'], entry['project']), (ONE, self.project))
+        self.assertEqual(mod.attachment_entry(ONE, agents[ONE]), entry)          # the recheck, on the returned row
+        moved = dict(agents[ONE], cwd=os.path.join(self.project, 'elsewhere'))
+        self.assertIsNone(mod.attachment_entry(ONE, moved))                     # it reads the row's folder
         self.assertEqual(answer, frozen)
 
 

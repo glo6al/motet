@@ -5,10 +5,12 @@ the only ones daily code is handed. While Motet is open each read is a signed lo
 (its presence lock free **and** its configured address free to bind) the answer is ``native`` and the site uses its
 own facts.
 Anything else is ``HostNotAnswering``: the decision is abandoned without effect and tried again at a later tick.
-Every failure of a call is that, and nothing else leaves it. Nothing is kept between calls, one decision never mixes
+Every ``Exception`` in a call ends as that; an interruption that is not an ``Exception`` (KeyboardInterrupt,
+SystemExit, a cancellation) goes on up once the call has let go of what it held. Nothing is kept between calls, one decision never mixes
 two Motet starts, and a decision belongs to the thread that made it.
 """
 import http.client
+import io
 import json
 import os
 import re
@@ -80,22 +82,25 @@ class Presence:
     """Whether Motet is closed: its presence lock free and, while this check holds it, its configured address free
     to bind. Proved by a bind, never by waiting for a refused connection, so it is the same on every platform.
     One per process (ruling 2): at most one check every 10 ms, whatever the folder, its spelling or the port. A
-    "closed" answer is reused under 10 ms from its proof, an "open" one up to 1 s; a clock that goes back reuses
-    nothing."""
+    "closed" answer is reused under 10 ms from its proof, an "open" one up to 1 s; a clock that goes back drops
+    every answer kept, for every folder and port."""
 
     def __init__(self, *, clock=time.monotonic):
         self.clock, self._lock = clock, threading.Lock()
-        self._answers, self._last = {}, None
+        self._answers, self._last, self._latest = {}, None, None
 
     def closed(self, state, port):
         """``(closed, at)``: ``at`` is a closed answer's proof time, taken while the lock was held."""
         key = (os.path.normcase(os.path.realpath(state)), port)
         with self._lock:
             now = self.clock()
+            if self._latest is not None and now < self._latest:
+                self._answers, self._last = {}, None    # the clock went back: no kept answer is trusted
+            self._latest = now
             closed, at = self._answers.get(key, (None, None))
-            if closed is not None and 0 <= now - at < (CLOSED_REUSE if closed else OPEN_REUSE):
+            if closed is not None and now - at < (CLOSED_REUSE if closed else OPEN_REUSE):
                 return closed, at
-            if self._last is not None and 0 <= now - self._last < CLOSED_REUSE:
+            if self._last is not None and now - self._last < CLOSED_REUSE:
                 raise HostNotAnswering()                # another check in this process, under 10 ms ago
             self._last = now
             answer = self._check(os.path.join(state, PRESENCE), port, now)
@@ -159,9 +164,10 @@ class HostDecision:
             raise HostNotAnswering()
         return left
 
-    def budget(self, in_writer):
+    def budget(self, in_writer, now):
+        """The call's budget at ``now``, the one clock read that starts the call."""
         self.own()
-        left = DECISION_SECONDS - (self.clock() - self.started)
+        left = DECISION_SECONDS - (now - self.started)
         if left <= 0:
             raise HostNotAnswering()
         if in_writer:
@@ -187,17 +193,49 @@ class InProcessStage:
     def __init__(self, agents, readiness):
         self.reads = {'agents': agents, 'readiness': readiness}
 
-    def _answer(self, read, ids):
+    def _answer(self, decision, read, ids):
         try:
+            decision.own()                              # the same thread rule as the client
             return {'source': 'host', 'boot': None, 'rows': narrow(self.reads[read](), list(ids), READS[read])}
+        except HostNotAnswering:
+            raise
         except Exception:
             raise HostNotAnswering() from None
 
     def stage_agents(self, decision, ids, in_writer=False):
-        return self._answer('agents', ids)
+        return self._answer(decision, 'agents', ids)
 
     def stage_readiness(self, decision, ids, in_writer=False):
-        return self._answer('readiness', ids)
+        return self._answer(decision, 'readiness', ids)
+
+
+class _TimedReads(socket.SocketIO):
+    """A socket reader whose every read is given only what remains of the call."""
+
+    def __init__(self, sock, remaining):
+        super().__init__(sock, 'rb')
+        self._remaining = remaining
+
+    def readinto(self, buffer):
+        self._sock.settimeout(self._remaining())
+        return super().readinto(buffer)
+
+
+class _Timed:
+    """A connection's socket whose replies, headers and body alike, are read one read at a time under the call's
+    deadline."""
+
+    def __init__(self, sock, remaining):
+        self._sock, self._remaining = sock, remaining
+
+    def makefile(self, mode='rb', *args, **kwargs):
+        if mode != 'rb':
+            raise ValueError(mode)
+        self._sock._io_refs += 1                        # as socket.makefile: the reader keeps a closed socket open
+        return io.BufferedReader(_TimedReads(self._sock, self._remaining))
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
 
 
 class HostStage:
@@ -217,26 +255,30 @@ class HostStage:
         return self.call(decision, 'readiness', ids, in_writer)
 
     def call(self, decision, read, ids, in_writer=False):
-        """One deadline for the whole call, closed or open; every failure, a failed close included, is not
-        answering, and the answer is recorded only once the connection is closed and the deadline still holds."""
+        """One deadline for the whole call, from its first step, closed or open. Every Exception, a failed close
+        included, is not answering; the answer is recorded only once the connection is closed, the deadline still
+        holds and a closed answer's proof is under 10 ms old."""
         connection = None
         try:
             try:
                 decision.own()
+                start = decision.clock()                # the one clock read that starts the call
+                deadline = start + decision.budget(in_writer, start)
                 ids = list(ids)
-                timeout = decision.budget(in_writer)
-                deadline = decision.clock() + timeout
-                if self.presence.closed(self.state, self.port)[0]:
+                closed, proof = self.presence.closed(self.state, self.port)
+                if closed:
                     source, boot, rows = 'native', None, {}
                 else:
                     connection = self.connection(decision.left(deadline))
-                    connection.connect()                # a refusal here is not answering, like any error
+                    self._open(connection, decision, deadline)
                     boot, rows = self._exchange(connection, decision, deadline, read, ids)
                     source = 'host'
             finally:
                 if connection is not None:
                     connection.close()
             decision.left(deadline)                     # a late answer, closed or open, is not answering
+            if closed and not 0 <= self.presence.clock() - proof < CLOSED_REUSE:
+                raise HostNotAnswering()                # never "closed" from a proof past its 10 ms
             return decision.record(source, boot, rows)
         except HostNotAnswering:
             raise
@@ -247,16 +289,19 @@ class HostStage:
         with storage.open_folder(os.path.join(self.state, 'duplum'), private=True) as folder:
             return owner_credential(folder)
 
+    @staticmethod
+    def _open(connection, decision, deadline):
+        connection.timeout = decision.left(deadline)
+        connection.connect()                            # a refusal here is not answering, like any error
+        connection.sock = _Timed(connection.sock, lambda: decision.left(deadline))
+
     def _post(self, connection, decision, deadline, path, body, headers, limit):
         """The declared length, read in full before the deadline, each read given only what remains."""
         if connection.sock is None:                     # Motet closed after the challenge: reopen with what remains
-            connection.timeout = decision.left(deadline)
-            connection.connect()
-        sock = connection.sock
-        sock.settimeout(decision.left(deadline))
+            self._open(connection, decision, deadline)
+        connection.sock.settimeout(decision.left(deadline))
         connection.request('POST', path, body, headers)
-        sock.settimeout(decision.left(deadline))
-        reply = connection.getresponse()
+        reply = connection.getresponse()                # every header read under what remains
         try:
             lengths = reply.headers.get_all('Content-Length') or ()
             if len(lengths) != 1 or not LENGTH.fullmatch(lengths[0]):
@@ -267,11 +312,11 @@ class HostStage:
                 raise HostNotAnswering()
             raw = bytearray()
             while len(raw) < int(lengths[0]):
-                sock.settimeout(decision.left(deadline))
                 piece = reply.read1(int(lengths[0]) - len(raw))
                 if not piece:
                     raise HostNotAnswering()            # shorter than declared
                 raw += piece
+            decision.left(deadline)                     # after the last read, before any verification
             return reply.status, bytes(raw), reply.headers
         finally:
             reply.close()
