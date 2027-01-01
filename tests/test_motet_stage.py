@@ -442,7 +442,11 @@ class Route(Home, unittest.TestCase):
     def test_a_credential_made_non_private_gives_no_proof(self):
         self.assertEqual(self.ok(), 200)
         os.chmod(self.state / 'duplum' / service_owner.CREDENTIAL, 0o644)
-        self.assertEqual(ask(self.port, self.credential, 'agents', [ONE])[0], 403)
+        parsed, real = [], motet_stage.owner_credential
+        with patch.object(motet_stage, 'owner_credential', lambda folder: parsed.append(1) or real(folder)):
+            self.assertEqual(ask(self.port, self.credential, 'agents', [ONE])[0], 403)
+        self.assertEqual(parsed, [])                    # the checked private open refused it: nothing was read
+        self.assertEqual((self.route._credential, self.route._seen), (None, None))
 
     @unittest.skipIf(os.name == 'nt', 'POSIX file modes')
     def test_a_warm_credential_made_read_only_gives_no_proof_and_is_forgotten(self):
