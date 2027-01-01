@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import threading
 from time import time
@@ -12,9 +13,9 @@ import traceback
 from types import SimpleNamespace
 from typing import Optional
 
-from attachments_owner_guards import OwnerAttachmentGuard, drop_shared_request_namespace_guards
+from attachments_owner_guards import OwnerAttachmentGuard, OwnerGuardError, drop_shared_request_namespace_guards
 from duplum import move_coordinator, move_storage, private_storage, storage
-from duplum.host_form import check_split_host
+from duplum.host_form import check_split_host as _check_split_host
 from duplum.move_result import MoveResult, result_for
 from officer_move_preflight import move_payload_rows, read_host_facts
 from officer_owner_mirror import prepare_move_mirror
@@ -42,6 +43,17 @@ def _check_host_guards(db):
     if guard is not None:
         guard.require_unshadowed()
     return True
+
+
+def check_split_host(db, reader):
+    reason = _check_split_host(db, reader)
+    if reason is not None:
+        return reason
+    try:
+        _check_host_guards(db)
+    except (OwnerGuardError, sqlite3.Error):
+        return 'schema_triggers'
+    return None
 
 
 def _log_error(error):

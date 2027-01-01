@@ -264,6 +264,13 @@ class MoveStartTests(unittest.TestCase):
                     actual = start.check_split_host(db, storage.CURRENT_READER)
                     db.rollback()
                     self.assertEqual(actual, reason)
+            db.execute('BEGIN')
+            db.execute('DROP TRIGGER owner_attachment_guard_v1_controls_update')
+            db.execute('CREATE TRIGGER owner_attachment_guard_v1_controls_update '
+                       'BEFORE UPDATE ON controls BEGIN SELECT 1; END')
+            actual = start.check_split_host(db, storage.CURRENT_READER)
+            db.rollback()
+            self.assertEqual(actual, 'schema_triggers')
             self.assertIsNone(start.check_split_host(db, storage.CURRENT_READER))
 
 
