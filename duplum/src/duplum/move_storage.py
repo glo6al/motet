@@ -675,7 +675,12 @@ def _opener_layout(scope, names, database):
 
 
 def _partner_marker(db, origin, reader):
-    marker = storage._read_meta(db, reader, propagate=_sqlite_busy)
+    try:
+        marker = storage._read_meta(db, reader, propagate_sqlite_errors=True)
+    except sqlite3.Error as error:
+        if _sqlite_busy(error):
+            raise
+        raise storage.StorageError('marker', 'Duplum storage markers are unavailable.') from None
     if (marker['origin'] != origin
             or storage.StorageOperations(db).host_application_id().fetchone() != (origin,)):
         raise storage.StorageError('origin', _LAYOUT_REFUSAL)
