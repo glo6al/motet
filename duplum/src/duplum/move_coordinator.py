@@ -296,7 +296,7 @@ def _finish_outcome(scope, reader, *, pending=False):
     try:
         return _finish_partner(scope, reader, pending=pending)
     except storage.StorageError as error:
-        return 'finish_later' if error.kind == 'locked' else 'layout_unplaced'
+        return _move_refusal(error, scope)
     except (OSError, sqlite3.Error):
         return 'finish_later'
     except ValueError:
