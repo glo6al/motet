@@ -625,6 +625,31 @@ class MoveStorageTests(unittest.TestCase):
                         self.refuse_preserving_files(expected)
                     opened.assert_not_called()
 
+    def test_split_recovery_refuses_empty_and_unreadable_origin_before_sqlite_opens(self):
+        open_file = private.NoLinkFolder.open
+        for damage in ('empty', 'unreadable'):
+            with self.subTest(damage=damage):
+                self.host = self.root / ('split-origin-' + damage)
+                build_split_pair(self.host)
+                partner = self.host / 'duplum'
+                if damage == 'empty':
+                    (partner / storage.ORIGIN_FILE).write_bytes(b'')
+                origin_reads = []
+
+                def open_origin(folder, name, *args, **kwargs):
+                    if folder.path == str(partner) and name == storage.ORIGIN_FILE:
+                        origin_reads.append(name)
+                        if damage == 'unreadable':
+                            raise PermissionError('Fictional origin file access refusal.')
+                    return open_file(folder, name, *args, **kwargs)
+
+                with patch.object(private.NoLinkFolder, 'open', open_origin), \
+                        patch.object(storage, '_connect') as opened:
+                    for _ in range(2):
+                        self.refuse_preserving_files('layout_unplaced')
+                    opened.assert_not_called()
+                self.assertEqual(origin_reads, [storage.ORIGIN_FILE] * 2)
+
     def test_recovery_wraps_access_failures_at_each_partner_file(self):
         cases = (
             ('open', storage.LOCK_FILE),
