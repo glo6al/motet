@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from duplum import codex_transcript
+from duplum.stage_reads import HostDecision, HostNotAnswering, InProcessStage
 from duplum import antigravity
 from duplum import continued_chats
 from duplum import continuation_storage
@@ -24,6 +25,9 @@ from duplum import private_storage
 MAX_LINE = 262144
 _SKIP_STRING = re.compile(rb'["\\\n]')
 MAX_TITLE = 240
+# The readiness rows a read names: each chat's own, and its provider's transport row as the fallback.
+AGENT_PREFIX = {'codex': 'x:', 'claude': 'c:', 'antigravity': 'a:'}
+TRANSPORT_KEYS = {provider: '__%s_transport__' % provider for provider in AGENT_PREFIX}
 MAX_TIMESTAMP = 253402300799
 # A recently modified incomplete EOF may still belong to an active writer.
 PARTIAL_TAIL_SECONDS = 30
@@ -253,7 +257,7 @@ class _MetadataRecord:
 
 
 class ChatDirectory:
-    def __init__(self, codex_root, claude_root, *, policy=None, live_snapshot=None,
+    def __init__(self, codex_root, claude_root, *, policy=None, live_snapshot=None, stage=None,
                  codex_sessions=None, codex_index=None, antigravity_home=None, now=time.time,
                  cache_seconds=5, max_files=256, max_bytes=2097152,
                  max_scan_seconds=0.05, max_entries=100000):
@@ -264,6 +268,9 @@ class ChatDirectory:
         self.antigravity_home = os.path.realpath(os.fspath(antigravity_home)) if antigravity_home is not None else None
         self.policy = self._policy(policy or {})
         self.live_snapshot = live_snapshot or (lambda: {})
+        # Today's readiness provider in the stage shape; only a real stage client (not handed in daily use) can
+        # answer "not answering".
+        self.stage = stage or InProcessStage(None, lambda: self.live_snapshot())
         self.now, self.cache_seconds = now, cache_seconds
         if (type(max_files) is not int or max_files < 1 or type(max_bytes) is not int or max_bytes < 1
                 or max_scan_seconds <= 0 or type(max_entries) is not int or max_entries < 1):
@@ -722,12 +729,27 @@ class ChatDirectory:
         finally:
             os.close(fd)
 
-    def _live(self):
+    def _live(self, ids=None, site='directory refresh'):
+        """The readiness rows this read names (by default, the refresh's: every known chat and the transport
+        rows). Today's provider failing gives {} as ever; "not answering", which only the real stage client gives,
+        passes up instead."""
         try:
-            live = self.live_snapshot()
+            ids = self._readiness_ids() if ids is None else ids
+            live = self.stage.stage_readiness(HostDecision(site=site), ids)['rows']
             return live if isinstance(live, dict) else {}
+        except HostNotAnswering:
+            raise
         except Exception:
             return {}
+
+    def _readiness_ids(self):
+        ids = list(TRANSPORT_KEYS.values())
+        for s in self._files.values():
+            provider = s.get('provider')
+            native = (s.get('meta') or {}).get('native_id') if provider == 'antigravity' else s.get('ident')
+            if provider in AGENT_PREFIX and isinstance(native, str):
+                ids.append(AGENT_PREFIX[provider] + native)
+        return ids
 
     def _entry(self, provider, path, ident, s, live, fresh_project=False):
         if provider == 'antigravity':
@@ -1038,7 +1060,12 @@ class ChatDirectory:
             self.work_pending = (self._walk is not None or self._pending is not None or
                                  bool(self._index and self._index['offset'] < self._index['observed_size']) or confirmation_pending)
             self._reasons, self._refreshed = reasons, now
-            self._publish(self._live())
+            try:
+                live = self._live()
+            except HostNotAnswering:
+                self._last_attempt = None               # nothing published: the previous listing stays
+                raise
+            self._publish(live)
             return self.status()
 
     def _update_claude_completeness(self, finished):
@@ -1424,7 +1451,8 @@ class ChatDirectory:
         proof = self.claude_metadata(agent_id, proof['project'])
         with self._file_lock(path):
             state = self._claude_selected.get(path)
-            fresh = self._entry('claude', path, agent_id[2:], state, self._live(), fresh_project=True) if state else None
+            live = self._live((agent_id, '__claude_transport__'), 'Claude resolution') if state else None
+            fresh = self._entry('claude', path, agent_id[2:], state, live, fresh_project=True) if state else None
             if not fresh or fresh['identity_revision'] != identity_revision or not self.claude_proof_current(proof):
                 raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
             if require_reachable and fresh['capability'] != 'reachable':
@@ -1451,7 +1479,8 @@ class ChatDirectory:
             if not old or old['identity_revision'] != identity_revision or self.antigravity_home is None:
                 raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
             meta = antigravity.messaging_metadata(old['identity']['path'], self.antigravity_home)
-            fresh = self._antigravity_entry(meta, self._live()) if meta else None
+            live = self._live(('a:' + meta['native_id'], '__antigravity_transport__'), 'Antigravity resolution') if meta else None
+            fresh = self._antigravity_entry(meta, live) if meta else None
             if not fresh or fresh['identity_revision'] != identity_revision:
                 raise DirectoryError(409, 'Selected chat identity changed; discover and select it again.')
             if meta['reason'] or require_reachable and fresh['capability'] != 'reachable':
@@ -1487,7 +1516,9 @@ class ChatDirectory:
             local = {path: copy.deepcopy(self._files[path])} if path in self._files else {}
             _, done = self._read_chat_locked(old['provider'], path, old['native_id'], self.max_bytes, local, True)
             state = local.get(path)
-            fresh = self._entry(old['provider'], path, old['native_id'], state, self._live(), fresh_project=True) if state else None
+            live = (self._live((AGENT_PREFIX[old['provider']] + old['native_id'], TRANSPORT_KEYS[old['provider']]),
+                               'Codex resolution') if state else None)
+            fresh = self._entry(old['provider'], path, old['native_id'], state, live, fresh_project=True) if state else None
             if not index_done or not done or not fresh or fresh['identity_revision'] != identity_revision:
                 with self.lock:
                     self._complete = False

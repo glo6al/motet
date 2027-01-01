@@ -24,35 +24,20 @@ from duplum import private_storage as storage
 from duplum.peer_bridge import digest, is_uuid, mac
 from duplum.peer_inbox import strict_json
 from duplum.service_owner import HEADERS, _matches, owner_credential
+from duplum.stage_reads import (  # noqa: F401 - the plain types, re-exported for the client's callers
+    AGENT_FIELDS, CALL_SECONDS, DECISION_SECONDS, READINESS_FIELDS, READS, THREAD_ERROR, WRITER_SECONDS,
+    DecisionThreadError, HostDecision, HostNotAnswering, HostSwitched, InProcessStage, narrow)
 
 PRESENCE = 'officer-presence.lock'
 PREFIX = '/motet/owner/v1/stage/'
-AGENT_FIELDS = ('runtime', 'observed', 'sub', 'how', 'via', 'cwd', 'parent', 'soft')
-READINESS_FIELDS = ('capability', 'reason', 'readiness_cause', 'supported_transport', 'mod_enrollment',
-                    'instance_id', 'project', 'outside_room')
-READS = {'agents': AGENT_FIELDS, 'readiness': READINESS_FIELDS}
 PROTOCOL = 1
 ANSWER_LIMIT = 16 * 1024 * 1024
-CALL_SECONDS, DECISION_SECONDS, WRITER_SECONDS = 0.2, 1.0, 0.1
 CLOSED_REUSE, OPEN_REUSE = 0.010, 1.0
 LASTING = 60.0          # a streak of not answering this long, with the latest this recent, is lasting
 DIGITS = 20             # the longest integer any stage field needs: a longer one is refused on every Python
 LENGTH = re.compile(r'[0-9]{1,10}')
-# Wording needed before the switch-on (dormant, so they cannot show yet).
+# Wording needed before the switch-on (dormant, so it cannot show yet).
 OVER_LIMIT = "Motet's stage answer was over its size limit, so the bridge treated Motet as not answering."
-THREAD_ERROR = 'Programming error: a stage decision at %s was used from a thread other than its own.'
-
-
-class HostNotAnswering(Exception):
-    """Motet is open but gave no clean answer. Never a refusal: every handler abandons and tries again later."""
-
-
-class HostSwitched(HostNotAnswering):
-    """One decision met a second Motet start, or closed after open, or open after closed."""
-
-
-class DecisionThreadError(HostNotAnswering):
-    """A decision used from a thread other than the one that made it: a programming error that must never occur."""
 
 
 def signed(credential, domain, port, *parts):
@@ -67,16 +52,6 @@ def _decode(raw):
     value = strict_json(raw.decode('utf-8'), digits=DIGITS)
     _encode(value)                                      # refuses a non-finite number
     return value
-
-
-def narrow(current, ids, fields):
-    """The named rows only, each with the read's fields only; an ID with no row is absent."""
-    rows = {}
-    for item in dict.fromkeys(ids):
-        row = current.get(item) if isinstance(current, dict) else None
-        if isinstance(row, dict):
-            rows[item] = {key: row[key] for key in fields if key in row}
-    return rows
 
 
 class Presence:
@@ -138,73 +113,6 @@ class Presence:
 
 
 PRESENCE_CHECK = Presence()
-
-
-class HostDecision:
-    """One decision's reads: one elapsed deadline on the monotonic clock, and the first answer's source and boot.
-    Single-thread by contract, never shared: any use from another thread raises ``DecisionThreadError``."""
-
-    def __init__(self, *, clock=time.monotonic, site=None, log=None):
-        self.clock, self.started = clock, clock()
-        self.thread, self.site = threading.get_ident(), site
-        self.log = log or (lambda text: print(text, file=sys.stderr, flush=True))
-        self.source = self.boot = None
-        self.writer_calls = 0
-        self.writer = {}        # read kind: (IDs asked, source, boot, rows, closed proof) of the writer's one call
-        self._told = False
-
-    def own(self):
-        if threading.get_ident() != self.thread:
-            if not self._told:
-                self._told = True
-                self.log(THREAD_ERROR % (self.site or 'an unnamed site'))
-            raise DecisionThreadError()
-
-    def left(self, deadline):
-        left = deadline - self.clock()
-        if left <= 0:
-            raise HostNotAnswering()
-        return left
-
-    def budget(self, in_writer, now):
-        """The call's budget at ``now``, the one clock read that starts the call."""
-        self.own()
-        left = DECISION_SECONDS - (now - self.started)
-        if left <= 0:
-            raise HostNotAnswering()
-        if in_writer:
-            if self.writer_calls:
-                raise HostNotAnswering()        # at most one call inside an open write transaction
-            self.writer_calls += 1
-            return min(WRITER_SECONDS, left)
-        return min(CALL_SECONDS, left)
-
-    def record(self, source, boot, rows):
-        self.own()
-        if self.source is None:
-            self.source, self.boot = source, boot
-        elif (source, boot) != (self.source, self.boot):
-            raise HostSwitched()
-        return {'source': source, 'boot': boot, 'rows': rows}
-
-
-class InProcessStage:
-    """Today's providers in the client's shape: source 'host'. A pass-through (ruling cut-c-1, point 1): today's
-    provider, at the same point, and any exception it raises passes out unchanged, exactly as today. Only the
-    thread rule is added. They stay the daily ones."""
-
-    def __init__(self, agents, readiness):
-        self.reads = {'agents': agents, 'readiness': readiness}
-
-    def _answer(self, decision, read, ids):
-        decision.own()                                  # the same thread rule as the client
-        return {'source': 'host', 'boot': None, 'rows': narrow(self.reads[read](), list(ids), READS[read])}
-
-    def stage_agents(self, decision, ids, in_writer=False):
-        return self._answer(decision, 'agents', ids)
-
-    def stage_readiness(self, decision, ids, in_writer=False):
-        return self._answer(decision, 'readiness', ids)
 
 
 class _TimedReads(socket.SocketIO):
