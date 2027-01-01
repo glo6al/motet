@@ -81,6 +81,7 @@ class PartnerLocked(storage.StorageError):
     def __init__(self, split_host):
         super().__init__('locked', 'Duplum storage is already in use.')
         self.split_host = split_host
+        self.host_split = split_host
 
 
 def _sqlite_busy(error):
@@ -96,6 +97,7 @@ class _MoveScope:
         self.host = host
         self.host_lock_fd = host_lock_fd
         self.host_database_fd = host_database_fd
+        self.host_split = None
         self.partner = self.partner_lock_fd = None
         self.partner_created = False
         self.partner_database_fd = self._partner_name = self._partner_pins = None
@@ -273,8 +275,14 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
         scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
-        marker = _raw_move_host(host_database_fd, reader)
-        scope._hold_partner(split_host=marker is not None)
+        try:
+            marker = _raw_move_host(host_database_fd, reader)
+            scope.host_split = marker is not None
+            scope._hold_partner(split_host=scope.host_split)
+        except storage.StorageError as error:
+            if error.host_split is None:
+                error.host_split = scope.host_split
+            raise
         try:
             yield scope
         finally:
@@ -541,7 +549,9 @@ def _origin(scope, name=storage.ORIGIN_FILE):
 def _raw_move_host(fd, reader):
     marker = storage.read_host_header(fd, reader)
     if marker is not None and marker['state'] == 'prepared':
-        raise storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
+        error = storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
+        error.host_split = False
+        raise error
     return marker
 
 
@@ -586,6 +596,7 @@ def _require_empty(db, marker, origin, schema):
 
 def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reader=storage.CURRENT_READER):
     """Call before a raw header check or native fence. Ordinary recovery is separate."""
+    held = None
     try:
         if scope is None:
             with hold_move_locks(host_state_dir, host_lock_fd=host_lock_fd, reader=reader) as held:
@@ -594,10 +605,15 @@ def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reade
         if storage._canonical(host_state_dir) != held.host.path or host_lock_fd is not None:
             raise storage.StorageError('move_scope', _LAYOUT_REFUSAL)
         return _recover_for_move(held, reader)
-    except storage.StorageError:
+    except storage.StorageError as error:
+        if error.host_split is None and held is not None:
+            error.host_split = held.host_split
         raise
     except OSError as error:
-        raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
+        refusal = storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
+        if held is not None:
+            refusal.host_split = held.host_split
+        raise refusal from error
 
 
 def _recover_for_move(scope, reader):
@@ -788,6 +804,7 @@ def _confirm_no_writer(db):
 def _recover_locked(scope, reader):
     _pending_intents(scope)
     raw_host = _raw_move_host(scope.host_database_fd, reader)
+    scope.host_split = raw_host is not None
     scope._hold_partner(split_host=raw_host is not None)
     if raw_host is not None and (scope.partner is None or storage.DATABASE not in scope.partner.names()):
         raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL)
@@ -847,6 +864,8 @@ def _recover_partner(scope, db, host, final, origin_name, reader):
         origin = _origin(scope, origin_name)
         marker = _partner_marker(db, origin, reader)
     except storage.StorageError as error:
+        if host is not None and error.kind == 'reader':
+            raise
         code = 'origin' if host is not None and error.kind == 'origin' else 'layout_unplaced'
         raise storage.StorageError(code, _LAYOUT_REFUSAL) from error
     if not final:

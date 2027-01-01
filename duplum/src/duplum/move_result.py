@@ -11,6 +11,8 @@ _ROWS = {
     'finished_pending': 'E32b',
     'waits': 'E12',
     'commit_unknown': 'E32',
+    'finish_later': 'E32',
+    'unrecognised': 'E35',
     'layout_unplaced': 'E38',
     'superjournal': 'E38',
     'origin': 'E15',
@@ -20,7 +22,7 @@ _ROWS = {
     'host_prepared': 'E38',
     'backup': None,
 }
-_INFO_ROWS = frozenset({'E17', 'E38', 'E43'})
+_INFO_ROWS = frozenset({'E17', 'E32', 'E38', 'E43'})
 _BACKUP_ROWS_BEFORE_E45 = frozenset({'I8', 'I17', 'I17b', 'I30', 'I36', 'I37'})
 
 
@@ -42,6 +44,10 @@ class MoveResult:
 
     @property
     def settings_row(self):
+        if self.outcome == 'finish_later':
+            return 'B10'
+        if self.outcome == 'unrecognised':
+            return 'B11'
         if self.row == 'I4':
             return 'I4'
         if self.row in _BACKUP_ROWS_BEFORE_E45:
@@ -89,7 +95,7 @@ def result_for(outcome, host_state_dir, *, reader=storage.CURRENT_READER, host_o
     if outcome not in _ROWS:
         raise ValueError('Unknown records move outcome.')
     row = _ROWS[outcome]
-    if outcome == 'host_prepared':
+    if outcome in ('commit_unknown', 'host_prepared'):
         return MoveResult(outcome, row)
     if row in _INFO_ROWS and host_origin is None:
         try:

@@ -166,6 +166,8 @@ PREPARING_JOURNAL = PREPARING_DATABASE + '-journal'
 
 class StorageError(OSError):
     """A checked-storage refusal, with a stable kind for a caller's existing wording."""
+    host_split = None
+
     def __init__(self, kind, message):
         super().__init__(message)
         self.kind = kind

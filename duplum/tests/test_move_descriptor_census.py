@@ -226,8 +226,8 @@ class MoveDescriptorCensusTests(unittest.TestCase):
             (coordinator, '_write_move_info', 'waits', False),
             (move_import, 'apply_import_h', 'waits', False),
             (coordinator, '_verify_switched_host', 'waits', False),
-            (coordinator, '_flush_host', 'waits', True),
-            (coordinator.MoveCoordinatorOperations, 'finish_partner_marker', 'layout_unplaced', True),
+            (coordinator, '_flush_host', 'finish_later', True),
+            (coordinator.MoveCoordinatorOperations, 'finish_partner_marker', 'finish_later', True),
         )
         for owner, method, expected, switched in stages:
             with self.subTest(method=method):
