@@ -98,8 +98,16 @@ class MoveWalJournalTests(unittest.TestCase):
                     finally:
                         store.close()
                 self.assertEqual(case.h.read_bytes()[18:20], b'\x02\x02')
+                reopened = tree_snapshot(case.host)
+                companions = sorted(path.name for path in reopened
+                                    if path.name.startswith(case.h.name + '-'))
+                # If ordinary startup leaves WAL companions, the raw H state
+                # is unknown. Either way, the promised later move cannot run.
+                expected = ('unavailable', None) if companions else ('unrecognised', 'E35')
                 again = case.run_move(with_result=True)
-                self.assertEqual((again.outcome, again.row), ('unrecognised', 'E35'))
+                self.assertEqual((again.outcome, again.row), expected)
+                self.assertEqual(tree_snapshot(case.host), reopened)
+                print(f'Ordinary WAL start ({form}): {companions!r} -> {again.outcome}.')
 
     def test_split_host_wal_journal_refuses_with_e38_without_changing_files(self):
         case = _coordinator['PartnerBuildTests']()
