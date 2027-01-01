@@ -67,8 +67,8 @@ def preparation_references(source, path):
             if isinstance(node, ast.Call) and owner is not None and (owner.name, names[0]) in {
                     ('_build_partner', 'check_split_schema'), ('_build_partner', 'bridge_trigger_definitions'),
                     ('_plan', 'plan_import'), ('_finish_partner', 'check_split_schema'),
-                    ('move_records', 'hold_move_locks'), ('move_records', 'prepare_move'),
-                    ('move_records', 'recover_move_records'), ('_recheck_switch', 'recover_move_records')}:
+                    ('move_records', 'hold_move_locks'), ('_move_locked', 'prepare_move'),
+                    ('_move_locked', 'recover_move_records'), ('_recheck_switch', 'recover_move_records')}:
                 continue
         if path == 'duplum/src/duplum/move_storage.py':
             if isinstance(node, ast.ImportFrom):
