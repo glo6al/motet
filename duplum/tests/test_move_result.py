@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from duplum import private_storage, storage
+from duplum import move_coordinator, private_storage, storage
 from duplum.move_result import MoveResult, _backup_details, result_for, split_origin
 
 
@@ -54,7 +54,15 @@ class MoveResultTests(unittest.TestCase):
         )
         for outcome, row in rows:
             with self.subTest(outcome=outcome):
-                self.assertEqual(result_for(outcome, str(self.directory)), MoveResult(outcome, row))
+                directory = str(self.directory)
+                with patch.object(move_coordinator, '_move_records', return_value=outcome) as move, \
+                        patch.object(move_coordinator, 'result_for', wraps=result_for) as wrap:
+                    result = move_coordinator.move_records(
+                        directory, host_lock_fd=17, backups=None, inputs=None)
+                move.assert_called_once_with(directory, host_lock_fd=17, backups=None, inputs=None,
+                                             reader=storage.CURRENT_READER)
+                wrap.assert_called_once_with(outcome, directory, reader=storage.CURRENT_READER)
+                self.assertEqual(result, MoveResult(outcome, row))
         with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
             result_for('/fictional/path', str(self.directory))
 
