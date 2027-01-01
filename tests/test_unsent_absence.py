@@ -249,6 +249,139 @@ class UnsentAbsenceTests(unittest.TestCase):
                 self.record(ident, decision)
                 self.assertEqual(server.officer_last_unsent(), expected)
 
+    def intent_without_d_requires_matching_refusal(self, phase):
+        for evidence_first in (False, True):
+            for d_refusal in (False, True):
+                with self.subTest(phase=phase, evidence_first=evidence_first,
+                                  d_refusal=d_refusal), refusal_fixture() as f:
+                    ident, decision = self.ask(f)
+                    if evidence_first:
+                        self.record(ident, decision)
+                    identity = self.identity(f, ident, decision)
+                    self.host_intent(f, identity, phase=phase)
+                    if d_refusal:
+                        self.admission(f, identity)
+                    before_h, before_d = rows(f.store.db), rows(f.db)
+                    self.assertIs(f.store.bridge_host.unsent_absence(ident, identity.digest),
+                                  UnsentAbsence.REFUSED_NOT_SUBMITTED if d_refusal else
+                                  UnsentAbsence.FREE)
+                    self.record(ident, decision)
+                    saved = server.officer_last_unsent()
+                    if d_refusal:
+                        self.assertEqual(saved['request_id'], ident)
+                        self.assertEqual(saved['decision']['refusal']['delivery'], 'not_submitted')
+                    else:
+                        self.assertIsNone(saved, 'A retained intent became a retry source without D confirmation.')
+                        self.assertEqual(rows(f.store.db), before_h,
+                                         'A send in progress was recorded as never sent.')
+                        self.assertIsNone(f.db.execute('SELECT 1 FROM requests WHERE id=?', (ident,)).fetchone())
+                        self.assertIsNone(f.db.execute('SELECT 1 FROM owner_admissions WHERE id=?', (ident,)).fetchone())
+                    self.assertEqual(rows(f.db), before_d)
+
+    def test_pending_intent_with_empty_d_cannot_record_or_supply_a_retry_source(self):
+        self.intent_without_d_requires_matching_refusal('pending')
+
+    def test_refused_intent_with_empty_d_cannot_record_or_supply_a_retry_source(self):
+        self.intent_without_d_requires_matching_refusal('refused')
+
+    def assert_no_evidence_written(self, f, ident, decision):
+        before_h, before_d = rows(f.store.db), rows(f.db)
+        self.record(ident, decision)
+        self.assertIsNone(server.officer_last_unsent())
+        self.assertEqual(rows(f.store.db), before_h)
+        self.assertEqual(rows(f.db), before_d)
+
+    def test_request_body_beside_matching_refusal_is_still_occupied(self):
+        with refusal_fixture() as f:
+            ident, decision = self.ask(f)
+            identity = self.identity(f, ident, decision)
+            self.host_intent(f, identity)
+            self.admission(f, identity)
+            with f.d, f.db:
+                f.db.execute('INSERT INTO requests VALUES (?,?)',
+                             (ident, json.dumps(identity.row)))
+            self.assertIs(f.store.bridge_host.unsent_absence(ident, identity.digest),
+                          UnsentAbsence.OCCUPIED)
+            self.assert_no_evidence_written(f, ident, decision)
+
+    def test_host_delivery_value_must_be_not_submitted_with_the_matching_id(self):
+        with refusal_fixture() as f:
+            ident, decision = self.ask(f)
+            identity = self.identity(f, ident, decision)
+            self.host_intent(f, identity, result=dict(delivery='unknown', request_id=ident))
+            self.admission(f, identity)
+            self.assertIs(f.store.bridge_host.unsent_absence(ident, identity.digest),
+                          UnsentAbsence.REFUSED_NOT_SUBMITTED)
+            self.assert_no_evidence_written(f, ident, decision)
+
+    def assert_d_damage_is_unavailable(self, f, ident, decision, digest):
+        before_h, before_d = rows(f.store.db), rows(f.db)
+        with self.assertRaises(messaging.peer_admin.ReadUnavailable):
+            f.store.bridge_host.unsent_absence(ident, digest)
+        with self.assertRaises(messaging.MessagingError) as caught:
+            self.record(ident, decision)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertIsNone(server.officer_last_unsent())
+        self.assertEqual(rows(f.store.db), before_h)
+        self.assertEqual(rows(f.db), before_d)
+
+    def test_stored_d_refusal_must_pass_the_real_receipt_validator(self):
+        with refusal_fixture() as f:
+            ident, decision = self.ask(f)
+            identity = self.identity(f, ident, decision)
+            self.host_intent(f, identity)
+            self.admission(f, identity)
+            with f.d, f.db:
+                f.db.execute('UPDATE owner_refusals SET status=200 WHERE id=? AND hash=?',
+                             (ident, identity.digest))
+            self.assert_d_damage_is_unavailable(f, ident, decision, identity.digest)
+
+    def test_d_refused_binding_without_its_profile_is_unavailable_not_free(self):
+        with refusal_fixture() as f:
+            ident, decision = self.ask(f)
+            identity = self.identity(f, ident, decision)
+            self.host_intent(f, identity)
+            self.admission(f, identity)
+            with f.d, f.db:
+                f.db.execute('DELETE FROM owner_refusals WHERE id=? AND hash=?',
+                             (ident, identity.digest))
+            self.assert_d_damage_is_unavailable(f, ident, decision, identity.digest)
+
+    def seed_occupied_d_membership(self, f, ident, decision, table):
+        # Full persisted row shapes, matching the corresponding production
+        # statement writers. Each fixture has exactly this one new membership.
+        identity = self.identity(f, ident, decision)
+        statements = {
+            'requests': ('INSERT INTO requests VALUES (?,?)',
+                         (ident, json.dumps(identity.row))),
+            'peer_requests': ('INSERT INTO peer_requests VALUES (?,?,?,?,?,?,?)',
+                              (uid(), uid(), f.row['agent'], 'ab' * 32, ident, f.now, None)),
+            'shared_bridge_requests': ('INSERT INTO shared_bridge_requests VALUES (?,?,?,?,?,?,?,?,?)',
+                                      (uid(), f.row['agent'], '{}', 'ab' * 32, ident, uid(),
+                                       f.now, None, 'Fictional message')),
+            'peer_execution': ('INSERT INTO peer_execution VALUES (?,?,?,?,?,?)',
+                               (ident, f.row['agent'], f.now, 'reserved', 'pending', '{}')),
+            'peer_execution_events': ('INSERT INTO peer_execution_events VALUES (?,?,?,?,?,?,?,?,?)',
+                                      (uid(), ident, 'retired', 'owner_requested_clear_unresolved_attempt',
+                                       f.now, f.now, 'uncertain', 'retired', 'ab' * 32)),
+            'peer_reply_admissions': ('INSERT INTO peer_reply_admissions VALUES (?,?)',
+                                     (ident, 'ab' * 32)),
+        }
+        statement, parameters = statements[table]
+        with f.d, f.db:
+            f.db.execute(statement, parameters)
+
+    def test_each_non_admission_d_membership_is_occupied_and_never_unsent_evidence(self):
+        for table in ('requests', 'peer_requests', 'shared_bridge_requests',
+                      'peer_execution', 'peer_execution_events', 'peer_reply_admissions'):
+            with self.subTest(table=table), refusal_fixture() as f:
+                ident, decision = self.ask(f)
+                self.seed_occupied_d_membership(f, ident, decision, table)
+                self.assertIsNone(f.db.execute('SELECT 1 FROM owner_admissions WHERE id=?', (ident,)).fetchone())
+                self.assertIs(f.store.bridge_host.unsent_absence(ident, None),
+                              UnsentAbsence.OCCUPIED)
+                self.assert_no_evidence_written(f, ident, decision)
+
     def test_d_fact_has_one_read_transaction_and_no_h_statement(self):
         with refusal_fixture() as f:
             ident, decision = self.ask(f)

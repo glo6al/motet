@@ -361,7 +361,11 @@ class BridgeAdmissions:
         return None
 
     def unsent_absence(self, ident, intent_hash):
-        """One read snapshot; only an exact definitive refusal is absent."""
+        """One read snapshot; only an exact definitive refusal is absent.
+
+        The caller holds H across this read and its decision. Never-sent
+        evidence must go through _unsent_evidence, never this raw fact.
+        """
         from duplum.host_ids import UnsentAbsence
         from duplum.namespace import _columns
         from duplum.namespace_records import NamespaceOperations
