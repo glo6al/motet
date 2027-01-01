@@ -361,7 +361,7 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
         split_outcomes = {'reader': 'already_moved', 'locked': 'already_moved',
                           'origin': 'origin', 'partner_missing': 'partner_missing'}
         unmarked_outcomes = {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-                             'layout_unplaced', 'superjournal', 'backup', 'unrecognised'}
+                             'layout_unplaced', 'superjournal', 'unrecognised'}
         for state in ('unmarked', 'split', 'unknown'):
             self.setUp()
             if state == 'split':
@@ -377,7 +377,8 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
                         if state == 'split':
                             expected = split_outcomes.get(kind, 'layout_unplaced')
                         elif state == 'unmarked':
-                            expected = kind if kind in unmarked_outcomes else 'waits'
+                            expected = ('unrecognised' if kind == 'journal_mode'
+                                        else kind if kind in unmarked_outcomes else 'waits')
                         else:
                             expected = 'unavailable'
                         self.assertEqual(self.run_move(), expected)

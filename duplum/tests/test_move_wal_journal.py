@@ -1,7 +1,10 @@
 """The offline move will not replay a journal that would switch H or D to WAL."""
 
+from contextlib import closing
 from pathlib import Path
 import runpy
+import sqlite3
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +14,7 @@ from duplum import storage
 _fixtures = runpy.run_path(str(Path(__file__).with_name('test_move_storage.py')))
 write_hot_journal = _fixtures['write_hot_journal']
 private_bytes = _fixtures['private_bytes']
+_coordinator = runpy.run_path(str(Path(__file__).with_name('test_move_coordinator.py')))
 
 
 def tree_snapshot(folder):
@@ -63,6 +67,50 @@ class MoveWalJournalTests(unittest.TestCase):
                         self.assertEqual(caught.exception.kind, 'layout_unplaced')
                         self.assertEqual(tree_snapshot(fixture.host), before)
                         self.assertTrue(journal.is_file())
+
+    def test_one_file_start_leaves_both_unmarked_wal_forms_unrecognised(self):
+        source = Path(__file__).resolve().parents[2] / 'src'
+        with patch.object(sys, 'path', [str(source), *sys.path]):
+            from officer_messaging import MessagingStore
+        for form in ('header', 'journal'):
+            with self.subTest(form=form):
+                case = _coordinator['PartnerBuildTests']()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.h.write_bytes(b'')
+                sessions = case.host.parent / 'fictional-sessions'
+                sessions.mkdir()
+                with patch.object(sys, 'path', [str(source), *sys.path]):
+                    MessagingStore(str(case.host), str(sessions)).close()
+                if form == 'header':
+                    with closing(sqlite3.connect(str(case.h))) as db:
+                        self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+                else:
+                    self.make_wal_journal(case.h, 'first')
+                before = tree_snapshot(case.host)
+                first = case.run_move(with_result=True)
+                self.assertEqual((first.outcome, first.row), ('unrecognised', 'E35'))
+                self.assertEqual(tree_snapshot(case.host), before)
+                with patch.object(sys, 'path', [str(source), *sys.path]):
+                    store = MessagingStore(str(case.host), str(sessions))
+                    try:
+                        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM requests').fetchone(), (0,))
+                    finally:
+                        store.close()
+                self.assertEqual(case.h.read_bytes()[18:20], b'\x02\x02')
+                again = case.run_move(with_result=True)
+                self.assertEqual((again.outcome, again.row), ('unrecognised', 'E35'))
+
+    def test_split_host_wal_journal_refuses_with_e38_without_changing_files(self):
+        case = _coordinator['PartnerBuildTests']()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.assertEqual(case.run_move(), 'moved')
+        self.make_wal_journal(case.h, 'first')
+        before = tree_snapshot(case.host)
+        result = case.run_move(with_result=True)
+        self.assertEqual((result.outcome, result.row), ('layout_unplaced', 'E38'))
+        self.assertEqual(tree_snapshot(case.host), before)
 
     def test_hot_delete_page_is_still_recovered(self):
         fixture = self.new_pair()

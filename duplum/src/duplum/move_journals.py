@@ -117,9 +117,15 @@ def _hot_journal_restores_wal(fd):
     return False
 
 
+class WalRestoringJournal(storage.StorageError):
+    def __init__(self, *, on_host):
+        super().__init__('layout_unplaced', 'Duplum move records are not in a supported layout.')
+        self.on_host = on_host
+
+
 def check_before_open(databases, host, *, empty_host):
     """Qualify every companion before any SQLite connection can use it."""
-    restores_wal = False
+    wal_folders = set()
     for folder, database in databases:
         names = tuple(companion_names(folder, database))
         refuse_super_names(database, names)
@@ -139,11 +145,12 @@ def check_before_open(databases, host, *, empty_host):
                     raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL) from error
                 if master is not None:
                     raise storage.StorageError('superjournal', storage.SUPERJOURNAL_REFUSAL)
-                restores_wal = restores_wal or _hot_journal_restores_wal(fd)
+                if _hot_journal_restores_wal(fd):
+                    wal_folders.add(folder)
         finally:
             os.close(fd)
-    if restores_wal:
-        raise storage.StorageError('layout_unplaced', 'Duplum move records are not in a supported layout.')
+    if wal_folders:
+        raise WalRestoringJournal(on_host=host in wal_folders)
 
 
 def checked_leftovers(databases):
