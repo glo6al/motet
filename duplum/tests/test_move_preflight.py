@@ -350,16 +350,24 @@ class QuietTests(unittest.TestCase):
             self.assertEqual(self.check(db, lock).get('receipt_owed'), 1)
 
     def test_queued_and_claimed_inbox_without_payload_are_not_quiet(self):
+        # Before its expiry an open entry with no payload is not quiet; past it, the inbox clean-up expires it
+        # and the put-back check is quiet.
         for state in ('queued', 'claimed'):
-            with self.subTest(state=state), records() as (db, lock):
-                db.execute('INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                           (uid(), uid(), 'revision', 'hash', uid(), 1, 2, state, None, None, None))
-                db.commit()
-                with db:
-                    self.assertEqual(peer_inbox.cleanup(db, 3), 0)
-                self.assertEqual(self.check(db, lock), {'inbox_orphaned': 1})
-                self.assertEqual(dict(self.put_back(db, lock).reasons), {'inbox_orphaned': 1})
-                self.assertEqual(db.execute('SELECT state FROM peer_inbox_requests').fetchone(), (state,))
+            for now, removed in ((1, 0), (3, 1)):
+                with self.subTest(state=state, now=now), records() as (db, lock):
+                    db.execute('INSERT INTO peer_inbox_requests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                               (uid(), uid(), 'revision', 'hash', uid(), 1, 2, state, None, None, None))
+                    db.commit()
+                    with db:
+                        self.assertEqual(peer_inbox.cleanup(db, now), removed)
+                    if removed:
+                        self.assertEqual(self.check(db, lock), {})
+                        self.assertEqual(dict(self.put_back(db, lock).reasons), {})
+                        self.assertEqual(db.execute('SELECT state FROM peer_inbox_requests').fetchone(), ('expired',))
+                    else:
+                        self.assertEqual(self.check(db, lock), {'inbox_orphaned': 1})
+                        self.assertEqual(dict(self.put_back(db, lock).reasons), {'inbox_orphaned': 1})
+                        self.assertEqual(db.execute('SELECT state FROM peer_inbox_requests').fetchone(), (state,))
 
     def test_plugin_open_claim_requires_retained_row_not_command_reservations(self):
         with records() as (db, lock):
