@@ -1,8 +1,9 @@
 """Read-only move checks against real fixture admission and receipt paths."""
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import copy
 import hashlib
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -223,6 +224,28 @@ class IntentPreflightTests(unittest.TestCase):
 
 
 class ReadOnlyPreflightTests(unittest.TestCase):
+    def test_real_move_mirror_and_payload_projection_use_the_supplied_transaction(self):
+        from officer_owner_mirror import prepare_move_mirror
+
+        with closing(sqlite3.connect(':memory:', isolation_level=None)) as db:
+            db.execute('CREATE TABLE requests(id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            protected = '{"attachment_owner_version":1,"body":"Fictional protected payload"}'
+            db.executemany('INSERT INTO requests VALUES (?,?)', [('clear', '{}'), ('protected', protected)])
+            db.execute('BEGIN IMMEDIATE')
+            prepare_move_mirror(db)
+            prepare_move_mirror(db)
+            names = tuple(name for name, in db.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'owner_%' ORDER BY name"))
+            self.assertEqual(names, ('owner_copies', 'owner_mirror_cursor', 'owner_mirror_reports'))
+            projection = officer_move_preflight.move_payload_rows(db)
+            self.assertIsInstance(projection, officer_move_preflight.MoveHostProtection)
+            self.assertEqual(dict((ident, (body, verdict)) for ident, body, verdict in projection.classified_rows(db)),
+                             {'clear': ('{}', 0), 'protected': (None, 1)})
+            db.rollback()
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'owner_%'").fetchall(), [])
+            with self.assertRaises(move_preflight.PreflightUnavailable):
+                projection.classified_rows(db)
+
     def test_real_store_files_schema_and_rows_are_unchanged_by_inspection(self):
         f = fixture(self, guarded_fixture.MessagingGuardTests)
         identity = guarded_fixture.uid()
