@@ -897,6 +897,36 @@ class Lasting(State, unittest.TestCase):
         self.assertEqual((client._first, client.lasting()), (None, False))
 
 
+class WriterAnswer(State, unittest.TestCase):
+    """One stage answer per writer transaction (ruling cut-c-1, point 3, as amended by its second opinion)."""
+
+    def test_later_reads_in_the_writer_are_served_from_its_one_answer(self):
+        motet = self.motet()
+        client, decision = self.client(motet.server_address[1]), stage.HostDecision()
+        first = client.stage_agents(decision, [ONE, GONE], in_writer=True)
+        calls = list(motet.calls)
+        self.assertEqual(client.stage_agents(decision, [ONE], in_writer=True), first)
+        self.assertEqual(client.stage_agents(decision, [GONE], in_writer=True)['rows'], {})   # asked, and absent
+        other = 'c:' + str(uuid.UUID(int=0xabc7))
+        with self.assertRaises(stage.HostNotAnswering):
+            client.stage_agents(decision, [ONE, other], in_writer=True)                  # never asked for
+        with self.assertRaises(stage.HostNotAnswering):
+            client.stage_readiness(decision, [TWO], in_writer=True)                      # another read kind
+        self.assertEqual(motet.calls, calls)            # no call after the first
+        self.assertEqual(client.stage_agents(stage.HostDecision(), [other])['source'], 'host')   # a new decision asks
+
+    def test_a_kept_closed_answer_is_served_only_while_its_proof_is_under_10_ms(self):
+        clock = [0.0]
+        presence = stage.Presence(clock=lambda: clock[0])
+        client, decision = self.client(free_port(), presence=presence), stage.HostDecision()
+        self.assertEqual(client.stage_agents(decision, [ONE], in_writer=True)['source'], 'native')
+        clock[0] = 0.009
+        self.assertEqual(client.stage_agents(decision, [ONE], in_writer=True)['source'], 'native')
+        clock[0] = 0.010
+        with self.assertRaises(stage.HostNotAnswering):
+            client.stage_agents(decision, [ONE], in_writer=True)
+
+
 class Threads(State, unittest.TestCase):
     def test_a_decision_used_from_another_thread_is_refused_before_anything(self):
         motet, logged, made, errors = self.motet(), [], [], []
@@ -961,7 +991,7 @@ class Switched(State, unittest.TestCase):
 
 
 class Providers(State, unittest.TestCase):
-    def test_today_s_in_process_providers_have_the_same_shape_and_give_only_not_answering(self):
+    def test_today_s_in_process_providers_have_the_same_shape_and_pass_failures_out_unchanged(self):
         live = {TWO: self.rows[TWO]}
         provider, clock = stage.InProcessStage(lambda: self.rows, lambda: live), [0.0]
         decision = stage.HostDecision(clock=lambda: clock[0])
@@ -979,12 +1009,14 @@ class Providers(State, unittest.TestCase):
         def ids():
             yield ONE
             raise OSError('fictional failure reading the IDs')
-        for read in (lambda: stage.InProcessStage(failing, failing).stage_agents(decision, [ONE]),
-                     lambda: stage.InProcessStage(lambda: 1 / 0, failing).stage_agents(decision, [ONE]),
-                     lambda: provider.stage_readiness(decision, ids())):
-            with self.assertRaises(stage.HostNotAnswering) as caught:
+        # A pass-through: whatever today's provider raises passes out unchanged (ruling cut-c-1, point 1).
+        for read, kind in ((lambda: stage.InProcessStage(failing, failing).stage_agents(decision, [ONE]), OSError),
+                           (lambda: stage.InProcessStage(lambda: 1 / 0, failing).stage_agents(decision, [ONE]),
+                            ZeroDivisionError),
+                           (lambda: provider.stage_readiness(decision, ids()), OSError)):
+            with self.assertRaises(kind) as caught:
                 read()
-            self.assertIs(type(caught.exception), stage.HostNotAnswering)
+            self.assertNotIsInstance(caught.exception, stage.HostNotAnswering)
 
     def test_no_reader_writes_into_an_answer_and_each_is_really_reached(self):
         motet = self.motet()

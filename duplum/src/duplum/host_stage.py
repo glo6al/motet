@@ -150,6 +150,7 @@ class HostDecision:
         self.log = log or (lambda text: print(text, file=sys.stderr, flush=True))
         self.source = self.boot = None
         self.writer_calls = 0
+        self.writer = {}        # read kind: (IDs asked, source, boot, rows, closed proof) of the writer's one call
         self._told = False
 
     def own(self):
@@ -188,20 +189,16 @@ class HostDecision:
 
 
 class InProcessStage:
-    """Today's providers in the client's shape: source 'host'; a provider that fails gives only not answering.
-    They stay the daily ones."""
+    """Today's providers in the client's shape: source 'host'. A pass-through (ruling cut-c-1, point 1): today's
+    provider, at the same point, and any exception it raises passes out unchanged, exactly as today. Only the
+    thread rule is added. They stay the daily ones."""
 
     def __init__(self, agents, readiness):
         self.reads = {'agents': agents, 'readiness': readiness}
 
     def _answer(self, decision, read, ids):
-        try:
-            decision.own()                              # the same thread rule as the client
-            return {'source': 'host', 'boot': None, 'rows': narrow(self.reads[read](), list(ids), READS[read])}
-        except HostNotAnswering:
-            raise
-        except Exception:
-            raise HostNotAnswering() from None
+        decision.own()                                  # the same thread rule as the client
+        return {'source': 'host', 'boot': None, 'rows': narrow(self.reads[read](), list(ids), READS[read])}
 
     def stage_agents(self, decision, ids, in_writer=False):
         return self._answer(decision, 'agents', ids)
@@ -274,7 +271,10 @@ class HostStage:
 
     def call(self, decision, read, ids, in_writer=False):
         """A call that asked Motet (its presence check said open) and did not answer extends the streak that
-        ``lasting`` reads; a recorded answer, closed or open, and a switched Motet end it."""
+        ``lasting`` reads; a recorded answer, closed or open, and a switched Motet end it. Inside a writer a later
+        read of the same kind is served from the writer's one answer, with no call (ruling cut-c-1, point 3)."""
+        if in_writer and read in getattr(decision, 'writer', {}):
+            return self._served(decision, read, ids)
         asked = []
         try:
             answer = self._call(decision, read, ids, in_writer, asked)
@@ -287,6 +287,17 @@ class HostStage:
             raise
         self._streak(False)
         return answer
+
+    def _served(self, decision, read, ids):
+        """A read inside the writer, served from its one answer: an ID the writer did not ask for is not
+        answering, and a closed answer only while its proof is under 10 ms old. Asked for and absent stays absent."""
+        decision.own()
+        ids = list(ids)
+        asked, source, boot, rows, proof = decision.writer[read]
+        if not set(ids) <= asked or source == 'native' and not 0 <= self.presence.clock() - proof < CLOSED_REUSE:
+            raise HostNotAnswering()
+        return {'source': source, 'boot': boot, 'rows': {item: rows[item] for item in dict.fromkeys(ids)
+                                                          if item in rows}}
 
     def _call(self, decision, read, ids, in_writer, asked):
         """One deadline for the whole call, from its first step, closed or open. Every Exception, a failed close
@@ -314,7 +325,10 @@ class HostStage:
             decision.left(deadline)                     # a late answer, closed or open, is not answering
             if closed and not 0 <= self.presence.clock() - proof < CLOSED_REUSE:
                 raise HostNotAnswering()                # never "closed" from a proof past its 10 ms
-            return decision.record(source, boot, rows)
+            answer = decision.record(source, boot, rows)
+            if in_writer:                               # the union of IDs the writer will read, asked once
+                decision.writer[read] = (frozenset(ids), source, boot, rows, proof if closed else None)
+            return answer
         except HostNotAnswering:
             raise
         except Exception:
