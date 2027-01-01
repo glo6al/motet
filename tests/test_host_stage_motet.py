@@ -41,6 +41,21 @@ class Answer(BaseHTTPRequestHandler):
         pass
 
 
+class Messaging:
+    """A stand-in for Motet's messaging: a worker that runs until it is stopped, and is stopped for real."""
+
+    def __init__(self):
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.stopping.wait, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join(5)
+        if self.thread.is_alive():
+            raise AssertionError('messaging did not stop')
+
+
 def free_port():
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
@@ -105,15 +120,17 @@ class BesideMotet(unittest.TestCase):
         listener = server.Server(('127.0.0.1', port), Answer)
         if events is not None:
             events.append('motet bind')
-        return (listener, main, fd), time.monotonic() - started
+        return (listener, main, fd, Messaging()), time.monotonic() - started
 
     def stop(self, motet, during=None):
         """Motet's stop, in ruling 3's order: the listener, messaging, the main lock, the presence lock last."""
-        listener, main, fd = motet
+        listener, main, fd, messaging = motet
         listener.server_close()
-        self.events.append('messaging stopped')
+        messaging.stop()
+        self.events.append('messaging stopped' if not messaging.thread.is_alive() else 'messaging running')
         if during is not None:
             during()
+        self.assertFalse(messaging.thread.is_alive())       # stopped before either lock is let go
         storage.close_lock(main)
         storage.close_lock(fd)
 
@@ -154,22 +171,28 @@ class BesideMotet(unittest.TestCase):
             except stage.HostNotAnswering:
                 during.append('not answering')
         self.stop(motet, during=ask)
+        stopped = time.monotonic()                      # 3. measured from the shutdown, before any listing is read
         self.assertIn(during[0], ('native', 'not answering'))                  # never an answer from Motet
-        lingering = time_wait_on(port)                                          # 2. at check time
+        limit = 2.0 if os.name == 'nt' else 0.05
+        closed = self.closed(port)
+        while not closed and time.monotonic() - stopped < limit:
+            time.sleep(0.005)
+            closed = self.closed(port)
+        took = time.monotonic() - stopped
+        # 2. A TIME_WAIT only ends, it never starts later: one still there now was there when the check ran.
+        lingering = time_wait_on(port)
+        if os.name == 'nt':
+            if lingering is None:
+                self.skipTest('not shown: the TCP table could not be read on this runner')
+            self.assertTrue(lingering, 'no TIME_WAIT on Motet\'s port when the check ran')
+            print('\nWindows, exclusive bind: %s %.3f s after Motet closed' % ('closed' if closed else 'open', took),
+                  flush=True)                                                   # the hosted run decides the rung
+            return
         if lingering is None:
             print('\nno socket listing on %s: end-of-file first alone counts here' % sys.platform, flush=True)
         else:
             self.assertTrue(lingering, 'no TIME_WAIT on Motet\'s port when the check ran')
-        stopped = time.monotonic()
-        limit = 2.0 if os.name == 'nt' else 0.05
-        while not self.closed(port) and time.monotonic() - stopped < limit:
-            time.sleep(0.005)
-        took, closed = time.monotonic() - stopped, self.closed(port)
-        if os.name == 'nt':                                                     # 3. the hosted run decides the rung
-            print('\nWindows, exclusive bind: %s %.3f s after Motet closed' % ('closed' if closed else 'open', took),
-                  flush=True)
-        else:
-            self.assertTrue(closed, 'not closed %.3f s after Motet closed' % took)
+        self.assertTrue(closed, 'not closed %.3f s after Motet closed' % took)
 
     def test_fifty_motet_starts_beside_a_bridge_checking_at_its_highest_rate(self):
         port, done, checks, fresh = free_port(), threading.Event(), [], []
