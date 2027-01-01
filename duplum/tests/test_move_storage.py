@@ -507,7 +507,7 @@ class MoveStorageTests(unittest.TestCase):
             db.execute("UPDATE notes SET message='Fictional uncommitted body'")
         with edit(self.d) as db:
             db.execute("UPDATE duplum_meta SET state='split'")
-        master = self.journal(self.h, '-mjA123')
+        master = self.journal(self.h, '-mjA1B2C39D4')
         private_bytes(master, b''.join(os.fsencode(str(self.journal(db))) + b'\0' for db in (self.h, self.d)))
         for path in (self.h, self.d):
             original = before[path.relative_to(self.host)]
@@ -576,7 +576,7 @@ class MoveStorageTests(unittest.TestCase):
         original = snapshot(self.host)
         private_bytes(self.journal(self.h), b'\0Fictional leftover')
         private_bytes(self.journal(self.d), b'')
-        private_bytes(self.journal(self.h, '-mjA123'), b'Fictional orphan')
+        private_bytes(self.journal(self.h, '-mjA1B2C39D4'), b'Fictional orphan')
         old = private.NoLinkFolder.remove
         removed = []
 
@@ -586,7 +586,7 @@ class MoveStorageTests(unittest.TestCase):
 
         with patch.object(private.NoLinkFolder, 'remove', tracking):
             self.assertEqual(self.recover().action, 'reuse')
-        self.assertEqual(removed[-1], storage.HOST_DATABASE + '-mjA123')
+        self.assertEqual(removed[-1], storage.HOST_DATABASE + '-mjA1B2C39D4')
         self.assertEqual(snapshot(self.host), original)
 
     @unittest.skipUnless(os.name == 'posix', 'A shared mode is a POSIX journal fault.')

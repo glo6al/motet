@@ -325,6 +325,9 @@ def _delete_mode(db, schemas=('main',)):
 
 _JOURNAL_MAGIC = bytes.fromhex('d9d505f920a163d7')
 SUPERJOURNAL_REFUSAL = 'Duplum journal names an unavailable superjournal in this state folder.'
+# SQLite's own super-journal name ("-mj%06X9%02X"). Any other name is refused before SQLite is asked, because
+# SQLite versions differ on how they treat a name they would never write.
+SUPERJOURNAL_NAME = r'-mj[0-9A-Fa-f]{6}9[0-9A-Fa-f]{2}'
 
 
 def _journal_master(fd):
@@ -371,7 +374,7 @@ def _companions(folder, database, *, allow_journals, proof=False, state_folder=N
         if not name.startswith(database + '-'):
             continue
         if (name != database + '-journal' and not (proof and name in (database + '-wal', database + '-shm'))
-                and not re.fullmatch(re.escape(database) + r'-mj[0-9a-fA-F]+', name)):
+                and not re.fullmatch(re.escape(database) + SUPERJOURNAL_NAME, name)):
             raise StorageError('companions', 'Duplum SQLite companion files are unavailable.')
         fd = _private_companion(folder, name)
         try:
@@ -388,7 +391,7 @@ def _companions(folder, database, *, allow_journals, proof=False, state_folder=N
                 master_name = os.path.basename(master)
                 if (os.path.normcase(os.path.dirname(master)) != os.path.normcase(state_folder.path)
                         or os.path.normcase(os.path.realpath(master)) != os.path.normcase(master)
-                        or not re.fullmatch(re.escape(HOST_DATABASE) + r'-mj[0-9a-fA-F]+', master_name)):
+                        or not re.fullmatch(re.escape(HOST_DATABASE) + SUPERJOURNAL_NAME, master_name)):
                     raise StorageError('recovery', SUPERJOURNAL_REFUSAL)
                 try:
                     master_fd = _private_companion(state_folder, master_name)

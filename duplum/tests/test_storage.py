@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import runpy
 import signal
 import sqlite3
@@ -21,6 +22,41 @@ from duplum import private_storage, storage
 JOURNAL_FIXTURE = runpy.run_path(str(Path(__file__).with_name('storage_journal_fixture.py')))
 write_hot_journal = JOURNAL_FIXTURE['write_hot_journal']
 changed_pages = JOURNAL_FIXTURE['changed_pages']
+# A super-journal name in SQLite's own shape ("-mj%06X9%02X"); the old fixture name '-mjA123' is not one.
+SUPER_NAME = '-mjA1B2C39D4'
+# A two-file commit through ATTACH, with the partner's journal caught once SQLite has written the super-journal
+# name and its closing magic into it. It writes the caught bytes, or exits 3 when the moment was missed.
+CAPTURE = '''import sqlite3, sys, threading
+main, partner, out = sys.argv[1:4]
+got, stop = {}, threading.Event()
+def watch():
+    while not stop.is_set():
+        try:
+            with open(partner + '-journal', 'rb') as journal:
+                raw = journal.read()
+        except OSError:
+            continue
+        if b'-mj' in raw[-300:] and raw[-8:] == bytes.fromhex('d9d505f920a163d7'):   # the whole trailer
+            got['raw'] = raw
+            return
+thread = threading.Thread(target=watch, daemon=True)
+thread.start()
+db = sqlite3.connect(main, isolation_level=None)
+db.execute('ATTACH ? AS d', (partner,))
+db.execute('PRAGMA synchronous=FULL')
+db.execute('PRAGMA d.synchronous=FULL')
+db.execute('BEGIN')
+db.execute('UPDATE main.requests SET value=1, pad=randomblob(8192)')
+db.execute('UPDATE d.requests SET value=1, pad=randomblob(8192)')
+db.execute('COMMIT')
+db.close()
+stop.set()
+thread.join(5)
+if 'raw' not in got:
+    sys.exit(3)
+with open(out, 'wb') as caught:
+    caught.write(got['raw'])
+'''
 
 
 class StorageTests(unittest.TestCase):
@@ -162,26 +198,97 @@ class StorageTests(unittest.TestCase):
 
     def test_an_unreferenced_private_superjournal_does_not_strand_verified_storage(self):
         self.pair()
-        self.private_bytes(self.host / (storage.HOST_DATABASE + '-mjA123'), b'No hot child journal names this fixture.')
+        self.private_bytes(self.host / (storage.HOST_DATABASE + SUPER_NAME), b'No hot child journal names this fixture.')
         self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
 
     def test_committed_missing_inside_superjournal_keeps_the_committed_pair_healthy(self):
+        for number, suffix in enumerate((SUPER_NAME, SUPER_NAME.lower())):     # SQLite's shape, in either case
+            with self.subTest(name=suffix):
+                self.host = self.root / ('host-%d' % number)
+                private_storage.make_private_folder(str(self.host))
+                self.partner = self.host / 'duplum'
+                main, partner = self.pair()
+                original = partner.read_bytes()
+                for path in (main, partner):
+                    with closing(sqlite3.connect(str(path))) as db, db:
+                        db.execute('UPDATE requests SET value=1')
+                master = self.host / (storage.HOST_DATABASE + suffix)
+                write_hot_journal(partner, original, changed_pages(original, partner.read_bytes()),
+                                  super_journal=master)
+                self.assertFalse(Path(str(main) + '-journal').exists())
+                self.assertFalse(master.exists())
+                before = self.files()
+                with self.assertRaises(storage.StorageError):
+                    storage.status(str(self.host))
+                with self.assertRaises(storage.StorageError):
+                    with closing(storage.open_checked(str(self.partner))):
+                        pass
+                self.assertEqual(self.files(), before)
+                self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+                self.assertEqual(self.values(main), [1])
+                self.assertEqual(self.values(partner), [1])
+
+    def test_a_journal_naming_a_superjournal_sqlite_would_not_write_is_refused_raw(self):
+        """SQLite 3.51 discards such a journal and 3.55 plays it back; recovery asks neither."""
+        # The old fixture name; seven hex digits before the 9; a 9 out of place; a letter after the shape.
+        for number, suffix in enumerate(('-mjA123', '-mjA1B2C3D9D4', '-mjA1B2CD39D', '-mjA1B2C39D4E')):
+            self.host = self.root / ('host-%d' % number)
+            private_storage.make_private_folder(str(self.host))
+            self.partner = self.host / 'duplum'
+            main, partner = self.pair()
+            original = partner.read_bytes()
+            for path in (main, partner):
+                with closing(sqlite3.connect(str(path))) as db, db:
+                    db.execute('UPDATE requests SET value=1')
+            write_hot_journal(partner, original, changed_pages(original, partner.read_bytes()),
+                              super_journal=self.host / (storage.HOST_DATABASE + suffix))
+            before = self.files()
+            for name, call in (('recover', lambda: storage.recover(str(self.host))),
+                               ('status', lambda: storage.status(str(self.host))),
+                               ('open', lambda: storage.open_checked(str(self.partner)).close())):
+                with self.subTest(name=suffix, call=name, sqlite=sqlite3.sqlite_version):
+                    with patch.object(storage, '_connect', wraps=storage._connect) as connect:
+                        with self.assertRaises(storage.StorageError) as refusal:
+                            call()
+                    connect.assert_not_called()
+                    self.assertEqual(refusal.exception.kind, 'recovery')
+                    if name == 'recover':
+                        self.assertEqual(str(refusal.exception), storage.SUPERJOURNAL_REFUSAL)
+                    self.assertEqual(self.files(), before)
+
+    def test_a_journal_sqlite_itself_wrote_keeps_the_committed_pair(self):
+        """A real two-file commit, its partner journal caught once SQLite wrote the super-journal name in it and
+        put back after the commit: recovery keeps what was committed, on every SQLite. The catch is a race: one
+        owned child at a time, 30 s each, at most three tries; a miss is reported as not captured, never a pass."""
         main, partner = self.pair()
-        original = partner.read_bytes()
-        for path in (main, partner):
-            with closing(sqlite3.connect(str(path))) as db, db:
-                db.execute('UPDATE requests SET value=1')
-        master = self.host / (storage.HOST_DATABASE + '-mjA123')
-        write_hot_journal(partner, original, changed_pages(original, partner.read_bytes()), super_journal=master)
-        self.assertFalse(Path(str(main) + '-journal').exists())
-        self.assertFalse(master.exists())
-        before = self.files()
-        with self.assertRaises(storage.StorageError):
-            storage.status(str(self.host))
-        with self.assertRaises(storage.StorageError):
-            with closing(storage.open_checked(str(self.partner))):
-                pass
-        self.assertEqual(self.files(), before)
+        caught = self.root / 'caught-journal'
+        for attempt in range(3):
+            child = subprocess.Popen([sys.executable, '-I', '-c', CAPTURE, str(main), str(partner), str(caught)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.children.append(child)
+            try:
+                out, err = child.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate(timeout=15)
+                self.fail('the capture did not finish in 30 s')
+            self.assertIn(child.returncode, (0, 3), err)
+            if child.returncode == 0:
+                break
+        else:
+            self.skipTest('not captured: the commit finished before its journal could be caught, three times')
+        self.assertEqual(self.values(main), [1])
+        self.assertEqual(self.values(partner), [1])
+        self.assertEqual([name for name in os.listdir(str(self.host)) if '-mj' in name], [])   # committed
+        self.private_bytes(Path(str(partner) + '-journal'), caught.read_bytes())
+        caught.unlink()
+        fd = os.open(str(partner) + '-journal', os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        try:
+            named = storage._journal_master(fd)
+        finally:
+            os.close(fd)
+        self.assertRegex(os.path.basename(named),
+                         r'\A' + re.escape(storage.HOST_DATABASE) + storage.SUPERJOURNAL_NAME + r'\Z')
         self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
         self.assertEqual(self.values(main), [1])
         self.assertEqual(self.values(partner), [1])
@@ -209,7 +316,7 @@ class StorageTests(unittest.TestCase):
 
     def test_superjournal_checksum_rejects_an_altered_sum_with_valid_name_and_length(self):
         main, partner = self.pair()
-        master = self.host / (storage.HOST_DATABASE + '-mjA123')
+        master = self.host / (storage.HOST_DATABASE + SUPER_NAME)
         self.private_bytes(master, os.fsencode(str(partner) + '-journal') + b'\0')
         journal = write_hot_journal(partner, partner.read_bytes(), super_journal=master)
         raw = bytearray(journal.read_bytes())
@@ -229,7 +336,7 @@ class StorageTests(unittest.TestCase):
 
     def test_a_moved_hot_journal_cannot_report_a_half_applied_pair_as_healthy(self):
         main, partner = self.pair()
-        master = self.host / (storage.HOST_DATABASE + '-mjA123')
+        master = self.host / (storage.HOST_DATABASE + SUPER_NAME)
         self.private_bytes(master, os.fsencode(str(main) + '-journal') + b'\0' + os.fsencode(str(partner) + '-journal') + b'\0')
         write_hot_journal(main, main.read_bytes(), super_journal=master)
         write_hot_journal(partner, partner.read_bytes(), super_journal=master)
@@ -251,7 +358,7 @@ class StorageTests(unittest.TestCase):
                 private_storage.make_private_folder(str(self.host))
                 self.partner = self.host / 'duplum'
                 main, partner = self.pair()
-                master = self.host / (storage.HOST_DATABASE + '-mjA123')
+                master = self.host / (storage.HOST_DATABASE + SUPER_NAME)
                 self.private_bytes(master, os.fsencode(str(main) + '-journal') + b'\0' +
                                    os.fsencode(str(partner) + '-journal') + b'\0')
                 for path in (main, partner):

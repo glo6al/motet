@@ -34,6 +34,8 @@ def write_hot_journal(path, old_bytes, pages=(1,), super_journal=None):
         parts.extend((struct.pack('>I', number), data, struct.pack('>I', checksum)))
     if super_journal is not None:
         name = os.fsencode(super_journal)
+        used = sum(map(len, parts))
+        parts.append(bytes(-used % sector))             # SQLite starts this record on a sector, as with full sync
         parts.extend((struct.pack('>I', 0x40000000 // size + 1), name,
                       struct.pack('>II', len(name), sum(name) & 0xffffffff), MAGIC))
     journal = Path(str(path) + '-journal')
