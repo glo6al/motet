@@ -249,7 +249,7 @@ class BackupV2Tests(unittest.TestCase):
             finally:
                 os.chdir(previous)
             skipped = [run + '/control.sock']
-        source = {str(path.relative_to(self.root)): path.read_bytes()
+        source = {path.relative_to(self.root).as_posix(): path.read_bytes()
                   for path in self.root.rglob('*') if path.is_file()}
         path = self.make()
         value = backup.verify_backup(path)
