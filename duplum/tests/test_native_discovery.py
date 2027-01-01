@@ -2,6 +2,8 @@
 provider folder of the owner is read and no provider program is started."""
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
+import ast
+from importlib.util import resolve_name
 import io
 import json
 import os
@@ -817,41 +819,69 @@ NATIVE_ID = str(uuid.UUID(int=1))
 
 
 class DormancyTests(unittest.TestCase):
+    @staticmethod
+    def module_sources():
+        root = PACKAGE / 'src' / 'duplum'
+        sources = {}
+        for path in root.rglob('*.py'):
+            parts = path.relative_to(root).with_suffix('').parts
+            if parts[-1] == '__init__':
+                parts = parts[:-1]
+            sources['.'.join(parts)] = path
+        return sources
+
     def test_no_other_bridge_module_imports_it(self):
         """Every other bridge module is imported in a fresh child process; none of them may bring this one in."""
-        names = sorted(p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')
-                       if p.stem not in ('native_discovery', '__main__', '__init__'))
+        names = sorted(self.module_sources().keys() - {'', 'native_discovery'})
         self.assertGreater(len(names), 40)
-        code = ('import importlib, sys\n'
+        code = ('import importlib, json, sys\n'
                 'sys.path.insert(0, %r)\n'
+                'imported = []\n'
                 'for name in %r:\n'
-                '    importlib.import_module("duplum." + name)\n'
-                'print(len(%r), "duplum.native_discovery" in sys.modules)\n' % (str(PACKAGE / 'src'), names, names))
+                '    module = importlib.import_module("duplum." + name)\n'
+                '    imported.append(module.__name__)\n'
+                'print(json.dumps([imported, "duplum.native_discovery" in sys.modules]))\n'
+                % (str(PACKAGE / 'src'), names))
         with tempfile.TemporaryDirectory(prefix='d1-child-') as home:
-            child = subprocess.run([sys.executable, '-I', '-S', '-c', code], capture_output=True, text=True,
-                                   timeout=60, env=dict({'PATH': os.environ.get('PATH', ''), 'HOME': home},
-                                                **{k: os.environ[k] for k in ('SYSTEMROOT',) if k in os.environ}))
+            env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'TERM') if key in os.environ}
+            env.update(HOME=home, USERPROFILE=home)
+            child = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', code], cwd=home, env=env,
+                                   capture_output=True, text=True, timeout=30)
         self.assertEqual(child.returncode, 0, child.stderr[-2000:])
-        self.assertEqual(child.stdout.split(), [str(len(names)), 'False'], 'every module imported; this one not')
+        self.assertEqual(child.stderr, '')
+        imported, discovery_loaded = json.loads(child.stdout)
+        self.assertEqual(imported, ['duplum.' + name for name in names])
+        self.assertFalse(discovery_loaded)
 
     def test_every_deferred_import_names_a_module_the_child_imports(self):
         """A deferred import inside a function only reaches a module the child above already imports, so calling it
         could import nothing new. A name built at run time from variables is outside what either test can see."""
-        import ast
-        modules = {p.stem for p in (PACKAGE / 'src' / 'duplum').glob('*.py')} - {'native_discovery'}
+        sources = self.module_sources()
+        packages = {name for name, path in sources.items() if path.name == '__init__.py'}
         deferred = set()
-        for path in (PACKAGE / 'src' / 'duplum').glob('*.py'):
+        for source_name, path in sources.items():
+            package = source_name if source_name in packages else source_name.rpartition('.')[0]
+            package = 'duplum.' + package if package else 'duplum'
             for function in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
                 if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 for node in ast.walk(function):
-                    if isinstance(node, ast.ImportFrom) and node.module == 'duplum':
-                        deferred.update(alias.name for alias in node.names)
-                    elif isinstance(node, ast.ImportFrom) and (node.module or '').startswith('duplum.'):
-                        deferred.add(node.module.split('.')[1])
+                    if isinstance(node, ast.ImportFrom):
+                        module = node.module or ''
+                        if node.level:
+                            module = resolve_name('.' * node.level + module, package)
+                        if module == 'duplum' or module.startswith('duplum.'):
+                            name = module.partition('.')[2]
+                            if name in packages:
+                                prefix = name + '.' if name else ''
+                                deferred.update(prefix + alias.name for alias in node.names)
+                            else:
+                                deferred.add(name)
                     elif isinstance(node, ast.Import):
-                        deferred.update(a.name.split('.')[1] for a in node.names if a.name.startswith('duplum.'))
+                        deferred.update(alias.name.removeprefix('duplum.') for alias in node.names
+                                        if alias.name.startswith('duplum.'))
         self.assertGreater(len(deferred), 10)
+        modules = sources.keys() - {'', 'native_discovery'}
         self.assertLessEqual(deferred, modules, sorted(deferred - modules))
 
 
