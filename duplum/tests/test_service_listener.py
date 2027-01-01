@@ -136,7 +136,7 @@ class ServiceListenerTests(unittest.TestCase):
         with ProductionListener(('127.0.0.1', 0), handlers, None, lambda: True) as listener:
             port = listener.server_port
             listener.owner = OwnerChannel(credential, port, 4711,
-                lambda: {'ready': True, 'state': 'ready'}, lambda: True, {'fixture.read': operation}, stop=stop)
+                lambda: {'ready': True, 'state': 'ready', 'host': None}, lambda: True, {'fixture.read': operation}, stop=stop)
             finished = Event()
             original = listener.process_request_thread
 

@@ -47,6 +47,7 @@ STATUS = {
     (False, False): 'Duplum is not running and is not set up to start when you log in.',
 }
 STARTING = 'Duplum is running but not ready yet.'
+NOT_ANSWERING = 'Motet is not answering Duplum, so agent messaging is waiting.'   # WORDING.md H61
 STOPPED_SERVICE = ('Duplum has been stopped. It starts again when you next log in, or with:', 'duplum service start')
 ALREADY_STOPPED = 'Duplum is not running. Nothing was changed.'
 STOP_NOT_SET_UP = 'Duplum is not set up on this computer, and is not running. Nothing was changed.'
@@ -74,6 +75,7 @@ class LiveStatus:
     running: bool
     ready: bool = False
     version: str = None
+    host: str = None
 
 
 class StopResult(Enum):
@@ -372,6 +374,8 @@ class Service:
         version = live.version if live.running else release.version if release else None
         if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
             version = 'unknown'
+        if live.running and live.host == 'not_answering':
+            return int(half_installed), (message, 'Version: ' + version, NOT_ANSWERING)
         return int(half_installed), (message, 'Version: ' + version)
 
     def _install(self, files, installed, existing, registration):

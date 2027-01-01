@@ -776,6 +776,127 @@ class Limits(State, unittest.TestCase):
         self.assertAlmostEqual(timeouts[0], 0.05)
 
 
+class Answering:
+    """A presence check with a fixed answer; ``closed=None`` raises from the check itself."""
+
+    def __init__(self, closed):
+        self.answer, self.clock = closed, lambda: 0.0
+
+    def closed(self, state, port):
+        if self.answer is None:
+            raise OSError('fictional presence failure')
+        if self.answer == 'limit':
+            raise stage.HostNotAnswering()              # the process-wide limit
+        return self.answer, 0.0
+
+
+class Lasting(State, unittest.TestCase):
+    """A lasting "not answering" (cut C, section 2 as corrected): the client's own clock, read at status time."""
+
+    def stage(self, closed=False):
+        clock = [0.0]
+        failing = lambda timeout: (_ for _ in ()).throw(OSError('fictional connection failure'))
+        client = stage.HostStage(self.state, free_port(), presence=Answering(closed), connection=failing,
+                                 log=self.logged.append, clock=lambda: clock[0])
+        return client, clock
+
+    def fail(self, client, clock, *times):
+        for clock[0] in times:
+            with self.assertRaises(stage.HostNotAnswering):
+                client.stage_agents(stage.HostDecision(), [ONE])
+
+    def test_a_minute_of_counted_failures_is_lasting_and_59_seconds_is_not(self):
+        client, clock = self.stage()
+        self.fail(client, clock, 0.0, 30.0, 59.0)
+        self.assertFalse(client.lasting())
+        self.fail(client, clock, 60.0)
+        self.assertTrue(client.lasting())               # exactly 60 s
+        self.fail(client, clock, 61.0)
+        self.assertTrue(client.lasting())
+        clock[0] = 120.999
+        self.assertTrue(client.lasting())               # the latest under a minute ago
+        clock[0] = 121.0
+        self.assertFalse(client.lasting())              # a quiet minute clears it with no call
+
+    def test_after_a_quiet_minute_a_fresh_failure_is_not_lasting_until_its_own_minute(self):
+        client, clock = self.stage()
+        self.fail(client, clock, 0.0, 61.0)             # lasting at 61, nobody reads the status
+        self.fail(client, clock, 130.0)                 # 69 s after the latest: a new streak
+        self.assertFalse(client.lasting())
+        self.fail(client, clock, 189.0)
+        self.assertFalse(client.lasting())
+        self.fail(client, clock, 190.0)
+        self.assertTrue(client.lasting())
+
+    def test_a_clean_answer_a_switched_motet_and_a_restart_each_clear_it(self):
+        client, clock = self.stage()
+        self.fail(client, clock, 0.0, 61.0)
+        client.presence.answer = True                   # a clean "closed"
+        self.assertEqual(client.stage_agents(stage.HostDecision(), [ONE])['source'], 'native')
+        self.assertFalse(client.lasting())
+        client.presence.answer = False
+        self.fail(client, clock, 100.0, 161.0)
+        decision = stage.HostDecision()
+        decision.record('host', str(uuid.uuid4()), {})  # this decision already heard one Motet start
+        client.presence.answer = True
+        with self.assertRaises(stage.HostSwitched):
+            client.stage_agents(decision, [ONE])
+        self.assertFalse(client.lasting())
+        client.presence.answer = False
+        self.fail(client, clock, 200.0, 261.0)
+        self.assertFalse(self.stage()[0].lasting())     # a new client, as after a restart
+        motet = self.motet()
+        answering = stage.HostStage(self.state, motet.server_address[1], presence=stage.Presence(),
+                                    log=self.logged.append, clock=lambda: clock[0])
+        answering._first, answering._latest = 0.0, 261.0
+        self.assertEqual(answering.stage_agents(stage.HostDecision(), [ONE])['source'], 'host')
+        self.assertFalse(answering.lasting())           # a clean answer from Motet
+
+    def test_what_asked_motet_nothing_starts_no_streak(self):
+        cases = {
+            'the process-wide limit': lambda client: client.stage_agents(stage.HostDecision(), [ONE]),
+            'a presence check that raises': lambda client: client.stage_agents(stage.HostDecision(), [ONE]),
+            'a decision spent on entry': lambda client: client.stage_agents(spent(), [ONE]),
+            'a second call inside a writer': lambda client: client.stage_agents(written(), [ONE], in_writer=True),
+            'a decision from another thread': lambda client: elsewhere(client),
+            'a late closed answer': lambda client: client.stage_agents(late(), [ONE]),
+        }
+        presences = {'the process-wide limit': 'limit', 'a presence check that raises': None, 'a late closed answer': True}
+
+        def spent():
+            times = iter([0.0] + [5.0] * 10)
+            return stage.HostDecision(clock=lambda: next(times))
+
+        def written():
+            decision = stage.HostDecision()
+            decision.writer_calls = 1
+            return decision
+
+        def late():
+            times = iter([0.0, 0.0] + [5.0] * 10)       # made, the call's start, then past its deadline
+            return stage.HostDecision(clock=lambda: next(times))
+
+        def elsewhere(client):
+            made, errors = [], []
+            thread = threading.Thread(target=lambda: made.append(stage.HostDecision(log=lambda text: None)))
+            thread.start()
+            thread.join(5)
+            return client.stage_agents(made[0], [ONE])
+        for name, call in cases.items():
+            with self.subTest(case=name):
+                client, clock = self.stage(presences.get(name, False))
+                for clock[0] in (0.0, 61.0):
+                    with self.assertRaises(stage.HostNotAnswering):
+                        call(client)
+                self.assertEqual((client._first, client.lasting()), (None, False))
+        client, clock = self.stage(True)                # a stale closed proof: the presence clock moves on
+        client.presence.clock = lambda: 1.0
+        for clock[0] in (0.0, 61.0):
+            with self.assertRaises(stage.HostNotAnswering):
+                client.stage_agents(stage.HostDecision(), [ONE])
+        self.assertEqual((client._first, client.lasting()), (None, False))
+
+
 class Threads(State, unittest.TestCase):
     def test_a_decision_used_from_another_thread_is_refused_before_anything(self):
         motet, logged, made, errors = self.motet(), [], [], []

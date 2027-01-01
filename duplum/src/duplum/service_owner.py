@@ -26,7 +26,8 @@ NOT_FOUND = 'Not found.'
 HEADERS = ('X-Duplum-Owner', 'X-Duplum-Time', 'X-Duplum-Nonce', 'X-Duplum-Run', 'X-Duplum-Signature')
 OTHER_KEYS = ('Authorization', 'X-Watch-Bridge', 'X-Watch-Endpoint', 'X-Live-Room-Key')
 REPLY_LIMIT = 278528 + len(b'{"result":}')  # Owner record pages plus their wire envelope.
-STATUS_FIELDS = {'release', 'ready', 'state', 'format', 'min_reader', 'records', 'origin', 'protocol', 'boot'}
+STATUS_FIELDS = {'release', 'ready', 'state', 'format', 'min_reader', 'records', 'origin', 'protocol', 'boot', 'host'}
+HOST_STATES = (None, 'not_answering')   # a lasting "Motet is not answering"; None until the switch-on
 RECORD_FIELDS = {'state', 'origin_match', 'origin', 'reader', 'host_reader', 'duplum_reader'}
 
 
@@ -289,7 +290,7 @@ class OwnerClient:
                 or not 1 <= result['min_reader'] <= 255 or type(result['records']) is not dict
                 or type(result['release']) is not str or not RELEASE_VERSION.fullmatch(result['release'])
                 or result['state'] not in ('starting', 'ready', 'stopping', 'failed')
-                or result['ready'] != (result['state'] == 'ready')):
+                or result['ready'] != (result['state'] == 'ready') or result['host'] not in HOST_STATES):
             raise OwnerUnavailable()
         if ((result['origin'], result['protocol'], result['boot'], result['format'])
                 != (self.origin, self.protocol, boot, self.format_version) or result['min_reader'] > self.reader):

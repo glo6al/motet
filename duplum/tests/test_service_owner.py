@@ -26,7 +26,7 @@ PORT, request_connection = FIXTURES['PORT'], FIXTURES['request_connection']
 class OwnerServiceTests(unittest.TestCase):
     def setUp(self):
         self.key = Credential(str(uuid4()), '1' * 64)
-        self.snapshot = dict(release='2.3.4', ready=False, state='starting', format=1, min_reader=1,
+        self.snapshot = dict(release='2.3.4', ready=False, state='starting', format=1, min_reader=1, host=None,
                              records=dict(state='split', origin=ORIGIN, reader=1, origin_match=None,
                                           host_reader=None, duplum_reader=1))
         self.rpc = Mock(return_value={'done': True})
@@ -94,6 +94,19 @@ class OwnerServiceTests(unittest.TestCase):
             self.client().status()
         self.snapshot['min_reader'] = 1
         self.snapshot['records']['extra'] = 'fixture detail'
+        with self.assertRaises(OwnerUnavailable):
+            self.client().status()
+
+    def test_the_status_carries_host_only_as_null_or_not_answering(self):
+        for value in (None, 'not_answering'):
+            with self.subTest(host=value):
+                self.snapshot['host'] = value
+                self.assertEqual(self.client().status()['host'], value)
+        for value in ('later', '', 0, False, {'state': 'not_answering'}):
+            with self.subTest(host=value), self.assertRaises(OwnerUnavailable):
+                self.snapshot['host'] = value
+                self.client().status()
+        del self.snapshot['host']                       # today's shape: an exact-set failure, as any malformed status
         with self.assertRaises(OwnerUnavailable):
             self.client().status()
 

@@ -171,6 +171,37 @@ class ServiceRuntimeTests(unittest.TestCase):
         with self.assertRaises(storage.StorageError):
             opened.status_at_open()
 
+    def test_only_the_signed_status_carries_a_lasting_not_answering_and_status_prints_h61(self):
+        fixture = self.storage_fixture()
+        release = Release(fixture.root, '2.3.4', ('fixture program',))
+        asked = []
+        with storage.open_checked(str(fixture.partner)) as opened:
+            for host_state, expected in ((None, None), (lambda: asked.append(1) or False, None),
+                                         (lambda: asked.append(1) or True, 'not_answering')):
+                with self.subTest(expected=expected, given=host_state is not None):
+                    health = ServiceHealth(lambda: WorkerSample(True, False, 15), Mock(), clock=lambda: 10)
+                    health.startup_complete()
+                    before = len(asked)
+                    channel = open_owner(opened, PORT, '2.3.4', health, host_state=host_state)
+                    health.snapshot()                   # the shared health never asks the host
+                    self.assertNotIn('host', health.snapshot())
+                    self.assertEqual(len(asked), before)
+                    client = OwnerClient(owner_credential(opened.folder), PORT, fixture.origin,
+                                         request_connection(channel), format_version=storage.FORMAT_VERSION,
+                                         reader=storage.CURRENT_READER)
+                    self.assertEqual(client.status()['host'], expected)
+                    status = RunningStatus(client, lambda: True)
+                    self.assertEqual(status.status().host, expected)
+                    service = Service(fixture.root, FixtureManager(fixture.root), {}, lambda: release,
+                                      status, PORT, fixture=True)
+                    lines = ('Duplum is running, but is not set up to start when you log in.', 'Version: 2.3.4')
+                    if expected:                        # WORDING.md H61, after the E8 sentence and the version
+                        lines += ('Motet is not answering Duplum, so agent messaging is waiting.',)
+                    self.assertEqual(service.run('status'), (0, lines))
+        stopped = Service(fixture.root, FixtureManager(fixture.root), {}, lambda: release,
+                          SimpleNamespace(status=lambda: LiveStatus(False, host='not_answering')), PORT, fixture=True)
+        self.assertEqual(len(stopped.run('status')[1]), 2)    # never while Duplum is not running
+
     def test_no_online_answer_does_not_claim_the_host_lock_belongs_to_duplum(self):
         client = Mock()
         client.status.side_effect = OwnerUnavailable()

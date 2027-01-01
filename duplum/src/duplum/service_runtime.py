@@ -13,14 +13,16 @@ STOPPED = 'Duplum has stopped.'
 FAULT = 'Duplum stopped because of a fault. Start it again with: duplum serve'
 
 
-def open_owner(opened, port, release, health, operations=None, *, stop=None):
+def open_owner(opened, port, release, health, operations=None, *, stop=None, host_state=None):
     records = opened.status_at_open()['records']
     if (records['state'] != 'split' or not isinstance(release, str)
             or not RELEASE_VERSION.fullmatch(release)):
         raise ValueError('Invalid service readiness inputs.')
 
     def status():
-        return dict(opened.status_at_open(), release=release, **health.snapshot())
+        # Only the signed status asks host_state (the client's lasting(); absent until the switch-on).
+        host = 'not_answering' if host_state is not None and host_state() is True else None
+        return dict(opened.status_at_open(), release=release, host=host, **health.snapshot())
 
     credential = owner_credential(opened.folder, create=True)
     return OwnerChannel(credential, port, records['origin'], status, health.ready, operations,
@@ -133,7 +135,7 @@ class RunningStatus:
         snapshot = self._snapshot()
         if snapshot is None:
             return LiveStatus(False)
-        return LiveStatus(True, snapshot['ready'], snapshot['release'])
+        return LiveStatus(True, snapshot['ready'], snapshot['release'], snapshot['host'])
 
     def stop(self):
         if self.wait_for_exit is None:

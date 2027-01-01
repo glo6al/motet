@@ -35,6 +35,7 @@ PROTOCOL = 1
 ANSWER_LIMIT = 16 * 1024 * 1024
 CALL_SECONDS, DECISION_SECONDS, WRITER_SECONDS = 0.2, 1.0, 0.1
 CLOSED_REUSE, OPEN_REUSE = 0.010, 1.0
+LASTING = 60.0          # a streak of not answering this long, with the latest this recent, is lasting
 DIGITS = 20             # the longest integer any stage field needs: a longer one is refused on every Python
 LENGTH = re.compile(r'[0-9]{1,10}')
 # Wording needed before the switch-on (dormant, so they cannot show yet).
@@ -240,8 +241,9 @@ class _Timed:
 
 class HostStage:
     def __init__(self, state, port, *, protocol=PROTOCOL, presence=None, connection=None,
-                 wall=time.time, log=None):
+                 wall=time.time, log=None, clock=time.monotonic):
         self.state, self.port, self.protocol = state, port, protocol
+        self.clock, self._streak_lock, self._first, self._latest = clock, threading.Lock(), None, None
         self.presence = presence or PRESENCE_CHECK
         self.connection = connection or (lambda timeout: http.client.HTTPConnection('127.0.0.1', port,
                                                                                     timeout=timeout))
@@ -254,7 +256,39 @@ class HostStage:
     def stage_readiness(self, decision, ids, in_writer=False):
         return self.call(decision, 'readiness', ids, in_writer)
 
+    def lasting(self):
+        """Not answering for a minute or more, the latest under a minute ago; read when the status is asked."""
+        with self._streak_lock:
+            now = self.clock()
+            return self._first is not None and now - self._first >= LASTING and now - self._latest < LASTING
+
+    def _streak(self, failed):
+        with self._streak_lock:
+            if not failed:
+                self._first = self._latest = None
+                return
+            now = self.clock()
+            if self._first is None or now - self._latest >= LASTING:
+                self._first = now                       # after a quiet minute a failure starts a new streak
+            self._latest = now
+
     def call(self, decision, read, ids, in_writer=False):
+        """A call that asked Motet (its presence check said open) and did not answer extends the streak that
+        ``lasting`` reads; a recorded answer, closed or open, and a switched Motet end it."""
+        asked = []
+        try:
+            answer = self._call(decision, read, ids, in_writer, asked)
+        except HostSwitched:
+            self._streak(False)
+            raise
+        except HostNotAnswering:
+            if asked:
+                self._streak(True)
+            raise
+        self._streak(False)
+        return answer
+
+    def _call(self, decision, read, ids, in_writer, asked):
         """One deadline for the whole call, from its first step, closed or open. Every Exception, a failed close
         included, is not answering; the answer is recorded only once the connection is closed, the deadline still
         holds and a closed answer's proof is under 10 ms old."""
@@ -269,6 +303,7 @@ class HostStage:
                 if closed:
                     source, boot, rows = 'native', None, {}
                 else:
+                    asked.append(True)                  # from here a failure is Motet not answering
                     connection = self.connection(decision.left(deadline))
                     self._open(connection, decision, deadline)
                     boot, rows = self._exchange(connection, decision, deadline, read, ids)
