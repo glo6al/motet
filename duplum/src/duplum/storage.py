@@ -525,15 +525,17 @@ def read_host_marker(db, reader=CURRENT_READER):
                         StorageOperations(db).host_user_version().fetchone()[0], reader)
 
 
-def _read_meta(db, reader=CURRENT_READER, schema='main', *, propagate=None):
+def _read_meta(db, reader=CURRENT_READER, schema='main', *, propagate_sqlite_errors=False):
     try:
         rows = StorageOperations(db).metadata(schema).fetchmany(2)
         if len(rows) != 1:
             raise ValueError()
         return _marker(dict(zip(('id', 'version', 'origin', 'min_reader', 'state'), rows[0])), reader)
-    except (sqlite3.Error, ValueError, TypeError) as error:
-        if propagate is not None and propagate(error):
+    except sqlite3.Error:
+        if propagate_sqlite_errors:
             raise
+        raise StorageError('marker', 'Duplum storage markers are unavailable.') from None
+    except (ValueError, TypeError):
         raise StorageError('marker', 'Duplum storage markers are unavailable.') from None
 
 
