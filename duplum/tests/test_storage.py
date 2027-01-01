@@ -541,6 +541,24 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(refusal.exception.kind, 'recovery')
         self.assertEqual(self.files(), before)
 
+    def test_status_reports_unsplit_from_a_sound_header_with_a_damaged_schema(self):
+        main = self.database(self.host / storage.HOST_DATABASE)
+        self.private_bytes(self.host / storage.HOST_LOCK, b'')
+        with closing(sqlite3.connect(str(main))) as db:
+            declaration, = db.execute("SELECT sql FROM sqlite_master WHERE name='requests'").fetchone()
+        sql = declaration.encode('utf-8')
+        self.assertTrue(sql.startswith(b'CREATE '))
+        raw = main.read_bytes()
+        self.assertEqual(raw.count(sql), 1)
+        main.write_bytes(raw.replace(sql, b'BROKEN ' + sql[7:]))
+        with closing(sqlite3.connect(str(main))) as db:
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute('SELECT * FROM requests')
+        before = self.files()
+        with patch.object(storage, '_connect', side_effect=AssertionError('Status opened H.')):
+            self.assertEqual(storage.status(str(self.host))['state'], 'unsplit')
+        self.assertEqual(self.files(), before)
+
     def test_production_opener_refuses_a_hot_partner_journal(self):
         main, partner = self.pair()
         self.rollback_change(partner, 'UPDATE requests SET value=1')

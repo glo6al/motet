@@ -1,6 +1,6 @@
 """Exercise coordinator refusals with real transaction and file boundaries."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import runpy
 import sqlite3
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -224,7 +225,7 @@ class MoveCoordinatorFaultTests(unittest.TestCase):
     def test_recovered_pending_switch_whose_host_is_now_unmarked_waits(self):
         before = self.h.read_bytes()
         with patch.object(move_coordinator, '_flush_host', side_effect=OSError('fictional power stop')):
-            self.assertEqual(self.run_move(), 'waits')
+            self.assertEqual(self.run_move(), 'finish_later')
         partner_before = self.published_partner.read_bytes()
         recover = move_storage.recover_move_records
         outcomes = []
@@ -249,6 +250,292 @@ class MoveCoordinatorFaultTests(unittest.TestCase):
         self.assertEqual(outcomes, ['step3_pending'])
         self.assertEqual(self.h.read_bytes(), before)
         self.assertEqual(self.published_partner.read_bytes(), partner_before)
+
+    def test_busy_sqlite_during_finish_leaves_a_pending_move(self):
+        child_program = """
+import sqlite3,sys
+from pathlib import Path
+with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
+    db.execute('BEGIN ' + sys.argv[3])
+    db.execute('SELECT state FROM duplum_meta').fetchall()
+    Path(sys.argv[2]).touch(exist_ok=False)
+    sys.stdin.read()
+"""
+        for mode in ('IMMEDIATE', 'DEFERRED'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                opener = move_storage.open_partner_finisher
+
+                @contextmanager
+                def busy(scope):
+                    ready = self.host.parent / 'busy-ready'
+                    command = [sys.executable, '-B', '-I', '-c', child_program,
+                               str(self.published_partner), str(ready), mode]
+                    deadline = time.monotonic() + 25
+                    with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                        try:
+                            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            self.assertTrue(ready.exists(), 'The competing fixture never acquired its reservation.')
+                            with opener(scope) as db:
+                                yield db
+                        finally:
+                            child.kill()
+                            child.communicate(timeout=1)
+
+                with patch.object(move_storage, 'open_partner_finisher', busy):
+                    self.assertEqual(self.run_move(), 'finish_later')
+                self.assertEqual(self.partner_state(), 'prepared')
+                self.assertEqual(self.run_move(), 'finished_pending')
+
+    def test_finish_commit_and_each_flush_or_barrier_can_wait_for_next_start(self):
+        for point in ('finish-commit', 'H-flush', 'H-barrier', 'D-flush', 'D-barrier'):
+            with self.subTest(point=point):
+                self.setUp()
+                operations = move_coordinator.MoveCoordinatorOperations
+                real_commit = operations.commit_move
+                flush = fixture.private_storage.full_flush
+                barrier = fixture.private_storage.folder_barrier
+
+                def commit(ops):
+                    path = Path(ops.db.execute('PRAGMA database_list').fetchone()[2])
+                    if point == 'finish-commit' and path.name == storage.DATABASE:
+                        raise OSError('Fictional finish commit error.')
+                    return real_commit(ops)
+
+                @contextmanager
+                def failures(scope, *args, **kwargs):
+                    def reject_flush(fd):
+                        if point == ('H-flush' if fd == scope.host_database_fd else 'D-flush'):
+                            raise OSError('Fictional flush error.')
+                        return flush(fd)
+
+                    def reject_barrier(folder, fd):
+                        if point == ('H-barrier' if fd == scope.host_database_fd else 'D-barrier'):
+                            raise OSError('Fictional barrier error.')
+                        return barrier(folder, fd)
+
+                    with patch.object(fixture.private_storage, 'full_flush', reject_flush), \
+                            patch.object(fixture.private_storage, 'folder_barrier', reject_barrier):
+                        yield
+
+                real_finish = move_coordinator._finish_outcome
+                real_flush_host = move_coordinator._flush_host
+
+                def finish(scope, *args, **kwargs):
+                    if point.startswith('D-'):
+                        with failures(scope):
+                            return real_finish(scope, *args, **kwargs)
+                    return real_finish(scope, *args, **kwargs)
+
+                def flush_host(scope):
+                    if point.startswith('H-'):
+                        with failures(scope):
+                            return real_flush_host(scope)
+                    return real_flush_host(scope)
+
+                with patch.object(operations, 'commit_move', commit), \
+                        patch.object(move_coordinator, '_finish_outcome', finish), \
+                        patch.object(move_coordinator, '_flush_host', flush_host):
+                    self.assertEqual(self.run_move(), 'finish_later')
+                with closing(sqlite3.connect(str(self.h))) as db:
+                    self.assertEqual(storage.read_host_marker(db)['state'], 'split')
+
+    def test_recovery_refusal_uses_the_raw_host_state(self):
+        mapped = dict(split_schema='layout_unplaced', marker='layout_unplaced',
+                      companions='layout_unplaced', preparation_entries='layout_unplaced',
+                      recovery='layout_unplaced', reader='already_moved', locked='already_moved',
+                      origin='origin', partner_missing='partner_missing',
+                      layout_unplaced='layout_unplaced', superjournal='superjournal')
+        for split in (False, True):
+            self.setUp()
+            if split:
+                self.assertEqual(self.run_move(), 'moved')
+            before = {p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}
+            for kind, outcome in mapped.items():
+                with self.subTest(split=split, kind=kind):
+                    error = storage.StorageError(kind, 'Fictional checked recovery refusal.')
+                    with patch.object(move_storage, '_recover_locked', side_effect=error):
+                        expected = outcome if split or kind in (
+                            'origin', 'partner_missing', 'layout_unplaced', 'superjournal') else 'waits'
+                        self.assertEqual(self.run_move(), expected)
+                    self.assertIs(error.host_split, split)
+                    self.assertEqual({p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}, before)
+
+    def test_pending_move_durably_flushes_host_before_opening_the_finisher(self):
+        with patch.object(move_coordinator, '_flush_host', side_effect=OSError('Fictional power stop.')):
+            self.assertEqual(self.run_move(), 'finish_later')
+        flush, open_finish = move_coordinator._flush_host, move_storage.open_partner_finisher
+        events = []
+
+        def observe_flush(scope):
+            flush(scope)
+            events.append('H flushed')
+
+        def observe_finish(scope):
+            events.append('D opened')
+            return open_finish(scope)
+
+        with patch.object(move_coordinator, '_flush_host', observe_flush), \
+                patch.object(move_storage, 'open_partner_finisher', observe_finish):
+            self.assertEqual(self.run_move(), 'finished_pending')
+        self.assertEqual(events, ['H flushed', 'D opened'])
+
+    def test_late_pins_after_the_openers_decide_whether_to_commit(self):
+        verify = move_coordinator._verify_switched_host
+        mark = move_coordinator.MoveCoordinatorOperations.finish_partner_marker
+        for stage, method, outcome in (('switch', 'check_paths', 'waits'),
+                                       ('switch', 'check_partner', 'waits'),
+                                       ('finish', 'check_partner', 'layout_unplaced')):
+            with self.subTest(stage=stage, method=method):
+                self.setUp()
+                original = getattr(move_storage._MoveScope, method)
+                armed = False
+                before = self.h.read_bytes()
+
+                def verify_then_arm(*args):
+                    nonlocal armed
+                    verify(*args)
+                    armed = stage == 'switch'
+
+                def mark_then_arm(ops):
+                    nonlocal armed
+                    mark(ops)
+                    armed = stage == 'finish'
+
+                def check(scope):
+                    if armed:
+                        raise storage.StorageError('changed', 'Fictional late pin mismatch.')
+                    return original(scope)
+
+                with patch.object(move_coordinator, '_verify_switched_host', verify_then_arm), \
+                        patch.object(move_coordinator.MoveCoordinatorOperations, 'finish_partner_marker', mark_then_arm), \
+                        patch.object(move_storage._MoveScope, method, check):
+                    self.assertEqual(self.run_move(), outcome)
+                if stage == 'switch':
+                    self.assertEqual(self.h.read_bytes(), before)
+                self.assertEqual(self.partner_state(), 'prepared')
+
+    def test_finish_checks_integrity_schema_and_saved_digest_separately(self):
+        integrity = move_storage.MoveOperations.partner_integrity
+        check_schema = storage.check_split_schema
+        read_saved = move_coordinator.MoveCoordinatorOperations.saved_partner_digest
+        flush = move_coordinator._flush_host
+        for fault in ('integrity', 'schema', 'missing-row', 'missing-table', 'value'):
+            with self.subTest(fault=fault):
+                self.setUp()
+                finishing = False
+
+                def mark_finishing(scope):
+                    nonlocal finishing
+                    flush(scope)
+                    if fault == 'missing-table':
+                        with closing(sqlite3.connect(str(self.h))) as db, db:
+                            db.execute('DROP TABLE duplum_partner_digest')
+                    finishing = True
+
+                def checked_integrity(ops):
+                    if finishing and fault == 'integrity':
+                        return SimpleNamespace(fetchall=lambda: [('fictional damage',)])
+                    return integrity(ops)
+
+                def checked_schema(*args, **kwargs):
+                    if finishing and fault == 'schema':
+                        return 'fictional damage'
+                    return check_schema(*args, **kwargs)
+
+                def saved(ops):
+                    if finishing and fault == 'value':
+                        raise ValueError('Fictional bad digest value.')
+                    return [] if finishing and fault == 'missing-row' else read_saved(ops)
+
+                with patch.object(move_coordinator, '_flush_host', mark_finishing), \
+                        patch.object(move_storage.MoveOperations, 'partner_integrity', checked_integrity), \
+                        patch.object(storage, 'check_split_schema', checked_schema), \
+                        patch.object(move_coordinator.MoveCoordinatorOperations, 'saved_partner_digest', saved):
+                    self.assertEqual(self.run_move(), 'layout_unplaced')
+                self.assertEqual(self.partner_state(), 'prepared')
+
+    def test_each_import_verifier_can_refuse_before_its_commit(self):
+        for verifier in ('verify_import_d', 'verify_import_h'):
+            with self.subTest(verifier=verifier):
+                self.setUp()
+                before = self.h.read_bytes()
+                with patch.object(move_import, verifier, side_effect=ValueError('Fictional verification failure.')):
+                    self.assertEqual(self.run_move(), 'waits')
+                self.assertEqual(self.h.read_bytes(), before)
+                self.assertEqual(self.published_partner.exists(), verifier == 'verify_import_h')
+
+    def test_switch_refuses_unknown_indexes_and_triggers_in_its_snapshot(self):
+        catalogue = move_coordinator._moved_catalogue
+        additions = ('CREATE INDEX fictional_nonce_lookup ON peer_nonces(nonce)',
+                     'CREATE TRIGGER fictional_nonce_guard BEFORE DELETE ON peer_nonces BEGIN SELECT 1; END')
+        for sql in additions:
+            with self.subTest(sql=sql):
+                self.setUp()
+                before = self.h.read_bytes()
+                first = True
+
+                def with_unknown_object(db):
+                    nonlocal first
+                    if first:
+                        first = False
+                        db.execute(sql)
+                    return catalogue(db)
+
+                with patch.object(move_coordinator, '_moved_catalogue', with_unknown_object):
+                    self.assertEqual(self.run_move(), 'waits')
+                self.assertEqual(self.h.read_bytes(), before)
+
+    def test_step_one_distinguishes_host_shape_from_staging_faults(self):
+        integrity = move_storage.MoveOperations.partner_integrity
+        schema = storage.check_split_schema
+        copy_row = move_coordinator.MoveCoordinatorOperations.insert_whole_row
+        for fault, outcome in (
+                ('table', 'unrecognised'), ('index', 'unrecognised'), ('rowid', 'unrecognised'),
+                ('schema', 'unrecognised'), ('read-back', 'waits'), ('integrity', 'waits')):
+            with self.subTest(fault=fault):
+                self.setUp()
+                with closing(sqlite3.connect(str(self.h))) as db, db:
+                    if fault == 'table':
+                        db.execute('DROP TABLE peer_nonces')
+                    elif fault == 'index':
+                        db.execute('DROP INDEX peer_requests_target')
+                    elif fault == 'rowid':
+                        declaration, = db.execute(
+                            "SELECT sql FROM sqlite_master WHERE name='peer_nonces'").fetchone()
+                        db.execute('DROP TABLE peer_nonces')
+                        prefix, fields = declaration.split('(', 1)
+                        db.execute(prefix + '(rowid TEXT, _rowid_ TEXT, oid TEXT, ' + fields)
+                    elif fault == 'read-back':
+                        db.execute("INSERT INTO peer_nonces VALUES ('fictional-sender','fictional-nonce',1)")
+                before = self.h.read_bytes()
+                built = False
+
+                def check_schema(*args, **kwargs):
+                    nonlocal built
+                    if kwargs.get('host_rows') is not None:
+                        built = True
+                        if fault == 'schema':
+                            return 'fictional wrong shape'
+                    return schema(*args, **kwargs)
+
+                def inspect_integrity(ops):
+                    if built and fault == 'integrity':
+                        return SimpleNamespace(fetchall=lambda: [('fictional damage',)])
+                    return integrity(ops)
+
+                def insert(ops, table, *args):
+                    if fault == 'read-back' and table == '"peer_nonces"':
+                        return
+                    return copy_row(ops, table, *args)
+
+                with patch.object(storage, 'check_split_schema', check_schema), \
+                        patch.object(move_storage.MoveOperations, 'partner_integrity', inspect_integrity), \
+                        patch.object(move_coordinator.MoveCoordinatorOperations, 'insert_whole_row', insert):
+                    self.assertEqual(self.run_move(), outcome)
+                self.assertEqual(self.h.read_bytes(), before)
+                self.assertFalse(self.published_partner.exists())
 
 
 if __name__ == '__main__':

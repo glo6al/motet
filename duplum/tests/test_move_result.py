@@ -48,7 +48,8 @@ class MoveResultTests(unittest.TestCase):
     def test_each_current_outcome_has_its_own_wording_row(self):
         rows = (
             ('moved', 'E17'), ('finished_pending', 'E32b'), ('waits', 'E12'),
-            ('commit_unknown', 'E32'), ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
+            ('commit_unknown', 'E32'), ('finish_later', 'E32'), ('unrecognised', 'E35'),
+            ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
             ('origin', 'E15'), ('partner_missing', 'E14'), ('storage_unsupported', 'E37'),
             ('already_moved', None), ('host_prepared', 'E38'), ('backup', None),
         )
@@ -63,7 +64,8 @@ class MoveResultTests(unittest.TestCase):
                                              reader=storage.CURRENT_READER)
                 wrap.assert_called_once_with(outcome, directory, reader=storage.CURRENT_READER)
                 self.assertEqual(result, MoveResult(outcome, row))
-                self.assertIsNone(result.settings_row)
+                self.assertEqual(result.settings_row,
+                                 {'finish_later': 'B10', 'unrecognised': 'B11'}.get(outcome))
         with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
             result_for('/fictional/path', str(self.directory))
 
@@ -84,7 +86,8 @@ class MoveResultTests(unittest.TestCase):
         self.host()
         self.information()
         with patch.object(storage, '_connect', side_effect=AssertionError('Unexpected SQLite')):
-            for outcome, row in (('moved', 'E17'), ('layout_unplaced', 'E38'), ('superjournal', 'E38')):
+            for outcome, row in (('moved', 'E17'), ('finish_later', 'E32'),
+                                 ('layout_unplaced', 'E38'), ('superjournal', 'E38')):
                 with self.subTest(outcome=outcome):
                     value = result_for(outcome, str(self.directory))
                     self.assertEqual(value, MoveResult(outcome, row, _BACKUP, _STAMP))
@@ -94,7 +97,8 @@ class MoveResultTests(unittest.TestCase):
             self.assertEqual(_backup_details('E43', str(self.directory), _ORIGIN), (_BACKUP, _STAMP))
         with patch.object(storage, '_status_move_backup', side_effect=AssertionError('Unexpected info read')):
             for outcome in ('already_moved', 'waits', 'origin', 'partner_missing',
-                            'finished_pending', 'commit_unknown', 'storage_unsupported', 'host_prepared', 'backup'):
+                            'finished_pending', 'commit_unknown', 'unrecognised', 'storage_unsupported',
+                            'host_prepared', 'backup'):
                 with self.subTest(outcome=outcome):
                     self.assertIsNone(result_for(outcome, str(self.directory)).backup)
 
