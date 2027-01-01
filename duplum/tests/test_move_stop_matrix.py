@@ -329,10 +329,10 @@ class MoveStopTests(unittest.TestCase):
         self.assertNotEqual(partial_h, original_h)
 
         with at_owned_checkpoint(case.host, 'hold_partner_lock', case.host.parent):
-            for header in (partial_h[:100], original_h[:100]):
+            for header, outcome in ((partial_h[:100], 'unavailable'), (original_h[:100], 'waits')):
                 case.h.write_bytes(header + partial_h[100:])
                 before = _files(case.host, held_partner=True)
-                self.assertEqual(case.run_move(with_result=True).outcome, 'unavailable')
+                self.assertEqual(case.run_move(with_result=True).outcome, outcome)
                 self.assertEqual(_files(case.host, held_partner=True), before)
             case.h.write_bytes(partial_h)
 
