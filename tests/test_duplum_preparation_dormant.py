@@ -62,17 +62,17 @@ def preparation_references(source, path):
         if path == 'duplum/src/duplum/move_coordinator.py':
             if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
                     and names == ['duplum', 'move_digest', 'move_import', 'move_journals', 'move_preflight',
-                                  'move_storage', 'private_storage', 'split_guards', 'storage']):
+                                  'move_stop', 'move_storage', 'private_storage', 'split_guards', 'storage']):
                 continue
             if isinstance(node, ast.Call) and owner is not None and (owner.name, names[0]) in {
                     ('_build_partner', 'check_split_schema'), ('_build_partner', 'bridge_trigger_definitions'),
                     ('_plan', 'plan_import'), ('_finish_partner', 'check_split_schema'),
-                    ('move_records', 'hold_move_locks'), ('move_records', 'prepare_move'),
-                    ('move_records', 'recover_move_records'), ('_recheck_switch', 'recover_move_records')}:
+                    ('_move_records', 'hold_move_locks'), ('_move_records', 'prepare_move'),
+                    ('_move_records', 'recover_move_records'), ('_recheck_switch', 'recover_move_records')}:
                 continue
         if path == 'duplum/src/duplum/move_storage.py':
             if isinstance(node, ast.ImportFrom):
-                if names in (['duplum', 'move_journals', 'private_storage', 'storage'],
+                if names in (['duplum', 'move_journals', 'move_stop', 'private_storage', 'storage'],
                              ['duplum.move_records', 'MoveBridgeOperations']):
                     continue
             if isinstance(node, ast.Call) and owner is not None and (owner.name, names[0]) in {

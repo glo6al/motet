@@ -1,0 +1,112 @@
+"""Move results expose only the approved wording row and optional backup metadata."""
+from dataclasses import FrozenInstanceError, asdict
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from duplum import private_storage, storage
+from duplum.move_result import MoveResult, _backup_details, result_for, split_origin
+
+
+_ORIGIN = 123
+_BACKUP = '20261231T140506Z-pre-move-deadbeef'
+_STAMP = datetime(2026, 12, 31, 14, 5, 6, tzinfo=timezone.utc)
+
+
+class MoveResultTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve() / 'fictional-state'
+        private_storage.make_private_folder(str(self.directory))
+        self.h = self.directory / storage.HOST_DATABASE
+        self.info = self.directory / 'duplum-move.json'
+
+    def write(self, path, body):
+        if not path.exists():
+            fd = private_storage.create_private_file(str(path))
+            os.close(fd)
+        path.write_bytes(body)
+
+    def host(self, state='split', *, origin=_ORIGIN):
+        raw = bytearray(100)
+        raw[:16] = b'SQLite format 3\0'
+        values = storage.encode_host_marker(origin, storage.CURRENT_READER, state)
+        raw[60:64] = values['user_version'].to_bytes(4, 'big')
+        raw[68:72] = values['application_id'].to_bytes(4, 'big')
+        self.write(self.h, raw)
+
+    def information(self, **changes):
+        value = dict(version=1, origin=_ORIGIN, backup=_BACKUP, owner_changes_frontier=31)
+        value.update(changes)
+        self.write(self.info, json.dumps(value).encode('utf-8'))
+
+    def test_each_current_outcome_has_its_own_wording_row(self):
+        rows = (
+            ('moved', 'E17'), ('finished_pending', 'E32b'), ('waits', 'E12'),
+            ('commit_unknown', 'E32'), ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
+            ('origin', 'E15'), ('partner_missing', 'E14'), ('storage_unsupported', 'E37'),
+            ('already_moved', None), ('host_prepared', None), ('backup', None),
+        )
+        for outcome, row in rows:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(result_for(outcome, str(self.directory)), MoveResult(outcome, row))
+        with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
+            result_for('/fictional/path', str(self.directory))
+
+    def test_only_allowed_rows_receive_verified_information_without_sqlite(self):
+        self.host()
+        self.information()
+        with patch.object(storage, '_connect', side_effect=AssertionError('Unexpected SQLite')):
+            for outcome, row in (('moved', 'E17'), ('layout_unplaced', 'E38'), ('superjournal', 'E38')):
+                with self.subTest(outcome=outcome):
+                    value = result_for(outcome, str(self.directory))
+                    self.assertEqual(value, MoveResult(outcome, row, _BACKUP, _STAMP))
+                    self.assertEqual(set(asdict(value)), {'outcome', 'row', 'backup', 'moved_at'})
+                    with self.assertRaises(FrozenInstanceError):
+                        value.backup = 'fictional'
+            self.assertEqual(_backup_details('E43', str(self.directory), _ORIGIN), (_BACKUP, _STAMP))
+        with patch.object(storage, '_status_move_backup', side_effect=AssertionError('Unexpected info read')):
+            for outcome in ('already_moved', 'waits', 'origin', 'partner_missing',
+                            'finished_pending', 'commit_unknown', 'storage_unsupported', 'host_prepared', 'backup'):
+                with self.subTest(outcome=outcome):
+                    self.assertIsNone(result_for(outcome, str(self.directory)).backup)
+
+    def test_verified_origin_reuses_the_existing_pin(self):
+        self.host()
+        self.information()
+        with self.h.open('rb') as host:
+            self.assertEqual(split_origin(host.fileno()), _ORIGIN)
+        with patch.object(storage, 'read_host_header', side_effect=AssertionError('H reopened')):
+            result = result_for('moved', str(self.directory), host_origin=_ORIGIN)
+        self.assertEqual(result, MoveResult('moved', 'E17', _BACKUP, _STAMP))
+
+    def test_invalid_or_mismatched_information_yields_no_details(self):
+        self.host()
+        invalid = (dict(origin=124), dict(version=True), dict(backup='../' + _BACKUP),
+                   dict(backup='20260230T140506Z-pre-move-deadbeef'),
+                   dict(backup=_BACKUP + '/' + 'fictional'), dict(padding='z' * 1024))
+        for changes in invalid:
+            with self.subTest(changes=tuple(changes)):
+                self.information(**changes)
+                self.assertEqual(result_for('moved', str(self.directory)), MoveResult('moved', 'E17'))
+        self.write(self.info, b'{"version":1,"version":1}')
+        self.assertEqual(result_for('moved', str(self.directory)), MoveResult('moved', 'E17'))
+
+    def test_info_is_ignored_if_h_is_not_split_or_origin_does_not_match(self):
+        self.information()
+        for state, origin in (('prepared', _ORIGIN), ('split', _ORIGIN + 1)):
+            with self.subTest(state=state, origin=origin):
+                self.host(state, origin=origin)
+                self.assertEqual(result_for('layout_unplaced', str(self.directory)),
+                                 MoveResult('layout_unplaced', 'E38'))
+        self.write(self.h, b'fictional broken header')
+        self.assertEqual(result_for('layout_unplaced', str(self.directory)), MoveResult('layout_unplaced', 'E38'))
+
+
+if __name__ == '__main__':
+    unittest.main()

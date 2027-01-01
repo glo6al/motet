@@ -4276,7 +4276,7 @@ def split_factory_permissions(tree, path):
 def move_lifecycle_import_permissions(tree, path):
     if path == 'duplum/src/duplum/move_coordinator.py':
         body = tree.body
-        names = ('move_digest', 'move_import', 'move_journals', 'move_preflight', 'move_storage',
+        names = ('move_digest', 'move_import', 'move_journals', 'move_preflight', 'move_stop', 'move_storage',
                  'private_storage', 'split_guards', 'storage')
     elif path == 'duplum/src/duplum/storage.py':
         status = next((node for node in tree.body if isinstance(node, ast.FunctionDef)

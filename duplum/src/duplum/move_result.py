@@ -1,0 +1,79 @@
+"""Content-free outcomes for the offline records move."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import os
+
+from duplum import private_storage, storage
+
+
+_ROWS = {
+    'moved': 'E17',
+    'finished_pending': 'E32b',
+    'waits': 'E12',
+    'commit_unknown': 'E32',
+    'layout_unplaced': 'E38',
+    'superjournal': 'E38',
+    'origin': 'E15',
+    'partner_missing': 'E14',
+    'storage_unsupported': 'E37',
+    # These retain the existing outcome without introducing a wording row.
+    'already_moved': None,
+    'host_prepared': None,
+    'backup': None,
+}
+_INFO_ROWS = frozenset({'E17', 'E38', 'E43'})
+
+
+@dataclass(frozen=True)
+class MoveResult:
+    outcome: str
+    row: str = None
+    backup: str = None
+    moved_at: datetime = None
+
+
+def split_origin(fd, reader=storage.CURRENT_READER):
+    """Read only the split marker from an already held H descriptor."""
+    try:
+        marker = storage.read_host_header(fd, reader)
+    except (OSError, ValueError, TypeError):
+        return None
+    return marker['origin'] if marker and marker['state'] == 'split' else None
+
+
+def _backup_details(row, host_state_dir, host_origin):
+    if row not in _INFO_ROWS or type(host_origin) is not int or host_origin <= 0:
+        return None, None
+    try:
+        directory = storage._canonical(host_state_dir)
+        backup = storage._status_move_backup(directory, host_origin)
+        if backup is not None:
+            stamp = datetime.strptime(backup[:16], '%Y%m%dT%H%M%SZ')
+            return backup, stamp.replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    return None, None
+
+
+def result_for(outcome, host_state_dir, *, reader=storage.CURRENT_READER, host_origin=None):
+    """Wrap a known outcome, using move information only for the permitted rows.
+
+    The caller may pass the split origin from its existing descriptor. Otherwise
+    metadata-bearing rows read the raw marker without opening a database.
+    """
+    if outcome not in _ROWS:
+        raise ValueError('Unknown records move outcome.')
+    row = _ROWS[outcome]
+    if row in _INFO_ROWS and host_origin is None:
+        try:
+            directory = storage._canonical(host_state_dir)
+            with private_storage.open_folder(directory, private=True) as folder:
+                fd = folder.open(storage.HOST_DATABASE, private=True, single_link=True)
+                try:
+                    host_origin = split_origin(fd, reader)
+                finally:
+                    os.close(fd)
+        except (OSError, ValueError, TypeError):
+            pass
+    backup, moved_at = _backup_details(row, host_state_dir, host_origin)
+    return MoveResult(outcome, row, backup, moved_at)

@@ -38,10 +38,12 @@ class DormancyTests(unittest.TestCase):
                     if relative in ('duplum/src/duplum/fold_back_tables.py', 'duplum/src/duplum/put_back_wording.py'):
                         imports -= {'fold_back'}
                     if relative == 'duplum/src/duplum/move_coordinator.py':
-                        imports -= {'move_digest', 'move_import', 'move_preflight'}
-                    if imports & ({'move_coordinator', 'move_preflight', 'officer_move_preflight', 'row_import',
-                                   'move_import', 'fold_back', 'downgrade_archive', 'fold_back_tables',
-                                   'put_back_wording',
+                        imports -= {'move_digest', 'move_import', 'move_preflight', 'move_result', 'move_stop'}
+                    if relative == 'duplum/src/duplum/move_storage.py':
+                        imports -= {'move_stop'}
+                    if imports & ({'move_coordinator', 'move_result', 'move_stop', 'move_preflight',
+                                   'officer_move_preflight', 'row_import', 'move_import',
+                                   'fold_back', 'downgrade_archive', 'fold_back_tables', 'put_back_wording',
                                    'move_digest'} | split):
                         found.append(relative)
         self.assertEqual(found, [])
