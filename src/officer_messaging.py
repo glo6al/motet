@@ -1911,7 +1911,7 @@ class MessagingStore:
                         else:
                             self._reconcile_fulfillments()
             except BaseException:
-                if split and row['action'] == 'interrupt' and row['state'] == 'interrupted':
+                if split:
                     self.control_results_owed[agent] = copy.deepcopy(row)
                     self.fulfilment_owed = True
                     self.db.rollback()

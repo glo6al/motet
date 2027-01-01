@@ -113,6 +113,66 @@ class ControlResultRetryTests(unittest.TestCase):
             self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
             self.assertFalse(f.store.db.in_transaction)
 
+    def test_failed_steer_result_is_stored_once_before_the_next_stop_without_a_tick(self):
+        self.failed_other_result_before_next_stop('steer', 'acknowledged')
+
+    def test_failed_no_op_result_is_stored_once_before_the_next_stop_without_a_tick(self):
+        self.failed_other_result_before_next_stop('interrupt', 'no_op')
+
+    def failed_other_result_before_next_stop(self, action, state):
+        with refusal_fixture(region='U6-rows') as f:
+            self.prepare(f)
+            f.store.db.execute('PRAGMA busy_timeout=5')
+            ident = uid()
+            instruction = 'Continue the fixture task.' if action == 'steer' else ''
+            with closing(sqlite3.connect(database_path(f.store.db), timeout=.05)) as reader:
+                launches = []
+                def execute(*args, **kwargs):
+                    self.assertEqual((f.h.depth, f.d.depth), (0, 0))
+                    launches.append(action)
+                    reader.execute('BEGIN')
+                    reader.execute('SELECT count(*) FROM controls').fetchone()
+                    return {'state': state}
+                try:
+                    with patch.object(messaging.sys, 'platform', 'darwin'), \
+                            patch.object(messaging.time, 'time', return_value=f.now + 10), \
+                            patch.object(f.store, '_control_target', return_value=(
+                                f.control_turn, str(f.root), f.control_transcript)), \
+                            patch.object(f.store, '_metadata', return_value=Path(f.control_transcript['path']).stat()):
+                        with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                            f.store.submit_control(action, f.row['agent'], instruction, ident,
+                                                   f.agents, author='owner', execute=execute)
+                    self.assertEqual(launches, [action])
+                    self.assertFalse(f.store.db.in_transaction,
+                                     'A carried-out control left H inside its failed transaction.')
+                    self.assertEqual(self.control(f, ident)['state'], 'sending')
+                    self.assertEqual(f.store.control_results_owed[f.row['agent']]['state'], state)
+                    reader.rollback()
+                    statements = []
+                    inspected = []
+                    f.store.db.set_trace_callback(statements.append)
+                    try:
+                        def following_execute(*args, **kwargs):
+                            inspected.append(self.control(f, ident)['state'])
+                            return {'state': 'interrupted'}
+                        following = self.submit(f, uid(), following_execute, when=f.now + 20)
+                        self.assertEqual(following['state'], 'interrupted')
+                        self.assertEqual(inspected, [state],
+                                         'The next stop ran before the carried-out result was stored.')
+                        self.assertEqual(self.control(f, ident)['state'], state)
+                        self.assertEqual(f.store.control_results_owed, {})
+                        self.assertFalse(f.store.db.in_transaction)
+                        updates = [sql for sql in statements
+                                   if sql.startswith('UPDATE controls SET data=') and ident in sql]
+                        self.assertEqual(len(updates), 1,
+                                         'The carried-out result was not stored exactly once.')
+                    finally:
+                        f.store.db.set_trace_callback(None)
+                finally:
+                    reader.rollback()
+                    if f.store.db.in_transaction:
+                        f.store.db.rollback()
+
     def test_another_failed_commit_keeps_the_result_and_both_debts(self):
         with refusal_fixture(region='U6-rows') as f, self.failed_result(f) as (ident, reader):
             expected = copy.deepcopy(f.store.control_results_owed)
