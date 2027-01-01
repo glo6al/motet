@@ -623,7 +623,7 @@ QUALIFIED_4D3_HOLDERS = frozenset(
     {('src/officer_messaging.py', owner, 'context', '_worker_delivery_scope', occurrence)
      for owner, occurrence in (('MessagingStore._worker_current', 1),
                                ('MessagingStore.tick', 1), ('MessagingStore.tick', 2), ('MessagingStore.tick', 3),
-                               ('MessagingStore.tick', 4), ('MessagingStore.tick', 5), ('MessagingStore.tick', 6),
+                               ('MessagingStore.tick', 4), ('MessagingStore.tick', 5), ('MessagingStore.tick', 6), ('MessagingStore.tick', 7),
                                ('MessagingStore.submit', 1), ('MessagingStore._unavailable_reason', 1),
                                ('MessagingStore._reconcile_fulfillments', 1), ('MessagingStore._reconcile_fulfillments', 2))}
     | {('src/officer_wake.py', 'tick', 'context', '_worker_delivery_scope', occurrence) for occurrence in (1, 2, 3)}
@@ -1998,8 +1998,8 @@ class BridgeLockHolderTests(unittest.TestCase):
         self.assertNotEqual(raw_begin_sites(unknown), [])
 
     def test_owner_and_click_phases_are_exact_keys_not_a_file_wide_promotion(self):
-        self.assertEqual(len(ORDERED_PHASES), 58)
-        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 18, 'ordered in 5b2': 3, 'ordered in 5b3': 5, 'ordered in 5b4': 1, 'ordered in 5c1': 1})
+        self.assertEqual(len(ORDERED_PHASES), 59)
+        self.assertEqual(Counter(ORDERED_PHASES.values()), {'ordered in 4d1': 11, 'ordered in 4d2': 19, 'ordered in 4d3': 19, 'ordered in 5b2': 3, 'ordered in 5b3': 5, 'ordered in 5b4': 1, 'ordered in 5c1': 1})
         for phase in ('ordered in 4d1', 'ordered in 4d2', 'ordered in 4d3', 'ordered in 5b2', 'ordered in 5b3', 'ordered in 5b4', 'ordered in 5c1'):
             self.assertEqual({key for key, value in ORDERED_PHASES.items() if value == phase},
                              {key for key, (status, _) in HOLDERS.items() if status == phase})
@@ -2024,7 +2024,7 @@ class BridgeLockHolderTests(unittest.TestCase):
                     {path: tree}, {OP01_ENTRANCE: HOLDERS[OP01_ENTRANCE]})), wrong)
 
     def test_worker_maintenance_is_gated_by_its_exact_two_ordered_callers(self):
-        self.assertEqual(len(QUALIFIED_4D3_HOLDERS), 18)
+        self.assertEqual(len(QUALIFIED_4D3_HOLDERS), 19)
         self.assertFalse(any(status.startswith('open: 4d') for status, _ in HOLDERS.values()))
         if not self.host_source_present:
             self.skipTest('Host producer source is absent from the isolated package.')
@@ -2065,7 +2065,7 @@ class BridgeLockHolderTests(unittest.TestCase):
         attempt = next(node for node in tick.body if isinstance(node, ast.Try))
         attempt.body[0] = ast.With(items=[ast.withitem(context_expr=ast.parse('self._worker_delivery_scope()', mode='eval').body)], body=[attempt.body[0]])
         changed = dict(self.trees, **{path: ast.fix_missing_locations(tree)})
-        self.assertIn(((path, 'MessagingStore.tick', 'context', '_worker_delivery_scope', 7), 'unlisted'), census_failures(changed))
+        self.assertIn(((path, 'MessagingStore.tick', 'context', '_worker_delivery_scope', 8), 'unlisted'), census_failures(changed))
 
     def test_authorize_mod_claim_has_only_the_final_poll_caller(self):
         expected = [('duplum/src/duplum/claude_delivery.py', 'ClaudeMod.poll')]

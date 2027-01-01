@@ -137,12 +137,13 @@ HOST_OPEN_PARENTS = {
 # and physical shared-file saves/deletes still belong to 5b.
 WORKER_ENTRANCES = {
     ('officer_messaging.py', 'MessagingStore._worker_current', 1): ('self._worker_delivery_scope()', 'self.lock'),
-    ('officer_messaging.py', 'MessagingStore.tick', 1): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 1): ('self._worker_delivery_scope()',),
     ('officer_messaging.py', 'MessagingStore.tick', 2): ('self._worker_delivery_scope()', 'self.lock'),
     ('officer_messaging.py', 'MessagingStore.tick', 3): ('self._worker_delivery_scope()', 'self.lock'),
     ('officer_messaging.py', 'MessagingStore.tick', 4): ('self._worker_delivery_scope()', 'self.lock'),
     ('officer_messaging.py', 'MessagingStore.tick', 5): ('self._worker_delivery_scope()', 'self.lock'),
     ('officer_messaging.py', 'MessagingStore.tick', 6): ('self._worker_delivery_scope()', 'self.lock'),
+    ('officer_messaging.py', 'MessagingStore.tick', 7): ('self._worker_delivery_scope()', 'self.lock'),
     ('officer_messaging.py', 'MessagingStore.submit', 1): ('self._worker_delivery_scope()',),
     ('officer_messaging.py', 'MessagingStore._unavailable_reason', 1): ('self._worker_delivery_scope()',),
     ('officer_messaging.py', 'MessagingStore._reconcile_fulfillments', 1): ('self._worker_delivery_scope()',),
@@ -153,7 +154,7 @@ WORKER_ENTRANCES = {
     ('server.py', 'shared_directory_snapshot', 1): ('store._worker_delivery_scope()', 'store.lock', 'store.db'),
 }
 HOST_WORKER_PARENTS = {
-    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: six exact H-first worker windows; detached provider calls remain outside them, split persistence is qualified in 5b2; shared paths remain exact.',
+    ('officer_messaging.py', 'MessagingStore.tick'): '4d3: six original H-first windows plus the 5c1 flagged fulfilment prefix; detached provider calls remain outside them, split persistence is qualified in 5b2; shared paths remain exact.',
     ('officer_messaging.py', 'MessagingStore._worker_current'): '4d3: exact current-row observation window; split current-body routing is qualified in 5b2.',
     ('officer_messaging.py', 'MessagingStore.submit'): '4d3: only the prune expression is crossed; owner client routing remains 5a and native preparation stays outside D.',
     ('officer_messaging.py', 'MessagingStore.snapshot'): '4d3: its original H scope reaches the single crossed setup read; full snapshot client routing remains 5a.',
@@ -531,7 +532,7 @@ class CrossingAncestryTests(unittest.TestCase):
             self.assertIn('before H writer', HOST_WORKER_PARENTS[key])
 
     def _assert_worker_entrances(self, scopes):
-        self.assertEqual(len(WORKER_ENTRANCES), 15)
+        self.assertEqual(len(WORKER_ENTRANCES), 16)
         expected = Counter((path, owner) for path, owner, _ in WORKER_ENTRANCES)
         actual = Counter()
         for path, owners in scopes.items():

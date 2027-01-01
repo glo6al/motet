@@ -1,0 +1,137 @@
+class MessagingStore:
+    def __init__(self, state_dir, sessions_dir, cli=CLI, channel_root=None, managed=None):
+        self.managed = managed  # Independent owner ledger; never fed to legacy/peer workers.
+        self._owner_release_clock = peer_admin.ReleaseClock()
+        self._split_requests_entry = None
+        self._split_request_writer = None
+        self._split_request_counts = {}
+        self.bridge_host = BridgeHost(self)
+        self.codex = codex_delivery.CodexDelivery(self.bridge_host)
+        self.state_dir = os.path.abspath(state_dir)
+        self.sessions_dir, self.cli = os.path.realpath(sessions_dir), cli
+        self.channel_root = channel_root or os.path.join(state_dir, "claude-channels")
+        self.codex_available, self.worker_failed = None, False
+        self.lock, self.stop = threading.RLock(), threading.Event()
+        self.owner_pin, self.attachments = OwnerPin(self), Attachments(self)
+        self.thread, self.available, self.reason = None, False, 'Messaging has not started.'
+        self._attachment_reconciliation_held = False
+        self._native_owner_lock = threading.Lock()
+        self._native_owner_runtime = None
+        self._native_owner_error = None
+        self._native_owner_stopped = False
+        self._native_composition_lock = threading.Lock()
+        self._native_composition = None
+        self._native_composition_error = None
+        private_state_folder(state_dir)
+        # A second WATCH process must not launch the same persisted request. The
+        # lifetime lock also protects recovery from marking another worker unknown.
+        self.owner_fd = private_state_file(os.path.join(state_dir, 'officer-messages.lock'), True, LOCK_REFUSED)
+        self.db = None
+        try:
+            if not private_storage.try_lock(self.owner_fd):
+                raise BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+            path = os.path.join(state_dir, 'officer-messages.sqlite3')
+            fence = self._retained_namespace_before_open(state_dir)
+            with foreign_records_refused(), self.lock, \
+                    (fence.owner_open() if fence is not None else nullcontext()) as expected:
+                # The checked descriptor stays open while SQLite opens the same name. On Windows it does not
+                # share delete, so the file cannot be renamed or replaced in between.
+                fd = private_state_file(path, expected is None, DATABASE_REFUSED)
+                try:
+                    if expected is not None:
+                        # [st_dev, st_ino] on POSIX; the handle's volume serial and file index on Windows.
+                        from attachments_native_namespace import descriptor_identity
+                        if descriptor_identity(fd) != expected:
+                            raise OSError(DATABASE_REFUSED)
+                    # Read through the existing checked descriptor, before SQLite
+                    # can recover a journal or write any schema. No partner is
+                    # inspected on the ordinary, unmarked startup path.
+                    try:
+                        marker = duplum_storage.read_host_header(fd)
+                    except duplum_storage.StorageError as error:
+                        reason = (duplum_storage.READER_REFUSAL if error.kind == 'reader'
+                                  else duplum_storage.HOST_START_REFUSED)
+                        raise MessagingStorageUnavailable(reason) from None
+                    if marker is not None:
+                        raise MessagingStorageUnavailable(duplum_storage.HOST_START_REFUSED)
+                    unfinished_journal = os.path.lexists(path + '-journal')
+                    if private_storage.WIN:
+                        check_database_companions(path)
+                    if expected is not None:
+                        self.db = sqlite3.connect(Path(path).absolute().as_uri() + '?mode=rw', uri=True,
+                                                  check_same_thread=False, timeout=peer_bridge.DB_TIMEOUT)
+                        fence.require_owner_connection(self.db, expected)
+                    else:
+                        self.db = sqlite3.connect(path, check_same_thread=False, timeout=peer_bridge.DB_TIMEOUT)
+                    if unfinished_journal:
+                        # SQLite may restore a committed marker while rolling
+                        # back page 1. Refuse before any host schema or writes.
+                        try:
+                            marker = duplum_storage.read_host_marker(self.db)
+                        except duplum_storage.StorageError as error:
+                            reason = (duplum_storage.READER_REFUSAL if error.kind == 'reader'
+                                      else duplum_storage.HOST_START_REFUSED)
+                            raise MessagingStorageUnavailable(reason) from None
+                        if marker is not None:
+                            raise MessagingStorageUnavailable(duplum_storage.HOST_START_REFUSED)
+                finally:
+                    os.close(fd)
+            self.db.execute('PRAGMA secure_delete = ON')
+            if fence is None and self.db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='owner_attachment_namespace_identity'").fetchone():
+                # A witness lost here, now that Windows makes these records too: the storage refusal on every system.
+                raise OwnerGuardError('The retained owner namespace witness is unavailable.')
+            self._attachment_guard = OwnerAttachmentGuard.probe(self.db, lock=self.lock)
+            if self._attachment_guard is None:
+                self._uninstalled_payload_state = bind_uninstalled_payload_state(self.db)
+            with peer_bridge.transaction(self.db):
+                if self._attachment_guard is None:
+                    check_uninstalled_peer_orphans(self.db, self._uninstalled_payload_state)
+                else:
+                    self._attachment_guard.require_schema()
+                    self._attachment_guard.check_startup()
+                peer_bridge.shared_schema(self.db, peer_payload_readable=self._peer_payload_readable_at_startup)
+                peer_inbox.schema(self.db)
+                startup_now = peer_inbox.now_ms()
+                while peer_inbox.cleanup(self.db, startup_now) == peer_inbox.CLEANUP_ROWS:
+                    pass
+                from attachments_bridge_namespace import bootstrap
+                bootstrap(self.db, self.lock, protected_payloads=self._attachment_guard is not None)
+            self.db.execute('CREATE TABLE IF NOT EXISTS controls (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS expired_controls (id TEXT PRIMARY KEY)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS request_fulfillments (request_id TEXT PRIMARY KEY, control_request_id TEXT NOT NULL, confirmed_at REAL NOT NULL)')
+            for control in self._controls():
+                if control['state'] == 'sending':
+                    control.update(state='unknown', error='Motet restarted during control dispatch. It will not retry.')
+                    self.db.execute('UPDATE controls SET data=? WHERE id=?', (json.dumps(control), control['request_id']))
+            self.db.execute('CREATE TABLE IF NOT EXISTS asks (id TEXT PRIMARY KEY, user_text TEXT NOT NULL, created REAL NOT NULL, decision TEXT)')
+            self.mods = claude_mod.ClaudeMod(self.bridge_host)
+            for row in self._rows():
+                if row.get('transport') == claude_mod.TRANSPORT:
+                    continue
+                if row['state'] == 'sending' and row.get('transport') != 'antigravity_messages':
+                    peer_meta = peer_admin.peer_ids(self, (row['request_id'],)).get(row['request_id'])
+                    if peer_meta is not None and peer_meta['launched_at'] is None:
+                        row.update(state='failed', settled=True, error='Motet restarted before peer dispatch was authorized. Nothing was sent.')
+                    else:
+                        row.update(state='unknown', error='Motet restarted during sending. Delivery is unknown; it will not resend.')
+                    self._save(row)
+            self._reconcile_fulfillments()
+            self.db.commit()
+            self.peers = peer_bridge.PeerBridge(self.bridge_host, codex=self.codex)
+            import antigravity_messages
+            adapter = antigravity_messages.Messages(self.bridge_host, os.path.dirname(self.state_dir),
+                                                    delivery_scope=self._antigravity_delivery_scope)
+            shared = peer_bridge.SharedBridge(self.bridge_host, peers=self.peers, codex=self.codex,
+                                              antigravity=adapter, mods=self.mods)
+            adapter.shared = shared
+            self.shared, self.antigravity = shared, adapter
+            import peer_reply_delivery
+            self.reply_delivery = peer_reply_delivery.ReplyDelivery(self.bridge_host)
+            self.mods.bind_bridges(shared=self.shared, peers=self.peers, reply_delivery=self.reply_delivery)
+            _remember_started_store(self)
+        except BaseException:
+            if self.db is not None:
+                self.db.close()
+            close_owner_lock(self.owner_fd)
+            self.owner_fd = None
+            raise

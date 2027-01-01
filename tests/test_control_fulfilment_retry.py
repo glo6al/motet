@@ -2,7 +2,7 @@
 
 Real fixture files and ranked locks; no desktop, provider or helper process.
 """
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import sqlite3
@@ -14,6 +14,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import officer_messaging as messaging
 from test_split_refusals_until_5c import refusal_fixture
+from duplum.storage_views import StorageViews
+from attachments_owner_guards import bind_uninstalled_payload_state
 
 
 class StopBeforeDelivery(Exception):
@@ -36,8 +38,11 @@ class ControlFulfilmentRetryTests(unittest.TestCase):
                 patch.object(fixture.store, '_control_target', return_value=(
                     fixture.control_turn, str(fixture.root), fixture.control_transcript)), \
                 patch.object(fixture.store, '_metadata', return_value=path.stat()):
-            return fixture.store.submit_control('interrupt', fixture.row['agent'], '', ident,
-                                                 fixture.agents, author='owner', execute=execute)
+            try:
+                return fixture.store.submit_control('interrupt', fixture.row['agent'], '', ident,
+                                                     fixture.agents, author='owner', execute=execute)
+            except (sqlite3.Error, messaging.peer_admin.ReadUnavailable, messaging.MessagingError) as error:
+                self.fail('The carried-out control did not retain its known result: ' + str(error))
 
     def control(self, fixture, ident):
         row = fixture.store.db.execute('SELECT data FROM controls WHERE id=?', (ident,)).fetchone()
@@ -128,6 +133,56 @@ class ControlFulfilmentRetryTests(unittest.TestCase):
             self.stop_after_segment(f)
             self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
             self.assertFalse(f.store.fulfilment_owed)
+
+    def test_closed_fixture_files_keep_interrupted_state_and_rebound_functions_write_once(self):
+        """A file/rebind function proof, not a claim about split start-up."""
+        with refusal_fixture(region='U6-rows') as f:
+            self.prepare(f)
+            ident = uid()
+            original_gate = f.store._host_id
+            with patch.object(f.store, '_host_id', side_effect=lambda value, kind:
+                              False if kind == 'fulfilment' else original_gate(value, kind)):
+                self.submit(f, ident, lambda *a, **k: {'state': 'interrupted'})
+            expected = tuple(f.store.db.iterdump()), tuple(f.db.iterdump())
+            # The seed fixture retains its original handles for its own cleanup.
+            # This owned pair is copied once, then closed and reopened at the
+            # same names. No private opener or held lock file is read.
+            paths = f.root / 'rebound-host.sqlite3', f.root / 'rebound-delivery.sqlite3'
+            for old, path in zip((f.store.db, f.db), paths):
+                with closing(sqlite3.connect(str(path), timeout=.05)) as seed:
+                    old.backup(seed)
+                    self.assertFalse(seed.in_transaction)
+            with closing(sqlite3.connect(str(paths[0]), timeout=.05)) as host, \
+                    closing(sqlite3.connect(str(paths[1]), timeout=.05)) as delivery, ExitStack() as stack:
+                self.assertEqual((tuple(host.iterdump()), tuple(delivery.iterdump())), expected)
+                self.assertEqual((host.total_changes, delivery.total_changes), (0, 0))
+                old_views = f.views
+                f.views = StorageViews.split(host, f.h, delivery, f.d)
+                stack.callback(setattr, f, 'views', old_views)
+                stack.enter_context(patch.object(f.store, 'db', host))
+                stack.enter_context(patch.object(f, 'db', delivery))
+                stack.enter_context(patch.object(f.store, '_split_requests_entry', None))
+                stack.enter_context(patch.object(f.store, '_uninstalled_payload_state',
+                                                 bind_uninstalled_payload_state(host)))
+                for component in (f.store.mods, f.store.reply_delivery, f.store.shared.inbox):
+                    stack.enter_context(patch.object(component, 'db', delivery))
+                self.assertEqual(self.control(f, ident)['state'], 'interrupted')
+                self.assertEqual(self.fulfilments(f), [])
+                self.assertEqual((tuple(host.iterdump()), tuple(delivery.iterdump())), expected)
+                self.assertEqual((host.total_changes, delivery.total_changes), (0, 0))
+                before_delivery = tuple(delivery.iterdump()), delivery.total_changes
+                for number in range(2):
+                    before = host.total_changes
+                    with f.h, f.d:
+                        self.assertFalse(host.in_transaction)
+                        prepared = f.store._reconcile_fulfillments(_prepare=True)
+                        with host:
+                            f.store._reconcile_fulfillments(_prepared=prepared)
+                    self.assertEqual(host.total_changes - before, 1 if number == 0 else 0)
+                    self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
+                    self.assertEqual((tuple(delivery.iterdump()), delivery.total_changes), before_delivery)
+                    self.assertFalse(host.in_transaction)
+                    self.assertFalse(delivery.in_transaction)
 
     def test_one_hundred_ticks_without_a_debt_do_not_read_bridge_before_delivery(self):
         with refusal_fixture(region='U6-rows') as f:

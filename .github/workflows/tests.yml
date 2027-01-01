@@ -593,6 +593,7 @@ jobs:
         shell: bash
         run: |
           python tests/test_control_fulfilment_retry.py
+          python tests/test_control_shared_restart.py
       - name: Check split host ID gates
         if: ${{ !cancelled() }}
         timeout-minutes: 5
