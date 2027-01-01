@@ -98,6 +98,7 @@ class _MoveScope:
         self.host_lock_fd = host_lock_fd
         self.host_database_fd = host_database_fd
         self.host_split = None
+        self.switch_committed = False
         self.partner = self.partner_lock_fd = None
         self.partner_created = False
         self.partner_database_fd = self._partner_name = self._partner_pins = None
@@ -260,28 +261,32 @@ def hold_move_locks(host_state_dir, *, host_lock_fd=None, reader=storage.CURRENT
                                                        writable=True, alone=True))
         # Closing even a second descriptor can drop this process's SQLite locks on H.
         stack.enter_context(_one_host_scope(host))
-        if host_lock_fd is None:
-            try:
-                host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
-            except FileNotFoundError as error:
-                raise storage.StorageError('host_missing', 'The host records lock file is missing.') from error
-            stack.callback(private.close_lock, host_lock_fd)
-        else:
-            missing = storage.StorageError('host_missing', 'The host records lock file is missing.')
-            storage._host_lock_proof(host, directory, host_lock_fd, missing_error=missing)
         try:
             host_database_fd = host.open_existing_rw(storage.HOST_DATABASE)
         except FileNotFoundError as error:
             raise storage.StorageError('host_missing', 'The host records file is missing.') from error
         stack.callback(os.close, host_database_fd)
-        scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
+        fields = storage._host_header(host_database_fd)
+        raw_split = _header_split(fields, host_database_fd)
+        host_split = None if any(move_journals.companion_names(host, storage.HOST_DATABASE)) else raw_split
         try:
-            marker = _raw_move_host(host_database_fd, reader)
-            scope.host_split = marker is not None
-            scope._hold_partner(split_host=scope.host_split)
-        except storage.StorageError as error:
-            if error.host_split is None:
-                error.host_split = scope.host_split
+            marker = _raw_move_host(fields, reader)
+            if host_lock_fd is None:
+                try:
+                    host_lock_fd = storage._lock(host, directory, storage.HOST_LOCK, record_ownership=True)
+                except FileNotFoundError as error:
+                    raise storage.StorageError('host_missing', 'The host records lock file is missing.') from error
+                stack.callback(private.close_lock, host_lock_fd)
+            else:
+                missing = storage.StorageError('host_missing', 'The host records lock file is missing.')
+                storage._host_lock_proof(host, directory, host_lock_fd, missing_error=missing)
+            scope = _MoveScope(stack, host, host_lock_fd, host_database_fd)
+            scope.host_split = host_split
+            scope._hold_partner(split_host=marker is not None)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            error.host_split = host_split
+            if isinstance(error, PartnerLocked):
+                error.split_host = raw_split
             raise
         try:
             yield scope
@@ -356,7 +361,7 @@ def _one_file_connection(scope, folder, name, fd, check, *, readonly, origin_nam
         check()
         if origin_name is not None:
             _check_partner_header(fd, lambda: _origin(scope, origin_name),
-                                  split=_raw_move_host(scope.host_database_fd, storage.CURRENT_READER) is not None)
+                                  split=_raw_move_host(storage._host_header(scope.host_database_fd), storage.CURRENT_READER) is not None)
         with storage._private_creation_mask(), closing(storage._connect(
                 os.path.join(folder.path, name), readonly=readonly, isolation_level=None)) as db:
             check()
@@ -546,12 +551,19 @@ def _origin(scope, name=storage.ORIGIN_FILE):
         raise storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL) from error
 
 
-def _raw_move_host(fd, reader):
-    marker = storage.read_host_header(fd, reader)
+def _header_split(fields, fd):
+    if fields is None:
+        return None if os.fstat(fd).st_size else False
+    _, version = fields
+    if version & 0xffff0000 != storage.HOST_MARKER_MAGIC:
+        return False
+    return True if version & 1 else None
+
+
+def _raw_move_host(fields, reader):
+    marker = storage._decode_host(*fields, reader) if fields is not None else None
     if marker is not None and marker['state'] == 'prepared':
-        error = storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
-        error.host_split = False
-        raise error
+        raise storage.StorageError('host_prepared', _LAYOUT_REFUSAL)
     return marker
 
 
@@ -610,6 +622,8 @@ def recover_move_records(host_state_dir, *, host_lock_fd=None, scope=None, reade
             error.host_split = held.host_split
         raise
     except OSError as error:
+        if scope is not None:
+            raise
         refusal = storage.StorageError('layout_unplaced', _LAYOUT_REFUSAL)
         if held is not None:
             refusal.host_split = held.host_split
@@ -803,8 +817,7 @@ def _confirm_no_writer(db):
 
 def _recover_locked(scope, reader):
     _pending_intents(scope)
-    raw_host = _raw_move_host(scope.host_database_fd, reader)
-    scope.host_split = raw_host is not None
+    raw_host = _raw_move_host(storage._host_header(scope.host_database_fd), reader)
     scope._hold_partner(split_host=raw_host is not None)
     if raw_host is not None and (scope.partner is None or storage.DATABASE not in scope.partner.names()):
         raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL)
@@ -813,8 +826,12 @@ def _recover_locked(scope, reader):
     databases = [host_entry]
     if scope.partner is not None:
         databases.extend((scope.partner, name) for name in (storage.DATABASE, storage.PREPARING_DATABASE))
-    move_journals.check_before_open(databases, scope.host,
-                                           empty_host=_check_delete_header(scope.host_database_fd))
+    try:
+        move_journals.check_before_open(databases, scope.host,
+                                        empty_host=_check_delete_header(scope.host_database_fd))
+    except move_journals.WalRestoringJournal as error:
+        error.raw_host_split = raw_host is not None
+        raise
     database = storage.DATABASE if storage.DATABASE in names else storage.PREPARING_DATABASE
     origin_name = storage.ORIGIN_FILE if storage.ORIGIN_FILE in names else storage.PREPARING_ORIGIN
     paired = names == {database, origin_name}
@@ -827,6 +844,7 @@ def _recover_locked(scope, reader):
     checked = [host_entry]
     with _host_connection(scope, readonly=False) as db:
         host = _host_marker(db, reader)
+        scope.host_split = host is not None
         _confirm_no_writer(db)
     if host is not None and storage.DATABASE not in names:
         raise storage.StorageError('partner_missing', _LAYOUT_REFUSAL)

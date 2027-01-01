@@ -1,6 +1,7 @@
 """Exercise coordinator refusals with real transaction and file boundaries."""
 
 from contextlib import closing, contextmanager
+import ast
 import json
 import os
 from pathlib import Path
@@ -342,25 +343,117 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
                     self.assertEqual(storage.read_host_marker(db)['state'], 'split')
 
     def test_recovery_refusal_uses_the_raw_host_state(self):
-        mapped = dict(split_schema='layout_unplaced', marker='layout_unplaced',
-                      companions='layout_unplaced', preparation_entries='layout_unplaced',
-                      recovery='layout_unplaced', reader='already_moved', locked='already_moved',
-                      origin='origin', partner_missing='partner_missing',
-                      layout_unplaced='layout_unplaced', superjournal='superjournal')
-        for split in (False, True):
+        modules = (storage, move_storage, move_coordinator, move_import, move_coordinator.move_journals,
+                   move_coordinator.move_preflight)
+        constructors = {'StorageError', 'PartnerJournalMode', '_refuse'}
+        kinds = set()
+        for module in modules:
+            tree = ast.parse(Path(module.__file__).read_text(encoding='utf-8'))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                name = getattr(call.func, 'attr', getattr(call.func, 'id', None))
+                first = call.args[0]
+                if name in constructors and isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    kinds.add(first.value)
+        kinds.update(('locked', 'fictional_new_kind'))
+        self.assertIn('journal_mode', kinds)
+        split_outcomes = {'reader': 'already_moved', 'locked': 'already_moved',
+                          'origin': 'origin', 'partner_missing': 'partner_missing'}
+        unmarked_outcomes = {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
+                             'layout_unplaced', 'superjournal', 'unrecognised'}
+        for state in ('unmarked', 'split', 'unknown'):
             self.setUp()
-            if split:
+            if state == 'split':
                 self.assertEqual(self.run_move(), 'moved')
+            if state == 'unknown':
+                journal = self.h.with_name(self.h.name + '-journal')
+                os.close(fixture.private_storage.create_private_file(str(journal)))
             before = {p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}
-            for kind, outcome in mapped.items():
-                with self.subTest(split=split, kind=kind):
+            for kind in sorted(kinds):
+                with self.subTest(state=state, kind=kind):
                     error = storage.StorageError(kind, 'Fictional checked recovery refusal.')
                     with patch.object(move_storage, '_recover_locked', side_effect=error):
-                        expected = outcome if split or kind in (
-                            'origin', 'partner_missing', 'layout_unplaced', 'superjournal') else 'waits'
+                        if state == 'split':
+                            expected = split_outcomes.get(kind, 'layout_unplaced')
+                        elif state == 'unmarked':
+                            expected = ('unrecognised' if kind == 'journal_mode'
+                                        else kind if kind in unmarked_outcomes else 'waits')
+                        else:
+                            expected = 'unavailable'
                         self.assertEqual(self.run_move(), expected)
-                    self.assertIs(error.host_split, split)
                     self.assertEqual({p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}, before)
+
+    def test_split_host_header_refusals_keep_the_moved_state(self):
+        for impairment, outcome in (('wal', 'layout_unplaced'), ('reader', 'already_moved')):
+            with self.subTest(impairment=impairment):
+                self.setUp()
+                self.assertEqual(self.run_move(), 'moved')
+                with closing(sqlite3.connect(str(self.h))) as db, db:
+                    if impairment == 'wal':
+                        self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+                    else:
+                        marker = storage.read_host_marker(db)
+                        version = storage.encode_host_marker(marker['origin'], storage.CURRENT_READER + 1,
+                                                             'split')['user_version']
+                        db.execute(f'PRAGMA user_version={version}')
+                before = {p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}
+                with patch.object(storage, '_connect', side_effect=AssertionError('SQLite opened H.')):
+                    self.assertEqual(self.run_move(), outcome)
+                self.assertEqual({p: p.read_bytes() for p in self.host.rglob('*') if p.is_file()}, before)
+
+    def test_release_failures_keep_the_completed_outcome(self):
+        for resource in ('exclusion', 'H', 'D'):
+            with self.subTest(resource=resource):
+                self.setUp()
+                held = {}
+                flush_host = move_coordinator._flush_host
+                close_lock = fixture.private_storage.close_lock
+                released = []
+
+                @contextmanager
+                def exclusion():
+                    yield
+                    if resource == 'exclusion':
+                        released.append(resource)
+                        raise ValueError('Fictional exclusion release failure.')
+
+                def remember(scope):
+                    held.update(H=scope.host_lock_fd, D=scope.partner_lock_fd)
+                    flush_host(scope)
+
+                def close(fd):
+                    close_lock(fd)
+                    if fd == held.get(resource) and not released:
+                        released.append(resource)
+                        raise OSError('Fictional lock release failure.')
+
+                self.inputs.stopped_producers = exclusion()
+                with patch.object(move_coordinator, '_flush_host', remember), \
+                        patch.object(fixture.private_storage, 'close_lock', close), \
+                        self.assertLogs(move_coordinator.__name__, level='WARNING'):
+                    self.assertEqual(self.run_move(), 'moved')
+                self.assertEqual(released, [resource])
+                self.assertEqual(move_storage.recover_move_records(str(self.host)).action, 'already_moved')
+
+    def test_typed_finisher_error_uses_the_split_host_rule(self):
+        for kind, outcome in (('reader', 'already_moved'), ('locked', 'already_moved'),
+                              ('origin', 'origin'), ('partner_missing', 'partner_missing'),
+                              ('fictional_new_kind', 'layout_unplaced')):
+            with self.subTest(kind=kind):
+                self.setUp()
+                error = storage.StorageError(kind, 'Fictional checked finisher refusal.')
+                with patch.object(move_storage, 'open_partner_finisher', side_effect=error):
+                    self.assertEqual(self.run_move(), outcome)
+                with closing(sqlite3.connect(str(self.h))) as db:
+                    self.assertEqual(storage.read_host_marker(db)['state'], 'split')
+
+    def test_untyped_error_at_a_split_start_is_unavailable(self):
+        self.assertEqual(self.run_move(), 'moved')
+        for error in (OSError('Fictional I/O fault.'), sqlite3.OperationalError('Fictional SQLite fault.')):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(move_storage, '_recover_for_move', side_effect=error):
+                    self.assertEqual(self.run_move(), 'unavailable')
 
     def test_pending_move_durably_flushes_host_before_opening_the_finisher(self):
         with patch.object(move_coordinator, '_flush_host', side_effect=OSError('Fictional power stop.')):

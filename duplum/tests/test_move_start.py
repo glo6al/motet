@@ -142,8 +142,18 @@ class MoveStartTests(unittest.TestCase):
         self.h.write_bytes(b'Fictional damaged records')
         with patch.object(move_coordinator, 'move_records', side_effect=TypeError('Fictional fault.')):
             result = self.run_start()
-        self.assertEqual(result, MoveResult('storage_refused'))
+        self.assertEqual(result, MoveResult('unavailable'))
         self.assertEqual(start.start_action(result, None).kind, 'off')
+
+    def test_untyped_error_with_a_host_journal_leaves_messaging_off(self):
+        journal = self.h.with_name(self.h.name + '-journal')
+        os.close(private_storage.create_private_file(str(journal)))
+        with patch.object(move_coordinator, 'move_records', side_effect=TypeError('Fictional fault.')):
+            result = self.run_start()
+        self.assertEqual(result, MoveResult('unavailable'))
+        self.assertEqual(start.start_action(result, True), start.StartAction('off', storage.HOST_START_REFUSED))
+        self.assertEqual(self.lines, [])
+        self.assertTrue(journal.exists())
 
     def test_untyped_error_after_host_commit_rechecks_pending_partner(self):
         with patch.object(move_coordinator, '_flush_host', side_effect=TypeError('Fictional flush fault.')):
@@ -283,13 +293,15 @@ class MoveWordingTests(unittest.TestCase):
             'finish_later': ('off', 'A15'), 'commit_unknown': ('off', 'A15'),
             'layout_unplaced': ('off', 'A16'), 'superjournal': ('off', 'A16'), 'host_prepared': ('off', 'A16'),
             'origin': ('off', 'A9'), 'partner_missing': ('off', 'A9'),
+            'unavailable': ('off', None),
         }
         from duplum.move_result import _ROWS
         self.assertEqual(outcomes.keys(), _ROWS.keys())
         for outcome, (action, page) in outcomes.items():
             with self.subTest(outcome=outcome):
                 result = MoveResult(outcome, _ROWS[outcome])
-                expected = start.StartAction(action, WORDS.get(page))
+                reason = storage.HOST_START_REFUSED if outcome == 'unavailable' else WORDS.get(page)
+                expected = start.StartAction(action, reason)
                 self.assertEqual(start.start_action(result, action == 'one_file'), expected)
                 if action == 'one_file':
                     self.assertEqual(start.start_action(result, False).kind, 'off')
@@ -304,7 +316,7 @@ class MoveWordingTests(unittest.TestCase):
                                backups=adapter, choose_backup=lambda origin: None)
         for outcome, row in _ROWS.items():
             with self.subTest(outcome=outcome):
-                if outcome == 'already_moved':
+                if outcome in ('already_moved', 'unavailable'):
                     lines = []
                 elif outcome == 'backup':
                     lines = [WORDS['E12']]
@@ -321,6 +333,15 @@ class MoveWordingTests(unittest.TestCase):
                 else:
                     lines = [WORDS[row]]
                 self.assertEqual(move.lines(MoveResult(outcome, row)), lines)
+
+    def test_pure_lines_can_be_used_without_a_host_start_adapter(self):
+        from duplum.move_wording import move_lines
+
+        result = MoveResult('commit_unknown', 'E32', 'fictional-backup')
+        self.assertEqual(move_lines(result, backup_root='fictional backups'),
+                         [WORDS['E32'], 'The backup made before the move is kept in:',
+                          'fictional backups/fictional-backup'])
+        self.assertEqual(move_lines(MoveResult('unavailable'), backup_root='fictional backups'), [])
 
     def test_no_product_module_assigns_the_move_stop_hook(self):
         paths = [path for root in (ROOT / 'src', ROOT / 'duplum/src', ROOT / 'scripts')
