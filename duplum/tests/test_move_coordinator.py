@@ -241,7 +241,7 @@ class PartnerBuildTests(unittest.TestCase):
 
     def test_row_six_finishes_after_host_flush_failed(self):
         with patch.object(coordinator, '_flush_host', side_effect=OSError('fictional failure')):
-            self.assertEqual(self.run_move(), 'waits')
+            self.assertEqual(self.run_move(), 'finish_later')
         with closing(sqlite3.connect(str(self.h))) as db_h:
             self.assertEqual(storage.read_host_marker(db_h)['state'], 'split')
         self.assertEqual(self.run_move(), 'finished_pending')
@@ -282,8 +282,8 @@ class PartnerBuildTests(unittest.TestCase):
     def test_partner_digest_is_checked_before_switch_and_again_before_finish(self):
         def change_partner(path):
             with closing(sqlite3.connect(str(path))) as db, db:
-                db.execute("INSERT INTO owner_refusals VALUES('fictional-id','fictional-hash',"
-                           "'fictional-refusal',409,'Fictional refusal',1)")
+                # Mutate a whole-moved table without issuing a fixture-only owner binding.
+                db.execute("INSERT INTO peer_nonces VALUES('fictional-sender','fictional-nonce',1)")
 
         after_publish = coordinator.move_storage.publish_partner
         after_host_flush = coordinator._flush_host
@@ -340,7 +340,7 @@ class PartnerBuildTests(unittest.TestCase):
         with patch.object(storage, 'check_split_schema', return_value='schema_host_text') as check:
             with self.assertRaises(storage.StorageError) as refused:
                 self.build()
-        self.assertEqual(refused.exception.kind, 'layout_unplaced')
+        self.assertEqual(refused.exception.kind, 'unrecognised')
         self.assertTrue(check.call_args.kwargs['host_rows'])
         with closing(sqlite3.connect(str(self.d))) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='requests'").fetchone())

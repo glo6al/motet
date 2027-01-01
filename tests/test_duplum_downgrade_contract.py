@@ -777,7 +777,7 @@ class GeneratorTests(unittest.TestCase):
 
     @staticmethod
     def _walk_coordinator():
-        from duplum import storage
+        from duplum import move_coordinator, move_storage, storage
 
         cases = runpy.run_path(str(ROOT / 'duplum' / 'tests' / 'test_move_coordinator.py'))
         fixture = cases['PartnerBuildTests']()
@@ -832,7 +832,11 @@ class GeneratorTests(unittest.TestCase):
                 for table, values in rows.items():
                     placeholders = ','.join('?' for _ in values)
                     db.execute(f'INSERT INTO main.{table} VALUES ({placeholders})', values)
-            fixture.assertEqual(fixture.run_move(), 'moved')
+            with patch.object(move_storage, 'publish_partner', wraps=move_storage.publish_partner) as publish, \
+                    patch.object(move_coordinator, '_flush_host', wraps=move_coordinator._flush_host) as flush:
+                fixture.assertEqual(fixture.run_move(), 'moved')
+            publish.assert_called_once()
+            flush.assert_called_once()
         finally:
             fixture.doCleanups()
 

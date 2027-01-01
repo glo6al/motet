@@ -74,7 +74,7 @@ def _copy_whole_table(source, target, table):
     present = {name.casefold() for name in names}
     rowid = next((alias for alias in ('rowid', '_rowid_', 'oid') if alias not in present), None)
     if rowid is None:
-        _refuse('layout_unplaced')
+        _refuse('unrecognised')
     columns = tuple(map(move_digest._identifier, names))
     with closing(source.rows(quoted_table, rowid, columns)) as rows:
         for row in rows:
@@ -82,7 +82,7 @@ def _copy_whole_table(source, target, table):
     with closing(source.rows(quoted_table, rowid, columns)) as expected, \
             closing(target.rows(quoted_table, rowid, columns)) as actual:
         if any(before != after for before, after in zip_longest(expected, actual)):
-            _refuse('layout_unplaced')
+            _refuse('waits')
 
 
 def _copy_whole_schema(h_read, db_d, host_rows):
@@ -91,13 +91,13 @@ def _copy_whole_schema(h_read, db_d, host_rows):
     source, target = MoveCoordinatorOperations(h_read), MoveCoordinatorOperations(db_d)
     for table in sorted(storage.SPLIT_BRIDGE_TABLES - storage.BORN_TABLE_SQL.keys() - {'sqlite_sequence'}):
         if not tables.get(table):
-            _refuse('layout_unplaced')
+            _refuse('unrecognised')
         target.install_declaration(tables[table])
     for name, rule in sorted(storage.INDEX_MAP.items()):
         if rule.creation == 'explicit' and rule.table in storage.SPLIT_BRIDGE_TABLES:
             actual_table, sql = indexes.get(name, (None, None))
             if actual_table != rule.table or not sql:
-                _refuse('layout_unplaced')
+                _refuse('unrecognised')
             target.install_declaration(sql)
     for name in sorted(_WHOLE_TABLES & tables.keys()):
         _copy_whole_table(source, target, name)
@@ -133,9 +133,10 @@ def _build_partner(scope, backup, inputs, reader):
                 if name not in installed:
                     target.install_declaration(sql)
             move_import.verify_import_d(db_d, plan)
-            if (storage.check_split_schema(db_d, 'main', host_rows=host_rows) is not None
-                    or move_storage.MoveOperations(db_d).partner_integrity().fetchall() != [('ok',)]):
-                _refuse('layout_unplaced')
+            if storage.check_split_schema(db_d, 'main', host_rows=host_rows) is not None:
+                _refuse('unrecognised')
+            if move_storage.MoveOperations(db_d).partner_integrity().fetchall() != [('ok',)]:
+                _refuse('waits')
             digest = move_digest.digest_d(db_d)
             target.commit_move()
     return plan, digest
@@ -233,6 +234,7 @@ def _switch_host(scope, backup, inputs, prior_digest, digest, origin, reader):
                 ops.commit_move()
             except (sqlite3.Error, OSError) as error:
                 raise _SwitchCommitFailed from error
+            scope.host_split = True
 
 
 def _flush_host(scope):
@@ -247,10 +249,7 @@ def _finish_partner(scope, reader, *, pending=False):
         if move_storage._host_marker(db, reader) is None:
             return 'waits'
         if pending:
-            try:
-                _flush_host(scope)
-            except OSError:
-                return 'waits'
+            _flush_host(scope)
         digest = _read_saved_digest(db)
     with move_storage.open_partner_finisher(scope) as db:
         if (move_digest.digest_d(db) != digest
@@ -261,18 +260,19 @@ def _finish_partner(scope, reader, *, pending=False):
         ops.finish_partner_marker()
         scope.check_partner()
         ops.commit_move()
-    try:
-        private_storage.full_flush(scope.partner_database_fd)
-        private_storage.folder_barrier(scope.partner, scope.partner_database_fd)
-    except OSError:
-        return 'waits'
+    private_storage.full_flush(scope.partner_database_fd)
+    private_storage.folder_barrier(scope.partner, scope.partner_database_fd)
     return 'finished_pending' if pending else 'moved'
 
 
 def _finish_outcome(scope, reader, *, pending=False):
     try:
         return _finish_partner(scope, reader, pending=pending)
-    except (OSError, sqlite3.Error, ValueError):
+    except storage.StorageError as error:
+        return 'finish_later' if error.kind == 'locked' else 'layout_unplaced'
+    except (OSError, sqlite3.Error):
+        return 'finish_later'
+    except ValueError:
         return 'layout_unplaced'
 
 
@@ -308,8 +308,13 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
             if not isinstance(basename, str) or _BACKUP_NAME.fullmatch(basename) is None:
                 _refuse('backup')
             move_storage.prepare_move(scope, backup, reader=reader)
-            plan, digest = _build_partner(scope, backup, inputs, reader)
-            origin = move_storage.publish_partner(scope)
+            try:
+                plan, digest = _build_partner(scope, backup, inputs, reader)
+                origin = move_storage.publish_partner(scope)
+            except storage.StorageError as error:
+                if error.kind in ('unrecognised', 'backup'):
+                    raise
+                return 'waits'
             _write_move_info(scope, origin, basename, plan.inverse.frontier)
             try:
                 _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
@@ -317,20 +322,27 @@ def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storag
                 return _recheck_switch(scope, reader)
             except move_storage.PartnerJournalMode:
                 return 'layout_unplaced'
-            except (OSError, sqlite3.Error, ValueError):
-                return 'waits'
+            except (OSError, sqlite3.Error):
+                return 'finish_later' if scope.host_split else 'waits'
+            except ValueError:
+                return 'layout_unplaced' if scope.host_split else 'waits'
             try:
                 _flush_host(scope)
             except OSError:
-                return 'waits'
+                return 'finish_later'
             return _finish_outcome(scope, reader)
     except move_storage.PartnerLocked as error:
         return 'already_moved' if error.split_host else 'waits'
     except move_storage.PartnerJournalMode:
         return 'layout_unplaced'
     except storage.StorageError as error:
+        if error.host_split:
+            if error.kind in ('reader', 'locked'):
+                return 'already_moved'
+            if error.kind in ('split_schema', 'marker', 'companions', 'preparation_entries', 'recovery'):
+                return 'layout_unplaced'
         if error.kind in {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-                          'layout_unplaced', 'superjournal', 'backup'}:
+                          'layout_unplaced', 'superjournal', 'backup', 'unrecognised'}:
             return error.kind
         return 'waits'
     except (OSError, sqlite3.Error, ValueError):
