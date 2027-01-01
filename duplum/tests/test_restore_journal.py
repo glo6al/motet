@@ -242,8 +242,8 @@ class JournalTests(unittest.TestCase):
 
     def test_existing_foreign_journal_and_orphan_are_never_removed(self):
         foreign = self.path / state.JOURNAL
-        foreign.write_bytes(b'owner data')
-        foreign.chmod(0o600)
+        with os.fdopen(private.create_private_file(str(foreign)), 'wb') as output:
+            output.write(b'owner data')
         orphan = self.path / '.restore-journal-foreign'
         orphan.write_bytes(b'keep')
         with hold_restore_locks(self.path) as held, self.assertRaises(state.RestoreError):

@@ -3,7 +3,6 @@ from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import runpy
-import shutil
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -53,6 +52,16 @@ class RestoreReviewTests(unittest.TestCase):
         try:return operation()
         except OSError as error:self.fail('Checked operation refused: '+str(getattr(error,'code',type(error).__name__)))
 
+    def copy_private_state(self, destination):
+        self.mkdir(destination)
+        for source in sorted(self.root.rglob('*'), key=lambda path: len(path.parts)):
+            target = destination / source.relative_to(self.root)
+            if source.is_dir():
+                self.mkdir(target)
+            else:
+                self.assertTrue(source.is_file())
+                self.write(target, source.read_bytes())
+
     def half_aside(self):
         append=journal.append_receipt
         stopped=[]
@@ -99,7 +108,7 @@ class RestoreReviewTests(unittest.TestCase):
     def test_finished_copy_with_new_inodes_stays_open(self):
         self.mechanic.restore(self.image);self.mechanic.undo()
         copied=self.root.parent/'fictional-copied-state'
-        shutil.copytree(self.root,copied)
+        self.copy_private_state(copied)
         self.assertNotEqual(private.path_identity(str(copied))[1],private.path_identity(str(self.root))[1])
         self.assertIsNone(self.completed(lambda:state.read_pending(copied)))
         self.assertIsNone(storage.restore_gate(copied))
@@ -111,7 +120,7 @@ class RestoreReviewTests(unittest.TestCase):
         with patch.object(journal,'retire',side_effect=state.RestoreError('io')):
             with self.assertRaises(state.RestoreError):self.mechanic.undo()
         copied=self.root.parent/'fictional-unfinished-copy'
-        shutil.copytree(self.root,copied)
+        self.copy_private_state(copied)
         with self.assertRaises(state.RestoreError) as caught:state.read_pending(copied)
         self.assertEqual(caught.exception.code,'changed')
 
