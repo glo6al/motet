@@ -39,14 +39,20 @@ SCHEMAS = {
 }
 
 
-def strict_json(raw):
+def strict_json(raw, digits=None):
+    """``digits``, when given, bounds an integer's digits before ``int()`` runs, so every Python refuses alike."""
     def unique_fields(pairs):
         value = dict(pairs)
         if len(value) != len(pairs):
             raise ValueError('Duplicate JSON field.')
         return value
+
+    def bounded(text):
+        if len(text.lstrip('-')) > digits:
+            raise ValueError('JSON integer is longer than allowed.')
+        return int(text)
     try:
-        return json.loads(raw, object_pairs_hook=unique_fields)
+        return json.loads(raw, object_pairs_hook=unique_fields, **({} if digits is None else {'parse_int': bounded}))
     except RecursionError:
         raise ValueError('JSON nesting exceeds the safe limit.') from None
 

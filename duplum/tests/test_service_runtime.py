@@ -93,10 +93,12 @@ class ServiceRuntimeTests(unittest.TestCase):
                   'duplum/src/duplum/host_stage.py': {'service_owner'}}
         self.assertEqual(callers, listed)
         # Each importer is listed by name: one more, of any of these modules, is refused.
-        for source in ('import motet_stage', 'from duplum import host_stage',
-                       'from duplum.service_owner import owner_credential'):
+        for source, module in (('import motet_stage', 'motet_stage'), ('from duplum import host_stage', 'host_stage'),
+                               ('from duplum.service_owner import owner_credential', 'service_owner')):
             with self.subTest(unlisted=source):
-                self.assertNotEqual(dict(callers, **{'src/fictional_reader.py': prepared_references(source)}), listed)
+                found = prepared_references(source)
+                self.assertEqual(found, {module})       # detected, so the scan above would list this importer
+                self.assertNotEqual(dict(callers, **{'src/fictional_reader.py': found}), listed)
         for source, module in (
                 ('import motet_stage', 'motet_stage'),
                 ('import duplum.host_stage as stage', 'host_stage'),

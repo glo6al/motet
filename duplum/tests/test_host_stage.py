@@ -1,9 +1,12 @@
 """The bridge's client for Motet's stage (D1.2, cut B): closed, open and not answering, on every platform.
 
-A fake Motet built from the same signing helpers, on loopback only; synthetic state folders; each child process is
-started and ended through its handle, with a bounded wait.
+A fake Motet on loopback only, signing and checking with its own HMAC, not the client's helper; synthetic state
+folders; each child process is started and ended through its handle, with a bounded wait.
 """
+import ast
 import copy
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -25,6 +28,7 @@ import uuid
 from duplum import host_stage as stage
 from duplum import private_storage as storage
 from duplum import service_owner
+from duplum import claude_delivery
 from duplum.chat_directory import DirectoryError
 from duplum.claude_delivery import ClaudeMod, eligible, local_parent, recorded_parent
 from duplum.claude_receipts import ModError
@@ -32,6 +36,8 @@ from duplum.peer_bridge import digest
 from duplum.service_owner import HEADERS
 
 SRC = str(Path(stage.__file__).resolve().parents[1])
+ROOT = Path(stage.__file__).resolve().parents[3]
+ONE, TWO, GONE = 'c:' + str(uuid.UUID(int=0xabc1)), 'x:' + str(uuid.UUID(int=0xabc2)), 'c:' + str(uuid.UUID(int=0xabc3))
 HOLDER = ('import sys; sys.path.insert(0, sys.argv[1]); from duplum import private_storage as s\n'
           'fd = s.open_lock_file(sys.argv[2]); assert s.try_lock(fd); print("held", flush=True); sys.stdin.read()')
 
@@ -42,13 +48,19 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def independent(credential, domain, port, *parts):
+    """The stage signature computed here, without the product's signer: HMAC-SHA256 over newline-joined parts."""
+    text = '\n'.join(map(str, ('motet-stage-%s-v1' % domain, port, credential.ident) + parts))
+    return hmac.new(bytes.fromhex(credential.key), text.encode(), hashlib.sha256).hexdigest()
+
+
 class FakeMotet(http.server.ThreadingHTTPServer):
     """Answers as Motet's stage route does; ``behaviour`` bends one part of it."""
     daemon_threads = True
 
     def __init__(self, credential, stage_rows, behaviour='ok'):
         self.credential, self.rows, self.behaviour = credential, stage_rows, behaviour
-        self.boot, self.calls = str(uuid.uuid4()), []
+        self.boot, self.calls, self.refused, self.stalled = str(uuid.uuid4()), [], [], threading.Event()
         super().__init__(('127.0.0.1', 0), Handler)
 
 
@@ -58,9 +70,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, status, body, extra=()):
+    def reply(self, status, body, extra=(), declared=None):
         self.send_response(status)
-        self.send_header('Content-Length', str(len(body)))
+        if declared != 'none':
+            self.send_header('Content-Length', str(len(body) if declared is None else declared))
         for name, value in extra:
             self.send_header(name, value)
         self.end_headers()
@@ -79,11 +92,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if behaviour == 'drop_after_connect':
                 self.close_connection = True
                 return None
-            nonce = json.loads(raw)['nonce']
+            asked = json.loads(raw)
+            if asked.get('credential_id') != key.ident:   # Motet's own check of the client's key ID
+                motet.refused.append('credential_id')
+                return self.reply(403, b'{"error":"refused"}')
+            nonce = asked['nonce']
             protocol = stage.PROTOCOL + 1 if behaviour == 'wrong_protocol' else stage.PROTOCOL
-            proof = stage.signed(key, 'server', port, nonce, motet.boot, protocol)
+            proof = independent(key, 'server', port + (behaviour == 'other_port'), nonce, motet.boot, protocol)
             if behaviour == 'origin_in_proof':          # signed over a records origin as well
-                proof = stage.signed(key, 'server', port, nonce, motet.boot, 0, protocol)
+                proof = independent(key, 'server', port, nonce, motet.boot, 0, protocol)
             if behaviour == 'bad_proof':
                 proof = proof[::-1]
             self.nonce = nonce
@@ -91,20 +108,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if behaviour == 'origin_field':
                 fields['origin'] = 0
             return self.reply(200, stage._encode(fields))
+        # Motet's own check of the signed request: key ID, fresh stamp, this connection's nonce, the boot, the body.
+        ident, stamp, nonce, boot, signature = (self.headers.get(name) for name in HEADERS)
+        if (ident != key.ident or nonce != getattr(self, 'nonce', None) or boot != motet.boot or not stamp
+                or not stamp.isdigit() or abs(int(stamp) - time.time()) > 60 or signature != independent(
+                    key, 'request', port, self.path, stamp, nonce, boot, digest(raw))):
+            motet.refused.append('request')
+            return self.reply(403, b'{"error":"refused"}')
         body = json.loads(raw)
         rows = stage.narrow(motet.rows, body['ids'], stage.READS[route])
         if behaviour == 'extra_field':
             rows = {item: dict(row, extra=1) for item, row in rows.items()}
         if behaviour == 'big':
             rows = {item: dict(row, cwd='x' * 200) for item, row in rows.items()}
+        digits = {'digits_20': 20, 'digits_21': 21, 'digits_5000': 5000}.get(behaviour)
+        if digits:                                      # an allowed field holding an integer of that many digits
+            rows = {item: dict(row, soft=123456789) for item, row in rows.items()}
         wire = stage._encode({'boot': motet.boot, 'rows': rows})
-        signature = stage.signed(key, 'response', port, motet.boot, self.nonce, 200, digest(wire))
+        if digits:
+            wire = wire.replace(b'123456789', b'9' * digits)
+        signature = independent(key, 'response', port, motet.boot, self.nonce, 200, digest(wire))
         if behaviour == 'bad_signature':
             signature = signature[::-1]
         if behaviour == 'new_boot_each_call':
             motet.boot = str(uuid.uuid4())
         self.close_connection = True
-        return self.reply(200, wire, ((HEADERS[-1], signature),))
+        declared = {'short_body': len(wire) + 10, 'no_length': 'none', 'signed_length': '+%d' % len(wire)}.get(behaviour)
+        if behaviour == 'two_lengths':              # the same length twice
+            return self.reply(200, wire, ((HEADERS[-1], signature), ('Content-Length', str(len(wire)))))
+        if behaviour == 'trickle_body':             # every piece on time for a socket timeout, the whole late
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(wire)))
+            self.send_header(HEADERS[-1], signature)
+            self.end_headers()
+            self.wfile.flush()
+            step = -(-len(wire) // 6)
+            for at in range(0, len(wire), step):
+                time.sleep(0.1)
+                self.wfile.write(wire[at:at + step])
+                self.wfile.flush()
+            return None
+        if behaviour == 'stall_body':               # declares its length, sends half, then nothing
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(wire)))
+            self.send_header(HEADERS[-1], signature)
+            self.send_header('Connection', 'close')     # the client's connection no longer holds this reply
+            self.end_headers()
+            self.wfile.write(wire[:len(wire) // 2])
+            self.wfile.flush()
+            motet.stalled.wait(5)
+            return None
+        return self.reply(200, wire, ((HEADERS[-1], signature),), declared)
 
 
 class State:
@@ -114,8 +168,8 @@ class State:
         self.state = os.path.realpath(temp.name)
         storage.make_private_folder(os.path.join(self.state, 'duplum'))
         self.credential = self.publish()
-        self.rows = {'c:one': dict(runtime='Claude', cwd='/fictional/project', name='Fictional Orchard', soft=False),
-                     'x:two': dict(capability='reachable', reason='', readiness_cause='ready', unread='dropped')}
+        self.rows = {ONE: dict(runtime='Claude', cwd='/fictional/project', name='Fictional Orchard', soft=False),
+                     TWO: dict(capability='reachable', reason='', readiness_cause='ready', unread='dropped')}
         self.logged = []
 
     def publish(self):
@@ -131,6 +185,7 @@ class State:
         thread.start()
 
         def stop():
+            server.stalled.set()
             server.shutdown()
             server.server_close()
             thread.join(5)
@@ -138,7 +193,7 @@ class State:
         return server
 
     def client(self, port, **kwargs):
-        kwargs.setdefault('presence', stage.Presence(self.state, port))
+        kwargs.setdefault('presence', stage.Presence())  # each its own: the process-wide one is tested on its own
         return stage.HostStage(self.state, port, log=self.logged.append, **kwargs)
 
     def presence(self):
@@ -160,15 +215,16 @@ class State:
 
 class Classification(State, unittest.TestCase):
     def read(self, port, **kwargs):
-        return self.client(port, **kwargs).stage_agents(stage.HostDecision(), ['c:one'])
+        return self.client(port, **kwargs).stage_agents(stage.HostDecision(), [ONE])
 
     def test_an_answer_from_motet_is_the_host_s_narrowed_rows(self):
         motet = self.motet()
         answer = self.read(motet.server_address[1])
+        self.assertEqual(motet.refused, [])                 # the fake checked the client's key ID and signed request
         self.assertEqual(answer, {'source': 'host', 'boot': motet.boot, 'rows': {
-            'c:one': {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
-        answer = self.client(motet.server_address[1]).stage_readiness(stage.HostDecision(), ['x:two', 'c:gone'])
-        self.assertEqual(answer['rows'], {'x:two': dict(capability='reachable', reason='', readiness_cause='ready')})
+            ONE: {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
+        answer = self.client(motet.server_address[1]).stage_readiness(stage.HostDecision(), [TWO, GONE])
+        self.assertEqual(answer['rows'], {TWO: dict(capability='reachable', reason='', readiness_cause='ready')})
 
     def test_closed_is_the_presence_lock_free_and_the_address_free_without_connecting(self):
         made = []
@@ -190,7 +246,8 @@ class Classification(State, unittest.TestCase):
     def test_everything_else_is_not_answering(self):
         other = service_owner.Credential(str(uuid.uuid4()), secrets.token_hex(32))
         for behaviour in ('403', '404', 'unrelated', 'wrong_protocol', 'origin_in_proof', 'origin_field', 'bad_proof',
-                          'bad_signature', 'extra_field',
+                          'other_port', 'bad_signature', 'extra_field', 'short_body', 'no_length', 'two_lengths',
+                          'signed_length',
                           'drop_after_connect', 'changed_credential'):
             with self.subTest(behaviour=behaviour):
                 motet = self.motet(behaviour, credential=other if behaviour == 'changed_credential' else None)
@@ -236,7 +293,7 @@ class Classification(State, unittest.TestCase):
                 self.read(motet.server_address[1])
         self.assertEqual(self.logged, [stage.OVER_LIMIT])
 
-    def test_a_failure_letting_the_lock_go_is_not_answering_and_a_failed_close_changes_nothing(self):
+    def test_every_failure_is_not_answering_and_nothing_else_leaves_the_client(self):
         real = storage.close_lock
 
         def failing(fd):
@@ -246,14 +303,61 @@ class Classification(State, unittest.TestCase):
             with self.assertRaises(stage.HostNotAnswering):
                 self.read(free_port())
 
-        class Closing(http.client.HTTPConnection):
-            def close(self):
-                super().close()
-                raise OSError('fictional close failure')
+        def ids():
+            yield ONE
+            raise OSError('fictional failure reading the IDs')
+        made = []
+        with self.assertRaises(stage.HostNotAnswering):
+            self.client(1, connection=lambda timeout: made.append(timeout)).stage_agents(stage.HostDecision(), ids())
+        self.assertEqual(made, [])
         motet = self.motet()
         port = motet.server_address[1]
-        answer = self.read(port, connection=lambda timeout: Closing('127.0.0.1', port, timeout=timeout))
-        self.assertEqual(answer['source'], 'host')
+        # One rule for a failing close: it is a failure, so the answer is not answering, whatever came before.
+        for failure, behaviour in ((OSError('fictional close failure'), 'ok'),
+                                   (RuntimeError('fictional close failure'), 'ok'),
+                                   (RuntimeError('fictional close failure'), 'bad_signature')):
+            motet.behaviour = behaviour
+
+            class Closing(http.client.HTTPConnection):
+                def close(self):
+                    super().close()
+                    raise failure
+            decision = stage.HostDecision()
+            with self.subTest(failure=type(failure).__name__, behaviour=behaviour):
+                with self.assertRaises(stage.HostNotAnswering) as caught:
+                    self.client(port, connection=lambda timeout: Closing('127.0.0.1', port, timeout=timeout)
+                                ).stage_agents(decision, [ONE])
+                self.assertIs(type(caught.exception), stage.HostNotAnswering)
+                self.assertIsNone(decision.source)      # nothing recorded for a call that did not answer
+
+    def test_integers_are_bounded_before_decoding_the_same_on_every_python(self):
+        self.assertEqual(self.read(self.motet('digits_20').server_address[1])['rows'][ONE]['soft'], int('9' * 20))
+        for behaviour in ('digits_21', 'digits_5000'):
+            with self.subTest(behaviour=behaviour, python=sys.version.split()[0]):
+                with self.assertRaises(stage.HostNotAnswering):
+                    self.read(self.motet(behaviour).server_address[1])
+
+    def test_a_body_that_trickles_past_the_deadline_is_cut_at_the_deadline(self):
+        motet = self.motet('trickle_body')
+        started = time.monotonic()
+        with self.assertRaises(stage.HostNotAnswering):
+            self.read(motet.server_address[1])
+        self.assertLess(time.monotonic() - started, 0.35)   # each read gets only what remains of 200 ms; 0.6 s whole
+
+    def test_a_body_that_stops_is_not_answering_by_the_deadline_and_its_reply_is_closed(self):
+        motet, replies = self.motet('stall_body'), []
+        real = http.client.HTTPConnection.getresponse
+
+        def getresponse(connection):
+            replies.append(real(connection))            # held here, so only the client can have closed it
+            return replies[-1]
+        started = time.monotonic()
+        with patch.object(http.client.HTTPConnection, 'getresponse', getresponse):
+            with self.assertRaises(stage.HostNotAnswering):
+                self.read(motet.server_address[1])
+        self.assertLess(time.monotonic() - started, 0.2 + 0.1)   # the call's 200 ms, with scheduling room
+        self.assertEqual(len(replies), 2)                         # the challenge's reply and the stalled one
+        self.assertEqual([reply.fp for reply in replies], [None, None])
 
     def test_the_new_types_are_never_refusals(self):
         self.assertEqual(stage.HostNotAnswering.__mro__[1:], (Exception, BaseException, object))
@@ -266,7 +370,7 @@ class Presence(State, unittest.TestCase):
     """The closed check (ruling 2) and G2, on every hosted platform."""
 
     def closed(self, port=None):
-        return stage.Presence(self.state, port or free_port()).closed()
+        return stage.Presence().closed(self.state, port or free_port())[0]
 
     def listener(self, *options):
         test = socket.socket()
@@ -281,7 +385,7 @@ class Presence(State, unittest.TestCase):
         port, costs = free_port(), []
         for _ in range(5):
             started = time.perf_counter()
-            self.assertTrue(stage.Presence(self.state, port).closed())
+            self.assertTrue(stage.Presence().closed(self.state, port)[0])
             costs.append(time.perf_counter() - started)
         self.assertLess(min(costs), 0.010, costs)          # the check's own cost, not the scheduler's worst
 
@@ -356,30 +460,90 @@ class Presence(State, unittest.TestCase):
         finally:
             storage.close_lock(fd)
 
-    def test_closed_is_reused_under_10_ms_and_open_up_to_1_s(self):
+    def fake(self):
         clock, made = [0.0], []
-        presence = stage.Presence(self.state, free_port(), clock=lambda: clock[0])
+        presence = stage.Presence(clock=lambda: clock[0])
         real = presence._check
-        presence._check = lambda: made.append(clock[0]) or real()
-        self.assertTrue(presence.closed())
+        presence._check = lambda path, port, now: made.append((clock[0], port)) or real(path, port, now)
+        return presence, clock, made
+
+    def test_closed_is_reused_under_10_ms_from_its_proof_and_open_up_to_1_s(self):
+        presence, clock, made = self.fake()
+        port = free_port()
+        self.assertTrue(presence.closed(self.state, port)[0])
         clock[0] = 0.0099
-        presence.closed()
+        presence.closed(self.state, port)
         clock[0] = 0.010
-        presence.closed()
-        self.assertEqual(made, [0.0, 0.010])
+        presence.closed(self.state, port)
+        self.assertEqual([at for at, _ in made], [0.0, 0.010])
         fd = self.hold_here()
         clock[0] = 0.020
-        self.assertFalse(presence.closed())
+        self.assertFalse(presence.closed(self.state, port)[0])
         storage.close_lock(fd)
         for clock[0] in (0.5, 1.0199):
-            self.assertFalse(presence.closed())             # a reused "open" only makes the bridge ask Motet
+            self.assertFalse(presence.closed(self.state, port)[0])   # a reused "open" only makes the bridge ask Motet
         clock[0] = 1.020
-        self.assertTrue(presence.closed())
-        self.assertEqual(made, [0.0, 0.010, 0.020, 1.020])
+        self.assertTrue(presence.closed(self.state, port)[0])
+        self.assertEqual([at for at, _ in made], [0.0, 0.010, 0.020, 1.020])
 
-    def test_one_check_per_process_folder_and_port(self):
-        self.assertIs(stage.presence_for(self.state, 1), stage.presence_for(self.state + os.sep, 1))
-        self.assertIsNot(stage.presence_for(self.state, 1), stage.presence_for(self.state, 2))
+    def test_reuse_is_measured_from_the_proof_not_from_the_return(self):
+        presence, clock, made = self.fake()
+        port, real = free_port(), storage.close_lock
+
+        def slow_release(fd):
+            real(fd)
+            clock[0] += 0.002                           # the check returns 2 ms after its proof
+        with patch.object(storage, 'close_lock', slow_release):
+            self.assertEqual(presence.closed(self.state, port), (True, 0.0))
+        clock[0] = 0.011                                # 11 ms after the proof, 9 ms after the return
+        presence.closed(self.state, port)
+        self.assertEqual([at for at, _ in made], [0.0, 0.011])
+
+    def test_a_clock_that_goes_back_reuses_nothing(self):
+        presence, clock, made = self.fake()
+        port = free_port()
+        clock[0] = 5.0
+        presence.closed(self.state, port)
+        clock[0] = 4.999
+        presence.closed(self.state, port)
+        self.assertEqual([at for at, _ in made], [5.0, 4.999])
+
+    def test_one_check_per_10_ms_in_the_process_whatever_the_folder_spelling_or_port(self):
+        presence, clock, made = self.fake()
+        first, second = free_port(), free_port()
+        self.assertTrue(presence.closed(self.state, first)[0])
+        clock[0] = 0.002
+        with self.assertRaises(stage.HostNotAnswering):
+            presence.closed(self.state, second)         # another port within 10 ms: no second check
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        with self.assertRaises(stage.HostNotAnswering):
+            presence.closed(other.name, first)          # another folder within 10 ms
+        spellings = [self.state + os.sep, os.path.join(self.state, '.')]
+        if os.name != 'nt':
+            os.symlink(self.state, os.path.join(other.name, 'alias'))
+            spellings.append(os.path.join(other.name, 'alias'))
+        for spelling in spellings:
+            with self.subTest(spelling=spelling):
+                self.assertTrue(presence.closed(spelling, first)[0])  # the same folder: its answer, reused
+        self.assertEqual(made, [(0.0, first)])
+        clock[0] = 0.010
+        self.assertTrue(presence.closed(self.state, second)[0])
+        self.assertEqual(made, [(0.0, first), (0.010, second)])
+        self.assertIsInstance(stage.PRESENCE_CHECK, stage.Presence)
+        self.assertIs(stage.HostStage(self.state, first).presence, stage.PRESENCE_CHECK)
+
+    def test_a_bound_reuse_address_socket_that_does_not_listen(self):
+        """Ruling ask-4, HIGH 3: on Linux it reads closed (the accepted instant of an older Motet's start);
+        macOS and Windows read open. Once it listens, every platform reads open."""
+        test = socket.socket()
+        self.addCleanup(test.close)
+        test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        test.bind(('127.0.0.1', 0))
+        port = test.getsockname()[1]
+        self.assertEqual(self.closed(port), sys.platform.startswith('linux'))
+        test.listen(8)
+        self.assertFalse(self.closed(port))
 
 
 class Limits(State, unittest.TestCase):
@@ -399,13 +563,14 @@ class Limits(State, unittest.TestCase):
         connect = lambda timeout: timeouts.append(timeout) or http.client.HTTPConnection('127.0.0.1', port,
                                                                                          timeout=timeout)
         client, decision = self.client(port, connection=connect), stage.HostDecision()
-        self.assertEqual(client.stage_agents(decision, ['c:one'], in_writer=True)['source'], 'host')
-        self.assertEqual(timeouts, [0.1])
+        self.assertEqual(client.stage_agents(decision, [ONE], in_writer=True)['source'], 'host')
+        self.assertEqual(len(timeouts), 1)
+        self.assertTrue(0.05 < timeouts[0] <= 0.1, timeouts)   # connect gets what remains of the 100 ms
         with self.assertRaises(stage.HostNotAnswering):
-            client.stage_readiness(decision, ['x:two'], in_writer=True)
-        self.assertEqual(timeouts, [0.1])
-        self.assertEqual(client.stage_readiness(decision, ['x:two'])['source'], 'host')
-        self.assertEqual(timeouts, [0.1, 0.2])
+            client.stage_readiness(decision, [TWO], in_writer=True)
+        self.assertEqual(len(timeouts), 1)
+        self.assertEqual(client.stage_readiness(decision, [TWO])['source'], 'host')
+        self.assertTrue(0.15 < timeouts[1] <= 0.2, timeouts)
 
     def test_a_spent_decision_is_not_answering_without_calling(self):
         clock, made = [0.0], []
@@ -413,52 +578,218 @@ class Limits(State, unittest.TestCase):
         client = self.client(1, connection=lambda timeout: made.append(timeout))
         clock[0] = 1.5
         with self.assertRaises(stage.HostNotAnswering):
-            client.stage_agents(decision, ['c:one'])
+            client.stage_agents(decision, [ONE])
         self.assertEqual(made, [])
+
+    def test_one_deadline_for_the_whole_call_at_every_stage_closed_or_open(self):
+        """A reply, or a closed proof, that comes after the call's deadline is not answering (ruling ask-4)."""
+        motet = self.motet()
+        port = motet.server_address[1]
+        for where in ('closed', 'connect', 'headers', 'body', 'verified'):
+            clock = [0.0]
+            late = lambda: clock.__setitem__(0, clock[0] + 0.25)
+
+            class Connection(http.client.HTTPConnection):
+                def connect(self):
+                    super().connect()
+                    if where == 'connect':
+                        late()
+
+                def request(self, *args, **kwargs):
+                    super().request(*args, **kwargs)
+                    if where == 'headers':
+                        late()
+
+                def getresponse(self):
+                    reply = super().getresponse()
+                    if where == 'body':
+                        late()
+                    return reply
+            client = self.client(free_port() if where == 'closed' else port,
+                                 connection=lambda timeout: Connection('127.0.0.1', port, timeout=timeout))
+            real_exchange, real_close = client._exchange, storage.close_lock
+
+            def exchange(*args):
+                answer = real_exchange(*args)
+                if where == 'verified':
+                    late()                              # a valid, verified reply, but after the deadline
+                return answer
+
+            def close_lock(fd):
+                real_close(fd)
+                if where == 'closed':
+                    late()                              # paused after the lock is let go
+            client._exchange = exchange
+            decision = stage.HostDecision(clock=lambda: clock[0])
+            with self.subTest(where=where), patch.object(storage, 'close_lock', close_lock):
+                with self.assertRaises(stage.HostNotAnswering):
+                    client.stage_agents(decision, [ONE])
+                self.assertIsNone(decision.source)
+        self.assertIn('agents', motet.calls)                # the open cases did reach Motet
+
+    def test_connect_gets_only_what_the_presence_check_left(self):
+        motet, clock, timeouts = self.motet(), [0.0], []
+        port, real_close = motet.server_address[1], storage.close_lock
+
+        def close_lock(fd):
+            real_close(fd)
+            clock[0] += 0.15                            # the open check took 150 ms of the call's 200
+        client = self.client(port, connection=lambda timeout: timeouts.append(timeout) or http.client.HTTPConnection(
+            '127.0.0.1', port, timeout=timeout))
+        with patch.object(storage, 'close_lock', close_lock):
+            self.assertEqual(client.stage_agents(stage.HostDecision(clock=lambda: clock[0]), [ONE])['source'], 'host')
+        self.assertEqual(len(timeouts), 1)
+        self.assertAlmostEqual(timeouts[0], 0.05)
+
+
+class Threads(State, unittest.TestCase):
+    def test_a_decision_used_from_another_thread_is_refused_before_anything(self):
+        motet, logged, made, errors = self.motet(), [], [], []
+        decision = stage.HostDecision(site='fictional site', log=logged.append)
+        port = motet.server_address[1]
+        client = self.client(port, connection=lambda timeout: made.append(timeout))
+
+        def other():
+            for in_writer in (True, False, True):
+                try:
+                    client.stage_agents(decision, [ONE], in_writer=in_writer)
+                except stage.HostNotAnswering as error:
+                    errors.append(type(error))
+            try:
+                decision.record('host', motet.boot, {})
+            except stage.HostNotAnswering as error:
+                errors.append(type(error))
+        thread = threading.Thread(target=other)
+        thread.start()
+        thread.join(5)
+        self.assertEqual(errors, [stage.DecisionThreadError] * 4)
+        self.assertEqual((made, decision.writer_calls, decision.source, decision.boot, motet.calls),
+                         ([], 0, None, None, []))
+        self.assertEqual(logged, [stage.THREAD_ERROR % 'fictional site'])   # a programming error, said once
+        self.assertTrue(issubclass(stage.DecisionThreadError, stage.HostNotAnswering))
+        self.assertEqual(self.client(port).stage_agents(decision, [ONE])['source'], 'host')   # its own thread
 
 
 class Switched(State, unittest.TestCase):
     def test_a_second_boot_closed_after_open_and_open_after_closed(self):
         motet = self.motet('new_boot_each_call')
         client, decision = self.client(motet.server_address[1]), stage.HostDecision()
-        client.stage_agents(decision, ['c:one'])
+        client.stage_agents(decision, [ONE])
         with self.assertRaises(stage.HostSwitched):
-            client.stage_agents(decision, ['c:one'])
+            client.stage_agents(decision, [ONE])
         steady = self.motet()
         decision = stage.HostDecision()
-        self.client(steady.server_address[1]).stage_agents(decision, ['c:one'])
+        self.client(steady.server_address[1]).stage_agents(decision, [ONE])
         with self.assertRaises(stage.HostSwitched):
-            self.client(free_port()).stage_agents(decision, ['c:one'])
+            self.client(free_port()).stage_agents(decision, [ONE])
         decision = stage.HostDecision()
-        self.client(free_port()).stage_agents(decision, ['c:one'])
+        self.client(free_port()).stage_agents(decision, [ONE])
         with self.assertRaises(stage.HostSwitched):
-            self.client(steady.server_address[1]).stage_agents(decision, ['c:one'])
+            self.client(steady.server_address[1]).stage_agents(decision, [ONE])
 
 
 class Providers(State, unittest.TestCase):
-    def test_today_s_in_process_providers_have_the_same_shape_and_never_raise(self):
-        live = {'x:two': self.rows['x:two']}
-        provider = stage.InProcessStage(lambda: self.rows, lambda: live)
-        decision = stage.HostDecision(clock=lambda: 99.0)       # spent: the in-process read never consults it
-        self.assertEqual(provider.stage_agents(decision, ['c:one', 'c:gone'], in_writer=True), {
+    def test_today_s_in_process_providers_have_the_same_shape_and_give_only_not_answering(self):
+        live = {TWO: self.rows[TWO]}
+        provider, clock = stage.InProcessStage(lambda: self.rows, lambda: live), [0.0]
+        decision = stage.HostDecision(clock=lambda: clock[0])
+        clock[0] = 99.0                                     # spent: the in-process read never consults it
+        self.assertEqual(provider.stage_agents(decision, [ONE, GONE], in_writer=True), {
             'source': 'host', 'boot': None,
-            'rows': {'c:one': {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
-        self.assertEqual(provider.stage_readiness(decision, ['x:two'])['rows'],
-                         {'x:two': dict(capability='reachable', reason='', readiness_cause='ready')})
-        self.assertEqual(stage.InProcessStage(lambda: None, lambda: {}).stage_agents(decision, ['c:one'])['rows'], {})
+            'rows': {ONE: {'runtime': 'Claude', 'cwd': '/fictional/project', 'soft': False}}})
+        self.assertEqual(provider.stage_readiness(decision, [TWO])['rows'],
+                         {TWO: dict(capability='reachable', reason='', readiness_cause='ready')})
+        self.assertEqual(stage.InProcessStage(lambda: None, lambda: {}).stage_agents(decision, [ONE])['rows'], {})
 
-    def test_no_reader_writes_into_an_answer(self):
+        def failing():
+            raise OSError('fictional provider failure')
+
+        def ids():
+            yield ONE
+            raise OSError('fictional failure reading the IDs')
+        for read in (lambda: stage.InProcessStage(failing, failing).stage_agents(decision, [ONE]),
+                     lambda: stage.InProcessStage(lambda: 1 / 0, failing).stage_agents(decision, [ONE]),
+                     lambda: provider.stage_readiness(decision, ids())):
+            with self.assertRaises(stage.HostNotAnswering) as caught:
+                read()
+            self.assertIs(type(caught.exception), stage.HostNotAnswering)
+
+    def test_no_reader_writes_into_an_answer_and_each_is_really_reached(self):
         motet = self.motet()
-        self.rows['c:one'].update(observed=False, sub=False, how='launched', via='desk', parent='c:' + 'f' * 8)
-        answer = self.client(motet.server_address[1]).stage_agents(stage.HostDecision(), ['c:one'])
+        self.rows[ONE].update(observed=False, sub=False, how='reported', via='desk',
+                              parent='c:' + str(uuid.UUID(int=0xabc9)))
+        answer = self.client(motet.server_address[1]).stage_agents(stage.HostDecision(), [ONE])
         frozen = copy.deepcopy(answer)
-        item = answer['rows']['c:one']
-        for read in (lambda: recorded_parent(item), lambda: local_parent('c:one', item),
-                     lambda: eligible('c:one', item),
-                     lambda: ClaudeMod.room_veto(SimpleNamespace(room_snapshot=lambda: answer['rows']), 'c:one',
-                                                 '/fictional/project')):
-            read()
-            self.assertEqual(answer, frozen)
+        item, reached = answer['rows'][ONE], []
+        real = claude_delivery.within_project
+
+        def within(cwd, root):
+            reached.append((cwd, root))
+            return real(cwd, root)
+        with patch.object(claude_delivery, 'within_project', within):
+            self.assertTrue(recorded_parent(item))
+            self.assertTrue(local_parent(ONE, item))
+            self.assertTrue(eligible(ONE, item))
+            self.assertFalse(ClaudeMod.room_veto(SimpleNamespace(room_snapshot=lambda: answer['rows']), ONE,
+                                                 '/fictional/project'))
+        self.assertEqual(reached, [('/fictional/project', '/fictional/project')])
+        self.assertEqual(answer, frozen)
+
+
+AGENT_READERS = ('recorded_parent', 'local_parent', 'eligible', 'attachment_entry')
+
+
+def reads(path, names, functions, containers=()):
+    """Every field the named functions read from a stage row (fails on a read it cannot name). A row may only be
+    read by key, checked, or handed to a function that is itself in the census."""
+    tree = ast.parse(Path(path).read_text(encoding='utf-8'))
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name not in functions:
+            continue
+        loops = {c.target.id: [e.value for e in c.iter.elts] for c in ast.walk(node) if isinstance(c, ast.comprehension)
+                 and isinstance(c.target, ast.Name) and isinstance(c.iter, ast.Tuple)}
+
+        def named(key):
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                return [key.value]
+            if isinstance(key, ast.Name) and key.id in loops:
+                return loops[key.id]
+            raise AssertionError('%s reads a row field this test cannot name: %s' % (node.name, ast.dump(key)))
+        for use in ast.walk(node):
+            row = (isinstance(use, ast.Name) and use.id in names
+                   or isinstance(use, ast.Subscript) and isinstance(use.value, ast.Name) and use.value.id in containers)
+            if not row or isinstance(getattr(use, 'ctx', None), ast.Store):
+                continue
+            above = parent[use]
+            callee = getattr(getattr(above, 'func', None), 'id', getattr(getattr(above, 'func', None), 'attr', ''))
+            if isinstance(above, ast.Attribute) and above.attr == 'get' and isinstance(parent[above], ast.Call):
+                found.update(named(parent[above].args[0]))
+            elif isinstance(above, ast.Subscript) and above.value is use:
+                found.update(named(above.slice))
+            elif not (isinstance(above, ast.Call) and callee in ('isinstance', *functions, *AGENT_READERS)
+                      or isinstance(above, (ast.BoolOp, ast.UnaryOp, ast.IfExp, ast.Assign))):
+                if not (isinstance(use, ast.Subscript) and isinstance(above, (ast.Attribute, ast.Subscript))):
+                    raise AssertionError('%s uses a stage row in a way this test cannot read: %s'
+                                         % (node.name, ast.dump(above)))
+    return found
+
+
+class Fields(unittest.TestCase):
+    """The fields the client asks for are exactly those today's checks read (G7), registration and the
+    attachment recheck included."""
+
+    def test_the_agent_fields_are_what_the_checks_read(self):
+        path = ROOT / 'duplum' / 'src' / 'duplum' / 'claude_delivery.py'
+        found = reads(path, {'item'}, (*AGENT_READERS, 'register', 'attachment_claim_entry'))
+        found |= reads(path, set(), ('room_veto',), containers={'current'})
+        self.assertEqual(found, set(stage.AGENT_FIELDS))
+
+    def test_the_readiness_fields_are_what_the_directory_entry_reads(self):
+        found = reads(ROOT / 'duplum' / 'src' / 'duplum' / 'chat_directory.py', {'facts'},
+                      ('_entry', '_antigravity_entry'))
+        self.assertEqual(found, set(stage.READINESS_FIELDS))
 
 
 if __name__ == '__main__':
