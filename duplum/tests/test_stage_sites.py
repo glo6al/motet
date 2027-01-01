@@ -21,6 +21,7 @@ import uuid
 
 from duplum import claude_delivery as adapter
 from duplum import peer_bridge
+from duplum import stage_reads
 from duplum.chat_directory import ChatDirectory
 from duplum.claude_receipts import ModError
 from duplum.stage_reads import NOT_ANSWERING, DecisionThreadError, HostNotAnswering, HostSwitched

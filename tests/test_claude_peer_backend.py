@@ -695,6 +695,76 @@ class ClaudePeerBackendTests(unittest.TestCase):
         self.assertIsNone(self.store.db.execute('SELECT launched FROM shared_bridge_requests WHERE client_id=?',
             (sent['request_id'],)).fetchone()[0])
 
+    def test_a_preparation_that_cannot_hear_motet_leaves_the_message_waiting_then_delivers_it_once(self):
+        """Correction H2, the reviewer's sequence through the real claim loop: the poll's agents read answers, the
+        claim preparation's readiness read does not, the final read answers. The message stays waiting, and once
+        Motet answers again it is claimed and delivered exactly once."""
+        from duplum.stage_reads import HostNotAnswering
+        self.setup_global(); sent = self.send(); before = self.peer_row(sent['request_id'])
+        answering = self.directory.stage
+
+        class Silent:
+            def __init__(self):
+                self.calls = []
+
+            def stage_readiness(self, decision, ids, in_writer=False):
+                self.calls.append(tuple(ids)); raise HostNotAnswering()
+            stage_agents = stage_readiness
+        silent = Silent(); self.directory.stage = silent
+        status, value = self.global_poll(self.body['client_id'])
+        self.assertEqual(status, 200, value); self.assertIsNone(value['claim'])
+        self.assertIn((self.aid, '__claude_transport__'), silent.calls)     # the preparation asked, and was not heard
+        self.assertEqual(self.peer_row(sent['request_id']), before)          # still waiting, exactly as it was
+        self.directory.stage = answering
+        status, value = self.global_poll(self.body['client_id'])
+        self.assertEqual(status, 200, value)
+        self.assertEqual(value['claim']['request_id'], before['request_id'])
+        self.assertEqual(self.event(value['claim'])[0], 200)
+        self.assertEqual(self.store.shared.result(sent['request_id'])['state'], 'answered')
+        self.assertIsNone(self.global_poll(self.body['client_id'])[1]['claim'])   # delivered once
+
+    def test_a_claiming_poll_s_writer_reads_under_its_one_decision(self):
+        """Removal proof owed (comparison review): the claim authorization's room veto reads under the poll's final
+        decision, inside its writer, never under a decision of its own."""
+        self.setup_global(); sent = self.send()
+        mods, calls = self.store.mods, []
+
+        class Recording:
+            def stage_agents(self, decision, ids, in_writer=False):
+                calls.append((decision.site, id(decision), in_writer))
+                current = mods.room_snapshot() if mods.room_snapshot else {}
+                return {'source': 'host', 'boot': 'fictional-boot',
+                        'rows': {i: dict(current[i]) for i in ids if isinstance(current, dict) and i in current}}
+        mods.stage = Recording()
+        status, value = self.global_poll(self.body['client_id'])
+        self.assertEqual(status, 200, value)
+        self.assertEqual(value['claim']['request_id'], self.peer_row(sent['request_id'])['request_id'])
+        # Earlier reads are the preparation's (this fixture's in-process readiness provider reads the room veto
+        # for the directory). From the final read on, the writer reads only under its one decision.
+        final = [site for site, _, _ in calls].index('Claude poll')
+        writer = calls[final:]
+        self.assertGreaterEqual(len(writer), 2)                         # the final read and the claim's veto
+        self.assertEqual({(site, in_writer) for site, _, in_writer in writer}, {('Claude poll', True)})
+        self.assertEqual(len({decision for _, decision, _ in writer}), 1)
+
+    def test_not_answering_is_d11_at_the_setup_status_route_and_the_owner_capability_check(self):
+        """Ruling cut-c-3 (comparison M1, second M2): the synchronous callers answer D11 at once."""
+        from duplum.stage_reads import NOT_ANSWERING, HostNotAnswering
+        import officer_messaging
+        self.setup_global()
+
+        class Silent:
+            def stage_agents(self, decision, ids, in_writer=False):
+                raise HostNotAnswering()
+        self.store.mods.stage = Silent()
+        status, value = self.http('/claude-mod-setup-status', {}, owner=True)
+        self.assertEqual((status, value), (409, {'error': NOT_ANSWERING}))
+        with self.assertRaises(officer_messaging.MessageNotSubmitted) as refusal:
+            self.store.owner_capabilities(self.aid, {self.aid: dict(runtime='Claude', cwd=self.project)})
+        self.assertEqual((refusal.exception.status, str(refusal.exception)), (409, NOT_ANSWERING))
+        self.store.mods.stage = None
+        self.assertEqual(self.http('/claude-mod-setup-status', {}, owner=True)[0], 200)
+
     def test_double_poll_and_busy_owner_share_one_atomic_claim(self):
         self.setup_global();sent=self.send();owner,_=self.request('A distinct owner question.')
         barrier=threading.Barrier(2);prepare=self.store.shared.prepare_mod_claim

@@ -270,5 +270,54 @@ class ClaudeReleaseProtocolTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reply']), ('unknown', ''))
 
 
+    def test_a_poll_that_cannot_hear_motet_keeps_its_heartbeat_and_receipt_note_and_claims_nothing(self):
+        """C1 correction (comparison review, MEDIUM 2): a running claim holding a saved receipt, and an owner request
+        waiting behind it. While Motet is not answering, each poll writes the heartbeat and the receipt note and
+        issues no claim, and the records are otherwise unchanged; once Motet answers, a later poll claims."""
+        from duplum.stage_reads import HostNotAnswering
+        tid, request_id, client = self.shared_progress_request()
+        claim = self.poll(client)[1]['claim']
+        self.assertEqual(self.progress_event(claim, client, 'started', turn_id='fictional-turn')[0], 200)
+        owner, _ = mod_fixtures.ClaudeModTests.request(self, 'A waiting fictional owner question.')
+        db, calls = self.store.db, []
+
+        class Silent:
+            def stage_agents(self, decision, ids, in_writer=False):
+                calls.append(tuple(ids)); raise HostNotAnswering()
+        self.store.mods.stage = Silent()
+
+        def records():
+            return (db.execute('SELECT id, data FROM requests ORDER BY id').fetchall(),
+                    db.execute('SELECT * FROM shared_bridge_requests ORDER BY rowid').fetchall(),
+                    db.execute('SELECT * FROM peer_execution_events ORDER BY rowid').fetchall(),
+                    db.execute('SELECT id, agent, generation, active, grant_id, client_id FROM claude_mod_enrollments '
+                               'ORDER BY id').fetchall())
+
+        def seen():
+            return db.execute('SELECT last_seen FROM claude_mod_enrollments WHERE agent=? AND active=1',
+                              (self.aid,)).fetchone()[0]
+        with self.store.lock, db:
+            db.execute('UPDATE claude_mod_enrollments SET last_seen=last_seen-5 WHERE agent=?', (self.aid,))
+        before, beat, clock = records(), seen(), life.get(db, tid)['evidence']['release']
+        status, answer = self.poll(client, [tid])
+        self.assertEqual(status, 200, answer)
+        self.assertIsNone(answer['claim'])
+        self.assertTrue(calls)                                          # the poll asked, and was not heard
+        self.assertGreater(seen(), beat)                                # the heartbeat is written
+        self.assertEqual(life.release_due(life.get(db, tid)['evidence']), clock['deadline'] + life.RELEASE_WAIT)
+        self.assertEqual(records(), before)                             # nothing else changed
+        status, late = self.progress_event(claim, client, 'completed', turn_id='fictional-turn', outcome='answered',
+                                           answer='WATCH_REPLY ' + tid + '\nFictional reply.', event_id=fixtures.uid(),
+                                           occurred_at=1)
+        self.assertEqual(status, 200, late)
+        before = records()
+        status, answer = self.poll(client)                              # the owner request is free, still unheard
+        self.assertEqual((status, answer['claim']), (200, None))
+        self.assertEqual(records(), before)
+        self.store.mods.stage = None
+        status, answer = self.poll(client)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer['claim']['request_id'], owner['request_id'])
+
 if __name__ == '__main__':
     unittest.main()

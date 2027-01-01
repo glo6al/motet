@@ -65,6 +65,7 @@ class FakeMotet(http.server.ThreadingHTTPServer):
     def __init__(self, credential, stage_rows, behaviour='ok'):
         self.credential, self.rows, self.behaviour = credential, stage_rows, behaviour
         self.boot, self.calls, self.refused, self.stalled = str(uuid.uuid4()), [], [], threading.Event()
+        self.asked = []                                 # each signed request's IDs, as sent
         super().__init__(('127.0.0.1', 0), Handler)
 
 
@@ -120,9 +121,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             motet.refused.append('request')
             return self.reply(403, b'{"error":"refused"}')
         body = json.loads(raw)
+        motet.asked.append(list(body['ids']))
         rows = stage.narrow(motet.rows, body['ids'], stage.READS[route])
         if behaviour == 'extra_field':
             rows = {item: dict(row, extra=1) for item, row in rows.items()}
+        if behaviour == 'none_row':                 # a present row that is not a dict, correctly signed
+            rows = {item: None for item in rows}
         if behaviour == 'big':
             rows = {item: dict(row, cwd='x' * 200) for item, row in rows.items()}
         digits = {'digits_20': 20, 'digits_21': 21, 'digits_5000': 5000}.get(behaviour)
@@ -232,6 +236,18 @@ class State:
 class Classification(State, unittest.TestCase):
     def read(self, port, **kwargs):
         return self.client(port, **kwargs).stage_agents(stage.HostDecision(), [ONE])
+
+    def test_duplicate_ids_are_sent_once_and_more_than_the_limit_is_never_sent(self):
+        """Second review M1 and ruling cut-c-3, point 1, on the real client."""
+        motet = self.motet()
+        answer = self.client(motet.server_address[1]).stage_agents(stage.HostDecision(), [ONE, GONE, ONE])
+        self.assertEqual(motet.asked, [[ONE, GONE]])
+        self.assertEqual(set(answer['rows']), {ONE})
+        calls = len(motet.calls)
+        with self.assertRaises(stage.HostNotAnswering):
+            self.client(motet.server_address[1]).stage_agents(
+                stage.HostDecision(), ['c:' + str(uuid.UUID(int=n)) for n in range(stage.HostStage.limit + 1)])
+        self.assertEqual(len(motet.calls), calls)           # refused here, never sent
 
     def test_an_answer_from_motet_is_the_host_s_narrowed_rows(self):
         motet = self.motet()
@@ -829,13 +845,16 @@ class Lasting(State, unittest.TestCase):
         self.assertTrue(client.lasting())
 
     def test_a_clean_answer_a_switched_motet_and_a_restart_each_clear_it(self):
+        # Each recovery starts from a live, lasting streak (correction MEDIUM 6): failures under a minute apart.
         client, clock = self.stage()
-        self.fail(client, clock, 0.0, 61.0)
+        self.fail(client, clock, 0.0, 30.0, 61.0)
+        self.assertTrue(client.lasting())
         client.presence.answer = True                   # a clean "closed"
         self.assertEqual(client.stage_agents(stage.HostDecision(), [ONE])['source'], 'native')
         self.assertFalse(client.lasting())
         client.presence.answer = False
-        self.fail(client, clock, 100.0, 161.0)
+        self.fail(client, clock, 100.0, 130.0, 161.0)
+        self.assertTrue(client.lasting())
         decision = stage.HostDecision()
         decision.record('host', str(uuid.uuid4()), {})  # this decision already heard one Motet start
         client.presence.answer = True
@@ -843,12 +862,14 @@ class Lasting(State, unittest.TestCase):
             client.stage_agents(decision, [ONE])
         self.assertFalse(client.lasting())
         client.presence.answer = False
-        self.fail(client, clock, 200.0, 261.0)
+        self.fail(client, clock, 200.0, 230.0, 261.0)
+        self.assertTrue(client.lasting())
         self.assertFalse(self.stage()[0].lasting())     # a new client, as after a restart
         motet = self.motet()
         answering = stage.HostStage(self.state, motet.server_address[1], presence=stage.Presence(),
                                     log=self.logged.append, clock=lambda: clock[0])
-        answering._first, answering._latest = 0.0, 261.0
+        answering._first, answering._latest = 200.0, 261.0
+        self.assertTrue(answering.lasting())
         self.assertEqual(answering.stage_agents(stage.HostDecision(), [ONE])['source'], 'host')
         self.assertFalse(answering.lasting())           # a clean answer from Motet
 
