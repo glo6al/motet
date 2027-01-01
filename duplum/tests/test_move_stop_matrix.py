@@ -11,6 +11,7 @@ import sys
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from duplum import move_coordinator, move_digest, move_stop, move_storage, storage
 
@@ -183,6 +184,77 @@ class MoveStopTests(unittest.TestCase):
                     finally:
                         case.doCleanups()
         print(f'Owned stop cases completed: {completed}/{len(STOP_CASES)}.')
+
+    def test_host_journal_rolls_back_a_partially_written_switch(self):
+        case = fixture.PartnerBuildTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        with closing(sqlite3.connect(str(case.h))) as db, db:
+            db.execute('INSERT INTO requests VALUES (?,?)', (fixture.uid(1), json.dumps(fixture.owner(1))))
+            page_size, = db.execute('PRAGMA page_size').fetchone()
+            original_tables = db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+        original_h = case.h.read_bytes()
+        partner = case.d.with_name(storage.DATABASE)
+        origin = partner.with_name(storage.ORIGIN_FILE)
+        journal = case.h.with_name(case.h.name + '-journal')
+        publish = move_storage.publish_partner
+        commit = move_coordinator.MoveCoordinatorOperations.commit_move
+        prepared_d = None
+        journal_bytes = None
+
+        def remember_prepared_partner(scope):
+            nonlocal prepared_d
+            published = publish(scope)
+            prepared_d = (partner.read_bytes(), origin.read_bytes())
+            return published
+
+        def capture_host_journal(operations):
+            nonlocal journal_bytes
+            filename = operations.db.execute('PRAGMA database_list').fetchone()[2]
+            if Path(filename) != case.h:
+                return commit(operations)
+            # Keep a reader through SQLite's final journal sync and deletion.
+            # Open only the journal here. Opening H could disturb SQLite's lock.
+            with fixture.private_storage.open_folder(str(case.host), private=True) as folder:
+                fd = storage._private_companion(folder, journal.name)
+                with os.fdopen(fd, 'rb') as held:
+                    commit(operations)
+                    journal_bytes = held.read()
+
+        with patch.object(move_storage, 'publish_partner', remember_prepared_partner), \
+                patch.object(move_coordinator.MoveCoordinatorOperations, 'commit_move', capture_host_journal), \
+                patch.object(move_coordinator, '_flush_host', side_effect=OSError('Fictional cut after H writes.')):
+            self.assertEqual(case.run_move(), 'finish_later')
+        self.assertIsNotNone(prepared_d)
+        self.assertTrue(journal_bytes and journal_bytes.startswith(storage._JOURNAL_MAGIC))
+        self.assertFalse(journal.exists())
+
+        # Model a cut inside the commit: the split header and some new pages
+        # reached H, but one changed body page and the journal are still old.
+        switched_h = case.h.read_bytes()
+        offset = next(offset for offset in range(page_size, min(len(original_h), len(switched_h)), page_size)
+                      if original_h[offset:offset + page_size] != switched_h[offset:offset + page_size])
+        partial_h = switched_h[:offset] + original_h[offset:offset + page_size] + switched_h[offset + page_size:]
+        case.h.write_bytes(partial_h)
+        fd = fixture.private_storage.create_private_file(str(journal))
+        with os.fdopen(fd, 'wb') as restored:
+            restored.write(journal_bytes)
+        with case.h.open('rb') as raw_host:
+            self.assertEqual(storage.read_host_header(raw_host.fileno())['state'], 'split')
+        self.assertNotEqual(partial_h, original_h)
+
+        self.assertEqual(move_storage.recover_move_records(str(case.host)).action, 'stale')
+        self.assertEqual(case.h.read_bytes(), original_h)
+        self.assertFalse(journal.exists())
+        self.assertEqual((partner.read_bytes(), origin.read_bytes()), prepared_d)
+        with closing(sqlite3.connect(str(case.h))) as db:
+            self.assertIsNone(storage.read_host_marker(db))
+            self.assertEqual(db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall(),
+                             original_tables)
+        with closing(sqlite3.connect(str(partner))) as db:
+            self.assertEqual(storage._read_meta(db)['state'], 'prepared')
+        self.assertEqual(case.run_move(), 'moved')
+        self.assert_moved_partition(case)
 
     def test_refusal_rows_preserve_private_files(self):
         rows = ((5, 'origin'), (8, 'partner_missing'), (9, 'origin'),
