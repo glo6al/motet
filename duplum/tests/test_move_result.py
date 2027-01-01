@@ -51,7 +51,7 @@ class MoveResultTests(unittest.TestCase):
             ('commit_unknown', 'E32'), ('finish_later', 'E32'), ('unrecognised', 'E35'),
             ('layout_unplaced', 'E38'), ('superjournal', 'E38'),
             ('origin', 'E15'), ('partner_missing', 'E14'), ('storage_unsupported', 'E37'),
-            ('already_moved', None), ('host_prepared', 'E38'), ('backup', None),
+            ('already_moved', None), ('host_prepared', 'E38'), ('backup', None), ('unavailable', None),
         )
         for outcome, row in rows:
             with self.subTest(outcome=outcome):
@@ -64,8 +64,9 @@ class MoveResultTests(unittest.TestCase):
                                              reader=storage.CURRENT_READER)
                 wrap.assert_called_once_with(outcome, directory, reader=storage.CURRENT_READER)
                 self.assertEqual(result, MoveResult(outcome, row))
-                self.assertEqual(result.settings_row,
-                                 {'finish_later': 'B10', 'unrecognised': 'B11'}.get(outcome))
+                expected_settings = {'E14': 'B8', 'E15': 'B8', 'E32': 'B10', 'E35': 'B11',
+                                     'E37': 'B11', 'E38': 'B12'}
+                self.assertEqual(result.settings_row, expected_settings.get(row))
         with self.assertRaisesRegex(ValueError, '^Unknown records move outcome'):
             result_for('/fictional/path', str(self.directory))
 
@@ -86,7 +87,8 @@ class MoveResultTests(unittest.TestCase):
         self.host()
         self.information()
         with patch.object(storage, '_connect', side_effect=AssertionError('Unexpected SQLite')):
-            for outcome, row in (('moved', 'E17'), ('finish_later', 'E32'),
+            for outcome, row in (('moved', 'E17'), ('finished_pending', 'E32b'),
+                                 ('commit_unknown', 'E32'), ('finish_later', 'E32'),
                                  ('layout_unplaced', 'E38'), ('superjournal', 'E38')):
                 with self.subTest(outcome=outcome):
                     value = result_for(outcome, str(self.directory))
@@ -97,10 +99,31 @@ class MoveResultTests(unittest.TestCase):
             self.assertEqual(_backup_details('E43', str(self.directory), _ORIGIN), (_BACKUP, _STAMP))
         with patch.object(storage, '_status_move_backup', side_effect=AssertionError('Unexpected info read')):
             for outcome in ('already_moved', 'waits', 'origin', 'partner_missing',
-                            'finished_pending', 'commit_unknown', 'unrecognised', 'storage_unsupported',
-                            'host_prepared', 'backup'):
+                            'unrecognised', 'storage_unsupported', 'host_prepared', 'backup', 'unavailable'):
                 with self.subTest(outcome=outcome):
                     self.assertIsNone(result_for(outcome, str(self.directory)).backup)
+
+    def test_both_restart_outcomes_keep_settings_when_move_information_is_missing(self):
+        self.host()
+        for outcome in ('commit_unknown', 'finish_later'):
+            with self.subTest(outcome=outcome):
+                self.information()
+                with_info = result_for(outcome, str(self.directory))
+                self.assertEqual(with_info, MoveResult(outcome, 'E32', _BACKUP, _STAMP))
+                self.assertEqual(with_info.settings_row, 'B10')
+                self.info.unlink()
+                without_info = result_for(outcome, str(self.directory))
+                self.assertEqual(without_info, MoveResult(outcome, 'E32'))
+                self.assertEqual(without_info.settings_row, 'B10')
+
+    def test_settings_rows_follow_the_wording(self):
+        for row in ('E33', 'E34', 'E35', 'E36', 'E37'):
+            with self.subTest(row=row):
+                self.assertEqual(MoveResult('fictional-move', row).settings_row, 'B11')
+        for row in ('I8', 'I17', 'I17b', 'I30', 'I36', 'I37'):
+            with self.subTest(row=row):
+                self.assertEqual(result_for(BackupRefused(row), str(self.directory)).settings_row, 'B17')
+        self.assertEqual(result_for(BackupRefused('I4'), str(self.directory)).settings_row, 'I4')
 
     def test_verified_origin_reuses_the_existing_pin(self):
         self.host()

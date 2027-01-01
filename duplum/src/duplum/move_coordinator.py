@@ -2,17 +2,21 @@
 from contextlib import closing, contextmanager, nullcontext
 from itertools import zip_longest
 import json
+import logging
 import os
 import re
 import secrets
 import sqlite3
 from threading import RLock
+import traceback
 
 from duplum import (move_digest, move_import, move_journals, move_preflight, move_stop, move_storage,
                     private_storage, split_guards, storage)
 from duplum.move_result import BackupRefused, result_for
 from duplum.protection import HostProtectionOperation
 
+
+_LOG = logging.getLogger(__name__)
 
 _WHOLE_TABLES = frozenset(name for name, rule in storage.TABLE_MAP.items() if rule.transfer == 'whole')
 
@@ -248,6 +252,7 @@ def _switch_host(scope, backup, inputs, prior_digest, digest, origin, reader):
             except (sqlite3.Error, OSError) as error:
                 raise _SwitchCommitFailed from error
             scope.host_split = True
+            scope.switch_committed = True
             move_stop.reached('switch_committed')
 
 
@@ -263,6 +268,7 @@ def _finish_partner(scope, reader, *, pending=False):
         return 'layout_unplaced'
     with move_storage._host_connection(scope, readonly=True) as db:
         if move_storage._host_marker(db, reader) is None:
+            scope.host_split = False
             return 'waits'
         if pending:
             _flush_host(scope)
@@ -306,7 +312,7 @@ def _recheck_switch(scope, reader):
         return _finish_outcome(scope, reader, pending=True)
     if recovered == 'already_moved':
         return 'already_moved'
-    return 'waits'
+    return 'waits' if scope.host_split is False else 'unavailable'
 
 
 def move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader=storage.CURRENT_READER):
@@ -322,68 +328,85 @@ def _move_records(host_state_dir, *, host_lock_fd, backups, inputs, reader):
     The caller's producer exclusion spans both snapshots. Each H connection gets
     its own evidence without releasing or re-entering that exclusion in between.
     """
+    outcome = scope = None
     try:
         with inputs.stopped_producers, move_storage.hold_move_locks(
                 host_state_dir, host_lock_fd=host_lock_fd, reader=reader) as scope:
-            recovered = move_storage.recover_move_records(host_state_dir, scope=scope, reader=reader).action
-            if recovered == 'already_moved':
-                return recovered
-            if recovered == 'step3_pending':
-                return _finish_outcome(scope, reader, pending=True)
-            move_storage.qualify_move_storage(scope, backups.folder)
-            with scope.backup_holds():
-                try:
-                    saved = backups.make_backup(scope)
-                except BackupRefused as refusal:
-                    return refusal
-            if not isinstance(saved, tuple) or len(saved) != 2:
-                raise move_storage.InvalidVerifiedBackup()
-            backup, basename = saved
-            move_storage._require_verified_backup(backup)
-            if not isinstance(basename, str) or _BACKUP_NAME.fullmatch(basename) is None:
-                raise move_storage.InvalidVerifiedBackup()
-            move_storage.prepare_move(scope, backup, reader=reader)
             try:
-                plan, digest = _build_partner(scope, backup, inputs, reader)
-                origin = move_storage.publish_partner(scope)
-            except storage.StorageError as error:
-                if error.kind in ('unrecognised', 'backup'):
-                    raise
-                return 'waits'
-            _write_move_info(scope, origin, basename, plan.inverse.frontier)
-            try:
-                _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
-            except _SwitchCommitFailed:
-                move_stop.reached('switch_commit_raised')
-                return _recheck_switch(scope, reader)
-            except move_storage.PartnerJournalMode:
-                return 'layout_unplaced'
-            except move_storage.InvalidVerifiedBackup:
-                return 'backup'
-            except (OSError, sqlite3.Error):
-                return 'finish_later' if scope.host_split else 'waits'
-            except ValueError:
-                return 'layout_unplaced' if scope.host_split else 'waits'
-            try:
-                _flush_host(scope)
-            except OSError:
-                return 'finish_later'
-            return _finish_outcome(scope, reader)
-    except move_storage.PartnerLocked as error:
-        return 'already_moved' if error.split_host else 'waits'
-    except move_storage.PartnerJournalMode:
-        return 'layout_unplaced'
-    except move_storage.InvalidVerifiedBackup:
-        return 'backup'
-    except storage.StorageError as error:
-        if error.host_split:
+                outcome = _move_locked(scope, backups, inputs, reader)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                outcome = _move_refusal(error, scope)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if outcome is None:
+            outcome = _move_refusal(error, scope)
+        else:
+            site = traceback.extract_tb(error.__traceback__)[-1].name
+            _LOG.warning('Records move cleanup failed: %s in %s', type(error).__name__, site)
+    return outcome
+
+
+def _move_refusal(error, scope):
+    split = scope.host_split if scope is not None else getattr(error, 'host_split', None)
+    if split is None:
+        if isinstance(error, move_storage.PartnerLocked) and error.split_host is False:
+            return 'waits'
+        return 'unavailable'
+    if split:
+        if isinstance(error, storage.StorageError):
             if error.kind in ('reader', 'locked'):
                 return 'already_moved'
-            if error.kind in ('split_schema', 'marker', 'companions', 'preparation_entries', 'recovery'):
-                return 'layout_unplaced'
-        if error.kind in {'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
-                          'layout_unplaced', 'superjournal', 'unrecognised'}:
-            return error.kind
+            if error.kind in ('origin', 'partner_missing'):
+                return error.kind
+            return 'layout_unplaced'
+        if isinstance(error, ValueError):
+            return 'layout_unplaced'
+        return 'finish_later' if scope is not None and scope.switch_committed else 'unavailable'
+    if isinstance(error, move_storage.PartnerJournalMode):
+        return 'layout_unplaced'
+    if isinstance(error, storage.StorageError) and error.kind in {
+            'origin', 'partner_missing', 'storage_unsupported', 'host_prepared',
+            'layout_unplaced', 'superjournal', 'backup', 'unrecognised'}:
+        return error.kind
+    return 'waits'
+
+
+def _move_locked(scope, backups, inputs, reader):
+    recovered = move_storage.recover_move_records(scope.host.path, scope=scope, reader=reader).action
+    if recovered == 'already_moved':
+        return recovered
+    if recovered == 'step3_pending':
+        return _finish_outcome(scope, reader, pending=True)
+    move_storage.qualify_move_storage(scope, backups.folder)
+    with scope.backup_holds():
+        try:
+            saved = backups.make_backup(scope)
+        except BackupRefused as refusal:
+            return refusal
+    if not isinstance(saved, tuple) or len(saved) != 2:
+        raise move_storage.InvalidVerifiedBackup()
+    backup, basename = saved
+    move_storage._require_verified_backup(backup)
+    if not isinstance(basename, str) or _BACKUP_NAME.fullmatch(basename) is None:
+        raise move_storage.InvalidVerifiedBackup()
+    move_storage.prepare_move(scope, backup, reader=reader)
+    try:
+        plan, digest = _build_partner(scope, backup, inputs, reader)
+        origin = move_storage.publish_partner(scope)
+    except storage.StorageError as error:
+        if error.kind in ('unrecognised', 'backup'):
+            raise
         return 'waits'
+    _write_move_info(scope, origin, basename, plan.inverse.frontier)
+    try:
+        _switch_host(scope, backup, inputs, plan._digest, digest, origin, reader)
+    except _SwitchCommitFailed:
+        move_stop.reached('switch_commit_raised')
+        return _recheck_switch(scope, reader)
+    except (move_storage.PartnerJournalMode, move_storage.InvalidVerifiedBackup):
+        raise
     except (OSError, sqlite3.Error, ValueError):
-        return 'waits'
+        if scope.host_split is False:
+            return 'waits'
+        raise
+    _flush_host(scope)
+    return _finish_outcome(scope, reader)
