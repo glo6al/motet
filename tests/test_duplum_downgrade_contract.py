@@ -1155,7 +1155,8 @@ class PartTests(unittest.TestCase):
 
     def test_a_whole_file_run_under_a_part_passes_the_module_check(self):
         loader, module = unittest.TestLoader(), sys.modules[__name__]
-        whole = loader.loadTestsFromModule(module, pattern=None)
+        whole = unittest.TestSuite(loader.loadTestsFromTestCase(value) for value in globals().values()
+                                   if isinstance(value, type) and issubclass(value, unittest.TestCase))
         with patch.object(module, 'PART', 'generator'), patch.object(module, '_SELECTED', None):
             with self.assertRaisesRegex(ValueError, 'run the whole file'):
                 setUpModule()
