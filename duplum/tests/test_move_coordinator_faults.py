@@ -435,6 +435,18 @@ with sqlite3.connect(sys.argv[1], isolation_level=None) as db:
                 self.assertEqual(released, [resource])
                 self.assertEqual(move_storage.recover_move_records(str(self.host)).action, 'already_moved')
 
+    def test_typed_finisher_error_uses_the_split_host_rule(self):
+        for kind, outcome in (('reader', 'already_moved'), ('locked', 'already_moved'),
+                              ('origin', 'origin'), ('partner_missing', 'partner_missing'),
+                              ('fictional_new_kind', 'layout_unplaced')):
+            with self.subTest(kind=kind):
+                self.setUp()
+                error = storage.StorageError(kind, 'Fictional checked finisher refusal.')
+                with patch.object(move_storage, 'open_partner_finisher', side_effect=error):
+                    self.assertEqual(self.run_move(), outcome)
+                with closing(sqlite3.connect(str(self.h))) as db:
+                    self.assertEqual(storage.read_host_marker(db)['state'], 'split')
+
     def test_untyped_error_at_a_split_start_is_unavailable(self):
         self.assertEqual(self.run_move(), 'moved')
         for error in (OSError('Fictional I/O fault.'), sqlite3.OperationalError('Fictional SQLite fault.')):
