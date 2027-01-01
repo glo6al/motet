@@ -13,28 +13,11 @@ import officer_owner_admission
 from duplum import owner_receipts
 
 
-# Captured from eac3f72 before editing the source. These are the two raw
-# ast.dump formats: one includes empty AST fields and the other omits them.
-# No interpreter-version branch selects a different assertion.
-BASE_FUNCTIONS = {
-    '_finite': frozenset({
-        'a6de332ec7a0a9a26367284ee9a4ff490e105416ca5375e167401b589bed311b',
-        'b17551e433efb57dafd9809d4088e7723b9a6960c46f48efd1b8faa5201760ff',
-    }),
-    '_receipt_key': frozenset({
-        '44922210c6fb0bbf8cd1ec25d4020ddd964b56d6ddcb118c254d47cc70dfe2ce',
-        'd3206d575f786eef057fd8df8e0df2c1ef068fff7f0aa168639935d56f0bbc83',
-    }),
-    'validate_receipt': frozenset({
-        '2462c2f9f3ff96fc953c0df8305a9006e11000db9d8f39e549cc3def686b85e2',
-        '68479538d43ab43484b12b4bdd9b8609e33a413405f88124c8b0d1b2a0fb45c1',
-    }),
-}
+# Exact function source captured before the move from eac3f72.
+BASE_FUNCTIONS = frozenset({'_finite', '_receipt_key', 'validate_receipt'})
+FIXTURE = ROOT / 'tests/fixtures/owner_receipt_functions_eac3.py.txt'
+FIXTURE_SHA256 = 'b4ea2c3ca3089d656b5dae0d2fb396792d845cee111435494c21751752510554'
 SOURCE = ROOT / 'duplum' / 'src' / 'duplum' / 'owner_receipts.py'
-
-
-def fingerprint(node):
-    return hashlib.sha256(ast.dump(node, include_attributes=False).encode('utf-8')).hexdigest()
 
 
 class ReceiptMoveTests(unittest.TestCase):
@@ -42,12 +25,21 @@ class ReceiptMoveTests(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
         return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
 
-    def test_moved_functions_match_the_pre_edit_base_ast_captures(self):
-        functions = self.functions()
-        self.assertEqual(set(functions), set(BASE_FUNCTIONS))
-        for name, expected in BASE_FUNCTIONS.items():
+    def baseline_functions(self):
+        raw = FIXTURE.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), FIXTURE_SHA256)
+        tree = ast.parse(raw.decode('utf-8'))
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        self.assertEqual(set(functions), BASE_FUNCTIONS)
+        return functions
+
+    def test_moved_functions_match_the_pinned_pre_edit_source(self):
+        functions, baseline = self.functions(), self.baseline_functions()
+        self.assertEqual(set(functions), BASE_FUNCTIONS)
+        for name in BASE_FUNCTIONS:
             with self.subTest(function=name):
-                self.assertIn(fingerprint(functions[name]), expected)
+                self.assertEqual(ast.dump(functions[name], include_attributes=False),
+                                 ast.dump(baseline[name], include_attributes=False))
 
     def test_host_reexports_the_same_three_function_objects(self):
         for name in BASE_FUNCTIONS:
@@ -77,11 +69,13 @@ class ReceiptMoveTests(unittest.TestCase):
             with self.subTest(function=name, change='body'):
                 changed = copy.deepcopy(node)
                 changed.body.append(ast.Expr(value=ast.Constant(value='Fictional changed body.')))
-                self.assertNotIn(fingerprint(changed), BASE_FUNCTIONS[name])
+                self.assertNotEqual(ast.dump(changed, include_attributes=False),
+                                    ast.dump(self.baseline_functions()[name], include_attributes=False))
             with self.subTest(function=name, change='declaration'):
                 changed = copy.deepcopy(node)
                 changed.decorator_list.append(ast.Name(id='fictional_wrapper', ctx=ast.Load()))
-                self.assertNotIn(fingerprint(changed), BASE_FUNCTIONS[name])
+                self.assertNotEqual(ast.dump(changed, include_attributes=False),
+                                    ast.dump(self.baseline_functions()[name], include_attributes=False))
 
 
 if __name__ == '__main__':

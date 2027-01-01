@@ -53,7 +53,10 @@ def refusal_validation_frame(site, frame):
     if site[:2] not in REFUSAL_VALIDATION_SITES:
         return False
     function = site[1]
-    module = sys.modules.get(Path(site[0]).stem)
+    relative = site[0]
+    module_name = (relative[len('duplum/src/'):-3].replace('/', '.')
+                   if relative.startswith('duplum/src/') else Path(relative).stem)
+    module = sys.modules.get(module_name)
     candidate = frame.f_globals.get(function)
     return (module is not None and vars(module) is frame.f_globals
             and type(candidate) is FunctionType and candidate.__globals__ is frame.f_globals

@@ -16,3 +16,5 @@ duplum/tests/fixtures/relay_contract_v1.json text eol=lf
 
 tests/fixtures/control_restart_eac3.py.txt text eol=lf
 tests/fixtures/control_reconcile_02aecf66.py.txt text eol=lf
+
+tests/fixtures/owner_receipt_functions_eac3.py.txt text eol=lf
