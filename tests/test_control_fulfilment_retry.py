@@ -59,6 +59,70 @@ class ControlFulfilmentRetryTests(unittest.TestCase):
                 fixture.store.tick()
         self.assertEqual(delivery.call_count, 1)
 
+    def test_failed_owed_commit_releases_host_and_later_ticks_deliver(self):
+        self.failed_host_commit(during_stop=False)
+
+    def test_failed_stop_commit_releases_host_and_later_ticks_deliver(self):
+        self.failed_host_commit(during_stop=True)
+
+    def failed_host_commit(self, *, during_stop):
+        with refusal_fixture(region='U6-rows') as f:
+            self.prepare(f)
+            ident = uid()
+            main = lambda db: next(row[2] for row in db.execute('PRAGMA database_list') if row[1] == 'main')
+            with closing(sqlite3.connect(main(f.db), timeout=.05)) as blocker, \
+                    closing(sqlite3.connect(main(f.store.db), timeout=.05)) as reader:
+                def hold_reader():
+                    reader.execute('BEGIN')
+                    reader.execute('SELECT count(*) FROM controls').fetchone()
+                def execute(*args, **kwargs):
+                    blocker.execute('BEGIN EXCLUSIVE')
+                    if during_stop:
+                        hold_reader()
+                    return {'state': 'interrupted'}
+                try:
+                    if during_stop:
+                        with patch.object(messaging.sys, 'platform', 'darwin'), \
+                                patch.object(f.store, '_control_target', return_value=(
+                                    f.control_turn, str(f.root), f.control_transcript)), \
+                                patch.object(f.store, '_metadata', return_value=Path(f.control_transcript['path']).stat()):
+                            with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                                f.store.submit_control('interrupt', f.row['agent'], '', ident,
+                                                       f.agents, author='owner', execute=execute)
+                    else:
+                        self.submit(f, ident, execute)
+                    self.assertTrue(f.store.fulfilment_owed)
+                    blocker.rollback()
+                    if not during_stop:
+                        hold_reader()
+                    # The read-lock is still held: a real H commit must fail.
+                    effect = StopBeforeDelivery if during_stop else AssertionError(
+                        'Delivery ran before the failed host transaction was released.')
+                    with patch.object(f.store.antigravity, 'tick', side_effect=effect):
+                        try:
+                            f.store.tick()
+                        except StopBeforeDelivery:
+                            self.assertTrue(during_stop)
+                    self.assertFalse(f.store.db.in_transaction,
+                                     'Failed owed commit left H inside a transaction.')
+                finally:
+                    blocker.rollback()
+                    reader.rollback()
+                    if f.store.db.in_transaction:
+                        f.store.db.rollback()
+                for _ in range(2):
+                    self.stop_after_segment(f)
+                self.assertFalse(f.store.db.in_transaction)
+                self.assertFalse(f.store.fulfilment_owed)
+                reader.execute('BEGIN IMMEDIATE')
+                reader.rollback()
+                if not during_stop:
+                    self.assertEqual(self.fulfilments(f), [(f.ident, ident, f.now + 10)])
+                else:
+                    # A failed H commit cannot retain the control result; that
+                    # pre-existing limit is distinct from a wedged worker.
+                    self.assertEqual(self.fulfilments(f), [])
+
     def test_busy_after_interrupt_preserves_result_and_next_control_is_accepted(self):
         with refusal_fixture(region='U6-rows') as f:
             self.prepare(f)

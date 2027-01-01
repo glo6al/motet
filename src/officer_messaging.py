@@ -2496,6 +2496,7 @@ class MessagingStore:
                             with self.db:
                                 self._reconcile_fulfillments(_prepared=prepared)
                         except (sqlite3.Error, OwnerGuardError, RequestStorageError, peer_admin.ReadUnavailable, MessagingError):
+                            self.db.rollback()
                             return  # Known controls stay final; a later tick retries only annotation.
                         self.fulfilment_owed = False
         try:
