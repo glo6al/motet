@@ -25,7 +25,8 @@ changed_pages = JOURNAL_FIXTURE['changed_pages']
 # A super-journal name in SQLite's own shape ("-mj%06X9%02X"); the old fixture name '-mjA123' is not one.
 SUPER_NAME = '-mjA1B2C39D4'
 # A two-file commit through ATTACH, with the partner's journal caught once SQLite has written the super-journal
-# name and its closing magic into it. It writes the caught bytes, or exits 3 when the moment was missed.
+# name and its closing magic into it while its header is live (a hot journal). It writes the caught bytes, or exits
+# 3 when the moment was missed.
 CAPTURE = '''import sqlite3, sys, threading
 main, partner, out = sys.argv[1:4]
 got, stop = {}, threading.Event()
@@ -36,7 +37,8 @@ def watch():
                 raw = journal.read()
         except OSError:
             continue
-        if b'-mj' in raw[-300:] and raw[-8:] == bytes.fromhex('d9d505f920a163d7'):   # the whole trailer
+        magic = bytes.fromhex('d9d505f920a163d7')
+        if raw[:8] == magic and b'-mj' in raw[-300:] and raw[-8:] == magic:   # a live header and the whole trailer
             got['raw'] = raw
             return
 thread = threading.Thread(target=watch, daemon=True)
@@ -280,8 +282,10 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.values(main), [1])
         self.assertEqual(self.values(partner), [1])
         self.assertEqual([name for name in os.listdir(str(self.host)) if '-mj' in name], [])   # committed
-        self.private_bytes(Path(str(partner) + '-journal'), caught.read_bytes())
+        journal = Path(str(partner) + '-journal')
+        self.private_bytes(journal, caught.read_bytes())
         caught.unlink()
+        self.assertEqual(journal.read_bytes()[:8], JOURNAL_FIXTURE['MAGIC'])     # hot: recovery must decide it
         fd = os.open(str(partner) + '-journal', os.O_RDONLY | getattr(os, 'O_BINARY', 0))
         try:
             named = storage._journal_master(fd)
@@ -290,6 +294,7 @@ class StorageTests(unittest.TestCase):
         self.assertRegex(os.path.basename(named),
                          r'\A' + re.escape(storage.HOST_DATABASE) + storage.SUPERJOURNAL_NAME + r'\Z')
         self.assertEqual(self.healthy_and_idempotent()['state'], 'split')
+        self.assertFalse(journal.exists() and journal.read_bytes()[:1] not in (b'', b'\0'))   # discarded, not kept hot
         self.assertEqual(self.values(main), [1])
         self.assertEqual(self.values(partner), [1])
 
