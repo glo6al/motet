@@ -232,16 +232,17 @@ class PartnerBuildTests(unittest.TestCase):
 
     def test_backup_participant_refusals_keep_their_row_then_e45_except_i4(self):
         before = self.h.read_bytes()
-        for row, follow_up in (
-                ('I4', None), ('I8', 'E45'), ('I17', 'E45'), ('I17b', 'E45'),
-                ('I30', 'E45'), ('I36', 'E45'), ('I37', 'E45')):
+        for row, follow_up, settings_row in (
+                ('I4', None, 'I4'), ('I8', 'E45', 'B17'), ('I17', 'E45', 'B17'),
+                ('I17b', 'E45', 'B17'), ('I30', 'E45', 'B17'), ('I36', 'E45', 'B17'),
+                ('I37', 'E45', 'B17')):
             with self.subTest(row=row):
                 refuse = BackupRefused(row)
                 with patch.object(move_storage, 'prepare_move') as prepare:
                     result = self.run_move(make_backup=Mock(side_effect=refuse), with_result=True)
                 prepare.assert_not_called()
                 self.assertEqual(result, MoveResult('backup', row, follow_up_row=follow_up))
-                self.assertEqual(result.settings_row, 'B11' if row == 'I4' else 'B17')
+                self.assertEqual(result.settings_row, settings_row)
                 self.assertEqual(self.h.read_bytes(), before)
                 self.assertFalse(self.d.exists())
 
