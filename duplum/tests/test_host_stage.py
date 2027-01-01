@@ -902,7 +902,7 @@ class RealReaders(State, unittest.TestCase):
         mount = []
         attachments = SimpleNamespace(mount=lambda: mount[0] if mount else None, bind=mount.append,
                                       busy=lambda agent: False)
-        store = SimpleNamespace(db=db, lock=threading.RLock(), requests=SimpleNamespace(rows=lambda: [], put=None),
+        store = SimpleNamespace(db=db, lock=threading.RLock(), requests=SimpleNamespace(rows=lambda: [], put=None, mode='shared'),
                                 worker_failed=False, attachments=attachments,
                                 reservation=SimpleNamespace(host_scope=nullcontext))
         mod = ClaudeMod(store)
