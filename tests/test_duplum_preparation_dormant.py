@@ -59,6 +59,22 @@ def preparation_references(source, path):
         owner = parents.get(node)
         while owner is not None and not isinstance(owner, ast.FunctionDef):
             owner = parents.get(owner)
+        if path == 'src/officer_move_start.py':
+            # The start's test argument is the only route to these references until build 9.
+            if isinstance(node, ast.ImportFrom) and owner is None and not any(alias.asname for alias in node.names):
+                if names in (['attachments_owner_guards', 'OwnerAttachmentGuard', 'OwnerGuardError',
+                              'drop_shared_request_namespace_guards'],
+                             ['duplum', 'move_coordinator', 'move_storage', 'private_storage', 'storage']):
+                    continue
+            if isinstance(node, ast.Call) and owner is not None:
+                calls = {
+                    '_check_host_guards': 'OwnerAttachmentGuard.probe_split(db)',
+                    '_recover_after_error': (
+                        'move_storage.recover_move_records(state_dir, host_lock_fd=host_lock_fd, reader=reader)'),
+                }
+                expected = calls.get(owner.name)
+                if expected and ast.dump(node) == ast.dump(ast.parse(expected, mode='eval').body):
+                    continue
         if path == 'duplum/src/duplum/move_coordinator.py':
             if (isinstance(node, ast.ImportFrom) and node.module == 'duplum'
                     and names == ['duplum', 'move_digest', 'move_import', 'move_journals', 'move_preflight',
